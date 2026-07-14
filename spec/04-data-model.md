@@ -1,0 +1,196 @@
+# 04 — Data Model (`mictrace-core`)
+
+The server owns one `Project`; clients hold a replicated read model of it. All types
+are plain serde structs, persisted as JSON in the `*.mictrace` project file.
+
+## 4.1 Entities
+
+```
+Project
+ ├─ Patch            physical input → logical channel mapping
+ ├─ Channel[≤128]
+ │    ├─ id, index, name ("Lav 12"), color-inherit-from-group
+ │    ├─ actor: ActorProfile?      (name, photo, role, notes ref)
+ │    ├─ receiver_link: ReceiverRef?  (telemetry source binding)
+ │    ├─ mic_link: MicAssetId?      (physical mic on this channel; see 4.7)
+ │    ├─ ltc_source: bool          (this channel carries LTC)
+ │    ├─ mic_check: Unchecked | Checked { by, at } | Attention
+ │    └─ alert_overrides: AlertThresholds?   (else group/global)
+ ├─ Group[]           name, color (RGBA), ordered member channel ids
+ ├─ Snapshot[]        per-group saved member state (see 4.4)
+ ├─ MicInventory      physical mic assets + health fingerprints (see 4.7)
+ ├─ MarkedEvent[]     manual fault labels from the timeline (see 4.8)
+ ├─ Notebook          entries: { id, at, author, target: Channel|Actor|Show, text }
+ ├─ AlertConfig       global thresholds + per-group/channel overrides
+ └─ Settings          sample-rate expectations, client permissions, stream bitrate
+```
+
+### Patch
+
+`Vec<PatchEntry { device_input: u16, channel: ChannelId }>` — freely reorderable so
+logical channel 1 can be physical input 37. Unpatched device inputs are ignored;
+channels without a patch entry show "unpatched" and produce silence + no alerts.
+Editing the patch is safe live: rings are indexed by device input, the patch is applied
+at the engine-tick fan-out.
+
+### ActorProfile
+
+`{ name, photo: Option<PathBuf /* copied into project dir */>, role, pronouns?,
+notes: Vec<NotebookEntryId> }`. The timeline window header renders photo + name +
+latest note.
+
+## 4.2 Mic Check
+
+- States: `Unchecked` → `Checked { by: ClientName, at: SampleTime }`; a third state
+  `Attention` marks "checked but has an issue".
+- "Start mic check" resets all (or one group) to `Unchecked`; a progress bar shows
+  checked/total. Any client with `mark` permission can check; state syncs live.
+- History: last N mic-check sessions with timestamps land in the Notebook
+  automatically ("Mic check complete 18/18 — 19:42:05").
+
+## 4.3 Alerts
+
+```rust
+enum AlertKind { Peak, Scp, Silence, Battery, LowRf }
+
+struct AlertThresholds {
+    peak_dbfs: f32,        // default -1.0
+    scp_score: u8,         // default 60
+    silence_dbfs: f32,     // default -60.0
+    silence_hold_s: u16,   // default 10   (silence must persist)
+    battery_min: u8,       // default 20 %  (or bars, per receiver scale)
+    rf_min_dbm: i16,       // default -85
+}
+```
+
+- Evaluated on the server (alert engine on T3) against meter frames, SCP scores, and
+  telemetry. Hysteresis on every kind so alerts don't flap.
+- An `AlertEvent` carries kind, channel, sample-time, peak value, and auto-links the
+  matching replay range (`at - 10 s .. at + 5 s`) — one tap in any UI jumps to replay.
+- SCP-family alerts also carry `likely_cause: Unknown | RfLink | Hardware`, set by the
+  RF-correlation fusion in the alert engine (an SCP event coincident with an RF dip on
+  the bound receiver is an RF problem; the same event with solid RF is a mic-side
+  hardware problem — see [08-fault-detection.md](08-fault-detection.md) §8.3). UIs
+  render it as a badge.
+- A separate non-urgent class, **advisories** — maintenance (fingerprint drift, 4.7)
+  and gain (`env_ceiling`, TX limiter riding its ceiling) — never tints strips or
+  plays sounds: it lands in the alerts panel and as an auto Notebook entry only.
+- Lifecycle: `Active → Acked { by } | Dismissed { by } → Cleared`. **Ack** means "real,
+  handled"; **Dismiss** means "not a real fault". Both outcomes persist as labeled
+  events for the labeling loop ([08-fault-detection.md](08-fault-detection.md) §8.5).
+  Active alerts tint the channel strip; the alert list is a shared, synced view.
+  Optional sound + iOS local notification.
+
+## 4.4 Snapshots
+
+Scoped to a **group**. A snapshot stores, per member channel: name, actor binding,
+alert overrides, mic-check reset policy, color, listen trim. Recall applies atomically
+and writes a Notebook entry. (Audio/DSP has no state to snapshot in v1; this is
+show-management state, e.g. "Act 1 cast" vs "Act 2 cast" on shared beltpacks.)
+
+## 4.5 Telemetry binding (`mictrace-telemetry`)
+
+```rust
+trait ReceiverSource: Send {
+    fn poll(&mut self) -> Vec<TelemetrySample>;   // called on T3 at 1–4 Hz
+    fn describe(&self) -> SourceInfo;
+}
+struct TelemetrySample {
+    receiver: ReceiverRef,          // (source_id, rx_channel)
+    battery: Option<u8>,            // percent, normalized
+    rf_a_dbm: Option<i16>, rf_b_dbm: Option<i16>,
+    quality: Option<u8>,            // 0–5 normalized
+    carrier: bool,
+}
+```
+
+v1 implementations:
+
+- **Shure** (`shure_slp.rs`): ASCII command protocol over TCP :2202 (ULX-D, QLX-D,
+  AD/Axient) — `< GET … >` / `< REP … >` polling.
+- **Sennheiser** (`sennheiser_ssc.rs`): SSC, JSON over UDP :45 (EW-DX, 6000 series).
+- **Mock** (`mock.rs`): scripted values for dev/demo mode.
+
+Binding UI maps `ReceiverRef → ChannelId`. Unbound channels simply have no
+RF/battery/quality series or alerts.
+
+## 4.6 Persistence & sync rules
+
+- **Server**: project JSON autosaved (2 s debounce) + `.bak` rotation; replay rings and
+  actor photos live beside it in the project directory.
+- **Clients**: nothing persisted except pairing info and window layout. On reconnect
+  the `StateSnapshot` is authoritative; local optimistic edits (a mic-check tap made
+  while offline) are dropped, not merged — simplicity beats CRDTs at this scale.
+- Every mutation flows: client `Command` → server validates permission → applies →
+  broadcasts `StateDelta`. The server's own UI uses the identical command path.
+
+## 4.7 Mic inventory & health fingerprints
+
+Slow failures (capsule aging, resonance drift, oxidation — see
+[08-fault-detection.md](08-fault-detection.md) §8.4) are only visible as trends across
+shows, and they belong to the _physical mic_, not the channel it happens to be patched
+to tonight. Hence:
+
+```rust
+struct MicAsset {
+    id: MicAssetId,
+    label: String,            // "H-14", asset tag, serial — whatever the shop uses
+    kind: String,             // free text: "DPA 4061", "TA4F lav", …
+    notes: Vec<NotebookEntryId>,
+    fingerprint: Vec<ShowFingerprint>,   // one entry per show, rolling window
+}
+
+struct ShowFingerprint {
+    date: Date,
+    spectral_tilt: f32,       // long-averaged 2-band ratio during qualified audio
+    hf_ratio: f32,
+    noise_floor_dbfs: f32,    // RMS during carrier-present silence
+    rel_sensitivity_db: f32,  // vs. the cast median that show (gain-structure-proof)
+    clicks_per_hour: f32,
+    qualified_secs: u32,      // how much audio actually met the accumulation gate
+}
+```
+
+- Channels link via `mic_link: MicAssetId?`; unlinked channels simply accrue no
+  fingerprint. Swapping a mic mid-show is a one-field edit (and auto-notes it).
+- Fingerprints accumulate only during **qualified audio**: RMS above the noise floor,
+  carrier present, no active SCP event — so silence and faults don't pollute baselines.
+- Drift detection (EWMA + CUSUM per stat) runs on the server at show end / project
+  save and raises maintenance advisories (4.3).
+- Marked incidents count too: N `MarkedEvent`s resolving to one asset within a window
+  (default 3 within 14 days, configurable) raises the same advisory — repeat offenders
+  surface even when each individual incident looked minor.
+- The inventory persists in the project file like everything else; a mic asset's
+  fingerprint history is small (one struct per show).
+
+## 4.8 Marked events (manual fault labels)
+
+The tech hears something the detector missed and marks it — the false-negative label
+the detector can never produce about itself. Created from the Timeline window
+(drag-select → **Mark as fault**) by anyone with `mark` permission.
+
+```rust
+struct MarkedEvent {
+    id: MarkedEventId,
+    channel: ChannelId,
+    mic: Option<MicAssetId>,   // resolved from the channel's mic_link AT MARK TIME,
+                               // so later re-patching never rewrites history
+    range: SampleRange,        // absolute sample time — replay lookup is exact
+    class: Option<FaultClass>, // taxonomy class from 08 §8.1, or None ("just bad")
+    features: FeatureSlice,    // copy of the 1 Hz feature/telemetry series over the
+                               // range — replay rings are transient, marks are not
+    author: ClientName,
+    at: SampleTime,
+    note: Option<NotebookEntryId>,
+}
+```
+
+- The embedded `features` copy is deliberate: the replay ring holding the audio is
+  gone hours later, but the mark must still be reviewable (and exportable as a
+  Stream B fixture) weeks later. Audio export is only possible while the range is
+  still inside the replay window.
+- Consumers: mic-asset incident advisories (4.7), per-channel threshold suggestions,
+  and the local labeled dataset / contribution pipeline
+  ([08-fault-detection.md](08-fault-detection.md) §8.5–8.6).
+- **v1 never retrains anything from marks** — they feed statistics and accumulate as
+  training data; a model that learns from them is post-v1 (08 §8.5).

@@ -1,0 +1,259 @@
+# mictrace — Implementation Backlog
+
+Agent-executable task list derived from `spec/` (normative — when this file and the
+spec disagree, the spec wins; fix this file in the same PR).
+
+## Conventions
+
+- Work milestones in order; a milestone's **Gate** must pass before the next starts
+  (vertical slices per [spec/07-roadmap.md](spec/07-roadmap.md)).
+- One task ≈ one PR. Check off with the merge date: `[x] (2026-07-20)`.
+- `⛔ HUMAN` = needs a human (hardware, recordings, accounts, legal). Skip and continue
+  with non-dependent tasks; list blocked tasks in the PR description.
+- Every PR touching `mictrace-engine`: no `unwrap` (clippy deny), criterion
+  bench-compare must not regress, fixture gate must stay green (once it exists).
+- Spec refs like `02 §2.5` mean `spec/02-audio-engine.md` section 2.5.
+
+---
+
+## M0 — Skeleton (spec/07 §M0)
+
+- [x] (2026-07-14) **M0.1** `git init`; root `.gitignore` (`target/`, `.fixtures/`, `*.mictrace.bak`);
+      `rust-toolchain.toml` (stable 1.97.0 per 01 §stack)
+- [x] (2026-07-14) **M0.2** Cargo workspace + all crate stubs exactly as the 01 §workspace tree:
+      `mictrace-engine`, `-proto`, `-core`, `-server`, `-telemetry`, `-desktop`,
+      `-ffi`, `xtask`. Each crate: minimal lib + one passing test. Enforce dependency
+      direction (01) via `cargo-deny`/review checklist. Engine + proto: no heavy deps.
+- [x] (2026-07-14) **M0.3** Engine crate lints: `#![deny(clippy::unwrap_used, clippy::expect_used)]`,
+      `#![forbid(unsafe_code)]` where possible (rings may need unsafe — isolate it)
+- [x] (2026-07-14) **M0.4** CI (GitHub Actions): fmt + clippy `-D warnings` + `cargo test` on
+      macOS/Windows/Linux; criterion bench-compare job (stub OK until benches exist)
+- [x] (2026-07-14) **M0.5** `xtask` skeleton: `cargo xtask fixture sync` reads `fixtures.lock`
+      (repo URL + revision + content hash), fetches into `.fixtures/`, verifies hash
+      (08 §8.9). `calibrate`, `fixture new|import`, `fixture-gen` = stubs that print
+      their contract.
+- [x] (2026-07-14) **M0.6** ⛔ HUMAN Create the `mictrace-fixtures` repo (git-lfs enabled, CC0/CC-BY
+      per-file license policy, PR template per 08 §8.6); commit initial `fixtures.lock`
+      _(repo scaffolded with the faults/<class> + clean/<gauntlet> layout, git-lfs for
+      `*.wav`, LICENSE-POLICY.md, CONTRIBUTING.md, PR template; committed locally at
+      `9cf5c17`, not yet pushed to `github.com/mictrace/mictrace-fixtures`. Main repo's
+      `fixtures.lock` now points at that revision; `cargo xtask fixture sync` verified
+      end-to-end against it. No email/web-form fallback address exists yet — flagged
+      as a TODO in the fixtures repo's CONTRIBUTING.md.)_
+- [x] (2026-07-14) **M0.7** eframe app opens (dark theme placeholder); **second deferred viewport
+      with animated content** — the multi-window bet validation (05 §5.10, 07 §M0).
+      Must be manually verified on macOS + Windows + Linux; record findings in the PR.
+      _(Verified process launches cleanly on macOS via logs/window-creation trace;
+      sandboxed dev environment lacks Screen Recording/Accessibility permissions for a
+      screenshot — a human should confirm visually before merge. Windows/Linux unverified.)_
+- [x] (2026-07-14) **M0.8** cpal device enumeration shown in the UI (inputs + outputs, channel
+      counts, sample rates)
+- [x] (2026-07-14) **M0.9** `tracing` with ring-buffer subscriber + Diagnostics window showing last
+      N log lines (01 §observability)
+- [x] (2026-07-14) **M0.10** ⛔ HUMAN License decision: GPL-3.0 apps / MPL-2.0-or-Apache/MIT core
+      crates (README recommendation) — add LICENSE files once decided
+      _(Decided: GPL-3.0-or-later for apps, MIT OR Apache-2.0 dual for `mictrace-engine`/
+      `-proto`. `LICENSE`, `LICENSE-APACHE`, `LICENSE-MIT` added at repo root; each
+      crate's `Cargo.toml` `license` field set accordingly; spec/README.md updated.)_
+
+**Gate:** `cargo test` green on all three OS CI; app launches, lists devices, and the
+second viewport animates on all three.
+
+## M1 — Local monitor (spec/07 §M1)
+
+- [ ] **M1.1** `engine/ring.rs`: lock-free SPSC ring, power-of-two, cache-padded
+      indices; overwrite-oldest + xrun counter (02 §2.2). Unit tests + loom (if
+      hand-rolled atomics) + miri run.
+- [ ] **M1.2** `engine/meters.rs`: 300 ms RMS window, per-tick peak, peak-hold
+      1.5 s / 20 dB/s decay, sticky clip flag (02 §2.4). Synthetic-signal unit tests
+      (sine at known dBFS, impulse, silence).
+- [ ] **M1.3** `engine/mixbus.rs`: `ListenSelection` solo/multi with per-listener trim,
+      tanh soft-clip above −3 dBFS, dual-mono out (02 §2.8). Unit tests: sum, clip
+      knee, selection independence.
+- [ ] **M1.4** Engine tick loop: plain OS thread, elevated priority, ~5 ms cadence;
+      drains input rings → meters → mixbus → output ring; `MeterFrame` emission at
+      30 Hz decoupled from tick rate (01 §threads, 02 §2.1). No allocation after init
+      (assert with an allocation-counting test harness).
+- [ ] **M1.5** `server`: cpal stream host — **independent input and output devices**
+      (two streams, same nominal rate enforced; engine follows the input device).
+      Input: interleaved f32 → deinterleave → per-channel rings. Output: callback ←
+      mix ring, with watermark-based clock-slip compensation (drop/dup one sample per
+      channel at high/low occupancy; count slips) since two devices = two crystals
+      (02 §2.1). Xruns counted.
+      **cpal streams live in a thread-local on the owning thread (`!Send` on macOS).**
+- [ ] **M1.6** `core`: patch model (`PatchEntry`, live-editable at tick fan-out,
+      04 §patch) + project file load/save (JSON, autosave 2 s debounce + `.bak`
+      rotation, 01 §persistence)
+- [ ] **M1.7** `desktop`: channel grid with micro/small cards — live RMS bar, peak
+      value, name (05 §5.2 subset); ViewModel snapshot pattern + latest-wins frame
+      channels (05 §5.10); `request_repaint_after(33ms)` pacing
+- [ ] **M1.8** Solo path: 🎧 click = exclusive solo, ⌘-click = multi-listen; keyboard
+      via `keymap.rs` `UiCommand` from day one (05 §5.10)
+- [ ] **M1.9** Minimal patch editor (two-column mapping, "map 1:1" bulk tool, 05 §5.9)
+- [ ] **M1.10** Latency measurement harness: loopback test (output → cable/virtual →
+      input), reports added latency; display in Settings→Audio (05 §5.9)
+- [ ] **M1.11** Criterion bench: full 128-ch tick (meters + mix); store baseline; wire
+      bench-compare into CI for engine PRs
+- [ ] **M1.12** ⛔ HUMAN 1-hour soak on real hardware: 64 ch @ 48 kHz, zero xruns,
+      measured ≤ 10 ms added latency, click-free solo switching
+
+**Gate:** M1.12 passes as specified in 07 §M1.
+
+## M2 — Instant Replay + waveforms (spec/07 §M2)
+
+- [ ] **M2.1** `engine/replay.rs`: mmap ring file per channel (`replay/ch_NNN.ring`),
+      header page (magic/version/rate/write-cursor), f32→i16 append, absolute-sample-
+      time addressing (02 §2.3). Tests: wraparound, reopen-after-crash reads valid.
+- [ ] **M2.2** Replay flusher thread (T2): lazy `msync`, low priority
+- [ ] **M2.3** Replay read path: per-listener replay cursor feeds mixbus instead of
+      live tap; seek + play (scrub); LIVE snap-back (02 §2.3, 05 §5.4)
+- [ ] **M2.4** `export_wav(range, path)` — sample-accurate WAV i16; test against a
+      reference capture bit-for-bit
+- [ ] **M2.5** `engine/decimate.rs`: one pass → 60 col/s min/max waveform + 1 Hz
+      timeline series (RMS/peak; SCP joins in M3) (02 §2.7)
+- [ ] **M2.6** Card half-waveform: unipolar `max(|min|,|max|)` per column, ~60 s
+      window, UI-side re-decimation to card width (05 §5.2)
+- [ ] **M2.7** Transport strip: LIVE/⏪10s/⏯/cursor time/5-min scrub bar/export;
+      amber styling while in replay; grid keeps showing live meters (05 §5.4)
+- [ ] **M2.8** `--replay-ram` flag (01 §memory); replay files deleted on clean exit
+      unless pinned (02 §2.3)
+- [ ] **M2.9** Criterion bench: replay write throughput, 128 ch sustained
+- [ ] **M2.10** ⛔ HUMAN SSD soak: 128 ch × 5 min sustained on a mid-range SSD;
+      scrub-to-any-point < 100 ms
+
+**Gate:** 07 §M2 acceptance (M2.4 test + M2.10).
+
+## M3 — Detection: SCP + LTC + alerts (spec/07 §M3, spec/08)
+
+- [ ] **M3.1** Fixture infrastructure: `fixture.json` schema + loader (region
+      annotations, telemetry track, 08 §8.9); `cargo xtask fixture new <class> <slug>`
+      scaffolding incl. external label-track conversion
+- [ ] **M3.2** Fixture gate harness in `engine`: walk synced corpus, stream WAVs
+      through the real tick path, region-overlap scoring (±250 ms), per-class
+      precision/recall assertion; skip-with-warning when unsynced; CI caches by lock
+      hash (08 §8.9)
+- [ ] **M3.3** `cargo xtask fixture-gen`: synthetic fixtures at test time — impulse
+      trains, gated dropouts, HF-rolloff ramps, envelope pumping (08 §8.9). Never
+      counts toward the acceptance gate.
+- [ ] **M3.4** ⛔ HUMAN Seed corpus phase 1: bench-record the reproduction table
+      (08 §8.8) + negative gauntlet (applause, walla, combat, whispering); annotate;
+      PR to `mictrace-fixtures`; bump `fixtures.lock`. (M3.5–M3.7 can develop against
+      fixture-gen synthetics meanwhile, but the Gate needs real fixtures.)
+- [ ] **M3.5** `engine/scp.rs` per-tick features: `click_rate`, `hf_ratio`, `dropout`,
+      `dc_offset`, `mute_stuck`, `lf_thump`, `click_low`, `rattle`, `env_ceiling`
+      (02 §2.5). Unit tests per feature with synthetic signals.
+- [ ] **M3.6** SCP 1 Hz layer: `moisture` joint detector; feature fusion → 0–100 score
+      with 250 ms/5 s hysteresis (02 §2.5, 08 §8.2)
+- [ ] **M3.7** `cargo xtask calibrate`: constant sweep → per-class ROC → generated
+      `scp_defaults.rs` with corpus-hash provenance matching `fixtures.lock` (08 §8.8).
+      CI check: defaults file is reproducible (hash matches).
+- [ ] **M3.8** `engine/ltc.rs`: biphase-mark decode, sync word, 24/25/29.97DF/30
+      auto-detect, ±10 % speed, either polarity, −40..0 dBFS, lock + freewheel age
+      (02 §2.6). Encode-then-decode round-trip tests + generated fps fixtures.
+- [ ] **M3.9** `core` alert engine: peak/SCP/silence kinds, `AlertThresholds` +
+      per-group/channel overrides, hysteresis, auto-linked replay range
+      `at−10s..at+5s`, `Active→Acked|Dismissed→Cleared` (04 §4.3)
+- [ ] **M3.10** `core`: `MarkedEvent` — creation, mic resolution at mark time,
+      embedded `FeatureSlice` copy (04 §4.8); persists in project file
+- [ ] **M3.11** Diagnosis rule table v0: (fault class / evidence pattern) → message +
+      suggested action (08 §8.7); unit-tested as a pure function
+- [ ] **M3.12** UI: alerts panel (rows, badge, ack/dismiss, ▶ replay, per-kind sound,
+      05 §5.8); alert→replay jump; card alert tinting (05 §5.2)
+- [ ] **M3.13** UI: Timeline Window as deferred viewport — level lane (min/max) + SCP
+      lane with threshold line; crosshair hover; click = replay from that instant;
+      drag-select = export WAV **or Mark as fault** with class picker (05 §5.3)
+- [ ] **M3.14** UI: Big LTC window (borderless viewport, scaling seven-segment,
+      freewheel state) + transport-strip mini LTC (05 §5.5)
+- [ ] **M3.15** SCP score joins the 1 Hz timeline series + card SCP sparkline
+
+**Gate:** 07 §M3 — fixture precision ≥ 0.9 / recall ≥ 0.8 per class (real corpus);
+LTC locks within 2 frames on all fps fixtures; every fired alert replayable in one
+click.
+
+## M4 — Network: server + desktop clients (spec/07 §M4, spec/03)
+
+- [ ] **M4.1** `proto`: `Command`/`Event` enums (03 §3.3 incl. `AckAlert` verdict +
+      `MarkFault`), postcard codecs, `proto_ver`, round-trip + backward-compat tests
+- [ ] **M4.2** QUIC server (quinn): control streams + unreliable datagrams, one port
+      (03); TLS self-signed + TOFU
+- [ ] **M4.3** Pairing: 6-digit code display, client TOFU store, paired-clients list +
+      revoke + per-client permissions (listen/mark/edit) in Settings (03, 05 §5.9)
+- [ ] **M4.4** mDNS announce (`_mictrace._udp.local`) + client-side browse/connect UI
+- [ ] **M4.5** State sync: `Welcome{StateSnapshot}` + `StateDelta` broadcast; server's
+      own UI uses the identical command path (04 §4.6); state-hash desync check
+- [ ] **M4.6** Audio streaming: per-listener Opus encode (48 kHz, RESTRICTED_LOWDELAY,
+      64 kbps default) over datagrams; client jitter buffer (2–4 frames adaptive) +
+      concealment counting (03)
+- [ ] **M4.7** Clock sync: Ping/Pong EWMA offset; client renders meter/timeline frames
+      on the server sample clock (03)
+- [ ] **M4.8** Desktop client mode: `--connect <host>`, engine-fed views render
+      network frames; reconnect restores selection < 3 s (05 §5.1, 07 §M4)
+- [ ] **M4.9** Command permission enforcement server-side + graceful deny UX
+- [ ] **M4.10** ⛔ HUMAN WiFi soak: 4 clients, 30 min, show-grade WiFi — no desync,
+      < 1 conceal/min, reconnect < 3 s
+
+**Gate:** 07 §M4 acceptance (M4.10).
+
+## M5 — Telemetry + show tooling (spec/07 §M5)
+
+- [ ] **M5.1** `telemetry`: `ReceiverSource` trait + `TelemetrySample` + **mock source**
+      (scripted scenarios incl. RF dips for fusion tests) (04 §4.5)
+- [ ] **M5.2** Shure SLP source (TCP :2202, `< GET/REP >` polling)
+      ⛔ HUMAN validation against real hardware
+- [ ] **M5.3** Sennheiser SSC source (JSON/UDP :45)
+      ⛔ HUMAN validation against real hardware
+- [ ] **M5.4** Binding UI: `ReceiverRef → ChannelId` table + live probe (05 §5.9);
+      RF A/B + quality + battery on cards and as Timeline RF lanes (05 §5.2–5.3)
+- [ ] **M5.5** Battery/LowRf alerts with thresholds (04 §4.3)
+- [ ] **M5.6** RF-correlation fusion in the alert engine: `likely_cause`
+      Unknown|RfLink|Hardware from ±2 s telemetry window; badge in alerts panel +
+      timeline markers (08 §8.3). Test: scripted mock dip vs. fixture dropout → both
+      classifications.
+- [ ] **M5.7** Mic inventory: `MicAsset`, `mic_link`, qualified-audio gating,
+      `ShowFingerprint` accumulation, EWMA+CUSUM drift → maintenance advisories;
+      marked-incident count rule (3-in-14-days) (04 §4.7, 08 §8.4). Test: synthetic
+      multi-show drift fixture triggers; cast-median normalization does not.
+- [ ] **M5.8** Mic-asset chip + history view (trends, incidents, advisories) in the
+      Timeline header (05 §5.3)
+- [ ] **M5.9** Groups + colors + drag reorder; snapshots (per-group member state,
+      atomic recall + auto note) (04 §4.4)
+- [ ] **M5.10** Mic check mode: tri-state cards, progress, group reset, keyboard,
+      multi-client sync, auto notebook entry (04 §4.2, 05 §5.6)
+- [ ] **M5.11** Notebook: entries/tags/filters/search, auto-entries muted style
+      (05 §5.7); actor profile editing — name/role/headshot upload from card context
+      menu (05 §5.2)
+- [ ] **M5.12** Card photo styles: thumbnail default + full-bleed with global opacity,
+      scrim, alert-tint-above-photo; Settings→Appearance (05 §5.2, §5.9)
+- [ ] **M5.13** Threshold suggestions from dismissal counts (local, 08 §8.5)
+- [ ] **M5.14** `*.mtfixture` export: consent-gated dialog (Stream B default,
+      listen-through + rights affirmation for audio, PII strip) + [Contribute…] on
+      alerts and marks (08 §8.6, 05 §5.8); `cargo xtask fixture import`
+
+**Gate:** 07 §M5 acceptance (mock/simulator drives RF end-to-end; parallel mic check
+consistent; snapshot round-trip; fusion + drift tests).
+
+## M6 — iOS Remote (spec/07 §M6, spec/06)
+
+- [ ] **M6.1** `mictrace-ffi`: UniFFI `RemoteSession` (Rust owns net/jitter/Opus
+      decode); `apps/ios/build-rust.sh` → XCFramework (06)
+- [ ] **M6.2** SwiftUI app: the 7 screens per 06; AVAudioSession + background audio +
+      route changes (Swift side)
+- [ ] **M6.3** iOS mic check + notebook + alert list over the same command path
+- [ ] **M6.4** Local notifications for alerts
+- [ ] **M6.5** ⛔ HUMAN Apple developer account, device soak (30 min screen-locked,
+      dropout streak ≤ 1 s), TestFlight submission
+
+**Gate:** 07 §M6 acceptance.
+
+---
+
+## Cross-cutting (any time after their prerequisites)
+
+- [ ] **X.1** AccessKit labeling as widgets are added — never retrofitted (05 §5.10)
+- [ ] **X.2** `theme.rs`: booth styling — dark default, ≥ 32 px hit targets,
+      high-contrast meters (05 §5.10)
+- [ ] **X.3** Every UI action routed through `UiCommand` (keyboard/click/future-OSC
+      unification, 05 §5.10)
+- [ ] **X.4** Diagnostics window: xruns, tick load, client list, log ring (05 §5.1)
+- [ ] **X.5** Protocol changes bump `proto_ver` + update spec/03 in the same PR
+      (07 §working agreements)

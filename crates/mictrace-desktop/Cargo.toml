@@ -1,0 +1,18 @@
+[package]
+name = "mictrace-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# egui/eframe app; runs as Server (embeds mictrace-server) or Client.
+[dependencies]
+mictrace-core.workspace = true
+mictrace-server.workspace = true
+eframe.workspace = true
+egui.workspace = true
+tracing.workspace = true
+
+[[bin]]
+name = "mictrace"
+path = "src/main.rs"

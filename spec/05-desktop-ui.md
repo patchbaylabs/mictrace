@@ -1,0 +1,175 @@
+# 05 — Desktop UI (`mictrace-desktop`, egui)
+
+One binary, two modes chosen at launch (or via `--server` / `--connect <host>`):
+**Server** (embeds capture + engine + QUIC server) and **Client** (connects out).
+The UI is identical in both; in client mode, engine-fed views render network frames.
+
+Design language: dark theme default (booth-friendly), high-contrast meters, hit
+targets ≥ 32 px (techs wear gloves, use touchscreens), every action reachable by
+keyboard.
+
+## 5.1 Window map
+
+```
+Main Window
+ ├─ Channel Grid (primary view)
+ ├─ Sidebar: Groups / Alerts / Notebook (tabbed)
+ └─ Transport strip: listen mode, replay scrubber, output device, LTC mini-display
+Timeline Window        (per channel, multiple may be open)
+Big LTC Window         (borderless, resizable to projector-size)
+Mic Check Overlay      (modal mode over the grid)
+Settings               (device, patch editor, network, alerts, telemetry sources)
+Diagnostics            (xruns, tick load, client list, log ring)
+```
+
+## 5.2 Channel Grid
+
+The heart of the app and the launch view: a responsive grid of **channel cards**,
+1–128, **actor-first** — techs think "Anna's mic", not "input 37". Sized to fit
+(4 zoom levels: micro = meter + name only … large = full card).
+
+Full card contents:
+
+```
+┌────────────────────────────┐
+│ ┌──┐ ANNA            ● 12 ▌│ ← headshot, actor name, channel index,
+│ │📷│ Lav 12               ▌│ ← channel name, group color edge
+│ └──┘                      ▌│
+│ ▐▐▐▐▐▐▐▍  -18.2   ▲ -6.1   │ ← live RMS bar, value, peak-hold
+│ ▁▂▄▆▄▂▁▁▁▃▅▂▁▁▁▂▄▂▁▁▄▆▄▂▁  │ ← half-waveform: last ~60 s, flat when silent
+│ RF A ▂▄▆  B ▂▃▁   Q ●●●●○  │ ← live receiver telemetry: antennas + quality
+│ 🔋 74%   SCP ▁▁▂▁▆▁   [🎧] │ ← battery, SCP sparkline, solo
+└────────────────────────────┘
+```
+
+- **Headshot** comes from the channel's `ActorProfile` photo
+  ([04-data-model.md](04-data-model.md) §4.1); a card context menu → "Edit actor…"
+  sets name/role and uploads the headshot (copied into the project dir). Channels
+  without an actor show an initials placeholder.
+- **Card photo style** (global appearance setting): **thumbnail** (default, as
+  drawn above) or **full-bleed** — the headshot fills the whole card and every
+  metric paints on top. Full-bleed rules: opacity/dim is one _global_ slider (never
+  per-card, so the grid stays uniformly scannable); a dark scrim gradient sits
+  between photo and content, strongest behind the meter/waveform/telemetry rows, so
+  metric contrast is guaranteed regardless of photo brightness; alert tints
+  composite _above_ the photo so a red flash reads over any image. Micro zoom drops
+  the photo either way. (egui: Painter draws the texture alpha-tinted, then widgets
+  on top — no extra machinery.)
+- **Half-waveform**: a unipolar envelope — the top half of a waveform, baseline at
+  the bottom — rendered from the decimator's min/max pairs as
+  `max(|min|, |max|)` per column (a UI rendering choice; no engine change). It reads
+  at a glance — flat line = silence, spikes = program — without the visual noise of
+  a mirrored waveform at card size. Window ≈ last 60 s, re-decimated UI-side to the
+  card's pixel width.
+- Colors: group color on the edge + name chip; alert states tint the whole card
+  (peak = red flash, SCP = amber, silence = blue-grey, battery/RF = badge icons).
+- **Click anywhere on the card = open that channel's Timeline Window** (5.3) —
+  rewind, playback, scrub, export live there. 🎧 solos without leaving the grid
+  (exclusive); ⌘-click 🎧 adds to multi-listen.
+- Drag to reorder within a group; layout persists in the project.
+
+## 5.3 Timeline Window (per channel)
+
+The channel detail view, opened by clicking a grid card. This is where rewind,
+playback, scrubbing, marking, and export happen.
+
+Header: actor photo, name, role, mic-check state, latest note, [Add note] button, and
+a **mic-asset chip** (e.g. "H-14") when the channel has a `mic_link` — clicking it
+opens the asset's history view: fingerprint trend graphs, marked-incident list, and
+any open advisories.
+
+Body: stacked, time-aligned lanes over the last **5 minutes**, right edge = now:
+
+1. **Audio level** — min/max waveform from decimated series, alert markers pinned.
+2. **SCP score** — 0–100 area chart with the threshold line.
+3. **RF A / RF B** — two overlaid lines (dBm) + quality as a background heat strip.
+
+Interactions: hover = crosshair with values at that instant; click = set replay cursor
+and start replaying that channel from that moment (transport strip shows replay state);
+drag-select = **export range to WAV** or **Mark as fault** — the mark action pops a
+fault-class picker (taxonomy from [08-fault-detection.md](08-fault-detection.md) §8.1,
+plus "unclassified") and an optional note, creating a `MarkedEvent`
+([04-data-model.md](04-data-model.md) §4.8). Marked events render as their own
+markers alongside alert markers; both are clickable, jump the cursor, and offer
+[Contribute…] while their audio is still inside the replay window.
+
+## 5.4 Instant Replay transport
+
+Always-visible strip: `[LIVE ●] [⏪10 s] [⏯] [cursor time -02:31.4] [scrub bar 5 min]
+[export]`. Replay applies to the current listen selection; hitting LIVE snaps back.
+While in replay, the grid keeps showing _live_ meters (you must never lose sight of
+now) — only the audio you hear is historical, and the strip is prominently amber.
+
+## 5.5 Big LTC Window
+
+- Giant seven-segment-style `HH:MM:SS:FF` + fps/DF badge, lock indicator; freewheel
+  shows dimmed digits + "FREE" and the age of last lock.
+- Also rendered mini in the transport strip and on the LTC source channel's card.
+- Font scales to window; black background; optional always-on-top.
+
+## 5.6 Mic Check mode
+
+Entering mic check dims non-essential chrome and turns every card into a big
+tri-state button (Unchecked / Checked / Attention). Header: progress `14/18`,
+[Reset all], [Reset group ▾], [Done]. Keyboard: arrows move focus, space = check,
+`a` = attention. All state syncs live to every client — two people can split the
+stage and check in parallel.
+
+## 5.7 Notebook
+
+Sidebar tab + full pane. Reverse-chronological entries, each tagged to Show, Channel,
+or Actor; filter chips by tag. Entry composer: target picker + text, ⌘↵ saves.
+Auto-entries (mic-check sessions, snapshot recalls, alert acks) render in a muted
+style, distinguishable from human notes. Search box filters live.
+
+## 5.8 Alerts panel
+
+Sidebar tab with badge count. Rows: kind icon, channel, age, peak value,
+`likely_cause` badge, [▶ replay] [ack]. "Ack all" with confirm. Alert sound
+configurable per kind (off / soft / loud) — sounds play locally on each location so
+the booth can be loud while the mix position stays silent.
+
+Alert detail view shows the rule-table diagnosis text and offers **[Contribute…]**,
+which opens the consent-gated fixture-export dialog (feature-only by default,
+listen-through + rights affirmation to include audio) — see
+[08-fault-detection.md](08-fault-detection.md) §8.6. It only ever writes an
+`*.mtfixture` file to disk.
+
+## 5.9 Settings
+
+- **Appearance**: card photo style (thumbnail / full-bleed) + global photo opacity,
+  grid zoom default.
+- **Audio**: independent input and output device pickers (any pairing, e.g. Dante VSC
+  in / headphone jack out); output choices are constrained to the input's sample rate,
+  with mismatched devices shown greyed-out with the reason. Buffer size, measured
+  round-trip display, clock-slip counter.
+- **Patch editor**: two-column drag mapping (device inputs ↔ channels), bulk tools
+  ("map 1:1", "shift by N").
+- **Network**: server name, port, paired clients list with permission toggles +
+  revoke, pairing-code display.
+- **Alerts**: global thresholds with per-group override matrix.
+- **Telemetry**: add/edit receiver sources (type, IP), binding table, live probe.
+
+## 5.10 egui implementation notes
+
+- **eframe** hosts the app; secondary windows (Timeline, Big LTC) are egui
+  **viewports** (deferred viewports so they keep rendering while the main grid
+  animates). Viewport behavior on all three OSes is the first thing M0 must validate —
+  it is the one egui feature this design leans on that is still young.
+- Custom-drawn elements (waveforms, timeline lanes, meters, sparklines) are painted
+  directly with `Painter` each frame from the latest `MeterFrame`/`WaveformFrame`
+  snapshots — no retained scene, no pixel-buffer indirection. Decimated data arrives
+  pre-shaped (min/max column pairs), so painting is O(columns), never O(samples).
+- Repaint pacing: the UI calls `request_repaint_after(33 ms)` while audio is running
+  (30 Hz; 60 Hz when a Timeline window is scrubbing) and goes fully event-driven when
+  the engine is stopped — no busy idle loop.
+- One `ViewModel` layer snapshots `mictrace-core` state at frame start; widgets render
+  from that snapshot only, so core locks are never held across painting. Frame
+  channels are latest-wins: a busy UI drops frames instead of lagging.
+- Forms (settings, patch editor, notebook) use stock egui widgets + `egui_extras`
+  tables. Booth styling — dark theme, ≥ 32 px hit targets, high-contrast meters — is
+  a custom `Style`/theme in one module (`theme.rs`).
+- Keyboard map lives in one place (`keymap.rs`); every UI action is a `UiCommand` so
+  keys, clicks, and (future) OSC/stream-deck control share one path.
+- Accessibility comes via egui's built-in AccessKit integration; keep widgets labeled
+  (`.labelled_by`) as they're added, not retrofitted.

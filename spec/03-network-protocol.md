@@ -1,0 +1,100 @@
+# 03 — Network Protocol (`mictrace-proto`)
+
+One server, up to 4 clients (desktop or iOS), LAN only. Transport is **QUIC** (quinn)
+on a single UDP port (default **48620**), TLS 1.3 with a self-signed server cert +
+pairing-code trust (see § Security).
+
+## 3.1 Discovery & pairing
+
+- Server announces `_mictrace._udp.local` via mDNS with TXT records:
+  `ver`, `name` (show name), `chn` (channel count), `cert` (SPKI fingerprint).
+- Client UI lists discovered servers; manual `host:port` entry as fallback (for VLANs
+  that block mDNS — common on show networks).
+- **Pairing**: first connection shows a 6-digit code on the server; client operator
+  types it. Client then stores the server's cert fingerprint (TOFU). Subsequent
+  connections are silent. Server keeps a revocable list of paired clients.
+
+## 3.2 Streams & datagrams
+
+| Channel         | QUIC primitive              | Direction | Content                                                               |
+| --------------- | --------------------------- | --------- | --------------------------------------------------------------------- |
+| Control         | bidi stream 0               | both      | handshake, commands, acks (postcard-encoded, length-prefixed)         |
+| State sync      | server-initiated uni stream | S→C       | full `StateSnapshot` on join + incremental `StateDelta`s              |
+| Meters/timeline | datagrams                   | S→C       | `MeterBatch` 30 Hz, `TimelineBatch` 1 Hz — loss-tolerant, latest-wins |
+| Audio           | datagrams                   | S→C       | Opus frames for that client's listen selection                        |
+| Replay audio    | uni stream per request      | S→C       | reliable bulk transfer for scrub/export (not latency-sensitive)       |
+
+Datagram payloads carry a `u32` sequence + `u64` sample-clock timestamp; receivers
+drop stale packets rather than reorder.
+
+## 3.3 Message model (excerpt)
+
+```rust
+// mictrace-proto, postcard on the wire, #[non_exhaustive] everywhere
+enum Command {                       // client → server
+    Hello { proto_ver: u16, name: String, kind: ClientKind },        // desktop | ios
+    Listen(ListenSelection),          // solo/multi/replay + channel set
+    SetMicCheck { channel: ChannelId, state: CheckState },
+    AddNote { target: NoteTarget, text: String },
+    AckAlert { alert: AlertId, verdict: Ack | Dismiss },  // both persist as labels
+    MarkFault { channel: ChannelId, range: TimeRange,     // manual fault label from
+                class: Option<FaultClass>, note: Option<String> },  // the timeline;
+                                                          // `mark` permission, 04 §4.8
+    RecallSnapshot { snapshot: SnapshotId },
+    EditChannel { channel: ChannelId, patch: ChannelPatch },          // permission-gated
+    RequestReplay { channel: ChannelId, range: TimeRange },
+    Ping { t: u64 },
+}
+
+enum Event {                         // server → client
+    Welcome { snapshot: StateSnapshot, sample_rate: u32, clock: u64 },
+    Delta(StateDelta),               // channels, groups, notes, mic-check, alerts…
+    Meters(MeterBatch),              // datagram
+    Timeline(TimelineBatch),         // datagram
+    Ltc(LtcFrame),
+    Alert(AlertEvent),
+    Pong { t: u64, server_clock: u64 },
+}
+```
+
+Versioning: `proto_ver` handshake; server refuses clients older than its minimum and
+advertises its own version in mDNS so the client can warn before connecting. All enums
+`#[non_exhaustive]`; unknown-variant tolerance via postcard's forward-compat pattern
+(wrap deltas in tagged bytes).
+
+## 3.4 Audio streaming (server → client)
+
+- Encoder: **Opus**, 48 kHz, mono (dual-mono selections downmix), **20 ms frames**,
+  64 kbps default (adjustable 32–128 in settings), `OPUS_APPLICATION_RESTRICTED_LOWDELAY`.
+- One encoder per connected client, encoding that client's monitor mix. Encoding
+  happens on T3 (tokio) from a per-client SPSC tap fed by the engine tick — never on
+  the RT thread.
+- Client side: adaptive jitter buffer, target 2 frames (40 ms), growing to 6 under
+  measured jitter; Opus PLC conceals single losses. Underrun → concealment, never
+  blocking.
+- Bandwidth worst case: 4 clients × 128 kbps ≈ 0.5 Mbps plus ~100 kbps of
+  meter/timeline datagrams — trivial for any show WiFi; the constraint is jitter, not
+  throughput, hence QUIC datagrams and small frames.
+
+## 3.5 Clock & timeline alignment
+
+The server's **sample clock** (u64 samples since engine start) is the universal
+timestamp for meters, alerts, timeline, replay, and LTC. Clients maintain an offset
+estimate via Ping/Pong (EWMA of RTT/2) — good to a few ms, which is ample for aligning
+timeline displays and replay requests. No attempt at inter-device _audio_ sync in v1.
+
+## 3.6 Permissions
+
+Per paired client, set on the server: `listen` (always), `mark` (mic check, notes,
+ack alerts), `edit` (patch, groups, thresholds, snapshots). Defaults: desktop clients
+get `listen+mark+edit`, iOS remotes `listen+mark`.
+
+## 3.7 Failure behavior
+
+- Heartbeat: control-stream ping every 2 s; 3 misses ⇒ client shows "reconnecting" and
+  retries with backoff, preserving its listen selection to restore on reconnect.
+- Server restart: clients rediscover via mDNS, re-handshake, receive fresh
+  `StateSnapshot`; sample clock restarts and clients discard cached timeline history
+  (epoch id in `Welcome` guards this).
+- A slow client only hurts itself: datagrams drop, its Opus stream pauses (per-client
+  send queues are bounded).

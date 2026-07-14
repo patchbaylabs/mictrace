@@ -1,0 +1,27 @@
+mod app;
+
+use app::MictraceApp;
+
+fn main() -> eframe::Result<()> {
+    let log_ring = mictrace_core::diagnostics::init_tracing();
+    tracing::info!("mictrace starting");
+
+    let devices = mictrace_server::device::enumerate_devices();
+    tracing::info!("enumerated {} audio device(s)", devices.len());
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("mictrace")
+            .with_inner_size([640.0, 480.0]),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "mictrace",
+        options,
+        Box::new(move |cc| {
+            cc.egui_ctx.set_visuals(egui::Visuals::dark());
+            Ok(Box::new(MictraceApp::new(devices, log_ring)))
+        }),
+    )
+}

@@ -1,0 +1,104 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: fmt + clippy + test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (per rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.97.0"
+          components: rustfmt, clippy
+
+      - name: Install ALSA dev headers (Linux, for cpal)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: cargo fmt --check
+        run: cargo fmt --all -- --check
+
+      - name: cargo clippy -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: cargo test
+        run: cargo test --workspace
+
+  dep-direction:
+    name: dependency direction (01-architecture.md)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (per rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.97.0"
+
+      - name: Install ALSA dev headers (for cpal)
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+
+      - uses: Swatinem/rust-cache@v2
+
+      # mictrace-engine and mictrace-proto must stay dependency-light (01-architecture.md
+      # §Cargo workspace). Automated half of the "cargo-deny/review checklist" gate
+      # (07-roadmap.md M0.2): fail if either pulls in a known-heavy crate transitively.
+      - name: engine/proto must not pull in heavy deps
+        run: |
+          set -euo pipefail
+          heavy="cpal eframe egui glow wgpu winit tokio quinn quinn-proto opus audiopus mdns-sd rusqlite reqwest"
+          fail=0
+          for crate in mictrace-engine mictrace-proto; do
+            deps=$(cargo tree -p "$crate" --prefix none | tail -n +2 | awk '{print $1}' | sort -u)
+            for h in $heavy; do
+              if echo "$deps" | grep -qx "$h"; then
+                echo "::error::$crate must stay dependency-light but transitively depends on '$h'"
+                fail=1
+              fi
+            done
+          done
+          exit $fail
+
+  bench-compare:
+    name: criterion bench-compare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (per rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.97.0"
+
+      - name: Install ALSA dev headers (for cpal)
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+
+      - uses: Swatinem/rust-cache@v2
+
+      # No criterion benches exist yet (they land with mictrace-engine/benches,
+      # starting M1.11). Every PR touching mictrace-engine must run this job
+      # once they do (07-roadmap.md working agreements); until then it's a
+      # placeholder so the job name stays stable in branch protection rules.
+      - name: bench-compare (stub)
+        run: |
+          if compgen -G "crates/mictrace-engine/benches/*.rs" > /dev/null; then
+            echo "benches found but bench-compare wiring isn't implemented yet (M1.11)"
+            exit 1
+          fi
+          echo "no criterion benches yet; stub passes until M1.11 adds them"

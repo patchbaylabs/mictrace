@@ -1,0 +1,16 @@
+[package]
+name = "mictrace-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Shared app logic: state model, alert engine, session, patch, groups, snapshots,
+# notebook. Used by server, desktop, and iOS (via UniFFI). No UI deps.
+[dependencies]
+mictrace-engine.workspace = true
+mictrace-proto.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]

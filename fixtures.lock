@@ -1,0 +1,10 @@
+# Pins the mictrace-fixtures corpus repo (spec/08-fault-detection.md §8.9).
+# `cargo xtask fixture sync` reads this file and fetches `revision` into the
+# gitignored `.fixtures/` cache, verifying `content_hash`.
+#
+# M0.6 scaffold commit: repo layout (faults/<class>, clean/<gauntlet>), git-lfs
+# for *.wav, per-file CC0/CC-BY license policy, PR template. No audio yet --
+# real bench recordings land at M3.4 and will bump this revision.
+repo = "git@github.com:mictrace/mictrace-fixtures.git"
+revision = "9cf5c175de061aff0dec9e49d735b7fc4d990638"
+content_hash = "sha256:a8bb5ae9e039b1d03e381147dc1f48c0477a4f418b3c844ea93621a2cf3d8389"

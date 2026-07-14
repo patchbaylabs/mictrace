@@ -1,0 +1,13 @@
+[package]
+name = "mictrace-engine"
+version.workspace = true
+edition.workspace = true
+# Dual-licensed permissively (unlike the rest of the workspace) so other audio
+# projects can adopt it (spec/README.md #license).
+license = "MIT OR Apache-2.0"
+publish.workspace = true
+
+# DSP + buffers. No I/O, no UI, no network. Keep dependency-light (01-architecture.md).
+[dependencies]
+
+[dev-dependencies]

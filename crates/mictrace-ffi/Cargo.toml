@@ -1,0 +1,13 @@
+[package]
+name = "mictrace-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# UniFFI bindings for iOS (wraps mictrace-core + client net). XCFramework build
+# lands at M6.1.
+[dependencies]
+mictrace-core.workspace = true
+
+[dev-dependencies]

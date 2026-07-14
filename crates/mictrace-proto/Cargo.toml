@@ -1,0 +1,14 @@
+[package]
+name = "mictrace-proto"
+version.workspace = true
+edition.workspace = true
+# Dual-licensed permissively (unlike the rest of the workspace) so other audio
+# projects can adopt it (spec/README.md #license).
+license = "MIT OR Apache-2.0"
+publish.workspace = true
+
+# Wire protocol: message enums, postcard codecs, versioning. Keep dependency-light
+# and no_std-friendly where practical (01-architecture.md).
+[dependencies]
+
+[dev-dependencies]
