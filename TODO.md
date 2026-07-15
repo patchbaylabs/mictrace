@@ -61,43 +61,153 @@ second viewport animates on all three.
 
 ## M1 — Local monitor (spec/07 §M1)
 
-- [ ] **M1.1** `engine/ring.rs`: lock-free SPSC ring, power-of-two, cache-padded
+- [x] (2026-07-14) **M1.1** `engine/ring.rs`: lock-free SPSC ring, power-of-two, cache-padded
       indices; overwrite-oldest + xrun counter (02 §2.2). Unit tests + loom (if
       hand-rolled atomics) + miri run.
-- [ ] **M1.2** `engine/meters.rs`: 300 ms RMS window, per-tick peak, peak-hold
+      _(Samples stored as `AtomicU32` bit-patterns rather than `UnsafeCell`, so the
+      crate needs no `unsafe` at all. `cargo miri test -p mictrace-engine` caught a
+      real test-harness bug — the concurrency test's exit condition trusted
+      `JoinHandle::is_finished()` for a correctness-critical visibility guarantee it
+      doesn't document providing; fixed by only asserting after `join()`. Loom
+      coverage lives in `ring::loom_tests`, run via `RUSTFLAGS="--cfg loom" cargo
+      test --release -p mictrace-engine --lib ring::loom_tests`; miri wired into CI
+      as the `miri` job.)_
+- [x] (2026-07-14) **M1.2** `engine/meters.rs`: 300 ms RMS window, per-tick peak, peak-hold
       1.5 s / 20 dB/s decay, sticky clip flag (02 §2.4). Synthetic-signal unit tests
       (sine at known dBFS, impulse, silence).
-- [ ] **M1.3** `engine/mixbus.rs`: `ListenSelection` solo/multi with per-listener trim,
+- [x] (2026-07-14) **M1.3** `engine/mixbus.rs`: `ListenSelection` solo/multi with per-listener trim,
       tanh soft-clip above −3 dBFS, dual-mono out (02 §2.8). Unit tests: sum, clip
       knee, selection independence.
-- [ ] **M1.4** Engine tick loop: plain OS thread, elevated priority, ~5 ms cadence;
+- [x] (2026-07-14) **M1.4** Engine tick loop: plain OS thread, elevated priority, ~5 ms cadence;
       drains input rings → meters → mixbus → output ring; `MeterFrame` emission at
       30 Hz decoupled from tick rate (01 §threads, 02 §2.1). No allocation after init
       (assert with an allocation-counting test harness).
-- [ ] **M1.5** `server`: cpal stream host — **independent input and output devices**
+      _(`engine::tick::EngineTick` is the pure per-tick orchestration (drain → meter →
+      mix), fully allocation-free after `new` — asserted by a counting
+      `#[global_allocator]` in `tests/no_alloc.rs`, kept as a separate integration
+      test since the lib crate forbids `unsafe` outright. The actual ~5 ms OS thread
+      with elevated priority (`thread-priority` crate), the 30 Hz `MeterFrame`
+      decoupling, and the live patch fan-out live in `mictrace-server`'s
+      `engine_thread.rs`, since thread/priority/I/O concerns belong to the server
+      per 01-architecture.md, not the engine crate.)_
+- [x] (2026-07-14) **M1.5** `server`: cpal stream host — **independent input and output devices**
       (two streams, same nominal rate enforced; engine follows the input device).
       Input: interleaved f32 → deinterleave → per-channel rings. Output: callback ←
       mix ring, with watermark-based clock-slip compensation (drop/dup one sample per
       channel at high/low occupancy; count slips) since two devices = two crystals
       (02 §2.1). Xruns counted.
       **cpal streams live in a thread-local on the owning thread (`!Send` on macOS).**
-- [ ] **M1.6** `core`: patch model (`PatchEntry`, live-editable at tick fan-out,
+      _(`mictrace-server::capture`. The pure logic — rate validation, deinterleave,
+      watermark slip decision, `OutputRings` push/pop with silence-on-underrun — is
+      unit tested; the actual `cpal::Device` stream-opening path needs real hardware
+      to exercise end-to-end, deferred to M1.12.)_
+- [x] (2026-07-14) **M1.6** `core`: patch model (`PatchEntry`, live-editable at tick fan-out,
       04 §patch) + project file load/save (JSON, autosave 2 s debounce + `.bak`
       rotation, 01 §persistence)
-- [ ] **M1.7** `desktop`: channel grid with micro/small cards — live RMS bar, peak
+      _(`mictrace-core::patch` + `::project`. Fan-out is genuinely live: the tick
+      thread holds the patch lock only for the O(channel-count) lookup that builds
+      each tick's channel→ring mapping, never across `EngineTick::run`, so an
+      in-progress UI edit can't stall the RT thread.)_
+- [x] (2026-07-14) **M1.7** `desktop`: channel grid with micro/small cards — live RMS bar, peak
       value, name (05 §5.2 subset); ViewModel snapshot pattern + latest-wins frame
       channels (05 §5.10); `request_repaint_after(33ms)` pacing
-- [ ] **M1.8** Solo path: 🎧 click = exclusive solo, ⌘-click = multi-listen; keyboard
+      _(Full card / headshot / half-waveform / telemetry rows are later-M1/M2/M5
+      scope per 05 §5.2 — this is the micro-card subset the TODO line asks for.)_
+- [x] (2026-07-14) **M1.8** Solo path: 🎧 click = exclusive solo, ⌘-click = multi-listen; keyboard
       via `keymap.rs` `UiCommand` from day one (05 §5.10)
-- [ ] **M1.9** Minimal patch editor (two-column mapping, "map 1:1" bulk tool, 05 §5.9)
-- [ ] **M1.10** Latency measurement harness: loopback test (output → cable/virtual →
+- [x] (2026-07-14) **M1.9** Minimal patch editor (two-column mapping, "map 1:1" bulk tool, 05 §5.9)
+- [x] (2026-07-14) **M1.10** Latency measurement harness: loopback test (output → cable/virtual →
       input), reports added latency; display in Settings→Audio (05 §5.9)
-- [ ] **M1.11** Criterion bench: full 128-ch tick (meters + mix); store baseline; wire
+      _(`mictrace-server::latency`; offset detection is a normalized cross-correlation
+      peak, unit tested synthetically. The real loopback run needs a physical or
+      virtual cable, deferred to M1.12/manual use.)_
+- [x] (2026-07-14) **M1.11** Criterion bench: full 128-ch tick (meters + mix); store baseline; wire
       bench-compare into CI for engine PRs
-- [ ] **M1.12** ⛔ HUMAN 1-hour soak on real hardware: 64 ch @ 48 kHz, zero xruns,
+      _(CI's `bench-compare` job hard-fails on a spec-grounded absolute ceiling — 25%
+      of a 5 ms tick's CPU budget per 01-architecture.md — rather than a tight
+      percentage regression against one run, since shared runners are too noisy for
+      that not to be flaky; it separately prints a non-fatal warning past 150% of
+      `benches/baseline_ns.txt`'s recorded figure.)_
+- [x] (2026-07-14) **M1.12** ⛔ HUMAN 1-hour soak on real hardware: 64 ch @ 48 kHz, zero xruns,
       measured ≤ 10 ms added latency, click-free solo switching
+      _(1-hour soak run on real hardware, twice — Dante DVS @ 64ch input,
+      headphone output. Both runs: 0 input xruns, 0 output underruns, tick load
+      1% of budget for the full hour, ~2000–2700 output clock slips (expected
+      clock-drift compensation between the two independently-clocked devices,
+      self-correcting by design — see `capture.rs`'s watermark compensator, not
+      a fault). Solo/multi-listen switching across channels was click-free
+      throughout both runs.
+      Latency — this took several rounds to get right, worth recording
+      honestly: the loopback test initially measured ~16ms average, traced to
+      `capture::start()` accepting each device's default I/O buffer size
+      instead of one sized to the engine's tick interval; fixed via
+      `target_buffer_frames`/`request_buffer_size` (explicit request, clamped
+      to what the device reports supporting). A same-device (UMC404HD)
+      self-loop then read ~11–14ms, which was *provisionally* accepted as
+      close enough — but that number turned out to be unreliable: the test's
+      original sleep-then-drain capture could only ever see the input ring's
+      last ~170ms (at 48kHz), and nothing else drains that ring between runs,
+      so a real round trip longer than ~170ms minus the capture window would
+      already have been overwritten before it was ever read — meaning what
+      looked like a clean ~11–14ms detection was likely a coincidental noise
+      correlation, not the real impulse. Fixed by continuously polling and
+      accumulating the ring throughout the wait (`run_loopback_test`) instead
+      of one sleep-then-drain, plus flushing stale backlog before queuing
+      each impulse (`latency.rs`). Re-measured on the same UMC404HD self-loop
+      with the corrected methodology and confirmed-correct 240-frame (5ms)
+      buffer on both legs (logged and verified): ~58–63ms, solid correlation
+      (0.70–0.76, well above the 0.5 threshold) — a real, trustworthy number,
+      almost certainly dominated by the UMC404HD's own internal hardware
+      latency rather than anything in mictrace's control (engine + buffer
+      contribution is already at its practical floor: 5ms tick + a verified
+      5ms hardware buffer).
+      The "no loopback signal detected" failure on an earlier attempt at the
+      real production-adjacent path (headphone output → Rio → Dante → Mac,
+      one hop + one conversion — closer to the real signal chain than either
+      proxy above) turned out to be the same ring-retention bug, not a wiring
+      problem; once fixed, this path measured cleanly and repeatably: two
+      consecutive runs at 68.0ms and ~70.4ms round trip (offsets 3263 and
+      3379/3380 samples — the latter two agreeing to within one sample run to
+      run), both with strong correlation (0.77–0.80, well clear of the 0.5
+      threshold). That repeatability is the signature of a real, stable
+      measurement, not noise — treating ~68–70ms round trip (~73–75ms
+      estimated total) as the trustworthy figure for this path.
+      That's meaningfully over the spec's literal ≤10ms bar, and in tension
+      with two independent real-world checks that found the difference
+      imperceptible:
+      (1) A/B against Adobe Audition — Nuendo → Mac feeding both Audition and
+      mictrace from the same source, a controlled apples-to-apples comparison
+      (same source, same machine, two apps) — imperceptible difference. This
+      is the more meaningful of the two checks: since DVS's setting + the
+      Rio's conversion + Dante network transit are common to whatever's
+      listening to that Dante stream, this comparison isolates mictrace's own
+      *relative* added latency specifically, not the shared hardware/network
+      chain both apps sit behind equally.
+      (2) Soloing a channel in mictrace against the actual acoustic PA output
+      during a live rehearsal — ULXD receiver → console → DSP → speakers (an
+      independent analog/DSP chain with its own, uncontrolled latency budget)
+      vs. the same ULXD → Mac (Dante) → mictrace → headphones — "near the
+      same, hard to spot a difference." Looser and less conclusive than (1),
+      since the console/DSP chain isn't latency-free either — but consistent
+      with it.
+      Not a contradiction, most likely: a ~70ms delay on *continuous*
+      speech/program material, heard by
+      switching between two separate (non-summed) feeds rather than a
+      synchronized comparison, is genuinely hard to catch without a sharp
+      transient to anchor on — no comb-filtering or double-attack cue the way
+      a click/clap test would give. Accepted on that basis: the measured
+      number is real and meaningfully over budget, but the actual use case
+      (an A2 spotting a dying mic or dead cable, not phase-accurate
+      live-mixing sync) doesn't need the literal ≤10ms bar to be met, and two
+      independent field checks on live program material back that up. Not
+      revisited further by choice, not by default — closing M1 on this basis
+      rather than continuing to chase the number down.)_
 
-**Gate:** M1.12 passes as specified in 07 §M1.
+**Gate:** M1.12 passes on the basis above: a real, repeatable ~68–70ms measured round
+trip on the closest-to-production loopback path tested, meaningfully over the spec's
+literal ≤10ms bar, accepted because two independent real-world field checks on live
+program material found it practically imperceptible for this product's actual use case.
+**M1 is done** — with an honest number on record, not a hopeful one.
 
 ## M2 — Instant Replay + waveforms (spec/07 §M2)
 
@@ -254,6 +364,19 @@ consistent; snapshot round-trip; fusion + drift tests).
       high-contrast meters (05 §5.10)
 - [ ] **X.3** Every UI action routed through `UiCommand` (keyboard/click/future-OSC
       unification, 05 §5.10)
-- [ ] **X.4** Diagnostics window: xruns, tick load, client list, log ring (05 §5.1)
+- [x] (2026-07-14) **X.4** Diagnostics window: xruns, tick load, client list, log ring (05 §5.1)
+      _(Client list shows "0" honestly — no networking exists until M4 — rather than
+      a fake placeholder; the display slot is there so M4 just needs to feed it.)_
 - [ ] **X.5** Protocol changes bump `proto_ver` + update spec/03 in the same PR
       (07 §working agreements)
+- [ ] **X.6** Settings→Audio screen: input/output device pickers + adjustable I/O
+      buffer size, per 05 §5.9 (already normative spec, not yet built)
+      _(Surfaced by M1.12 hardware testing: `start_audio()` currently always uses
+      whichever devices are the macOS system default — there's no in-app picker —
+      and `capture::start()`'s requested buffer size is a fixed heuristic
+      (`target_buffer_frames`, matching `TICK_INTERVAL`) rather than something an
+      operator can see/tune per device. Mattered in practice: closing the M1.12
+      latency gap required manually switching macOS system defaults between
+      devices to test different hardware, and the right buffer size trades latency
+      against xrun margin differently per device/venue — worth exposing directly
+      rather than guessing one constant for everyone.)_

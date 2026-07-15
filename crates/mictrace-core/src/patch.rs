@@ -71,6 +71,16 @@ impl Patch {
             channel: i,
         }));
     }
+
+    /// The lowest-numbered device input in `0..device_input_count` with no
+    /// channel patched to it, if any — used to pick a spare input for the
+    /// latency loopback test (TODO M1.10/M1.12) so it doesn't read from a
+    /// ring the engine tick thread is concurrently draining for a live
+    /// monitored channel (see `mictrace-server::latency`'s module doc for why
+    /// that race must be avoided).
+    pub fn first_unpatched_input(&self, device_input_count: u16) -> Option<u16> {
+        (0..device_input_count).find(|&i| self.channel_for_input(i).is_none())
+    }
 }
 
 #[cfg(test)]
@@ -125,6 +135,16 @@ mod tests {
             assert_eq!(patch.channel_for_input(i), Some(i));
         }
         assert_eq!(patch.channel_for_input(99), None);
+    }
+
+    #[test]
+    fn first_unpatched_input_skips_patched_inputs() {
+        let mut patch = Patch::new();
+        patch.map_one_to_one(4);
+        assert_eq!(patch.first_unpatched_input(4), None);
+        patch.unpatch_channel(2);
+        assert_eq!(patch.first_unpatched_input(4), Some(2));
+        assert_eq!(patch.first_unpatched_input(2), None); // out of range
     }
 
     #[test]

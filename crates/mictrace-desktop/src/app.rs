@@ -1,5 +1,7 @@
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mictrace_core::diagnostics::LogRing;
 use mictrace_core::patch::Patch;
@@ -7,7 +9,9 @@ use mictrace_core::project::ChannelEntry;
 use mictrace_engine::mixbus::ListenSelection;
 use mictrace_server::capture::{self, CaptureHost};
 use mictrace_server::device::{self, DeviceInfo, DeviceKind};
-use mictrace_server::engine_thread::{self, EngineThreadHandle, LatestMeters, SharedSelection};
+use mictrace_server::engine_thread::{
+    self, EngineThreadHandle, LatestMeters, PendingImpulse, SharedSelection, TickLoad,
+};
 use mictrace_server::latency::{self, LatencyResult};
 
 use crate::keymap::{command_for_key, UiCommand};
@@ -15,15 +19,55 @@ use crate::patch_editor;
 use crate::viewmodel::{apply_card_click, build_channel_cards, ChannelCardVm, ListenState};
 
 /// M1 has no persisted project yet (M2+ wires load/save into the UI), so the
-/// grid starts with a fixed default channel count and a 1:1 patch.
-const DEFAULT_CHANNEL_COUNT: u16 = 16;
+/// grid starts sized to the default input device's channel count (falling
+/// back to this when no default input is found) with a 1:1 patch.
+const FALLBACK_CHANNEL_COUNT: u16 = 16;
+/// Spec ceiling (00-overview.md: "up to 128 channels").
+const MAX_CHANNEL_COUNT: u16 = 128;
 const TICK_BLOCK_MS: usize = 5;
 const CARD_COLUMNS: usize = 4;
+/// Diagnostics counters/tick-load refresh on their own fixed cadence,
+/// decoupled from how often the Diagnostics *window* actually repaints.
+/// egui repaints reactively on every input event a viewport receives (hover,
+/// move — not just its own repaint timer), so without this a value could
+/// visibly update dozens of times a second while the mouse moves over that
+/// window and appear frozen otherwise. Caching the computed stats and only
+/// refreshing them at this interval makes the readout advance at one
+/// consistent rate no matter how often the window itself repaints.
+const DIAGNOSTICS_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
 
 struct AudioSession {
     capture: CaptureHost,
     engine: EngineThreadHandle,
     meters: LatestMeters,
+    tick_load: TickLoad,
+    pending_impulse: PendingImpulse,
+}
+
+/// The latency loopback test blocks its thread for ~300ms and must not race
+/// the engine tick thread's reads/writes on the audio rings (see
+/// `mictrace_server::latency::run_loopback_test`'s doc comment), so it runs
+/// on a dedicated background thread; `update()` polls this each frame rather
+/// than calling it inline from the button handler, which would freeze the
+/// whole UI for the duration of the test.
+enum LatencyTestState {
+    Idle,
+    Running,
+    Done(Option<LatencyResult>),
+}
+
+/// Diagnostics' counters/tick-load, refreshed at most every
+/// `DIAGNOSTICS_REFRESH_INTERVAL` — see that const's doc comment for why.
+#[derive(Clone, Copy)]
+struct DiagnosticsStats {
+    input_xruns: u64,
+    output_slips: u64,
+    output_underruns: u64,
+    tick_load_fraction: f32,
+    tick_load_last_duration: Duration,
+    /// Lowest-numbered unpatched device input, if any — the one the latency
+    /// test will use for its loopback cable.
+    spare_input: Option<u16>,
 }
 
 pub struct MictraceApp {
@@ -31,6 +75,8 @@ pub struct MictraceApp {
     log_ring: LogRing,
     show_diagnostics: bool,
     show_patch_editor: bool,
+    diagnostics_stats: Option<DiagnosticsStats>,
+    diagnostics_last_refresh: Instant,
 
     channels: Vec<ChannelEntry>,
     patch: Arc<Mutex<Patch>>,
@@ -41,25 +87,47 @@ pub struct MictraceApp {
     audio: Option<AudioSession>,
     audio_error: Option<String>,
     last_latency: Option<LatencyResult>,
+    /// Latency-test-specific errors ("no spare input", "no signal
+    /// detected"), kept separate from `audio_error` so they display in
+    /// Diagnostics next to the latency test controls, not the main window.
+    latency_error: Option<String>,
+    latency_test: Arc<Mutex<LatencyTestState>>,
+    /// Set from the Diagnostics deferred viewport's button handler (which
+    /// can't call `&mut self` methods directly — same reason keyboard
+    /// commands go through `pending_command`), picked up and cleared by the
+    /// next `update()`.
+    latency_test_requested: Arc<AtomicBool>,
     pending_command: Option<UiCommand>,
 }
 
 impl MictraceApp {
     pub fn new(devices: Vec<DeviceInfo>, log_ring: LogRing) -> Self {
-        let channels: Vec<ChannelEntry> = (1..=DEFAULT_CHANNEL_COUNT)
+        let channel_count = devices
+            .iter()
+            .find(|d| d.kind == DeviceKind::Input && d.is_default)
+            .map_or(FALLBACK_CHANNEL_COUNT, |d| d.channels)
+            .clamp(1, MAX_CHANNEL_COUNT);
+        // Ids are 0-indexed to match `Patch`/`EngineTick`/`MeterFrame`, which
+        // all address channels as device input `0..count` — the display name
+        // is 1-indexed for humans, but `id` itself must never be shifted from
+        // that internal indexing or the patch/meter join in `viewmodel.rs`
+        // silently mismatches (a channel always reads as unpatched/silent).
+        let channels: Vec<ChannelEntry> = (0..channel_count)
             .map(|i| ChannelEntry {
                 id: i,
-                name: format!("Ch {i}"),
+                name: format!("Ch {}", i + 1),
             })
             .collect();
         let mut patch = Patch::new();
-        patch.map_one_to_one(DEFAULT_CHANNEL_COUNT);
+        patch.map_one_to_one(channel_count);
 
         Self {
             devices,
             log_ring,
             show_diagnostics: false,
             show_patch_editor: false,
+            diagnostics_stats: None,
+            diagnostics_last_refresh: Instant::now(),
             channels,
             patch: Arc::new(Mutex::new(patch)),
             selection: ListenSelection::None,
@@ -68,6 +136,9 @@ impl MictraceApp {
             audio: None,
             audio_error: None,
             last_latency: None,
+            latency_error: None,
+            latency_test: Arc::new(Mutex::new(LatencyTestState::Idle)),
+            latency_test_requested: Arc::new(AtomicBool::new(false)),
             pending_command: None,
         }
     }
@@ -86,7 +157,7 @@ impl MictraceApp {
             Ok(host) => {
                 let sample_rate = host.sample_rate();
                 let block_len = (sample_rate as usize * TICK_BLOCK_MS / 1000).max(1);
-                let (engine, meters) = engine_thread::spawn(
+                let (engine, meters, tick_load, pending_impulse) = engine_thread::spawn(
                     host.input_rings().to_vec(),
                     self.patch.clone(),
                     self.channels.len(),
@@ -99,6 +170,8 @@ impl MictraceApp {
                     capture: host,
                     engine,
                     meters,
+                    tick_load,
+                    pending_impulse,
                 });
             }
             Err(err) => self.audio_error = Some(err.to_string()),
@@ -112,14 +185,122 @@ impl MictraceApp {
             capture::stop_all_on_this_thread();
         }
         self.last_latency = None;
+        self.latency_error = None;
+        *self.latency_test.lock().unwrap_or_else(|p| p.into_inner()) = LatencyTestState::Idle;
+        self.diagnostics_stats = None;
     }
 
+    /// Recomputes Diagnostics' counters/tick-load at most once every
+    /// `DIAGNOSTICS_REFRESH_INTERVAL`, regardless of how often the
+    /// Diagnostics viewport itself repaints (see that const's doc comment).
+    /// Transitions to/from "audio not running" happen immediately rather
+    /// than waiting out the throttle, since that's a discrete state change
+    /// worth reflecting right away, not a fluctuating counter.
+    fn refresh_diagnostics_stats(&mut self) {
+        let Some(session) = self.audio.as_ref() else {
+            self.diagnostics_stats = None;
+            return;
+        };
+        let now = Instant::now();
+        if self.diagnostics_stats.is_some()
+            && now.duration_since(self.diagnostics_last_refresh) < DIAGNOSTICS_REFRESH_INTERVAL
+        {
+            return;
+        }
+        let device_input_count = session.capture.input_rings().len() as u16;
+        let patch_guard = self.patch.lock().unwrap_or_else(|p| p.into_inner());
+        // Only patched (monitored) inputs count toward xruns — an
+        // intentionally unpatched input (e.g. the latency test's spare
+        // loopback channel) has no consumer and overflows by design.
+        let patched_inputs: HashSet<u16> = patch_guard
+            .entries()
+            .iter()
+            .map(|e| e.device_input)
+            .collect();
+        let spare_input = patch_guard.first_unpatched_input(device_input_count);
+        drop(patch_guard);
+        let input_xruns: u64 = session
+            .capture
+            .input_rings()
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| patched_inputs.contains(&(*i as u16)))
+            .map(|(_, r)| r.overruns())
+            .sum();
+        self.diagnostics_stats = Some(DiagnosticsStats {
+            input_xruns,
+            output_slips: session.capture.output().slips(),
+            output_underruns: session.capture.output().underruns(),
+            tick_load_fraction: session.tick_load.load_fraction(),
+            tick_load_last_duration: session.tick_load.last_duration(),
+            spare_input,
+        });
+        self.diagnostics_last_refresh = now;
+    }
+
+    /// Kicks off the loopback test on a background thread — never inline on
+    /// the UI thread, since the test blocks for ~300ms and an inline call
+    /// would freeze the whole app for that long every click. Picks a spare
+    /// (currently unpatched) device input for the loopback cable so the test
+    /// doesn't race the engine tick thread's own drain of a live monitored
+    /// channel; see `latency::run_loopback_test`'s doc comment for why that
+    /// race matters (it's exactly what was causing the slip-count spike and
+    /// UI freeze together — the tick thread and this test were both reading
+    /// and writing the same rings at once).
     fn run_latency_test(&mut self) {
-        if let Some(session) = &self.audio {
-            self.last_latency = latency::run_loopback_test(&session.capture, 0);
-            if self.last_latency.is_none() {
-                self.audio_error = Some("Latency test: no loopback signal detected".to_string());
-            }
+        let mut state = self.latency_test.lock().unwrap_or_else(|p| p.into_inner());
+        if matches!(*state, LatencyTestState::Running) {
+            return;
+        }
+        let Some(session) = &self.audio else { return };
+        let device_input_count = session.capture.input_rings().len() as u16;
+        let test_channel = self
+            .patch
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .first_unpatched_input(device_input_count);
+        let Some(test_channel) = test_channel else {
+            self.latency_error = Some(
+                "Latency test needs one spare (unpatched) device input for the loopback cable — \
+                 unpatch a channel in the Patch Editor first"
+                    .to_string(),
+            );
+            return;
+        };
+        let Some(input_ring) = session
+            .capture
+            .input_rings()
+            .get(test_channel as usize)
+            .cloned()
+        else {
+            return;
+        };
+        let pending_impulse = session.pending_impulse.clone();
+        let sample_rate = session.capture.sample_rate();
+
+        self.latency_error = None;
+        *state = LatencyTestState::Running;
+        drop(state);
+
+        let slot = self.latency_test.clone();
+        std::thread::spawn(move || {
+            let result = latency::run_loopback_test(&pending_impulse, &input_ring, sample_rate);
+            *slot.lock().unwrap_or_else(|p| p.into_inner()) = LatencyTestState::Done(result);
+        });
+    }
+
+    /// Polled every frame: picks up the background loopback test's result
+    /// once it lands, without ever blocking `update()` waiting for it.
+    fn poll_latency_test(&mut self) {
+        let mut state = self.latency_test.lock().unwrap_or_else(|p| p.into_inner());
+        if let LatencyTestState::Done(result) = &*state {
+            self.last_latency = *result;
+            self.latency_error = if self.last_latency.is_none() {
+                Some("No loopback signal detected".to_string())
+            } else {
+                None
+            };
+            *state = LatencyTestState::Idle;
         }
     }
 
@@ -171,14 +352,26 @@ impl MictraceApp {
                 filled.set_width(rect.width() * level);
                 ui.painter().rect_filled(filled, 2.0, egui::Color32::GREEN);
 
-                ui.label(format!("{:.1} dB  ▲ {:.1}", card.rms_db, card.peak_db));
+                // "pk" rather than a Unicode triangle glyph: egui's bundled
+                // font subset doesn't include every dingbat (▲, ● and
+                // similar geometric-shape glyphs render as a tofu box on it,
+                // even though common emoji like 🎧 are covered) — plain
+                // ASCII renders correctly on every platform regardless of
+                // font coverage.
+                ui.label(format!("{:.1} dB  pk {:.1}", card.rms_db, card.peak_db));
                 if card.clip {
                     ui.colored_label(egui::Color32::RED, "CLIP");
                 }
 
-                let listening = card.listen != ListenState::None;
-                let label = if listening { "🎧●" } else { "🎧" };
-                if ui.button(label).clicked() {
+                // Listening state is shown via the button's fill color
+                // rather than an appended glyph (e.g. "🎧●"), for the same
+                // font-coverage reason — a color fill can't fail to render.
+                let button = egui::Button::new("🎧").fill(match card.listen {
+                    ListenState::None => ui.visuals().widgets.inactive.bg_fill,
+                    ListenState::Soloed => egui::Color32::from_rgb(255, 179, 0),
+                    ListenState::Multi => egui::Color32::from_rgb(46, 139, 87),
+                });
+                if ui.add(button).clicked() {
                     let multi = ui.input(|i| i.modifiers.command);
                     let next = apply_card_click(&self.selection, card.channel, multi);
                     self.set_selection(next);
@@ -208,6 +401,10 @@ impl eframe::App for MictraceApp {
         if let Some(cmd) = self.pending_command.take() {
             self.handle_command(cmd);
         }
+        self.poll_latency_test();
+        if self.latency_test_requested.swap(false, Ordering::Relaxed) {
+            self.run_latency_test();
+        }
 
         let meters = self
             .audio
@@ -223,9 +420,6 @@ impl eframe::App for MictraceApp {
                     if ui.button("Stop audio").clicked() {
                         self.stop_audio();
                     }
-                    if ui.button("Latency test").clicked() {
-                        self.run_latency_test();
-                    }
                 } else if ui.button("Start audio").clicked() {
                     self.start_audio();
                 }
@@ -234,12 +428,6 @@ impl eframe::App for MictraceApp {
                 }
                 ui.checkbox(&mut self.show_diagnostics, "Diagnostics");
             });
-            if let Some(result) = &self.last_latency {
-                ui.label(format!(
-                    "Measured added latency: {:.1} ms ({} samples)",
-                    result.ms, result.samples
-                ));
-            }
             if let Some(err) = &self.audio_error {
                 ui.colored_label(egui::Color32::RED, err);
             }
@@ -291,7 +479,7 @@ impl eframe::App for MictraceApp {
                 .audio
                 .as_ref()
                 .map(|a| a.capture.input_rings().len() as u16)
-                .unwrap_or(DEFAULT_CHANNEL_COUNT);
+                .unwrap_or(self.channels.len() as u16);
             ctx.show_viewport_deferred(
                 egui::ViewportId::from_hash_of("patch-editor"),
                 egui::ViewportBuilder::default()
@@ -329,19 +517,125 @@ impl eframe::App for MictraceApp {
         );
 
         if self.show_diagnostics {
+            self.refresh_diagnostics_stats();
             let log_ring = self.log_ring.clone();
+            let audio_stats = self.diagnostics_stats;
+            let last_latency = self.last_latency;
+            let latency_error = self.latency_error.clone();
+            let test_running = matches!(
+                *self.latency_test.lock().unwrap_or_else(|p| p.into_inner()),
+                LatencyTestState::Running
+            );
+            // The deferred viewport closure can't call `&mut self` methods
+            // (it may run independent of `update()`'s own borrow of `self`,
+            // same reason keyboard commands go through `pending_command`),
+            // so a click here just raises a flag `update()` picks up and
+            // clears next frame, rather than calling `run_latency_test()`
+            // directly.
+            let latency_test_requested = self.latency_test_requested.clone();
             ctx.show_viewport_deferred(
                 egui::ViewportId::from_hash_of("diagnostics"),
                 egui::ViewportBuilder::default()
                     .with_title("Diagnostics")
-                    .with_inner_size([520.0, 360.0]),
+                    .with_inner_size([520.0, 460.0]),
                 move |ctx, _class| {
+                    // Deferred viewports only repaint reactively (on input
+                    // delivered to that specific window) unless they ask for
+                    // their own timer — without this, xruns/tick-load/slips
+                    // would only ever show whatever value happened to be
+                    // current the last time the mouse moved inside this
+                    // window, frozen otherwise. Diagnostics is meant for
+                    // passive monitoring during a show, so it needs to keep
+                    // itself live independent of the main window and
+                    // independent of mouse position. 250ms is plenty for a
+                    // counters/log readout — no need to match the 30Hz meter
+                    // cadence used for audio levels. While a test is running,
+                    // repaint faster so the button/result update promptly.
+                    ctx.request_repaint_after(if test_running {
+                        Duration::from_millis(100)
+                    } else {
+                        DIAGNOSTICS_REFRESH_INTERVAL
+                    });
                     egui::CentralPanel::default().show(ctx, |ui| {
                         ui.heading("Diagnostics");
+                        match audio_stats {
+                            Some(stats) => {
+                                ui.label(format!("Input xruns: {}", stats.input_xruns));
+                                ui.label(format!(
+                                    "Output clock slips: {}   underruns: {}",
+                                    stats.output_slips, stats.output_underruns
+                                ));
+                                ui.label(format!(
+                                    "Tick load: {:.0}% ({:.2} ms / 5 ms budget)",
+                                    stats.tick_load_fraction * 100.0,
+                                    stats.tick_load_last_duration.as_secs_f32() * 1000.0
+                                ));
+                            }
+                            None => {
+                                ui.label("Audio not running.");
+                            }
+                        }
+                        ui.label("Network clients: 0 (M4)");
+                        ui.separator();
+
+                        ui.heading("Latency test");
+                        let button_label = if test_running {
+                            "Latency test (running…)"
+                        } else {
+                            "Latency test"
+                        };
+                        if ui
+                            .add_enabled(
+                                audio_stats.is_some() && !test_running,
+                                egui::Button::new(button_label),
+                            )
+                            .clicked()
+                        {
+                            latency_test_requested.store(true, Ordering::Relaxed);
+                        }
+                        if let Some(stats) = audio_stats {
+                            match stats.spare_input {
+                                // 1-indexed for display, matching the Patch
+                                // Editor's "Input N" labels.
+                                Some(input) => ui.small(format!(
+                                    "Will use spare Input {} — cable your loopback source into \
+                                     that specific physical input, not just any input.",
+                                    input + 1
+                                )),
+                                None => ui.small(
+                                    "Every device input is currently patched — unpatch one in \
+                                     the Patch Editor to free an input for the loopback cable.",
+                                ),
+                            };
+                        }
+                        if let Some(result) = last_latency {
+                            ui.label(format!(
+                                "Loopback round trip: {:.1} ms ({} samples)  •  Est. total \
+                                 added latency: {:.1} ms (+{:.0} ms tick interval)",
+                                result.round_trip_ms,
+                                result.round_trip_samples,
+                                result.estimated_total_ms,
+                                engine_thread::TICK_INTERVAL.as_secs_f32() * 1000.0,
+                            ));
+                            ui.small(format!(
+                                "Round trip includes up to {:.0} ms of test-delivery scheduling \
+                                 overhead (the impulse waits for the tick thread's next wake \
+                                 before it's sent). Real monitored audio never goes through that \
+                                 path, so treat this as a conservative overestimate, not a \
+                                 change in your actual monitoring latency.",
+                                engine_thread::TICK_INTERVAL.as_secs_f32() * 1000.0,
+                            ));
+                        }
+                        if let Some(err) = &latency_error {
+                            ui.colored_label(egui::Color32::RED, err);
+                        }
+                        ui.separator();
+
+                        ui.label("Log");
                         egui::ScrollArea::vertical()
                             .stick_to_bottom(true)
                             .show(ui, |ui| {
-                                for line in log_ring.recent() {
+                                for line in log_ring.recent_n(100) {
                                     ui.monospace(line);
                                 }
                             });

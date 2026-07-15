@@ -6,7 +6,8 @@
 //! latest-wins slot at 30 Hz — decoupled from the tick rate so a busy UI
 //! drops frames instead of lagging (spec/05-desktop-ui.md §5.10).
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -67,6 +68,60 @@ impl SharedSelection {
     }
 }
 
+/// Live tick-timing stat for the Diagnostics window (X.4: "xruns, tick load,
+/// client list, log ring"). Stores the last tick's wall-clock processing time
+/// (ring drain + `EngineTick::run` + output push, *not* including the
+/// end-of-tick sleep) as nanoseconds in a single `AtomicU64` — one writer (the
+/// tick thread), any number of readers, no lock.
+#[derive(Clone, Default)]
+pub struct TickLoad(Arc<AtomicU64>);
+
+impl TickLoad {
+    fn record(&self, elapsed: Duration) {
+        self.0.store(elapsed.as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    pub fn last_duration(&self) -> Duration {
+        Duration::from_nanos(self.0.load(Ordering::Relaxed))
+    }
+
+    /// Fraction of the ~5 ms tick budget the last tick actually used
+    /// (spec/01-architecture.md §CPU budget). >1.0 means the thread is
+    /// falling behind and resyncing rather than sleeping at all.
+    pub fn load_fraction(&self) -> f32 {
+        self.last_duration().as_secs_f32() / TICK_INTERVAL.as_secs_f32()
+    }
+}
+
+/// A latency-test impulse waiting to be written to the output ring by the
+/// tick thread itself, rather than by whatever thread ran the test. The tick
+/// thread is `OutputRings`' one and only producer, every tick — a second
+/// thread calling `output.push_frame` directly (the loopback test's original
+/// design) raced it: two producers pushing into the same ring at once, which
+/// showed up as a burst of watermark-triggered slips clustered around every
+/// test run (the burst overshoots the high watermark almost immediately) and
+/// briefly disturbed whatever was actually being monitored live. Queuing the
+/// impulse here and having the tick loop drain it into its own existing
+/// `output.push_frame` calls (see `spawn`) keeps the single-producer
+/// invariant intact and — as a side effect — naturally paces the impulse
+/// across ticks instead of dumping it all at once.
+#[derive(Clone, Default)]
+pub struct PendingImpulse(Arc<Mutex<VecDeque<f32>>>);
+
+impl PendingImpulse {
+    /// Queues `samples` for the tick thread to write out, replacing any
+    /// impulse still in flight (a fresh test supersedes a stale one).
+    pub fn queue(&self, samples: &[f32]) {
+        let mut buf = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        buf.clear();
+        buf.extend(samples.iter().copied());
+    }
+
+    fn take_next(&self) -> Option<f32> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).pop_front()
+    }
+}
+
 pub struct EngineThreadHandle {
     stop: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
@@ -78,6 +133,42 @@ impl EngineThreadHandle {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(join) = self.join.take() {
             let _ = join.join();
+        }
+    }
+}
+
+/// Requests real-time POSIX scheduling (`SCHED_FIFO`, not just top priority
+/// within the default timeshare class) for the calling thread. Plain
+/// `ThreadPriority::Max` alone stays in whatever scheduling policy the
+/// thread already has — a freshly spawned thread defaults to the same
+/// normal/timeshare class as everything else, UI rendering included — so
+/// under real CPU pressure (e.g. the window-server work during a live
+/// window drag) the OS can still starve it for a stretch. `cpal`'s own
+/// audio callback runs on a genuinely real-time OS thread and keeps
+/// producing/consuming at the hardware rate regardless, so a starved tick
+/// thread shows up as input ring overruns (no cushion on that side) while
+/// `OutputRings`' watermark compensator quietly masks the same stall as
+/// slips instead of audible underruns — i.e. exactly a stall like this is
+/// what silently blows through the M1.12 "zero xruns" bar without ever
+/// being audible. Falls back to `ThreadPriority::Max` in the default policy
+/// if `SCHED_FIFO` can't be obtained (e.g. sandboxed/restricted builds),
+/// logging either way rather than failing spawn.
+fn elevate_to_realtime() {
+    use thread_priority::{RealtimeThreadSchedulePolicy, ThreadPriority, ThreadSchedulePolicy};
+
+    let result = thread_priority::set_thread_priority_and_policy(
+        thread_priority::thread_native_id(),
+        ThreadPriority::Max,
+        ThreadSchedulePolicy::Realtime(RealtimeThreadSchedulePolicy::Fifo),
+    );
+    if let Err(err) = result {
+        tracing::warn!(
+            "could not get real-time (SCHED_FIFO) scheduling for engine tick thread, falling \
+             back to max priority in the default policy — expect input xruns under CPU \
+             pressure (e.g. window dragging) since this thread can now be starved: {err:?}"
+        );
+        if let Err(err) = thread_priority::set_current_thread_priority(ThreadPriority::Max) {
+            tracing::warn!("could not elevate engine tick thread priority at all: {err:?}");
         }
     }
 }
@@ -97,20 +188,20 @@ pub fn spawn(
     sample_rate: u32,
     block_len: usize,
     selection: SharedSelection,
-) -> (EngineThreadHandle, LatestMeters) {
+) -> (EngineThreadHandle, LatestMeters, TickLoad, PendingImpulse) {
     let meters = LatestMeters::default();
     let meters_for_thread = meters.clone();
+    let tick_load = TickLoad::default();
+    let tick_load_for_thread = tick_load.clone();
+    let pending_impulse = PendingImpulse::default();
+    let pending_impulse_for_thread = pending_impulse.clone();
     let stop = Arc::new(AtomicBool::new(false));
     let stop_for_thread = stop.clone();
 
     let join = std::thread::Builder::new()
         .name("mictrace-engine-tick".into())
         .spawn(move || {
-            if let Err(err) =
-                thread_priority::set_current_thread_priority(thread_priority::ThreadPriority::Max)
-            {
-                tracing::warn!("could not elevate engine tick thread priority: {err:?}");
-            }
+            elevate_to_realtime();
 
             let mut tick = EngineTick::new(channel_count, block_len, sample_rate);
             // Never pushed to; pop() always returns None, i.e. silence — the
@@ -122,6 +213,7 @@ pub fn spawn(
             let mut next_meter_emit = Instant::now();
 
             while !stop_for_thread.load(Ordering::Relaxed) {
+                let tick_start = Instant::now();
                 {
                     let patch_guard = patch.lock().unwrap_or_else(|p| p.into_inner());
                     refs.clear();
@@ -137,8 +229,15 @@ pub fn spawn(
                 let current_selection = selection.get();
                 let (frames, mix) = tick.run(&refs, &current_selection);
 
+                // A queued latency-test impulse takes priority over the real
+                // mix, sample-for-sample, until it's drained — see
+                // `PendingImpulse`'s doc comment for why this is the tick
+                // thread's job rather than a second thread writing directly.
                 for &frame in mix {
-                    output.push_frame(frame);
+                    match pending_impulse_for_thread.take_next() {
+                        Some(sample) => output.push_frame([sample, sample]),
+                        None => output.push_frame(frame),
+                    }
                 }
 
                 let now = Instant::now();
@@ -146,6 +245,7 @@ pub fn spawn(
                     meters_for_thread.publish(frames);
                     next_meter_emit = now + METER_EMIT_INTERVAL;
                 }
+                tick_load_for_thread.record(tick_start.elapsed());
 
                 next_tick += TICK_INTERVAL;
                 let now = Instant::now();
@@ -166,6 +266,8 @@ pub fn spawn(
             join: Some(join),
         },
         meters,
+        tick_load,
+        pending_impulse,
     )
 }
 
@@ -197,6 +299,14 @@ mod tests {
     }
 
     #[test]
+    fn tick_load_records_and_reports_fraction() {
+        let load = TickLoad::default();
+        assert_eq!(load.last_duration(), Duration::ZERO);
+        load.record(TICK_INTERVAL / 2);
+        assert!((load.load_fraction() - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
     fn spawn_runs_ticks_and_stops_cleanly() {
         let device_rings: Vec<Arc<SampleRing>> =
             (0..2).map(|_| Arc::new(SampleRing::new(1024))).collect();
@@ -213,7 +323,7 @@ mod tests {
         let selection = SharedSelection::default();
         selection.set(ListenSelection::solo(0));
 
-        let (handle, meters) = spawn(
+        let (handle, meters, _tick_load, _pending_impulse) = spawn(
             device_rings,
             patch,
             2,
@@ -247,7 +357,7 @@ mod tests {
         let selection = SharedSelection::default();
         selection.set(ListenSelection::solo(0));
 
-        let (handle, meters) = spawn(
+        let (handle, meters, _tick_load, _pending_impulse) = spawn(
             device_rings,
             patch,
             2,

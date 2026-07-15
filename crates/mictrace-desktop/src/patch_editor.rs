@@ -33,11 +33,15 @@ pub fn show(
             ui.end_row();
 
             for channel in channels {
-                ui.label(format!("{} — {}", channel.id, channel.name));
+                ui.label(&channel.name);
                 let current = patch.input_for_channel(channel.id);
+                // `input` stays 0-indexed everywhere it touches `Patch`
+                // (matching the engine's device-ring indexing) — only the
+                // label shown here is 1-indexed, to read consistently with
+                // `channel.name`'s "Ch N" convention.
                 egui::ComboBox::from_id_salt(("patch-input", channel.id))
                     .selected_text(match current {
-                        Some(input) => format!("Input {input}"),
+                        Some(input) => format!("Input {}", input + 1),
                         None => "Unpatched".to_string(),
                     })
                     .show_ui(ui, |ui| {
@@ -50,7 +54,7 @@ pub fn show(
                         for input in 0..device_input_count {
                             let selected = current == Some(input);
                             if ui
-                                .selectable_label(selected, format!("Input {input}"))
+                                .selectable_label(selected, format!("Input {}", input + 1))
                                 .clicked()
                             {
                                 patch.set(input, channel.id);

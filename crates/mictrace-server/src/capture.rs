@@ -15,8 +15,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use cpal::traits::{DeviceTrait, StreamTrait};
-use cpal::Stream;
+use cpal::{BufferSize, Stream, SupportedBufferSize};
 use mictrace_engine::ring::{SampleRing, DEFAULT_CAPACITY_FRAMES};
+
+use crate::engine_thread::TICK_INTERVAL;
 
 thread_local! {
     static OWNED_STREAMS: RefCell<Vec<Stream>> = const { RefCell::new(Vec::new()) };
@@ -65,6 +67,35 @@ pub fn watermark_action(occupancy: usize, capacity: usize) -> SlipAction {
         SlipAction::DuplicateOne
     } else {
         SlipAction::None
+    }
+}
+
+/// Hardware I/O buffer size, in frames, matching the engine's own tick
+/// cadence (`TICK_INTERVAL`). Left to `BufferSize::Default`, many devices —
+/// especially USB audio interfaces — pick a far larger buffer (256–512
+/// frames is common, i.e. 5.3–10.7ms one-way at 48kHz on top of whatever the
+/// engine itself adds), which is what was blowing the M1.12 ≤10ms budget
+/// despite the engine's own contribution being a fixed, already-verified
+/// 5ms. Requesting a buffer this small explicitly means hitting that budget
+/// doesn't depend on every operator manually tuning Audio MIDI
+/// Setup/the driver's control panel per device.
+fn target_buffer_frames(sample_rate: u32) -> u32 {
+    ((sample_rate as f32 * TICK_INTERVAL.as_secs_f32()).round() as u32).max(1)
+}
+
+/// Requests `frames` as the stream's fixed buffer size, clamped to what the
+/// device actually reports supporting. Left at `BufferSize::Default`
+/// (unchanged) if the device doesn't report a supported range at all —
+/// blindly requesting a size outside what a device supports fails stream
+/// creation outright, which would be worse than just accepting that
+/// device's own default.
+fn request_buffer_size(
+    config: &mut cpal::StreamConfig,
+    supported: &SupportedBufferSize,
+    frames: u32,
+) {
+    if let SupportedBufferSize::Range { min, max } = supported {
+        config.buffer_size = BufferSize::Fixed(frames.clamp(*min, *max));
     }
 }
 
@@ -209,7 +240,19 @@ pub fn start(
         .collect();
     let output = Arc::new(OutputRings::new(DEFAULT_CAPACITY_FRAMES));
 
-    let input_stream_config = input_config.config();
+    let target_buffer_frames = target_buffer_frames(sample_rate);
+    let mut input_stream_config = input_config.config();
+    request_buffer_size(
+        &mut input_stream_config,
+        input_config.buffer_size(),
+        target_buffer_frames,
+    );
+    tracing::info!(
+        "input stream: requested {target_buffer_frames} frames, device reports supported \
+         range {:?}, actually configured {:?}",
+        input_config.buffer_size(),
+        input_stream_config.buffer_size
+    );
     let rings_for_callback = input_rings.clone();
     let input_stream = input_device.build_input_stream(
         &input_stream_config,
@@ -221,7 +264,18 @@ pub fn start(
     )?;
     input_stream.play()?;
 
-    let output_stream_config = output_config.config();
+    let mut output_stream_config = output_config.config();
+    request_buffer_size(
+        &mut output_stream_config,
+        output_config.buffer_size(),
+        target_buffer_frames,
+    );
+    tracing::info!(
+        "output stream: requested {target_buffer_frames} frames, device reports supported \
+         range {:?}, actually configured {:?}",
+        output_config.buffer_size(),
+        output_stream_config.buffer_size
+    );
     let output_for_callback = output.clone();
     let output_stream = output_device.build_output_stream(
         &output_stream_config,

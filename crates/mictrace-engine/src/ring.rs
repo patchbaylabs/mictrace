@@ -220,21 +220,24 @@ mod tests {
 
         // With a 64-slot ring and a fast, unyielding producer, overwrite-
         // oldest will drop plenty of samples before the consumer reads them —
-        // `received` will never reach 20_000 on its own. Drain until the
-        // producer is done *and* the ring is empty (a `None` pop after that
-        // point means there's truly nothing left, not just a scheduling gap).
+        // `received` will never reach 20_000 on its own. Drain opportunistically
+        // while the producer runs (this is what exercises the actual race), but
+        // don't trust `is_finished()` for the correctness-critical cutoff: it
+        // doesn't carry the same documented happens-before guarantee as
+        // `join()` for observing the producer's very last writes. `join()`
+        // does, so the final drain-to-empty after it is what the assertion
+        // below actually relies on.
         let mut received = 0usize;
-        loop {
+        while !producer.is_finished() {
             if ring.pop().is_some() {
                 received += 1;
-                continue;
-            }
-            if producer.is_finished() {
-                break;
             }
         }
         if producer.join().is_err() {
             panic!("producer thread panicked");
+        }
+        while ring.pop().is_some() {
+            received += 1;
         }
         // Every pushed sample was either received or counted as an overrun.
         assert_eq!(received as u64 + ring.overruns(), 20_000);
@@ -243,8 +246,12 @@ mod tests {
 
 /// Loom-driven exploration of the producer/consumer interleavings on a tiny
 /// ring, run under `RUSTFLAGS="--cfg loom" cargo test --release -p
-/// mictrace-engine ring::loom_tests` (state space is kept tiny deliberately —
-/// loom explores every interleaving).
+/// mictrace-engine --lib ring::loom_tests` (state space is kept tiny
+/// deliberately — loom explores every interleaving). `--lib` matters: with
+/// the cfg applied globally, `loom` — a dev-dependency — isn't visible when
+/// the lib is also compiled as a dependency of this crate's benches/
+/// integration tests, which don't get dev-deps; `--lib` restricts the build
+/// to just the unit-test binary, which does.
 #[cfg(all(test, loom))]
 mod loom_tests {
     use super::*;

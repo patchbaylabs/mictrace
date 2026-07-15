@@ -36,6 +36,23 @@ impl LogRing {
             .cloned()
             .collect()
     }
+
+    /// Oldest first, at most the last `n` lines — only clones the tail, not
+    /// the whole ring. Diagnostics repaints this on every pointer-move event
+    /// egui delivers to that window with no throttling (immediate-mode
+    /// default), so cloning + re-laying-out all `RING_CAPACITY` (500) lines
+    /// on every one of those was expensive enough to visibly perturb the
+    /// real-time tick thread during continuous mouse movement; capping what
+    /// actually gets rendered keeps that cost bounded regardless of how full
+    /// the ring is.
+    pub fn recent_n(&self, n: usize) -> Vec<String> {
+        let buf = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let skip = buf.len().saturating_sub(n);
+        buf.iter().skip(skip).cloned().collect()
+    }
 }
 
 struct RingLayer {

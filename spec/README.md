@@ -34,7 +34,7 @@ or jump to the document you need:
 - [ ] SCP fault detector for broken mics and cables (clicks, dropouts, microphonics, moisture)
 - [ ] RF-aware fault classification (RF-link vs. hardware cause on SCP alerts)
 - [ ] Mic inventory with per-asset health trends (capsule aging, drift → maintenance advisories)
-- [ ] Freely configurable channel I/O and input patch
+- [x] Freely configurable channel I/O and input patch
 - [ ] Timeline window: 5-minute history of level, quality, both RF antennas; actor profile with photo and notes
 - [ ] Alerts: peak, SCP, silence, receiver battery, low RF — adjustable thresholds
 - [ ] Snapshots for channel-group members
