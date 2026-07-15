@@ -1,0 +1,325 @@
+//! cpal stream host (spec/02-audio-engine.md §2.1, TODO M1.5): independent
+//! input and output devices as two cpal streams, decoupled by the engine's
+//! SPSC rings. Both streams must share the engine's nominal sample rate — the
+//! engine follows the input device. Same nominal rate ≠ same clock: two
+//! devices have two crystals, so a watermark-based clock-slip compensator
+//! drops or duplicates a single output frame when the output ring drifts too
+//! far from center, rather than letting it slowly fill or drain over a show.
+//! Every slip and every underrun is counted for Diagnostics.
+//!
+//! `cpal::Stream` is `!Send` on macOS (CoreAudio), so streams live in a
+//! thread-local `Vec` on the thread that opened them, never behind an `Arc`.
+
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use cpal::traits::{DeviceTrait, StreamTrait};
+use cpal::Stream;
+use mictrace_engine::ring::{SampleRing, DEFAULT_CAPACITY_FRAMES};
+
+thread_local! {
+    static OWNED_STREAMS: RefCell<Vec<Stream>> = const { RefCell::new(Vec::new()) };
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum CaptureError {
+    #[error("failed to query default stream config: {0}")]
+    DefaultConfig(#[from] cpal::DefaultStreamConfigError),
+    #[error(
+        "input and output devices must share a sample rate (input {input} Hz vs output {output} Hz)"
+    )]
+    SampleRateMismatch { input: u32, output: u32 },
+    #[error("unsupported sample format {0:?} (v1 requires f32)")]
+    UnsupportedSampleFormat(cpal::SampleFormat),
+    #[error("failed to build stream: {0}")]
+    BuildStream(#[from] cpal::BuildStreamError),
+    #[error("failed to start stream: {0}")]
+    PlayStream(#[from] cpal::PlayStreamError),
+}
+
+/// −3 dBFS-style watermarks on ring occupancy, not level: above `HIGH` the
+/// output ring is backing up (device draining slower than we're feeding it,
+/// or the input device is running fast) and we drop a frame; below `LOW` it's
+/// starving and we duplicate one. Both are monitor-grade, inaudible in
+/// practice (spec/02-audio-engine.md §2.1).
+pub const HIGH_WATERMARK_PCT: f32 = 0.75;
+pub const LOW_WATERMARK_PCT: f32 = 0.25;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlipAction {
+    None,
+    DropOne,
+    DuplicateOne,
+}
+
+pub fn watermark_action(occupancy: usize, capacity: usize) -> SlipAction {
+    if capacity == 0 {
+        return SlipAction::None;
+    }
+    let high = (capacity as f32 * HIGH_WATERMARK_PCT) as usize;
+    let low = (capacity as f32 * LOW_WATERMARK_PCT) as usize;
+    if occupancy >= high {
+        SlipAction::DropOne
+    } else if occupancy <= low {
+        SlipAction::DuplicateOne
+    } else {
+        SlipAction::None
+    }
+}
+
+/// The dual-mono output ring pair shared between the engine tick thread
+/// (writer, after mixing) and the cpal output RT callback (reader).
+pub struct OutputRings {
+    left: SampleRing,
+    right: SampleRing,
+    slips: AtomicU64,
+    underruns: AtomicU64,
+}
+
+impl OutputRings {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            left: SampleRing::new(capacity),
+            right: SampleRing::new(capacity),
+            slips: AtomicU64::new(0),
+            underruns: AtomicU64::new(0),
+        }
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.left.capacity()
+    }
+
+    pub fn slips(&self) -> u64 {
+        self.slips.load(Ordering::Relaxed)
+    }
+
+    pub fn underruns(&self) -> u64 {
+        self.underruns.load(Ordering::Relaxed)
+    }
+
+    /// Called from the engine tick thread after mixing. Applies watermark
+    /// clock-slip compensation before writing.
+    pub fn push_frame(&self, frame: [f32; 2]) {
+        match watermark_action(self.left.len(), self.capacity()) {
+            SlipAction::DropOne => {
+                self.slips.fetch_add(1, Ordering::Relaxed);
+            }
+            SlipAction::DuplicateOne => {
+                self.slips.fetch_add(1, Ordering::Relaxed);
+                self.left.push(frame[0]);
+                self.right.push(frame[1]);
+                self.left.push(frame[0]);
+                self.right.push(frame[1]);
+            }
+            SlipAction::None => {
+                self.left.push(frame[0]);
+                self.right.push(frame[1]);
+            }
+        }
+    }
+
+    /// Called from the cpal output RT callback. Underrun (ring ran dry) emits
+    /// silence and counts it rather than blocking.
+    pub fn pop_frame(&self) -> [f32; 2] {
+        let l = self.left.pop();
+        let r = self.right.pop();
+        if l.is_none() || r.is_none() {
+            self.underruns.fetch_add(1, Ordering::Relaxed);
+        }
+        [l.unwrap_or(0.0), r.unwrap_or(0.0)]
+    }
+}
+
+/// Splits one interleaved RT-callback block into per-channel rings. Extra
+/// device channels beyond `rings.len()` are silently ignored.
+pub fn deinterleave_into(interleaved: &[f32], channel_count: usize, rings: &[Arc<SampleRing>]) {
+    if channel_count == 0 {
+        return;
+    }
+    for (i, &sample) in interleaved.iter().enumerate() {
+        let ch = i % channel_count;
+        if let Some(ring) = rings.get(ch) {
+            ring.push(sample);
+        }
+    }
+}
+
+/// Owns the live input rings (one per device input channel) and the shared
+/// output ring pair. Dropping this drops the cpal streams stored in this
+/// thread's `OWNED_STREAMS`... actually streams outlive `CaptureHost` in the
+/// thread-local, so call [`stop`] explicitly to tear them down.
+pub struct CaptureHost {
+    input_rings: Vec<Arc<SampleRing>>,
+    output: Arc<OutputRings>,
+    sample_rate: u32,
+}
+
+impl CaptureHost {
+    pub fn input_rings(&self) -> &[Arc<SampleRing>] {
+        &self.input_rings
+    }
+
+    pub fn output(&self) -> &Arc<OutputRings> {
+        &self.output
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+}
+
+/// Opens independent input and output cpal streams at the input device's
+/// nominal sample rate (v1 requires both devices already support the same
+/// rate — the UI only offers matching output configs, per
+/// spec/05-desktop-ui.md §5.9). Must be called on the thread that will keep
+/// `CaptureHost` alive: the underlying `Stream`s are stashed in a thread-local
+/// because they're `!Send` on macOS.
+pub fn start(
+    input_device: &cpal::Device,
+    output_device: &cpal::Device,
+) -> Result<CaptureHost, CaptureError> {
+    let input_config = input_device.default_input_config()?;
+    let output_config = output_device.default_output_config()?;
+
+    if input_config.sample_rate().0 != output_config.sample_rate().0 {
+        return Err(CaptureError::SampleRateMismatch {
+            input: input_config.sample_rate().0,
+            output: output_config.sample_rate().0,
+        });
+    }
+    if input_config.sample_format() != cpal::SampleFormat::F32 {
+        return Err(CaptureError::UnsupportedSampleFormat(
+            input_config.sample_format(),
+        ));
+    }
+    if output_config.sample_format() != cpal::SampleFormat::F32 {
+        return Err(CaptureError::UnsupportedSampleFormat(
+            output_config.sample_format(),
+        ));
+    }
+
+    let sample_rate = input_config.sample_rate().0;
+    let input_channels = input_config.channels() as usize;
+    let output_channels = output_config.channels() as usize;
+
+    let input_rings: Vec<Arc<SampleRing>> = (0..input_channels)
+        .map(|_| Arc::new(SampleRing::new(DEFAULT_CAPACITY_FRAMES)))
+        .collect();
+    let output = Arc::new(OutputRings::new(DEFAULT_CAPACITY_FRAMES));
+
+    let input_stream_config = input_config.config();
+    let rings_for_callback = input_rings.clone();
+    let input_stream = input_device.build_input_stream(
+        &input_stream_config,
+        move |data: &[f32], _: &cpal::InputCallbackInfo| {
+            deinterleave_into(data, input_channels, &rings_for_callback);
+        },
+        |err| tracing::error!("input stream error: {err}"),
+        None,
+    )?;
+    input_stream.play()?;
+
+    let output_stream_config = output_config.config();
+    let output_for_callback = output.clone();
+    let output_stream = output_device.build_output_stream(
+        &output_stream_config,
+        move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
+            for frame in data.chunks_mut(output_channels.max(1)) {
+                let [l, r] = output_for_callback.pop_frame();
+                if let Some(s) = frame.first_mut() {
+                    *s = l;
+                }
+                if let Some(s) = frame.get_mut(1) {
+                    *s = r;
+                }
+                for s in frame.iter_mut().skip(2) {
+                    *s = 0.0;
+                }
+            }
+        },
+        |err| tracing::error!("output stream error: {err}"),
+        None,
+    )?;
+    output_stream.play()?;
+
+    OWNED_STREAMS.with(|streams| {
+        let mut streams = streams.borrow_mut();
+        streams.push(input_stream);
+        streams.push(output_stream);
+    });
+
+    Ok(CaptureHost {
+        input_rings,
+        output,
+        sample_rate,
+    })
+}
+
+/// Drops every stream owned by this thread, stopping capture and playback.
+pub fn stop_all_on_this_thread() {
+    OWNED_STREAMS.with(|streams| streams.borrow_mut().clear());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watermark_action_boundaries() {
+        assert_eq!(watermark_action(80, 100), SlipAction::DropOne);
+        assert_eq!(watermark_action(10, 100), SlipAction::DuplicateOne);
+        assert_eq!(watermark_action(50, 100), SlipAction::None);
+        assert_eq!(watermark_action(0, 0), SlipAction::None);
+    }
+
+    #[test]
+    fn push_frame_duplicates_at_low_watermark_and_counts_slip() {
+        let out = OutputRings::new(8);
+        out.push_frame([0.3, 0.3]); // occupancy starts at 0 <= low -> duplicate
+        assert_eq!(out.slips(), 1);
+        assert_eq!(out.left.len(), 2);
+        assert_eq!(out.right.len(), 2);
+    }
+
+    #[test]
+    fn push_frame_drops_at_high_watermark_and_counts_slip() {
+        let out = OutputRings::new(8);
+        let capacity = out.capacity();
+        let high = (capacity as f32 * HIGH_WATERMARK_PCT) as usize;
+        for _ in 0..high {
+            out.left.push(0.0);
+            out.right.push(0.0);
+        }
+        out.push_frame([0.5, 0.5]);
+        assert_eq!(out.slips(), 1);
+        assert_eq!(out.left.len(), high, "dropped frame must not grow the ring");
+    }
+
+    #[test]
+    fn pop_frame_emits_silence_and_counts_underrun_when_empty() {
+        let out = OutputRings::new(8);
+        assert_eq!(out.pop_frame(), [0.0, 0.0]);
+        assert_eq!(out.underruns(), 1);
+    }
+
+    #[test]
+    fn deinterleave_splits_channels_in_order() {
+        let rings: Vec<Arc<SampleRing>> = (0..2).map(|_| Arc::new(SampleRing::new(16))).collect();
+        let interleaved = [1.0, 10.0, 2.0, 20.0, 3.0, 30.0];
+        deinterleave_into(&interleaved, 2, &rings);
+        assert_eq!(rings[0].pop(), Some(1.0));
+        assert_eq!(rings[0].pop(), Some(2.0));
+        assert_eq!(rings[0].pop(), Some(3.0));
+        assert_eq!(rings[1].pop(), Some(10.0));
+        assert_eq!(rings[1].pop(), Some(20.0));
+        assert_eq!(rings[1].pop(), Some(30.0));
+    }
+
+    #[test]
+    fn deinterleave_with_zero_channels_does_not_panic() {
+        let rings: Vec<Arc<SampleRing>> = Vec::new();
+        deinterleave_into(&[1.0, 2.0, 3.0], 0, &rings);
+    }
+}

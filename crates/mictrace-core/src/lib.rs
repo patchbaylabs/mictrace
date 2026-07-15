@@ -2,6 +2,8 @@
 //! snapshots, notebook (spec/04-data-model.md). No UI deps.
 
 pub mod diagnostics;
+pub mod patch;
+pub mod project;
 
 pub fn crate_name() -> &'static str {
     env!("CARGO_PKG_NAME")

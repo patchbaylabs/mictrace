@@ -25,3 +25,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 cpal = "0.15"
 eframe = "0.29"
 egui = "0.29"
+crossbeam-utils = "0.8"
+criterion = "0.5"
+loom = "0.7"
+thread-priority = "1"

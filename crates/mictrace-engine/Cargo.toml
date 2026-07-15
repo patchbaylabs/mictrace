@@ -9,5 +9,17 @@ publish.workspace = true
 
 # DSP + buffers. No I/O, no UI, no network. Keep dependency-light (01-architecture.md).
 [dependencies]
+crossbeam-utils.workspace = true
 
 [dev-dependencies]
+loom.workspace = true
+criterion.workspace = true
+
+[[bench]]
+name = "tick"
+harness = false
+
+[lints.rust]
+# `--cfg loom` is how `RUSTFLAGS="--cfg loom" cargo test --release -p
+# mictrace-engine` opts into the loom-driven interleaving tests in ring.rs.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)"] }

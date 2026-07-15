@@ -2,8 +2,12 @@
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 #![forbid(unsafe_code)]
 
-/// Placeholder identifying the engine crate; real DSP modules (ring, meters,
-/// mixbus, scp, ltc, decimate, replay) land starting M1.
+pub mod meters;
+pub mod mixbus;
+pub mod ring;
+pub mod tick;
+
+/// Remaining DSP modules (scp, ltc, decimate, replay) land starting M2/M3.
 pub fn crate_name() -> &'static str {
     env!("CARGO_PKG_NAME")
 }

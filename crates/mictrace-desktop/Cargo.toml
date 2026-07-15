@@ -8,6 +8,7 @@ publish.workspace = true
 # egui/eframe app; runs as Server (embeds mictrace-server) or Client.
 [dependencies]
 mictrace-core.workspace = true
+mictrace-engine.workspace = true
 mictrace-server.workspace = true
 eframe.workspace = true
 egui.workspace = true

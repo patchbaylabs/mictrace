@@ -1,4 +1,7 @@
 mod app;
+mod keymap;
+mod patch_editor;
+mod viewmodel;
 
 use app::MictraceApp;
 

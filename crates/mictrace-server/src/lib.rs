@@ -1,7 +1,10 @@
 //! Capture (cpal), engine host, QUIC server, telemetry pollers
 //! (spec/01-architecture.md). Full capture/QUIC land starting M1/M4.
 
+pub mod capture;
 pub mod device;
+pub mod engine_thread;
+pub mod latency;
 
 pub fn crate_name() -> &'static str {
     env!("CARGO_PKG_NAME")

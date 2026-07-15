@@ -1,0 +1,63 @@
+//! Minimal patch editor (spec/05-desktop-ui.md §5.9, TODO M1.9): two-column
+//! device-input ↔ channel mapping with a "map 1:1" bulk tool. Drag reordering
+//! and "shift by N" are v2/later-M1 niceties; this is the functional subset.
+
+use mictrace_core::patch::Patch;
+use mictrace_core::project::ChannelEntry;
+
+/// Renders the patch editor body into `ui`, mutating `patch` directly.
+pub fn show(
+    ui: &mut egui::Ui,
+    patch: &mut Patch,
+    channels: &[ChannelEntry],
+    device_input_count: u16,
+) {
+    ui.horizontal(|ui| {
+        ui.heading("Patch editor");
+        if ui
+            .button("Map 1:1")
+            .on_hover_text("Device input N -> channel N, for every channel")
+            .clicked()
+        {
+            patch.map_one_to_one(channels.len() as u16);
+        }
+    });
+    ui.separator();
+
+    egui::Grid::new("patch-editor-grid")
+        .num_columns(2)
+        .striped(true)
+        .show(ui, |ui| {
+            ui.strong("Channel");
+            ui.strong("Device input");
+            ui.end_row();
+
+            for channel in channels {
+                ui.label(format!("{} — {}", channel.id, channel.name));
+                let current = patch.input_for_channel(channel.id);
+                egui::ComboBox::from_id_salt(("patch-input", channel.id))
+                    .selected_text(match current {
+                        Some(input) => format!("Input {input}"),
+                        None => "Unpatched".to_string(),
+                    })
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(current.is_none(), "Unpatched")
+                            .clicked()
+                        {
+                            patch.unpatch_channel(channel.id);
+                        }
+                        for input in 0..device_input_count {
+                            let selected = current == Some(input);
+                            if ui
+                                .selectable_label(selected, format!("Input {input}"))
+                                .clicked()
+                            {
+                                patch.set(input, channel.id);
+                            }
+                        }
+                    });
+                ui.end_row();
+            }
+        });
+}

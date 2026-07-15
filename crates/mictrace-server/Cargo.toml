@@ -8,7 +8,11 @@ publish.workspace = true
 # Capture (cpal), engine host, QUIC server, telemetry pollers.
 [dependencies]
 mictrace-core.workspace = true
+mictrace-engine.workspace = true
 mictrace-telemetry.workspace = true
 cpal.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+thread-priority.workspace = true
 
 [dev-dependencies]

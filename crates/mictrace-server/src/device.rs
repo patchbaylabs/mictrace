@@ -65,6 +65,17 @@ pub fn enumerate_devices() -> Vec<DeviceInfo> {
     devices
 }
 
+/// The default host's default input device, if any (M1.5 `capture::start`
+/// needs the actual `cpal::Device` handle, not just its [`DeviceInfo`]).
+pub fn default_input_device() -> Option<cpal::Device> {
+    cpal::default_host().default_input_device()
+}
+
+/// The default host's default output device, if any.
+pub fn default_output_device() -> Option<cpal::Device> {
+    cpal::default_host().default_output_device()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
