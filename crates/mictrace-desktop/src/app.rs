@@ -7,6 +7,7 @@ use mictrace_core::diagnostics::LogRing;
 use mictrace_core::patch::Patch;
 use mictrace_core::project::ChannelEntry;
 use mictrace_engine::mixbus::ListenSelection;
+use mictrace_engine::ring::SampleRing;
 use mictrace_server::capture::{self, CaptureHost};
 use mictrace_server::device::{self, DeviceInfo, DeviceKind};
 use mictrace_server::engine_thread::{
@@ -68,6 +69,25 @@ struct DiagnosticsStats {
     /// Lowest-numbered unpatched device input, if any — the one the latency
     /// test will use for its loopback cable.
     spare_input: Option<u16>,
+}
+
+/// Sums `overruns()` only across device inputs `patch` currently has a
+/// channel mapped to. An unpatched input (e.g. the latency test's spare
+/// loopback channel) has no consumer — the engine tick thread only drains
+/// rings a logical channel maps to — so it overflows continuously by design,
+/// not because anything is actually wrong. Counting it toward "xruns" would
+/// make the M1.12 zero-xruns bar unmeetable the moment any input is
+/// intentionally left unpatched, which is exactly what happened before this
+/// was fixed (`rings[i]` indexes by raw device input, matching `Patch`'s
+/// `device_input` field directly — no channel-id translation needed here).
+fn patched_input_xruns(rings: &[Arc<SampleRing>], patch: &Patch) -> u64 {
+    let patched_inputs: HashSet<u16> = patch.entries().iter().map(|e| e.device_input).collect();
+    rings
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| patched_inputs.contains(&(*i as u16)))
+        .map(|(_, r)| r.overruns())
+        .sum()
 }
 
 pub struct MictraceApp {
@@ -209,24 +229,9 @@ impl MictraceApp {
         }
         let device_input_count = session.capture.input_rings().len() as u16;
         let patch_guard = self.patch.lock().unwrap_or_else(|p| p.into_inner());
-        // Only patched (monitored) inputs count toward xruns — an
-        // intentionally unpatched input (e.g. the latency test's spare
-        // loopback channel) has no consumer and overflows by design.
-        let patched_inputs: HashSet<u16> = patch_guard
-            .entries()
-            .iter()
-            .map(|e| e.device_input)
-            .collect();
         let spare_input = patch_guard.first_unpatched_input(device_input_count);
+        let input_xruns = patched_input_xruns(session.capture.input_rings(), &patch_guard);
         drop(patch_guard);
-        let input_xruns: u64 = session
-            .capture
-            .input_rings()
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| patched_inputs.contains(&(*i as u16)))
-            .map(|(_, r)| r.overruns())
-            .sum();
         self.diagnostics_stats = Some(DiagnosticsStats {
             input_xruns,
             output_slips: session.capture.output().slips(),
@@ -648,6 +653,68 @@ impl eframe::App for MictraceApp {
         // (no repaint request) once stopped.
         if self.audio.is_some() {
             ctx.request_repaint_after(Duration::from_millis(33));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ring_with_overruns(capacity: usize, overruns: usize) -> Arc<SampleRing> {
+        let ring = Arc::new(SampleRing::new(capacity));
+        for i in 0..(capacity + overruns) {
+            ring.push(i as f32);
+        }
+        ring
+    }
+
+    #[test]
+    fn patched_input_xruns_ignores_unpatched_inputs() {
+        let rings = vec![
+            ring_with_overruns(4, 5), // device input 0: patched below
+            ring_with_overruns(4, 7), // device input 1: left unpatched
+        ];
+        let mut patch = Patch::new();
+        patch.set(0, 0);
+        assert_eq!(patched_input_xruns(&rings, &patch), rings[0].overruns());
+        assert!(
+            rings[1].overruns() > 0,
+            "sanity: input 1 really did overrun"
+        );
+    }
+
+    #[test]
+    fn patched_input_xruns_sums_across_multiple_patched_inputs() {
+        let rings = vec![ring_with_overruns(4, 2), ring_with_overruns(4, 3)];
+        let mut patch = Patch::new();
+        patch.set(0, 0);
+        patch.set(1, 1);
+        assert_eq!(
+            patched_input_xruns(&rings, &patch),
+            rings[0].overruns() + rings[1].overruns()
+        );
+    }
+
+    // Regression test for the M1 channel-indexing bug: `ChannelEntry` ids
+    // were once 1-indexed while `Patch`/`EngineTick`/`MeterFrame` all address
+    // channels as device input `0..count` — the mismatch silently broke the
+    // highest-numbered channel (its meter frame never arrived, so it always
+    // read as unpatched/silent) and shifted every other channel's audio by
+    // one. The default 1:1 patch `new()` builds must stay aligned with the
+    // channel ids it builds, or this regresses silently again.
+    #[test]
+    fn default_channels_and_patch_share_the_same_indexing() {
+        let app = MictraceApp::new(vec![], LogRing::default());
+        let patch = app.patch.lock().unwrap_or_else(|p| p.into_inner());
+        assert!(!app.channels.is_empty());
+        for ch in &app.channels {
+            assert_eq!(
+                patch.input_for_channel(ch.id),
+                Some(ch.id),
+                "channel {} should be 1:1 patched to the same-numbered device input",
+                ch.id
+            );
         }
     }
 }

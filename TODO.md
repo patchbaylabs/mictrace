@@ -173,23 +173,27 @@ second viewport animates on all three.
       measurement, not noise — treating ~68–70ms round trip (~73–75ms
       estimated total) as the trustworthy figure for this path.
       That's meaningfully over the spec's literal ≤10ms bar, and in tension
-      with two independent real-world checks that found the difference
-      imperceptible:
+      with two independent real-world checks — worth being precise about what
+      each one actually showed, not rounding both up to "imperceptible":
       (1) A/B against Adobe Audition — Nuendo → Mac feeding both Audition and
       mictrace from the same source, a controlled apples-to-apples comparison
-      (same source, same machine, two apps) — imperceptible difference. This
-      is the more meaningful of the two checks: since DVS's setting + the
-      Rio's conversion + Dante network transit are common to whatever's
-      listening to that Dante stream, this comparison isolates mictrace's own
+      (same source, same machine, two apps) — very close, but *not* strictly
+      imperceptible under careful, focused A/B listening; a subtle difference
+      is detectable if you're specifically listening for one. This is the
+      more meaningful of the two checks: since DVS's setting + the Rio's
+      conversion + Dante network transit are common to whatever's listening
+      to that Dante stream, this comparison isolates mictrace's own
       *relative* added latency specifically, not the shared hardware/network
       chain both apps sit behind equally.
       (2) Soloing a channel in mictrace against the actual acoustic PA output
       during a live rehearsal — ULXD receiver → console → DSP → speakers (an
       independent analog/DSP chain with its own, uncontrolled latency budget)
-      vs. the same ULXD → Mac (Dante) → mictrace → headphones — "near the
-      same, hard to spot a difference." Looser and less conclusive than (1),
-      since the console/DSP chain isn't latency-free either — but consistent
-      with it.
+      vs. the same ULXD → Mac (Dante) → mictrace → headphones — genuinely
+      imperceptible on the live system, under real working conditions (not a
+      focused critical-listening A/B). Looser and less controlled than (1) as
+      a measurement (the console/DSP chain isn't latency-free either), but
+      it's the condition that actually matters: what an A2 experiences
+      working the show, not a lab comparison.
       Not a contradiction, most likely: a ~70ms delay on *continuous*
       speech/program material, heard by
       switching between two separate (non-summed) feeds rather than a

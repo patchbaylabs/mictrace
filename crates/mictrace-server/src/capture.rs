@@ -328,6 +328,74 @@ mod tests {
         assert_eq!(watermark_action(0, 0), SlipAction::None);
     }
 
+    // Regression coverage for the M1.12 latency investigation: an early
+    // version of `capture::start` left buffer size at `BufferSize::Default`,
+    // which on real hardware was often 256–512 frames — several ms of added
+    // latency on its own, on top of the engine's own tick contribution. The
+    // fix was requesting a tick-sized buffer explicitly, clamped to what
+    // each device actually supports.
+    #[test]
+    fn target_buffer_frames_matches_tick_interval() {
+        // 5ms at 48kHz.
+        assert_eq!(target_buffer_frames(48_000), 240);
+        // Must scale with sample rate, not be a fixed frame count regardless
+        // of it — half the rate should be roughly half the frames.
+        assert_eq!(target_buffer_frames(24_000), 120);
+    }
+
+    #[test]
+    fn request_buffer_size_clamps_to_device_supported_range() {
+        let mut config = cpal::StreamConfig {
+            channels: 2,
+            sample_rate: cpal::SampleRate(48_000),
+            buffer_size: BufferSize::Default,
+        };
+        // Target (240) inside the supported range: used as-is.
+        request_buffer_size(
+            &mut config,
+            &SupportedBufferSize::Range { min: 64, max: 4096 },
+            240,
+        );
+        assert_eq!(config.buffer_size, BufferSize::Fixed(240));
+
+        // Target below the device's minimum: clamped up rather than
+        // rejected outright (a too-small request would fail stream
+        // creation entirely on a real device).
+        config.buffer_size = BufferSize::Default;
+        request_buffer_size(
+            &mut config,
+            &SupportedBufferSize::Range {
+                min: 512,
+                max: 4096,
+            },
+            240,
+        );
+        assert_eq!(config.buffer_size, BufferSize::Fixed(512));
+
+        // Target above the device's maximum: clamped down.
+        config.buffer_size = BufferSize::Default;
+        request_buffer_size(
+            &mut config,
+            &SupportedBufferSize::Range { min: 16, max: 128 },
+            240,
+        );
+        assert_eq!(config.buffer_size, BufferSize::Fixed(128));
+    }
+
+    #[test]
+    fn request_buffer_size_leaves_default_when_device_range_unknown() {
+        // A device that can't report a supported range at all: leave
+        // `BufferSize::Default` untouched rather than guess a value that
+        // might not be supported and fail stream creation.
+        let mut config = cpal::StreamConfig {
+            channels: 2,
+            sample_rate: cpal::SampleRate(48_000),
+            buffer_size: BufferSize::Default,
+        };
+        request_buffer_size(&mut config, &SupportedBufferSize::Unknown, 240);
+        assert_eq!(config.buffer_size, BufferSize::Default);
+    }
+
     #[test]
     fn push_frame_duplicates_at_low_watermark_and_counts_slip() {
         let out = OutputRings::new(8);

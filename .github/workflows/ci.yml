@@ -131,9 +131,7 @@ jobs:
       # "--cfg loom" cargo test --release -p mictrace-engine`, opt-in locally
       # since its state-space exploration is slow — not run in this job).
       - name: Install nightly + miri
-        uses: dtolnay/rust-toolchain@nightly
-        with:
-          components: miri
+        uses: dtolnay/rust-toolchain@miri
 
       - uses: Swatinem/rust-cache@v2
 

@@ -306,6 +306,33 @@ mod tests {
         assert!((load.load_fraction() - 0.5).abs() < 1e-6);
     }
 
+    // Regression coverage for the output-ring producer race fix: the
+    // latency test used to write its impulse directly to `OutputRings` from
+    // its own thread, racing the tick thread's real-time writes there every
+    // tick. `PendingImpulse` exists so the tick thread stays the sole
+    // producer — these tests lock in its queue/drain contract, which
+    // `spawn`'s tick loop (see `take_next` in the loop body) depends on.
+    #[test]
+    fn pending_impulse_drains_in_order() {
+        let pending = PendingImpulse::default();
+        pending.queue(&[1.0, 2.0, 3.0]);
+        assert_eq!(pending.take_next(), Some(1.0));
+        assert_eq!(pending.take_next(), Some(2.0));
+        assert_eq!(pending.take_next(), Some(3.0));
+        assert_eq!(pending.take_next(), None);
+    }
+
+    #[test]
+    fn pending_impulse_queue_replaces_whatever_was_still_in_flight() {
+        let pending = PendingImpulse::default();
+        pending.queue(&[1.0, 2.0, 3.0]);
+        pending.take_next(); // partially drain, as the tick loop would mid-test
+        pending.queue(&[9.0, 9.0]); // a fresh test run supersedes the stale one
+        assert_eq!(pending.take_next(), Some(9.0));
+        assert_eq!(pending.take_next(), Some(9.0));
+        assert_eq!(pending.take_next(), None);
+    }
+
     #[test]
     fn spawn_runs_ticks_and_stops_cleanly() {
         let device_rings: Vec<Arc<SampleRing>> =
