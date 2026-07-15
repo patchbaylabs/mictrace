@@ -154,21 +154,41 @@ impl EngineThreadHandle {
 /// if `SCHED_FIFO` can't be obtained (e.g. sandboxed/restricted builds),
 /// logging either way rather than failing spawn.
 fn elevate_to_realtime() {
-    use thread_priority::{RealtimeThreadSchedulePolicy, ThreadPriority, ThreadSchedulePolicy};
+    // SCHED_FIFO is a POSIX scheduling policy; thread-priority only exposes
+    // `ThreadSchedulePolicy`/`set_thread_priority_and_policy` on cfg(unix)
+    // builds. Windows has no equivalent concept, so it goes straight to the
+    // same max-priority-in-default-policy fallback used here when SCHED_FIFO
+    // can't be obtained.
+    #[cfg(unix)]
+    {
+        use thread_priority::{RealtimeThreadSchedulePolicy, ThreadPriority, ThreadSchedulePolicy};
 
-    let result = thread_priority::set_thread_priority_and_policy(
-        thread_priority::thread_native_id(),
-        ThreadPriority::Max,
-        ThreadSchedulePolicy::Realtime(RealtimeThreadSchedulePolicy::Fifo),
-    );
-    if let Err(err) = result {
-        tracing::warn!(
-            "could not get real-time (SCHED_FIFO) scheduling for engine tick thread, falling \
-             back to max priority in the default policy — expect input xruns under CPU \
-             pressure (e.g. window dragging) since this thread can now be starved: {err:?}"
+        let result = thread_priority::set_thread_priority_and_policy(
+            thread_priority::thread_native_id(),
+            ThreadPriority::Max,
+            ThreadSchedulePolicy::Realtime(RealtimeThreadSchedulePolicy::Fifo),
         );
-        if let Err(err) = thread_priority::set_current_thread_priority(ThreadPriority::Max) {
-            tracing::warn!("could not elevate engine tick thread priority at all: {err:?}");
+        if let Err(err) = result {
+            tracing::warn!(
+                "could not get real-time (SCHED_FIFO) scheduling for engine tick thread, falling \
+                 back to max priority in the default policy — expect input xruns under CPU \
+                 pressure (e.g. window dragging) since this thread can now be starved: {err:?}"
+            );
+            if let Err(err) = thread_priority::set_current_thread_priority(ThreadPriority::Max) {
+                tracing::warn!("could not elevate engine tick thread priority at all: {err:?}");
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        if let Err(err) =
+            thread_priority::set_current_thread_priority(thread_priority::ThreadPriority::Max)
+        {
+            tracing::warn!(
+                "could not elevate engine tick thread priority — expect input xruns under CPU \
+                 pressure (e.g. window dragging) since this thread can now be starved: {err:?}"
+            );
         }
     }
 }

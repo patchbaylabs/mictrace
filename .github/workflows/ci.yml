@@ -136,6 +136,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: cargo miri test (mictrace-engine)
-        run: cargo miri test -p mictrace-engine
+        run: cargo +nightly miri test -p mictrace-engine
         env:
           MIRIFLAGS: -Zmiri-strict-provenance
