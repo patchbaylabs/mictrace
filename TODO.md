@@ -215,9 +215,39 @@ program material found it practically imperceptible for this product's actual us
 
 ## M2 — Instant Replay + waveforms (spec/07 §M2)
 
-- [ ] **M2.1** `engine/replay.rs`: mmap ring file per channel (`replay/ch_NNN.ring`),
+- [x] (2026-07-16) **M2.1** `engine/replay.rs`: mmap ring file per channel (`replay/ch_NNN.ring`),
       header page (magic/version/rate/write-cursor), f32→i16 append, absolute-sample-
       time addressing (02 §2.3). Tests: wraparound, reopen-after-crash reads valid.
+      _(The reopen-after-crash test simulates a crash by dropping the writer with
+      no flush/finalize — and also verifies a reader over the live, still-mapped
+      file — but a hard `kill -9` / power-loss test isn't possible in-process;
+      crash durability of dirty pages ultimately depends on the OS having written
+      them back, which is M2.2's flusher's job. The two `no_alloc` tests now
+      serialize on a `Mutex` because they share the process-global allocation
+      counter — the pre-existing tick test was failing spuriously once a second
+      test ran concurrently in the same binary. The writer's cursor is kept in
+      the struct and mirrored to the header non-atomically — fine for the single
+      tick-thread writer plus read-only readers, but M2.3's cross-thread playback
+      should keep reads on the tick thread or add synchronization. `memmap2` 0.9
+      added to workspace deps (the crate spec/01 explicitly names); `Cargo.lock`
+      updated accordingly. f32→i16 uses symmetric ±32767 scaling with
+      round-half-away clamped at ±1.0 — M2.4's WAV export should reuse
+      `f32_to_i16`/`i16_to_f32` for bit-exactness.
+      Unresolved review finding: the writer-side atomic stores in
+      `ReplayWriter::append` (reserve + write cursors) go through
+      `map::atomic_u64`, which derives its `&AtomicU64` from a *shared* `&[u8]`
+      obtained via `MmapMut`'s `Deref` — `slice::as_ptr`'s contract forbids
+      writes through pointers derived from it, and under Stacked/Tree Borrows
+      mutating through a provenance chain that passes through a shared `&[u8]`
+      (no `UnsafeCell` at that type) is undefined behavior. It doesn't
+      miscompile on current toolchains (the `readonly` attribute is call-scoped,
+      and Miri can't observe mmap memory), but it is latent UB inside the one
+      `#[allow(unsafe_code)]` module whose SAFETY comments are supposed to be
+      airtight per M0.3, and the existing SAFETY comment doesn't address write
+      provenance at all. Fix: add a mutable variant in `mod map` (e.g.
+      `atomic_u64_mut` taking `&mut` and using `as_mut_ptr()`) so stores go
+      through write-capable provenance, keeping the shared-reference version
+      for reader-side loads only.)_
 - [ ] **M2.2** Replay flusher thread (T2): lazy `msync`, low priority
 - [ ] **M2.3** Replay read path: per-listener replay cursor feeds mixbus instead of
       live tap; seek + play (scrub); LIVE snap-back (02 §2.3, 05 §5.4)

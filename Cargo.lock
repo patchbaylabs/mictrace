@@ -2200,6 +2200,7 @@ dependencies = [
  "criterion",
  "crossbeam-utils",
  "loom",
+ "memmap2",
 ]
 
 [[package]]
