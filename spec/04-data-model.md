@@ -116,8 +116,9 @@ RF/battery/quality series or alerts.
 
 ## 4.6 Persistence & sync rules
 
-- **Server**: project JSON autosaved (2 s debounce) + `.bak` rotation; replay rings and
-  actor photos live beside it in the project directory.
+- **Server**: project JSON autosaved (2 s debounce) + `.bak` rotation; actor photos
+  live beside it in the project directory. Replay rings are RAM-only and never
+  persisted (02 §2.3).
 - **Clients**: nothing persisted except pairing info and window layout. On reconnect
   the `StateSnapshot` is authoritative; local optimistic edits (a mic-check tap made
   while offline) are dropped, not merged — simplicity beats CRDTs at this scale.

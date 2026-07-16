@@ -23,11 +23,12 @@ zero xruns over a 1-hour soak; solo switching is click-free.
 
 ## M2 — Instant Replay + waveforms
 
-Disk-backed replay rings, transport strip, scrub/playback while recording, WAV export,
+RAM-resident replay rings, transport strip, scrub/playback while recording, WAV export,
 scrolling strip waveforms.
 
-**Accept:** 128 ch × 5 min sustained on a mid-range SSD; scrub to any point < 100 ms;
-exported WAV is sample-accurate against a reference capture.
+**Accept:** 128 ch × 5 min rolling in RAM (~3.7 GB, usage shown in UI), memory stable
+over a sustained run; scrub to any point < 100 ms; exported WAV is sample-accurate
+against a reference capture.
 
 ## M3 — Detection: SCP + LTC + alerts
 

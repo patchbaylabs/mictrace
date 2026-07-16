@@ -215,10 +215,11 @@ program material found it practically imperceptible for this product's actual us
 
 ## M2 — Instant Replay + waveforms (spec/07 §M2)
 
-- [ ] **M2.1** `engine/replay.rs`: mmap ring file per channel (`replay/ch_NNN.ring`),
-      header page (magic/version/rate/write-cursor), f32→i16 append, absolute-sample-
-      time addressing (02 §2.3). Tests: wraparound, reopen-after-crash reads valid.
-- [ ] **M2.2** Replay flusher thread (T2): lazy `msync`, low priority
+- [ ] **M2.1** `engine/replay.rs`: in-RAM i16 ring per channel (u64 monotonic write
+      cursor), f32→i16 append, absolute-sample-time addressing (02 §2.3).
+      Tests: wraparound reads valid, reads behind cursor are exact.
+- [ ] **M2.2** Replay RAM accounting: configurable window length, per-channel +
+      total usage computed and surfaced to the UI (01 §memory)
 - [ ] **M2.3** Replay read path: per-listener replay cursor feeds mixbus instead of
       live tap; seek + play (scrub); LIVE snap-back (02 §2.3, 05 §5.4)
 - [ ] **M2.4** `export_wav(range, path)` — sample-accurate WAV i16; test against a
@@ -229,11 +230,11 @@ program material found it practically imperceptible for this product's actual us
       window, UI-side re-decimation to card width (05 §5.2)
 - [ ] **M2.7** Transport strip: LIVE/⏪10s/⏯/cursor time/5-min scrub bar/export;
       amber styling while in replay; grid keeps showing live meters (05 §5.4)
-- [ ] **M2.8** `--replay-ram` flag (01 §memory); replay files deleted on clean exit
-      unless pinned (02 §2.3)
+- [ ] **M2.8** Low-memory guard: warn when window length × channel count exceeds
+      available RAM; replay is transient, "pin" = export to WAV (02 §2.3)
 - [ ] **M2.9** Criterion bench: replay write throughput, 128 ch sustained
-- [ ] **M2.10** ⛔ HUMAN SSD soak: 128 ch × 5 min sustained on a mid-range SSD;
-      scrub-to-any-point < 100 ms
+- [ ] **M2.10** ⛔ HUMAN RAM soak: 128 ch × 5 min rolling window sustained — memory
+      stable at budget (~3.7 GB, usage visible in UI); scrub-to-any-point < 100 ms
 
 **Gate:** 07 §M2 acceptance (M2.4 test + M2.10).
 
