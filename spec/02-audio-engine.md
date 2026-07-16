@@ -14,7 +14,7 @@ device input (interleaved f32, N ch)
               ├─ SCP         (feature extraction + fault score)
               ├─ LTC decode  (only on the designated LTC channel)
               ├─ decimator   (min/max pairs for waveform + timeline)
-              ├─ replay ring (f32 → i16, write to mmap ring)
+              ├─ replay ring (f32 → i16, write to in-RAM ring)
               └─ monitor mix (if channel is in any local listen selection)
                     └─► output SPSC ring ─[RT callback]─► device output
 ```
@@ -46,11 +46,14 @@ badly drifting device pair is visible rather than mysterious.
 
 Rolling **300 s** per channel, always recording, playback while recording continues.
 
-- Storage: one mmap'd file per channel, `replay/ch_NNN.ring`, int16 native-rate,
-  28.8 MB @ 48 kHz. Header page: magic, version, sample rate, write cursor (u64
-  monotonic sample count), so a crashed session's replay is still readable.
-- Writer: engine tick appends converted i16 blocks; a low-priority flusher thread
-  `msync`s lazily. Reader (playback/scrub/export) opens the same mapping read-only.
+- Storage: one in-RAM ring buffer per channel, int16 native-rate, 28.8 MB @ 48 kHz
+  (3.7 GB @ 128 ch). Replay is deliberately RAM-resident (microphone-tracking-tool-style): no disk
+  I/O in the audio path, no SSD wear, no file lifecycle to manage. The write cursor
+  is a u64 monotonic sample count.
+- Writer: engine tick appends converted i16 blocks. Readers (playback/scrub/export)
+  read behind the write cursor — no flusher thread, no files.
+- Budget: the UI surfaces current replay RAM usage; the window length is configurable
+  so smaller machines can trade duration for memory (01 §memory).
 - Addressing is by **absolute sample time** (`u64` samples since engine start), the
   same clock used by meters/timeline/alerts, so "jump to where the alert fired" is
   exact arithmetic.
@@ -58,8 +61,9 @@ Rolling **300 s** per channel, always recording, playback while recording contin
   tap for that channel. Speed 1.0 only in v1; scrubbing = seek + play.
 - Export: any time range → WAV (i16) via `export_wav(range, path)`. Used by "save this
   crackle for the shop" workflow.
-- Safety: replay files live in the project dir and are deleted on clean exit unless
-  the user pins them.
+- Safety: replay is transient — gone when the app exits. Anything worth keeping is
+  exported to WAV ("pin" = export); nothing replay-related is ever written to disk
+  otherwise.
 
 ## 2.4 Meters (`meters.rs`)
 
