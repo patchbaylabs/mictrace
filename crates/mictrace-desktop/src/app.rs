@@ -10,7 +10,9 @@ use mictrace_core::patch::Patch;
 use mictrace_core::project::ChannelEntry;
 use mictrace_engine::decimate::WaveformColumn;
 use mictrace_engine::mixbus::ListenSelection;
-use mictrace_engine::replay::{channel_ring_path, ReplayFlusher, ReplayReader, ReplayWriter};
+use mictrace_engine::replay::{
+    channel_ring_path, ReplayFlusher, ReplayRamHandle, ReplayReader, ReplayWriter,
+};
 use mictrace_engine::ring::SampleRing;
 use mictrace_engine::transport::TransportCommand;
 use mictrace_server::capture::{self, CaptureHost};
@@ -24,6 +26,7 @@ use mictrace_server::replay_flusher::{
     self, FlushStats, FlushTargets, ReplayFlusherHandle, FLUSH_INTERVAL,
 };
 
+use crate::cli::CliOptions;
 use crate::keymap::{command_for_key, UiCommand};
 use crate::patch_editor;
 use crate::viewmodel::{
@@ -69,24 +72,74 @@ struct AudioSession {
     /// session runs; dropped after T2 stops so no mapping outlives teardown.
     flush_targets: FlushTargets,
     flush_stats: FlushStats,
-    /// This session's replay ring directory, deleted on clean stop
-    /// (spec/02 §2.3 "deleted on clean exit"; M2.8 adds pinning). `None` if
-    /// the directory couldn't be created (replay disabled, audio still runs).
-    replay_dir: Option<PathBuf>,
+    /// Where this session's replay rings live (disk dir or `--replay-ram`
+    /// handles). `None` if setup failed outright (replay disabled, audio
+    /// still runs).
+    replay: Option<ReplayStore>,
+    /// Spec/02 §2.3: replay files are "deleted on clean exit unless the user
+    /// pins them" — toggled by the transport strip's pin button, consulted
+    /// by `stop_audio`. Only meaningful for `ReplayStore::Disk`; RAM rings
+    /// cannot outlive the process, so the button is absent in RAM mode and
+    /// this stays `false`.
+    replay_pinned: bool,
 }
 
-/// Creates the session's replay ring files — one `ReplayWriter` per channel
+/// Where a session's replay rings live — the one place the `--replay-ram`
+/// storage decision surfaces outside `mictrace_engine::replay`. `Clone` so
+/// the export worker thread can carry its own view (a `PathBuf` copy or a
+/// vector of cheap `Arc` handles).
+#[derive(Clone)]
+enum ReplayStore {
+    /// Default: mmap'd ring files in this directory, deleted on clean stop
+    /// unless pinned.
+    Disk(PathBuf),
+    /// `--replay-ram` (spec/01 §memory budget): per-channel in-memory rings,
+    /// indexed by channel; `None` where that channel's create failed. Freed
+    /// when the session (and any in-flight export workers) drop; nothing to
+    /// delete or pin.
+    Ram(Vec<Option<ReplayRamHandle>>),
+}
+
+impl ReplayStore {
+    /// Opens the M2.4 read path over one channel's ring, whichever backing
+    /// this session records to — the export worker never branches beyond
+    /// this call.
+    fn open_reader(&self, channel: u32) -> std::io::Result<ReplayReader> {
+        match self {
+            ReplayStore::Disk(dir) => ReplayReader::open(&channel_ring_path(dir, channel)),
+            ReplayStore::Ram(handles) => handles
+                .get(channel as usize)
+                .and_then(Option::as_ref)
+                .map(ReplayReader::open_ram)
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "no RAM replay ring for this channel",
+                    )
+                }),
+        }
+    }
+}
+
+/// Creates the session's replay rings — one `ReplayWriter` per channel
 /// (spec/02 §2.3; every channel gets one since the patch is live-editable
 /// and re-creating a ring mid-session would truncate under live mappings,
-/// which `mictrace_engine::replay`'s safety contract forbids) — and
-/// registers each ring's `ReplayFlusher` for T2. Failures are per-channel
-/// and non-fatal: a channel without a ring simply has no replay (logged),
-/// and monitoring is never blocked on disk problems.
+/// which `mictrace_engine::replay`'s safety contract forbids). Disk mode
+/// also registers each ring's `ReplayFlusher` for T2; RAM mode (the
+/// `--replay-ram` flag, spec/01 §memory budget) registers none — there is
+/// nothing to `msync`, so T2 just idles over an empty target set. Failures
+/// are per-channel and non-fatal either way: a channel without a ring
+/// simply has no replay (logged), and monitoring is never blocked on disk
+/// (or memory) problems.
 fn create_replay_rings(
     channel_count: usize,
     sample_rate: u32,
     flush_targets: &FlushTargets,
-) -> (Vec<Option<ReplayWriter>>, Option<PathBuf>) {
+    replay_ram: bool,
+) -> (Vec<Option<ReplayWriter>>, Option<ReplayStore>) {
+    if replay_ram {
+        return create_ram_replay_rings(channel_count, sample_rate);
+    }
     let dir = std::env::temp_dir().join(format!("mictrace-replay-{}", std::process::id()));
     if let Err(err) = std::fs::create_dir_all(&dir) {
         tracing::warn!("replay disabled: could not create replay dir {dir:?}: {err}");
@@ -113,7 +166,48 @@ fn create_replay_rings(
             }
         }
     }
-    (writers, Some(dir))
+    (writers, Some(ReplayStore::Disk(dir)))
+}
+
+/// `--replay-ram` twin of the disk arm above: all-RAM rings via the same
+/// `ReplayWriter` API, with each channel's clonable `ReplayRamHandle` kept
+/// as the session's "path" for later readers (exports). A failed create
+/// (allocation refused) is logged per channel, exactly like a failed file.
+fn create_ram_replay_rings(
+    channel_count: usize,
+    sample_rate: u32,
+) -> (Vec<Option<ReplayWriter>>, Option<ReplayStore>) {
+    let mut writers = Vec::with_capacity(channel_count);
+    let mut handles = Vec::with_capacity(channel_count);
+    for channel in 0..channel_count as u32 {
+        match ReplayWriter::create_ram(sample_rate) {
+            Ok((writer, handle)) => {
+                writers.push(Some(writer));
+                handles.push(Some(handle));
+            }
+            Err(err) => {
+                tracing::warn!("RAM replay disabled for channel {channel}: {err}");
+                writers.push(None);
+                handles.push(None);
+            }
+        }
+    }
+    (writers, Some(ReplayStore::Ram(handles)))
+}
+
+/// The clean-stop half of spec/02 §2.3's "deleted on clean exit unless the
+/// user pins them": removes a disk session's ring directory unless pinned.
+/// RAM rings have nothing on disk — their memory frees when the store (and
+/// any export worker's clone) drops. Split from `stop_audio` so the
+/// pin/delete decision is testable without a live audio session.
+fn cleanup_replay_store(store: Option<ReplayStore>, pinned: bool) {
+    if let Some(ReplayStore::Disk(dir)) = store {
+        if pinned {
+            tracing::info!("replay pinned: keeping ring files in {dir:?}");
+        } else if let Err(err) = std::fs::remove_dir_all(&dir) {
+            tracing::warn!("could not remove replay dir {dir:?}: {err}");
+        }
+    }
 }
 
 /// Where the transport strip's exports land (spec/02 §2.3's "save this
@@ -131,8 +225,10 @@ fn export_output_dir() -> PathBuf {
 /// I/O. The readers opened here safely coexist with the live tick-thread
 /// writers — reads are seqlock-validated, and a range the writer overwrites
 /// mid-copy fails that channel's export cleanly rather than exporting torn
-/// audio. Failures are per-channel: one bad ring never blocks the others.
-fn run_export(replay_dir: &Path, out_dir: &Path, plan: &ExportPlan) -> String {
+/// audio — and the same holds for both replay backings (`ReplayStore`
+/// hides disk-vs-RAM). Failures are per-channel: one bad ring never blocks
+/// the others.
+fn run_export(store: &ReplayStore, out_dir: &Path, plan: &ExportPlan) -> String {
     if let Err(err) = std::fs::create_dir_all(out_dir) {
         return format!(
             "Export failed: could not create {}: {err}",
@@ -142,7 +238,7 @@ fn run_export(replay_dir: &Path, out_dir: &Path, plan: &ExportPlan) -> String {
     let mut exported = 0usize;
     let mut errors: Vec<String> = Vec::new();
     for &channel in &plan.channels {
-        match export_channel(replay_dir, out_dir, channel, &plan.range) {
+        match export_channel(store, out_dir, channel, &plan.range) {
             Ok(path) => {
                 exported += 1;
                 tracing::info!("exported channel {channel} to {path:?}");
@@ -171,12 +267,12 @@ fn run_export(replay_dir: &Path, out_dir: &Path, plan: &ExportPlan) -> String {
 /// sample range, so repeated exports of the same audio overwrite their own
 /// file instead of piling up.
 fn export_channel(
-    replay_dir: &Path,
+    store: &ReplayStore,
     out_dir: &Path,
     channel: u32,
     range: &Range<u64>,
 ) -> std::io::Result<PathBuf> {
-    let reader = ReplayReader::open(&channel_ring_path(replay_dir, channel))?;
+    let reader = store.open_reader(channel)?;
     let valid = reader.valid_range();
     let clamped = range.start.max(valid.start)..range.end.min(valid.end);
     if clamped.start >= clamped.end {
@@ -247,6 +343,9 @@ fn patched_input_xruns(rings: &[Arc<SampleRing>], patch: &Patch) -> u64 {
 pub struct MictraceApp {
     devices: Vec<DeviceInfo>,
     log_ring: LogRing,
+    /// `--replay-ram` (spec/01 §memory budget): every session this app
+    /// starts records replay into all-RAM rings instead of mmap'd files.
+    replay_ram: bool,
     show_diagnostics: bool,
     show_patch_editor: bool,
     diagnostics_stats: Option<DiagnosticsStats>,
@@ -285,7 +384,7 @@ pub struct MictraceApp {
 }
 
 impl MictraceApp {
-    pub fn new(devices: Vec<DeviceInfo>, log_ring: LogRing) -> Self {
+    pub fn new(devices: Vec<DeviceInfo>, log_ring: LogRing, options: CliOptions) -> Self {
         let channel_count = devices
             .iter()
             .find(|d| d.kind == DeviceKind::Input && d.is_default)
@@ -308,6 +407,7 @@ impl MictraceApp {
         Self {
             devices,
             log_ring,
+            replay_ram: options.replay_ram,
             show_diagnostics: false,
             show_patch_editor: false,
             diagnostics_stats: None,
@@ -346,10 +446,17 @@ impl MictraceApp {
                 let block_len = (sample_rate as usize * TICK_BLOCK_MS / 1000).max(1);
 
                 // Replay write side (M2.1/M2.2 wired live here, per M2.3):
-                // rings + T2 flusher come up with the session.
+                // rings + T2 flusher come up with the session. Under
+                // `--replay-ram` (M2.8) the rings are in-memory and no flush
+                // targets register; T2 still spawns so the session's thread
+                // lifecycle is identical in both modes.
                 let flush_targets = FlushTargets::default();
-                let (replay_writers, replay_dir) =
-                    create_replay_rings(self.channels.len(), sample_rate, &flush_targets);
+                let (replay_writers, replay) = create_replay_rings(
+                    self.channels.len(),
+                    sample_rate,
+                    &flush_targets,
+                    self.replay_ram,
+                );
                 let (replay_flusher, flush_stats) =
                     replay_flusher::spawn(flush_targets.clone(), FLUSH_INTERVAL);
 
@@ -378,7 +485,8 @@ impl MictraceApp {
                     replay_flusher,
                     flush_targets,
                     flush_stats,
-                    replay_dir,
+                    replay,
+                    replay_pinned: false,
                 });
             }
             Err(err) => self.audio_error = Some(err.to_string()),
@@ -392,7 +500,8 @@ impl MictraceApp {
                 engine,
                 replay_flusher,
                 flush_targets,
-                replay_dir,
+                replay,
+                replay_pinned,
                 ..
             } = session;
             // Teardown order matters: stop T1 first (drops the writers'
@@ -407,13 +516,9 @@ impl MictraceApp {
             drop(flush_targets);
             drop(capture);
             capture::stop_all_on_this_thread();
-            if let Some(dir) = replay_dir {
-                // Clean exit deletes the session's replay files (spec/02
-                // §2.3); M2.8 adds the "unless pinned" escape hatch.
-                if let Err(err) = std::fs::remove_dir_all(&dir) {
-                    tracing::warn!("could not remove replay dir {dir:?}: {err}");
-                }
-            }
+            // Clean exit deletes the session's replay files unless the user
+            // pinned them (spec/02 §2.3); RAM rings just drop with `replay`.
+            cleanup_replay_store(replay, replay_pinned);
         }
         self.last_latency = None;
         self.latency_error = None;
@@ -554,6 +659,18 @@ impl MictraceApp {
                 self.start_export();
                 return;
             }
+            // Pinning is likewise UI-side state, read at stop time (spec/02
+            // §2.3). Only a disk session can pin — RAM rings can't outlive
+            // the process, so the toggle is inert (and the button hidden)
+            // under `--replay-ram`.
+            UiCommand::ToggleReplayPin => {
+                if let Some(session) = &mut self.audio {
+                    if matches!(session.replay, Some(ReplayStore::Disk(_))) {
+                        session.replay_pinned = !session.replay_pinned;
+                    }
+                }
+                return;
+            }
             _ => {}
         }
         if self.channels.is_empty() {
@@ -579,7 +696,8 @@ impl MictraceApp {
             | UiCommand::TransportJumpBack10s
             | UiCommand::TransportTogglePlay
             | UiCommand::TransportSeek(_)
-            | UiCommand::TransportExport => {}
+            | UiCommand::TransportExport
+            | UiCommand::ToggleReplayPin => {}
         }
     }
 
@@ -599,7 +717,7 @@ impl MictraceApp {
         let Some(session) = &self.audio else {
             return;
         };
-        let Some(replay_dir) = session.replay_dir.clone() else {
+        let Some(store) = session.replay.clone() else {
             self.set_export_status("Export unavailable: replay is disabled");
             return;
         };
@@ -617,7 +735,7 @@ impl MictraceApp {
         let status = self.export_status.clone();
         let out_dir = export_output_dir();
         std::thread::spawn(move || {
-            let message = run_export(&replay_dir, &out_dir, &plan);
+            let message = run_export(&store, &out_dir, &plan);
             *status.lock().unwrap_or_else(|p| p.into_inner()) = Some(message);
         });
     }
@@ -734,6 +852,41 @@ impl MictraceApp {
                     if ui.button("Export").clicked() {
                         cmd = Some(UiCommand::TransportExport);
                     }
+
+                    // Spec/02 §2.3: replay files are "deleted on clean exit
+                    // unless the user pins them" — the pin toggle lives here
+                    // beside Export (both are "keep this audio" actions).
+                    // RAM rings (--replay-ram) cannot outlive the process,
+                    // so that mode shows a small readout instead of a
+                    // toggle that couldn't keep its promise.
+                    match &session.replay {
+                        Some(ReplayStore::Disk(dir)) => {
+                            let pin_button = egui::Button::new(if session.replay_pinned {
+                                "Pinned"
+                            } else {
+                                "Pin"
+                            })
+                            .fill(if session.replay_pinned {
+                                egui::Color32::from_rgb(120, 84, 10)
+                            } else {
+                                ui.visuals().widgets.inactive.bg_fill
+                            });
+                            let hover = if session.replay_pinned {
+                                format!("Replay files will be kept in {} after Stop", dir.display())
+                            } else {
+                                "Keep this session's replay files after Stop \
+                                 (otherwise they are deleted on clean exit)"
+                                    .to_string()
+                            };
+                            if ui.add(pin_button).on_hover_text(hover).clicked() {
+                                cmd = Some(UiCommand::ToggleReplayPin);
+                            }
+                        }
+                        Some(ReplayStore::Ram(_)) => {
+                            ui.small("RAM replay (not kept on exit)");
+                        }
+                        None => {}
+                    }
                 });
                 ui.horizontal(|ui| {
                     ui.small("keys: L = LIVE, R = back 10 s, P = play/pause, E = export");
@@ -835,6 +988,18 @@ impl MictraceApp {
                     self.set_selection(next);
                 }
             });
+    }
+}
+
+/// Closing the app window with audio still running is a clean exit too, so
+/// spec/02 §2.3's delete-unless-pinned must apply there just like the Stop
+/// button — without this, quitting mid-session stranded ring files in the
+/// temp dir regardless of pinning. `stop_audio` is a no-op when nothing is
+/// running, and drop happens on the UI thread (the same thread every other
+/// `stop_audio` call runs on).
+impl Drop for MictraceApp {
+    fn drop(&mut self) {
+        self.stop_audio();
     }
 }
 
@@ -1204,7 +1369,7 @@ mod tests {
         };
         // The live writer stays open: strip exports run against a recording
         // session, and `ReplayReader` coexists with it by design.
-        let message = run_export(&dir.0, &out_dir, &plan);
+        let message = run_export(&ReplayStore::Disk(dir.0.clone()), &out_dir, &plan);
 
         // Filename is channel (1-indexed) + the clamped absolute range.
         let wav = out_dir.join("mictrace-ch001-0-4800.wav");
@@ -1229,7 +1394,7 @@ mod tests {
             channels: vec![0],
             range: 0..2_500, // the UI's stale snapshot wanted everything
         };
-        let message = run_export(&dir.0, &out_dir, &plan);
+        let message = run_export(&ReplayStore::Disk(dir.0.clone()), &out_dir, &plan);
         assert!(
             out_dir.join("mictrace-ch001-1500-2500.wav").exists(),
             "export should clamp to the surviving range; got: {message}"
@@ -1249,7 +1414,7 @@ mod tests {
             channels: vec![0, 1], // channel 0 has no ring file at all
             range: 0..480,
         };
-        let message = run_export(&dir.0, &out_dir, &plan);
+        let message = run_export(&ReplayStore::Disk(dir.0.clone()), &out_dir, &plan);
         assert!(
             out_dir.join("mictrace-ch002-0-480.wav").exists(),
             "the healthy channel must still export; got: {message}"
@@ -1268,7 +1433,7 @@ mod tests {
                 .unwrap_or_else(|e| panic!("create ring: {e}"));
         writer.append(&[0.5_f32; 5_000]); // valid range is now 4000..5000
 
-        let err = export_channel(&dir.0, &dir.0, 0, &(0..500))
+        let err = export_channel(&ReplayStore::Disk(dir.0.clone()), &dir.0, 0, &(0..500))
             .expect_err("a range with no overlap left must fail, not export silence");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
@@ -1280,9 +1445,63 @@ mod tests {
     // read as unpatched/silent) and shifted every other channel's audio by
     // one. The default 1:1 patch `new()` builds must stay aligned with the
     // channel ids it builds, or this regresses silently again.
+    /// `--replay-ram` (M2.8): the export worker runs the identical path over
+    /// RAM rings — `ReplayStore` hides the backing, so the WAV comes out the
+    /// same way, and a channel whose RAM ring failed to create is a
+    /// per-channel error exactly like a missing ring file.
+    #[test]
+    fn run_export_reads_ram_rings_through_the_same_path() {
+        let dir = TempReplayDir::new("export-ram"); // out_dir only; no ring files
+        let (mut writer, handle) = ReplayWriter::create_ram_with_capacity(48_000, 48_000)
+            .unwrap_or_else(|e| panic!("create RAM ring: {e}"));
+        writer.append(&[0.25_f32; 4_800]);
+
+        let out_dir = dir.0.join("out");
+        let store = ReplayStore::Ram(vec![None, Some(handle)]); // channel 0's create "failed"
+        let plan = ExportPlan {
+            channels: vec![0, 1],
+            range: 0..4_800,
+        };
+        // The live writer stays open, as in the disk-mode test above.
+        let message = run_export(&store, &out_dir, &plan);
+
+        let wav = out_dir.join("mictrace-ch002-0-4800.wav");
+        let bytes = std::fs::read(&wav).unwrap_or_else(|e| panic!("exported wav: {e}"));
+        assert_eq!(bytes.len(), 44 + 4_800 * 2);
+        assert!(
+            message.contains("Exported 1 file(s)") && message.contains("ch 1:"),
+            "the missing RAM ring must be reported per-channel, got: {message}"
+        );
+    }
+
+    /// Spec/02 §2.3's clean-exit rule, both halves: unpinned disk sessions
+    /// delete their ring dir, pinned ones keep it byte-for-byte, and RAM
+    /// stores are a no-op either way.
+    #[test]
+    fn cleanup_replay_store_deletes_unless_pinned() {
+        let dir = TempReplayDir::new("cleanup-pin");
+        let ring = dir.0.join("ch_000.ring");
+        std::fs::write(&ring, b"ring bytes").unwrap_or_else(|e| panic!("write ring: {e}"));
+
+        // Pinned: the dir and its contents survive the clean stop.
+        cleanup_replay_store(Some(ReplayStore::Disk(dir.0.clone())), true);
+        assert_eq!(
+            std::fs::read(&ring).unwrap_or_else(|e| panic!("pinned ring: {e}")),
+            b"ring bytes"
+        );
+
+        // Unpinned: the whole dir goes.
+        cleanup_replay_store(Some(ReplayStore::Disk(dir.0.clone())), false);
+        assert!(!dir.0.exists(), "unpinned replay dir must be deleted");
+
+        // RAM stores and disabled replay never touch the filesystem.
+        cleanup_replay_store(Some(ReplayStore::Ram(vec![None])), false);
+        cleanup_replay_store(None, false);
+    }
+
     #[test]
     fn default_channels_and_patch_share_the_same_indexing() {
-        let app = MictraceApp::new(vec![], LogRing::default());
+        let app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
         let patch = app.patch.lock().unwrap_or_else(|p| p.into_inner());
         assert!(!app.channels.is_empty());
         for ch in &app.channels {

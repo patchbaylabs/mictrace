@@ -5,6 +5,7 @@
 //! `mictrace-engine`'s lib crate forbids unsafe code outright.
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
@@ -12,15 +13,40 @@ struct CountingAllocator;
 
 static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
 
-/// `ALLOC_COUNT` is process-global, so two tests measuring before/after
-/// windows concurrently would see each other's init-phase allocations and
-/// fail spuriously. Every test in this binary takes this lock around its
-/// whole body.
+thread_local! {
+    /// Only allocations made *by the measuring thread* count. The RT claim
+    /// under test is about the tick thread's own behavior, and every
+    /// measured code path here runs on the test's thread — but the libtest
+    /// harness concurrently spawns worker threads (and allocates for its
+    /// bookkeeping) on *other* threads even while `SERIAL` is held, which
+    /// used to fail a measured window spuriously under `--workspace` load.
+    /// `const`-initialized so reading it inside `alloc` can never itself
+    /// allocate.
+    static TRACK: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Brackets a measured window: counts only this thread's allocations while
+/// `f` runs and returns how many there were.
+fn allocations_during<R>(f: impl FnOnce() -> R) -> (usize, R) {
+    TRACK.with(|t| t.set(true));
+    let before = ALLOC_COUNT.load(Ordering::SeqCst);
+    let result = f();
+    let after = ALLOC_COUNT.load(Ordering::SeqCst);
+    TRACK.with(|t| t.set(false));
+    (after - before, result)
+}
+
+/// Two tests measuring windows concurrently would still interleave their
+/// increments into the shared `ALLOC_COUNT`, so every test in this binary
+/// takes this lock around its whole body.
 static SERIAL: Mutex<()> = Mutex::new(());
 
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOC_COUNT.fetch_add(1, Ordering::SeqCst);
+        // `try_with`: allocation during TLS teardown must not panic.
+        if TRACK.try_with(Cell::get).unwrap_or(false) {
+            ALLOC_COUNT.fetch_add(1, Ordering::SeqCst);
+        }
         unsafe { System.alloc(layout) }
     }
 
@@ -66,12 +92,10 @@ fn engine_tick_run_allocates_nothing_after_init() {
     let _ = tick.run(&refs, &selection);
 
     refill(&rings);
-    let before = ALLOC_COUNT.load(Ordering::SeqCst);
-    let _ = tick.run(&refs, &selection);
-    let after = ALLOC_COUNT.load(Ordering::SeqCst);
+    let (allocs, _) = allocations_during(|| tick.run(&refs, &selection));
 
     assert_eq!(
-        before, after,
+        allocs, 0,
         "EngineTick::run must not allocate once warmed up"
     );
 }
@@ -90,21 +114,22 @@ fn decimator_process_block_allocates_nothing_after_init() {
         .map(|i| (i as f32 * 0.01).sin() * 0.5)
         .collect();
 
-    let before = ALLOC_COUNT.load(Ordering::SeqCst);
     // A full second of ticks: 60 column emissions and one timeline point.
-    let mut emitted_columns = 0usize;
-    let mut emitted_points = 0usize;
-    for _ in 0..(48_000 / block_len) {
-        let out = dec.process_block(&block);
-        emitted_columns += out.columns.len();
-        emitted_points += out.points.len();
-    }
-    let after = ALLOC_COUNT.load(Ordering::SeqCst);
+    let (allocs, (emitted_columns, emitted_points)) = allocations_during(|| {
+        let mut emitted_columns = 0usize;
+        let mut emitted_points = 0usize;
+        for _ in 0..(48_000 / block_len) {
+            let out = dec.process_block(&block);
+            emitted_columns += out.columns.len();
+            emitted_points += out.points.len();
+        }
+        (emitted_columns, emitted_points)
+    });
 
     assert_eq!(emitted_columns, 60);
     assert_eq!(emitted_points, 1);
     assert_eq!(
-        before, after,
+        allocs, 0,
         "ChannelDecimator::process_block must never allocate after new"
     );
 }
@@ -132,19 +157,52 @@ fn replay_append_allocates_nothing_after_init() {
     // Warm-up append, mirroring the tick harness above.
     writer.append(&block);
 
-    let before = ALLOC_COUNT.load(Ordering::SeqCst);
-    for _ in 0..8 {
-        writer.append(&block);
-    }
-    let after = ALLOC_COUNT.load(Ordering::SeqCst);
+    let (allocs, _) = allocations_during(|| {
+        for _ in 0..8 {
+            writer.append(&block);
+        }
+    });
 
     assert_eq!(
-        before, after,
+        allocs, 0,
         "ReplayWriter::append must not allocate once the ring exists"
     );
 
     drop(writer);
     let _ = std::fs::remove_file(&path);
+}
+
+/// M2.8's `--replay-ram` backend shares M2.1's tick-path contract: appends
+/// (and the M2.3 playback reads through the writer) are plain atomic
+/// stores/loads into the slice sized once in `create_ram`, so nothing on the
+/// tick path may allocate once the ring exists — wraps included.
+#[test]
+fn ram_replay_append_and_read_allocate_nothing_after_init() {
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+
+    // Capacity chosen so the appends below wrap several times.
+    let (mut writer, _handle) = match ReplayWriter::create_ram_with_capacity(48_000, 1024) {
+        Ok(pair) => pair,
+        Err(e) => panic!("could not create RAM replay ring for no-alloc test: {e}"),
+    };
+    let block: Vec<f32> = (0..240).map(|i| (i as f32 * 0.01).sin() * 0.5).collect();
+    let mut out = [0i16; 240];
+
+    // Warm-up, mirroring the file-backed test above.
+    writer.append(&block);
+    let _ = writer.read_at(writer.write_cursor() - 240, &mut out);
+
+    let (allocs, _) = allocations_during(|| {
+        for _ in 0..8 {
+            writer.append(&block);
+            let _ = writer.read_at(writer.write_cursor() - 240, &mut out);
+        }
+    });
+
+    assert_eq!(
+        allocs, 0,
+        "the RAM replay append/read path must not allocate once the ring exists"
+    );
 }
 
 /// M2.3's RT contract: the whole replay *read* path — transport plan, ring
@@ -235,20 +293,20 @@ fn replay_playback_tick_allocates_nothing_after_init() {
         );
     }
 
-    let before = ALLOC_COUNT.load(Ordering::SeqCst);
-    for _ in 0..8 {
-        run_one(
-            &mut tick,
-            &mut transport,
-            &mut writer,
-            &mut live_edge,
-            &mut i16_scratch,
-        );
-    }
-    let after = ALLOC_COUNT.load(Ordering::SeqCst);
+    let (allocs, _) = allocations_during(|| {
+        for _ in 0..8 {
+            run_one(
+                &mut tick,
+                &mut transport,
+                &mut writer,
+                &mut live_edge,
+                &mut i16_scratch,
+            );
+        }
+    });
 
     assert_eq!(
-        before, after,
+        allocs, 0,
         "the replay playback tick path must not allocate once warmed up"
     );
 

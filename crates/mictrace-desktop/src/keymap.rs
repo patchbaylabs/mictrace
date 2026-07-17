@@ -24,6 +24,13 @@ pub enum UiCommand {
     /// Transport: export the current listen selection's replay audio to WAV
     /// (the strip's `[export]`, wired to M2.4's `export_wav`).
     TransportExport,
+    /// Pin this session's replay ring files so a clean stop keeps them
+    /// instead of deleting them (spec/02 §2.3: "deleted on clean exit unless
+    /// the user pins them"). UI-side state like `TransportExport`, never a
+    /// tick-thread command; meaningless (and disabled) under `--replay-ram`,
+    /// where nothing can outlive the process. Not key-bound — produced by
+    /// the strip's pin button, through the one command path (§5.10).
+    ToggleReplayPin,
 }
 
 /// Maps a key press to a `UiCommand`, or `None` if this key isn't bound.

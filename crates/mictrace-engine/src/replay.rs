@@ -28,13 +28,22 @@
 //! [`ReplayFlusher`] over the same file and `msync`s it lazily, and readers
 //! (playback/scrub/export — M2.3/M2.4) open the same file read-only via
 //! `ReplayReader`.
+//!
+//! `--replay-ram` (M2.8, spec/01-architecture.md §memory budget): the same
+//! writer/reader types can instead sit on an all-RAM ring — see [`RamRing`]'s
+//! doc for the backing and [`ReplayWriter::create_ram`] /
+//! [`ReplayReader::open_ram`] for construction. Every method past
+//! construction behaves identically across the two backings, so consumers
+//! never branch on the storage mode.
 
 use std::ffi::OsString;
+use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{fence, AtomicU64, Ordering};
+use std::sync::atomic::{fence, AtomicI16, AtomicU64, Ordering};
+use std::sync::Arc;
 
 use memmap2::{Mmap, MmapMut};
 
@@ -187,6 +196,83 @@ fn read_ring(bytes: &[u8], capacity: u64, cursor: u64, start: u64, out: &mut [i1
     n
 }
 
+/// As [`read_ring`], but over a RAM ring's atomic sample slots. The relaxed
+/// per-slot loads pair with [`ReplayWriter::append`]'s relaxed stores; the
+/// seqlock bracketing that makes racing reads safe to *trust* lives in the
+/// callers, exactly as for the byte-slice variant.
+fn read_ring_ram(
+    slots: &[AtomicI16],
+    capacity: u64,
+    cursor: u64,
+    start: u64,
+    out: &mut [i16],
+) -> usize {
+    let valid_start = cursor.saturating_sub(capacity);
+    if !(valid_start..cursor).contains(&start) {
+        return 0;
+    }
+    let n = (cursor - start).min(out.len() as u64) as usize;
+    for (i, slot) in out.iter_mut().enumerate().take(n) {
+        let idx = ((start + i as u64) % capacity) as usize;
+        *slot = slots[idx].load(Ordering::Relaxed);
+    }
+    n
+}
+
+/// Backing for one `--replay-ram` ring (spec/01-architecture.md §memory
+/// budget: "A `--replay-ram` flag can force all-RAM rings … no disk wear on
+/// show-critical SSDs"): the file layout's header cursors and i16 sample
+/// ring, held in ordinary process memory instead of a mapped file. Every
+/// field another thread can observe is an atomic — the per-sample slots
+/// included — so the live writer and any number of [`ReplayReader`]s share
+/// one allocation with no new `unsafe` (a relaxed `AtomicI16` store/load
+/// compiles to a plain move on every desktop target, so the RT append path
+/// costs the same as the mmap route). The seqlock protocol is byte-for-byte
+/// the file one: reserve published before sample stores, write cursor after.
+///
+/// Nothing here can outlive the process: RAM rings need no T2 `msync` (a
+/// [`ReplayWriter::flush`] on one is a no-op), cannot be pinned past exit,
+/// and free themselves when the last writer/reader handle drops.
+struct RamRing {
+    sample_rate: u32,
+    capacity_samples: u64,
+    /// Same roles (and orderings) as the file header's CURSOR/RESERVE pair.
+    cursor: AtomicU64,
+    reserve: AtomicU64,
+    samples: Box<[AtomicI16]>,
+}
+
+/// Manual so debug-printing a writer never dumps the multi-megasample ring.
+impl fmt::Debug for RamRing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RamRing")
+            .field("sample_rate", &self.sample_rate)
+            .field("capacity_samples", &self.capacity_samples)
+            .field("cursor", &self.cursor)
+            .field("reserve", &self.reserve)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Clonable attach point for a `--replay-ram` ring, returned by
+/// [`ReplayWriter::create_ram`] — RAM rings have no path to reopen, so this
+/// is what a consumer stores per channel (e.g. for the export worker) and
+/// later turns into readers via [`ReplayReader::open_ram`]. Holding a handle
+/// keeps the ring's memory alive even after the writer drops, mirroring how
+/// an unlinked-but-mapped ring file stays readable.
+#[derive(Debug, Clone)]
+pub struct ReplayRamHandle(Arc<RamRing>);
+
+impl ReplayRamHandle {
+    pub fn sample_rate(&self) -> u32 {
+        self.0.sample_rate
+    }
+
+    pub fn capacity_samples(&self) -> u64 {
+        self.0.capacity_samples
+    }
+}
+
 /// A canonical PCM WAV header is exactly 44 bytes: `RIFF` chunk header +
 /// `fmt ` chunk (16-byte PCM layout) + `data` chunk header.
 const WAV_HEADER_BYTES: usize = 44;
@@ -254,10 +340,19 @@ fn write_staged_then_rename(staging: &Path, path: &Path, bytes: &[u8]) -> io::Re
 /// channel per session; `append` runs on the engine tick thread.
 #[derive(Debug)]
 pub struct ReplayWriter {
-    map: MmapMut,
+    storage: WriterStorage,
     capacity_samples: u64,
     cursor: u64,
     sample_rate: u32,
+}
+
+/// The two backings of spec/01 §memory budget: mmap'd ring files by default,
+/// all-RAM rings under `--replay-ram`. Private — the storage mode is decided
+/// at construction and every later method behaves identically.
+#[derive(Debug)]
+enum WriterStorage {
+    File(MmapMut),
+    Ram(Arc<RamRing>),
 }
 
 impl ReplayWriter {
@@ -323,11 +418,69 @@ impl ReplayWriter {
         mapping[RESERVE_OFFSET..RESERVE_OFFSET + 8].copy_from_slice(&0u64.to_le_bytes());
 
         Ok(Self {
-            map: mapping,
+            storage: WriterStorage::File(mapping),
             capacity_samples,
             cursor: 0,
             sample_rate,
         })
+    }
+
+    /// Creates an all-RAM ring sized for the standard 300 s window
+    /// (`--replay-ram`, spec/01 §memory budget). The returned
+    /// [`ReplayRamHandle`] is the ring's only attach point — there is no file
+    /// to reopen — so the caller keeps it (clonable) wherever it would have
+    /// kept the ring *path*, and readers come from
+    /// [`ReplayReader::open_ram`]. No [`ReplayFlusher`] applies: there is
+    /// nothing to `msync`, so RAM sessions simply register no T2 targets.
+    pub fn create_ram(sample_rate: u32) -> io::Result<(Self, ReplayRamHandle)> {
+        Self::create_ram_with_capacity(sample_rate, u64::from(sample_rate) * REPLAY_SECONDS)
+    }
+
+    /// As [`create_ram`](Self::create_ram) with an explicit capacity in
+    /// samples, mirroring [`create_with_capacity`](Self::create_with_capacity)
+    /// (tests want small rings). Validation matches the file constructor so
+    /// the two modes reject exactly the same inputs.
+    pub fn create_ram_with_capacity(
+        sample_rate: u32,
+        capacity_samples: u64,
+    ) -> io::Result<(Self, ReplayRamHandle)> {
+        if sample_rate == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "replay ring sample rate must be nonzero",
+            ));
+        }
+        if capacity_samples == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "replay ring capacity must be nonzero",
+            ));
+        }
+        // Same overflow bound as the file mode (plus fitting an in-process
+        // slice), for identical rejection behavior across backings.
+        if file_len_for(capacity_samples).is_none() || usize::try_from(capacity_samples).is_err() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("replay ring capacity {capacity_samples} overflows the ring size"),
+            ));
+        }
+        // The one allocation of a RAM ring's life, at init time — `append`
+        // stays allocation-free just like the mmap route (no_alloc.rs).
+        let samples: Box<[AtomicI16]> = (0..capacity_samples).map(|_| AtomicI16::new(0)).collect();
+        let ring = Arc::new(RamRing {
+            sample_rate,
+            capacity_samples,
+            cursor: AtomicU64::new(0),
+            reserve: AtomicU64::new(0),
+            samples,
+        });
+        let writer = Self {
+            storage: WriterStorage::Ram(ring.clone()),
+            capacity_samples,
+            cursor: 0,
+            sample_rate,
+        };
+        Ok((writer, ReplayRamHandle(ring)))
     }
 
     pub fn sample_rate(&self) -> u32 {
@@ -367,39 +520,75 @@ impl ReplayWriter {
     pub fn append(&mut self, samples: &[f32]) {
         let capacity = self.capacity_samples;
         let end = self.cursor + samples.len() as u64;
-        map::atomic_u64(&self.map, RESERVE_OFFSET).store(end, Ordering::Relaxed);
+        match &self.storage {
+            WriterStorage::File(map) => {
+                map::atomic_u64(map, RESERVE_OFFSET).store(end, Ordering::Relaxed)
+            }
+            WriterStorage::Ram(ring) => ring.reserve.store(end, Ordering::Relaxed),
+        }
         // Keeps the reserve store from sinking below the sample writes: any
         // reader that can observe a scribbled slot also observes reserve.
         fence(Ordering::Release);
         let skip = (samples.len() as u64).saturating_sub(capacity);
         self.cursor += skip;
-        for &sample in &samples[skip as usize..] {
-            let idx = (self.cursor % capacity) as usize;
-            let off = HEADER_PAGE_BYTES + idx * BYTES_PER_SAMPLE;
-            self.map[off..off + BYTES_PER_SAMPLE]
-                .copy_from_slice(&f32_to_i16(sample).to_le_bytes());
-            self.cursor += 1;
+        match &mut self.storage {
+            WriterStorage::File(map) => {
+                for &sample in &samples[skip as usize..] {
+                    let idx = (self.cursor % capacity) as usize;
+                    let off = HEADER_PAGE_BYTES + idx * BYTES_PER_SAMPLE;
+                    map[off..off + BYTES_PER_SAMPLE]
+                        .copy_from_slice(&f32_to_i16(sample).to_le_bytes());
+                    self.cursor += 1;
+                }
+            }
+            WriterStorage::Ram(ring) => {
+                for &sample in &samples[skip as usize..] {
+                    let idx = (self.cursor % capacity) as usize;
+                    ring.samples[idx].store(f32_to_i16(sample), Ordering::Relaxed);
+                    self.cursor += 1;
+                }
+            }
         }
         debug_assert_eq!(self.cursor, end);
         // Release: a reader that acquires this cursor sees every sample
         // written above.
-        map::atomic_u64(&self.map, CURSOR_OFFSET).store(self.cursor, Ordering::Release);
+        match &self.storage {
+            WriterStorage::File(map) => {
+                map::atomic_u64(map, CURSOR_OFFSET).store(self.cursor, Ordering::Release)
+            }
+            WriterStorage::Ram(ring) => ring.cursor.store(self.cursor, Ordering::Release),
+        }
     }
 
     /// Reads samples at absolute time `start` (see [`read_ring`] semantics).
     /// In-process playback-while-recording (M2.3) reads through the writer;
     /// everything else uses a [`ReplayReader`].
     pub fn read_at(&self, start: u64, out: &mut [i16]) -> usize {
-        read_ring(&self.map, self.capacity_samples, self.cursor, start, out)
+        match &self.storage {
+            WriterStorage::File(map) => {
+                read_ring(map, self.capacity_samples, self.cursor, start, out)
+            }
+            WriterStorage::Ram(ring) => read_ring_ram(
+                &ring.samples,
+                self.capacity_samples,
+                self.cursor,
+                start,
+                out,
+            ),
+        }
     }
 
     /// Synchronous `msync` of the whole mapping, for an owner that wants
     /// durability at a known point (tests; clean-exit paths). The T2 flusher
     /// thread cannot use this — the live writer is owned `&mut` by the tick
     /// thread — so it `msync`s through its own [`ReplayFlusher`] mapping
-    /// instead. Never called from the tick thread either way.
+    /// instead. Never called from the tick thread either way. A no-op `Ok`
+    /// on a RAM ring: there is nothing behind it to sync to.
     pub fn flush(&self) -> io::Result<()> {
-        self.map.flush()
+        match &self.storage {
+            WriterStorage::File(map) => map.flush(),
+            WriterStorage::Ram(_) => Ok(()),
+        }
     }
 }
 
@@ -495,9 +684,17 @@ impl ReplayFlusher {
 /// discarded (returns 0) instead of surfacing torn samples.
 #[derive(Debug)]
 pub struct ReplayReader {
-    map: Mmap,
+    storage: ReaderStorage,
     capacity_samples: u64,
     sample_rate: u32,
+}
+
+/// Read-side twin of [`WriterStorage`]; equally private, equally invisible
+/// past construction.
+#[derive(Debug)]
+enum ReaderStorage {
+    File(Mmap),
+    Ram(Arc<RamRing>),
 }
 
 impl ReplayReader {
@@ -508,10 +705,24 @@ impl ReplayReader {
         let mapping = map::map_ro(&file)?;
         let header = validate_header(&mapping)?;
         Ok(Self {
-            map: mapping,
+            storage: ReaderStorage::File(mapping),
             capacity_samples: header.capacity_samples,
             sample_rate: header.sample_rate,
         })
+    }
+
+    /// Attaches to a `--replay-ram` ring — the RAM twin of
+    /// [`open`](Self::open), taking the handle its writer's
+    /// [`ReplayWriter::create_ram`] returned instead of a path. Infallible
+    /// (nothing to validate: the handle can only come from a successful
+    /// create) and safe alongside the live writer, with the identical
+    /// seqlock discipline in [`read_at`](Self::read_at).
+    pub fn open_ram(handle: &ReplayRamHandle) -> Self {
+        Self {
+            storage: ReaderStorage::Ram(handle.0.clone()),
+            capacity_samples: handle.0.capacity_samples,
+            sample_rate: handle.0.sample_rate,
+        }
     }
 
     pub fn sample_rate(&self) -> u32 {
@@ -527,7 +738,10 @@ impl ReplayReader {
     /// crash: wherever recording had reached). Loaded atomically so a live
     /// writer's concurrent update can never be observed torn.
     pub fn write_cursor(&self) -> u64 {
-        map::atomic_u64(&self.map, CURSOR_OFFSET).load(Ordering::Acquire)
+        match &self.storage {
+            ReaderStorage::File(map) => map::atomic_u64(map, CURSOR_OFFSET).load(Ordering::Acquire),
+            ReaderStorage::Ram(ring) => ring.cursor.load(Ordering::Acquire),
+        }
     }
 
     /// Absolute sample times currently readable.
@@ -545,14 +759,24 @@ impl ReplayReader {
     /// aged out of the valid window anyway).
     pub fn read_at(&self, start: u64, out: &mut [i16]) -> usize {
         let cursor = self.write_cursor();
-        let n = read_ring(&self.map, self.capacity_samples, cursor, start, out);
+        let n = match &self.storage {
+            ReaderStorage::File(map) => read_ring(map, self.capacity_samples, cursor, start, out),
+            ReaderStorage::Ram(ring) => {
+                read_ring_ram(&ring.samples, self.capacity_samples, cursor, start, out)
+            }
+        };
         if n == 0 {
             return 0;
         }
         // Keeps the reserve load from hoisting above the copy's sample
         // reads (pairs with the release fence in `ReplayWriter::append`).
         fence(Ordering::Acquire);
-        let reserve = map::atomic_u64(&self.map, RESERVE_OFFSET).load(Ordering::Relaxed);
+        let reserve = match &self.storage {
+            ReaderStorage::File(map) => {
+                map::atomic_u64(map, RESERVE_OFFSET).load(Ordering::Relaxed)
+            }
+            ReaderStorage::Ram(ring) => ring.reserve.load(Ordering::Relaxed),
+        };
         // The writer scribbles on slots for absolute times `< reserve`; a
         // slot we copied (time `t` in `[start, start + n)`) is aliased by
         // time `t + capacity`, so our copy is intact iff the writer has not
@@ -896,13 +1120,16 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 
-    /// The documented live-reader contract: a reader racing the writer never
-    /// returns torn or overwritten samples as valid — every sample it
-    /// reports must equal its absolute-time marker. Reads the writer laps
-    /// mid-copy come back as 0, never as garbage.
-    #[test]
-    fn concurrent_reader_never_observes_torn_or_overwritten_samples() {
-        const CAPACITY: u64 = 4096;
+    /// Capacity both concurrent torn-read tests create their rings with;
+    /// `assert_no_torn_reads` requires it.
+    const TORN_TEST_CAPACITY: u64 = 4096;
+
+    /// The documented live-reader contract, shared by both backings: a
+    /// reader racing the writer never returns torn or overwritten samples as
+    /// valid — every sample it reports must equal its absolute-time marker.
+    /// Reads the writer laps mid-copy come back as 0, never as garbage.
+    fn assert_no_torn_reads(mut writer: ReplayWriter, reader: ReplayReader) {
+        const CAPACITY: u64 = TORN_TEST_CAPACITY;
         const BLOCK: u64 = 128;
         const TOTAL: u64 = 256 * 1024;
         // Markers must fit i16, so absolute time wraps at a period coprime
@@ -910,9 +1137,7 @@ mod tests {
         // marker than the one overwritten.
         const PERIOD: u64 = 20_011;
 
-        let tmp = TempRing::new("concurrent");
-        let mut writer = ReplayWriter::create_with_capacity(tmp.path(), 48_000, CAPACITY).unwrap();
-        let reader = ReplayReader::open(tmp.path()).unwrap();
+        assert_eq!(writer.capacity_samples(), CAPACITY);
         let barrier = std::sync::Barrier::new(2);
 
         std::thread::scope(|s| {
@@ -959,6 +1184,26 @@ mod tests {
                 }
             });
         });
+    }
+
+    #[test]
+    fn concurrent_reader_never_observes_torn_or_overwritten_samples() {
+        let tmp = TempRing::new("concurrent");
+        let writer =
+            ReplayWriter::create_with_capacity(tmp.path(), 48_000, TORN_TEST_CAPACITY).unwrap();
+        let reader = ReplayReader::open(tmp.path()).unwrap();
+        assert_no_torn_reads(writer, reader);
+    }
+
+    /// The RAM backing carries the very same seqlock contract — this is the
+    /// test where the per-slot atomics earn their keep (a plain-memory ring
+    /// would be an in-process data race here).
+    #[test]
+    fn concurrent_ram_reader_never_observes_torn_or_overwritten_samples() {
+        let (writer, handle) =
+            ReplayWriter::create_ram_with_capacity(48_000, TORN_TEST_CAPACITY).unwrap();
+        let reader = ReplayReader::open_ram(&handle);
+        assert_no_torn_reads(writer, reader);
     }
 
     #[test]
@@ -1169,5 +1414,105 @@ mod tests {
         std::fs::write(out.path(), b"stale non-WAV bytes").unwrap();
         reader.export_wav(36..100, out.path()).unwrap();
         assert!(std::fs::read(out.path()).unwrap().starts_with(b"RIFF"));
+    }
+
+    /// `--replay-ram` (M2.8): the RAM backing must be behaviorally identical
+    /// to a ring file through the whole shared API — absolute-time
+    /// addressing, wraparound, writer-side playback reads, reader attach
+    /// while live, and the no-op flush.
+    #[test]
+    fn ram_ring_round_trips_wraps_and_reads_like_a_file_ring() {
+        let (mut writer, handle) = ReplayWriter::create_ram_with_capacity(44_100, 64).unwrap();
+        assert_eq!(writer.sample_rate(), 44_100);
+        assert_eq!(writer.capacity_samples(), 64);
+        assert_eq!(handle.sample_rate(), 44_100);
+        assert_eq!(handle.capacity_samples(), 64);
+        assert!(writer.valid_range().is_empty());
+
+        // 100 samples through a 64-sample ring, in tick-sized chunks —
+        // the same shape as `wraparound_keeps_only_the_newest...` above.
+        let samples: Vec<f32> = (0..100).map(marker).collect();
+        for chunk in samples.chunks(10) {
+            writer.append(chunk);
+        }
+        assert_eq!(writer.write_cursor(), 100);
+        assert_eq!(writer.valid_range(), 36..100);
+
+        // Writer-side reads (the M2.3 playback path).
+        let mut out = [0i16; 64];
+        assert_eq!(writer.read_at(35, &mut out), 0, "overwritten history");
+        assert_eq!(writer.read_at(100, &mut out), 0, "at the cursor");
+        let n = writer.read_at(36, &mut out);
+        assert_eq!(n, 64);
+        for (i, &v) in out.iter().enumerate() {
+            assert_eq!(v as u64, 36 + i as u64);
+        }
+
+        // A reader attached over the live writer (the export path) sees the
+        // same window through the same API as `ReplayReader::open`.
+        let reader = ReplayReader::open_ram(&handle);
+        assert_eq!(reader.sample_rate(), 44_100);
+        assert_eq!(reader.capacity_samples(), 64);
+        assert_eq!(reader.write_cursor(), 100);
+        assert_eq!(reader.valid_range(), 36..100);
+        let mut out = [0i16; 64];
+        assert_eq!(reader.read_at(36, &mut out), 64);
+        for (i, &v) in out.iter().enumerate() {
+            assert_eq!(v as u64, 36 + i as u64);
+        }
+        assert_eq!(reader.read_at(35, &mut out), 0);
+
+        // Nothing behind a RAM ring to sync: flush is a no-op Ok.
+        writer.flush().unwrap();
+
+        // The handle keeps the ring alive past the writer (the RAM analogue
+        // of an unlinked-but-mapped file staying readable): a reader
+        // attached *after* the writer drops still sees everything.
+        drop(writer);
+        drop(reader);
+        let late = ReplayReader::open_ram(&handle);
+        assert_eq!(late.write_cursor(), 100);
+        let mut out = [0i16; 64];
+        assert_eq!(late.read_at(36, &mut out), 64);
+    }
+
+    #[test]
+    fn create_ram_rejects_zero_rate_or_capacity_and_defaults_to_300s() {
+        assert!(ReplayWriter::create_ram(0).is_err());
+        assert!(ReplayWriter::create_ram_with_capacity(48_000, 0).is_err());
+        // Overflow parity with the file constructor.
+        let err = ReplayWriter::create_ram_with_capacity(48_000, u64::MAX).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        // The flag's production shape: default capacity is the full 300 s
+        // window at the native rate, exactly like `create` (spec/01 §memory
+        // budget sizes RAM mode identically — it only moves the bytes).
+        let (writer, _handle) = ReplayWriter::create_ram(48_000).unwrap();
+        assert_eq!(writer.capacity_samples(), 48_000 * REPLAY_SECONDS);
+    }
+
+    /// The M2.4 export path runs unchanged over a RAM ring: byte-for-byte
+    /// the same WAV as the independently constructed reference.
+    #[test]
+    fn export_wav_from_a_ram_ring_matches_a_reference_capture_bit_for_bit() {
+        let out = TempRing::new("ram-export-out");
+        let (mut writer, handle) = ReplayWriter::create_ram_with_capacity(48_000, 1024).unwrap();
+        let samples: Vec<f32> = (0..480).map(marker).collect();
+        for chunk in samples.chunks(120) {
+            writer.append(chunk);
+        }
+
+        // Export while the writer is live, as the transport strip does.
+        let reader = ReplayReader::open_ram(&handle);
+        reader.export_wav(120..360, out.path()).unwrap();
+        let payload: Vec<i16> = (120..360).map(|t| t as i16).collect();
+        assert_eq!(
+            std::fs::read(out.path()).unwrap(),
+            reference_wav(48_000, &payload)
+        );
+
+        // Rejection semantics are shared code, but pin the headline one:
+        // never silence-fill an unrecorded range.
+        let err = reader.export_wav(400..600, out.path()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 }

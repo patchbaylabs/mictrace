@@ -524,8 +524,31 @@ program material found it practically imperceptible for this product's actual us
       queue — and replay_playback) are clean; loom/miri not run per
       instructions. The pre-existing M2.1 `map::atomic_u64`
       write-provenance finding remains unresolved and untouched.)_
-- [ ] **M2.8** `--replay-ram` flag (01 §memory); replay files deleted on clean exit
+- [x] (2026-07-16) **M2.8** `--replay-ram` flag (01 §memory); replay files deleted on clean exit
       unless pinned (02 §2.3)
+      _(The no_alloc harness now counts only the measuring thread's
+      allocations via a const-initialized thread-local gate: adding the
+      5th test exposed a pre-existing flake where libtest's own
+      worker-thread spawning allocated on other threads mid-window under
+      `--workspace` load (observed once, then 4 clean full-workspace
+      runs); the RT claim was always about the tick thread's own
+      behavior, so this strengthens rather than weakens the tests.
+      Pinned replay files stay in the session's temp dir
+      (`mictrace-replay-<pid>`) — there is no project dir until project
+      persistence lands, so an OS temp cleaner could eventually remove
+      pinned rings; the pin button's hover text shows the exact path. In
+      RAM mode the pin control is replaced by a "RAM replay (not kept on
+      exit)" label (rings cannot outlive the process) and T2 still
+      spawns with zero flush targets so teardown is uniform —
+      Diagnostics will show flush passes ticking with 0 errors. No
+      free-RAM (≥ 16 GB) check at startup; a refused per-channel
+      allocation degrades to that channel having no replay, same as a
+      failed ring file. RAM capacity is the full 300 s window
+      (28.8 MB/ch @ 48 kHz, identical to disk). UI behavior verified by
+      compile + unit-tested logic and a real-binary bad-flag run, not by
+      driving the GUI with live audio. The pre-existing M2.1
+      `map::atomic_u64` write-provenance finding is untouched (RAM mode
+      sidesteps mmap entirely).)_
 - [ ] **M2.9** Criterion bench: replay write throughput, 128 ch sustained
 - [ ] **M2.10** ⛔ HUMAN SSD soak: 128 ch × 5 min sustained on a mid-range SSD;
       scrub-to-any-point < 100 ms

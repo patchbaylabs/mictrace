@@ -1,4 +1,5 @@
 mod app;
+mod cli;
 mod keymap;
 mod patch_editor;
 mod viewmodel;
@@ -6,8 +7,16 @@ mod viewmodel;
 use app::MictraceApp;
 
 fn main() -> eframe::Result<()> {
+    let cli_options = match cli::parse(std::env::args().skip(1)) {
+        Ok(options) => options,
+        Err(message) => {
+            eprintln!("{message}");
+            std::process::exit(2);
+        }
+    };
+
     let log_ring = mictrace_core::diagnostics::init_tracing();
-    tracing::info!("mictrace starting");
+    tracing::info!(replay_ram = cli_options.replay_ram, "mictrace starting");
 
     let devices = mictrace_server::device::enumerate_devices();
     tracing::info!("enumerated {} audio device(s)", devices.len());
@@ -24,7 +33,7 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| {
             cc.egui_ctx.set_visuals(egui::Visuals::dark());
-            Ok(Box::new(MictraceApp::new(devices, log_ring)))
+            Ok(Box::new(MictraceApp::new(devices, log_ring, cli_options)))
         }),
     )
 }
