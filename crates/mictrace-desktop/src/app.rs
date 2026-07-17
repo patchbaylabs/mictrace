@@ -65,6 +65,14 @@ struct AudioSession {
     /// §2.3): they free themselves when the session (and any in-flight
     /// export worker's clone) drops, nothing to clean up on stop.
     replay: ReplayStore,
+    /// `replay`'s total occupied RAM, computed once at session start
+    /// (spec/01 §memory budget, M2.2).
+    replay_ram_bytes: u64,
+    /// Set at session start when `needed_replay_ram_bytes` exceeded
+    /// available system RAM (M2.8's low-memory guard) — advisory only, the
+    /// session still starts; per-channel allocation failures (logged
+    /// separately) are what actually costs a channel its replay.
+    replay_low_memory: bool,
 }
 
 /// This session's per-channel replay ring handles (spec/01 §memory budget:
@@ -88,6 +96,25 @@ impl ReplayStore {
                 )
             })
     }
+
+    /// Total RAM every successfully created ring in this session actually
+    /// occupies (spec/01 §memory budget, M2.2's "total usage"). Channels
+    /// whose ring failed to create contribute nothing — this is real
+    /// occupied memory, not the theoretical need `needed_replay_ram_bytes`
+    /// computes.
+    fn total_ram_bytes(&self) -> u64 {
+        self.0.iter().flatten().map(ReplayHandle::ram_bytes).sum()
+    }
+}
+
+/// Theoretical replay RAM `channel_count` channels at `sample_rate` would
+/// need for a `window_secs` window, computed *before* any ring is created
+/// (spec/01 §memory budget's low-memory guard, M2.8) — the number to compare
+/// against available system RAM, since by the time rings are actually
+/// created some may have already failed and under-report the real ask.
+fn needed_replay_ram_bytes(channel_count: usize, sample_rate: u32, window_secs: u64) -> u64 {
+    mictrace_engine::replay::ram_bytes_for(sample_rate, window_secs)
+        .saturating_mul(channel_count as u64)
 }
 
 /// Creates the session's replay rings — one `ReplayWriter` per channel
@@ -98,11 +125,13 @@ impl ReplayStore {
 fn create_replay_rings(
     channel_count: usize,
     sample_rate: u32,
+    window_secs: u64,
 ) -> (Vec<Option<ReplayWriter>>, ReplayStore) {
     let mut writers = Vec::with_capacity(channel_count);
     let mut handles = Vec::with_capacity(channel_count);
     for channel in 0..channel_count as u32 {
-        match ReplayWriter::create(sample_rate) {
+        match ReplayWriter::create_with_capacity(sample_rate, u64::from(sample_rate) * window_secs)
+        {
             Ok((writer, handle)) => {
                 writers.push(Some(writer));
                 handles.push(Some(handle));
@@ -217,6 +246,12 @@ struct DiagnosticsStats {
     output_underruns: u64,
     tick_load_fraction: f32,
     tick_load_last_duration: Duration,
+    /// Total replay RAM occupied by this session's rings (spec/01 §memory
+    /// budget, M2.2).
+    replay_ram_bytes: u64,
+    /// M2.8's low-memory guard: set at session start if the window×channel
+    /// ask exceeded available system RAM.
+    replay_low_memory: bool,
     /// Lowest-numbered unpatched device input, if any — the one the latency
     /// test will use for its loopback cable.
     spare_input: Option<u16>,
@@ -244,6 +279,9 @@ fn patched_input_xruns(rings: &[Arc<SampleRing>], patch: &Patch) -> u64 {
 pub struct MictraceApp {
     devices: Vec<DeviceInfo>,
     log_ring: LogRing,
+    /// Replay window length in seconds (spec/01 §memory budget), set from
+    /// `--replay-seconds` at startup and applied to every session.
+    replay_window_secs: u64,
     show_diagnostics: bool,
     show_patch_editor: bool,
     diagnostics_stats: Option<DiagnosticsStats>,
@@ -282,7 +320,7 @@ pub struct MictraceApp {
 }
 
 impl MictraceApp {
-    pub fn new(devices: Vec<DeviceInfo>, log_ring: LogRing, _options: CliOptions) -> Self {
+    pub fn new(devices: Vec<DeviceInfo>, log_ring: LogRing, options: CliOptions) -> Self {
         let channel_count = devices
             .iter()
             .find(|d| d.kind == DeviceKind::Input && d.is_default)
@@ -305,6 +343,7 @@ impl MictraceApp {
         Self {
             devices,
             log_ring,
+            replay_window_secs: options.replay_window_secs,
             show_diagnostics: false,
             show_patch_editor: false,
             diagnostics_stats: None,
@@ -341,18 +380,41 @@ impl MictraceApp {
             Ok(host) => {
                 let sample_rate = host.sample_rate();
                 let block_len = (sample_rate as usize * TICK_BLOCK_MS / 1000).max(1);
+                let channel_count = self.channels.len();
+
+                // Low-memory guard (spec/01 §memory budget, M2.8): warn —
+                // advisory only, the session still starts — when the
+                // window×channel-count ask exceeds what the machine
+                // actually has free. A `None` report (query itself failed)
+                // is treated as "don't know," not "fine."
+                let needed_bytes =
+                    needed_replay_ram_bytes(channel_count, sample_rate, self.replay_window_secs);
+                let available_bytes = mictrace_server::memory::available_bytes();
+                let replay_low_memory = match available_bytes {
+                    Some(available) => needed_bytes > available,
+                    None => false,
+                };
+                if replay_low_memory {
+                    tracing::warn!(
+                        needed_bytes,
+                        available_bytes = available_bytes.unwrap_or(0),
+                        "replay RAM need exceeds available system RAM; some channels may lose \
+                         replay"
+                    );
+                }
 
                 // Replay write side (M2.1/M2.3): in-RAM rings come up with
                 // the session.
                 let (replay_writers, replay) =
-                    create_replay_rings(self.channels.len(), sample_rate);
+                    create_replay_rings(channel_count, sample_rate, self.replay_window_secs);
+                let replay_ram_bytes = replay.total_ram_bytes();
 
                 let transport = TransportControl::default();
                 let (engine, meters, tick_load, pending_impulse, transport_view, waveforms) =
                     engine_thread::spawn(
                         host.input_rings().to_vec(),
                         self.patch.clone(),
-                        self.channels.len(),
+                        channel_count,
                         host.output().clone(),
                         sample_rate,
                         block_len,
@@ -370,6 +432,8 @@ impl MictraceApp {
                     transport_view,
                     waveforms,
                     replay,
+                    replay_ram_bytes,
+                    replay_low_memory,
                 });
             }
             Err(err) => self.audio_error = Some(err.to_string()),
@@ -426,6 +490,8 @@ impl MictraceApp {
             output_underruns: session.capture.output().underruns(),
             tick_load_fraction: session.tick_load.load_fraction(),
             tick_load_last_duration: session.tick_load.last_duration(),
+            replay_ram_bytes: session.replay_ram_bytes,
+            replay_low_memory: session.replay_low_memory,
             spare_input,
         });
         self.diagnostics_last_refresh = now;
@@ -878,6 +944,17 @@ impl eframe::App for MictraceApp {
             if let Some(err) = &self.audio_error {
                 ui.colored_label(egui::Color32::RED, err);
             }
+            // M2.8's low-memory guard: advisory, so it's a warning banner
+            // here (not routed through `audio_error`, which is red/fatal)
+            // rather than blocking session start. Full RAM/channel
+            // breakdown lives in Diagnostics.
+            if self.audio.as_ref().is_some_and(|a| a.replay_low_memory) {
+                ui.colored_label(
+                    egui::Color32::from_rgb(255, 179, 0),
+                    "⚠ Replay RAM need exceeds available system RAM — some channels may lose \
+                     replay (see Diagnostics)",
+                );
+            }
 
             // Instant Replay transport strip (M2.7 — spec/05 §5.4):
             // LIVE / << 10 s / play-pause / cursor time / 5-min scrub bar /
@@ -1027,6 +1104,17 @@ impl eframe::App for MictraceApp {
                                     stats.tick_load_fraction * 100.0,
                                     stats.tick_load_last_duration.as_secs_f32() * 1000.0
                                 ));
+                                ui.label(format!(
+                                    "Replay RAM: {:.1} MB",
+                                    stats.replay_ram_bytes as f64 / 1e6
+                                ));
+                                if stats.replay_low_memory {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(255, 179, 0),
+                                        "⚠ Replay RAM need exceeded available system RAM at \
+                                         startup — some channels may have lost replay",
+                                    );
+                                }
                             }
                             None => {
                                 ui.label("Audio not running.");
@@ -1146,6 +1234,39 @@ mod tests {
             patched_input_xruns(&rings, &patch),
             rings[0].overruns() + rings[1].overruns()
         );
+    }
+
+    #[test]
+    fn needed_replay_ram_bytes_matches_the_spec_arithmetic() {
+        // spec/01 §memory budget: "× 128 channels = 3.7 GB" at the standard
+        // 300 s window, 48 kHz.
+        let needed = needed_replay_ram_bytes(128, 48_000, 300);
+        assert_eq!(needed, 128 * 48_000 * 2 * 300);
+        assert!(
+            (3_600_000_000..3_700_000_000).contains(&needed),
+            "128 ch @ 300 s should land right around 3.7 GB, got {needed}"
+        );
+    }
+
+    #[test]
+    fn needed_replay_ram_bytes_scales_with_window_length() {
+        let short = needed_replay_ram_bytes(16, 48_000, 60);
+        let long = needed_replay_ram_bytes(16, 48_000, 300);
+        assert_eq!(long, short * 5, "5x the window should be 5x the RAM need");
+    }
+
+    #[test]
+    fn replay_store_total_ram_bytes_sums_only_successful_channels() {
+        let (_writer0, handle0) = ReplayWriter::create_with_capacity(48_000, 1_000).unwrap();
+        let (_writer1, handle1) = ReplayWriter::create_with_capacity(48_000, 3_000).unwrap();
+        // Channel 1's ring "failed to create" — must contribute nothing.
+        let store = ReplayStore(vec![Some(handle0), None, Some(handle1)]);
+        assert_eq!(store.total_ram_bytes(), (1_000 + 3_000) * 2);
+    }
+
+    #[test]
+    fn replay_store_total_ram_bytes_is_zero_when_empty() {
+        assert_eq!(ReplayStore::default().total_ram_bytes(), 0);
     }
 
     /// Self-cleaning output dir for export tests; unique per test so

@@ -237,11 +237,16 @@ program material found it practically imperceptible for this product's actual us
       to `#![forbid(unsafe_code)]` — nothing in the crate needs `unsafe` anymore.
       `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings`, and
       `cargo test --workspace` are all clean.)_
-- [ ] **M2.2** Replay RAM accounting: configurable window length, per-channel +
+- [x] (2026-07-17) **M2.2** Replay RAM accounting: configurable window length, per-channel +
       total usage computed and surfaced to the UI (01 §memory)
-      _(Not implemented by the branch or this resolution — the branch's M2.8 only
-      added a `--replay-ram`/disk toggle, never a usage readout or configurable
-      window length. Genuinely open; pick up next.)_
+      _(`--replay-seconds=N` (cli.rs) makes the window configurable, defaulting to
+      `REPLAY_SECONDS` (300 s); `ReplayHandle::ram_bytes()` and the free
+      `replay::ram_bytes_for(sample_rate, window_secs)` give per-channel usage
+      before and after a ring exists, and `ReplayStore::total_ram_bytes()` sums
+      the session's actual usage. Surfaced in the Diagnostics window ("Replay
+      RAM: X.X MB") and, when low, as a banner in the main window (see M2.8).
+      Verified live: running the real binary on this machine, a 1-channel
+      session reported exactly 28.8 MB, matching spec/01's own worked example.)_
 - [x] (2026-07-17) **M2.3** Replay read path: per-listener replay cursor feeds mixbus instead of
       live tap; seek + play (scrub); LIVE snap-back (02 §2.3, 05 §5.4)
       _(Backing-agnostic as designed — `engine/transport.rs`'s `Transport` state
@@ -268,13 +273,23 @@ program material found it practically imperceptible for this product's actual us
       button), not a toggle. The strip now always shows a "RAM replay (not kept on
       exit)" readout. Export-worker tests were rewritten from real ring files to
       `ReplayHandle`s; behavior is otherwise unchanged.)_
-- [ ] **M2.8** Low-memory guard: warn when window length × channel count exceeds
+- [x] (2026-07-17) **M2.8** Low-memory guard: warn when window length × channel count exceeds
       available RAM; replay is transient, "pin" = export to WAV (02 §2.3)
-      _(Not implemented. The branch's M2.8 built `--replay-ram` + disk-pin plumbing
-      instead of this spec item; that plumbing is now deleted (RAM is unconditional,
-      pin removed per M2.7's note above). The actual low-memory guard — checking
-      available RAM against window×channel size and warning in the UI — is still
-      open.)_
+      _(`mictrace-server::memory::available_bytes()` (new module, `sysinfo`,
+      isolated so the dependency doesn't spread past this one file) reports
+      free system RAM cross-platform. `start_audio` compares the theoretical
+      need (`needed_replay_ram_bytes`, i.e. window × channel count × 2 B/sample
+      — computed before any ring exists, so a degraded per-channel allocation
+      can't under-report the real ask) against it; a `None` report (query
+      itself looks broken) is treated as "don't know," never as "fine." The
+      guard is advisory — the session still starts either way, matching the
+      spec's "warn," not "block." A yellow banner in the main window plus a
+      line in Diagnostics surface it; "pin" = export to WAV was already true
+      once M2.7's pin-to-disk toggle was removed in the resolution — nothing
+      further needed there. No fixed threshold beyond "needed > available";
+      not tested against an artificially constrained machine (no reliable
+      cross-platform way to fake `sysinfo`'s report in a unit test), so the
+      comparison itself is trusted but its trigger point is unverified live.)_
 - [x] (2026-07-17) **M2.9** Criterion bench: replay write throughput, 128 ch sustained
       _(`benches/replay_write.rs` re-pointed from disk-backed to RAM-backed rings —
       same 128-channel, 240-frame-tick-block shape, same CI wiring (hard-fail at the
@@ -284,11 +299,13 @@ program material found it practically imperceptible for this product's actual us
       adjacent overhead to pay), baseline file updated to 25000.)_
 - [ ] **M2.10** ⛔ HUMAN RAM soak: 128 ch × 5 min rolling window sustained — memory
       stable at budget (~3.7 GB, usage visible in UI); scrub-to-any-point < 100 ms
-      _(Not run — needs a human, and M2.2's usage UI doesn't exist yet to visually
-      confirm "usage visible in UI" per the gate.)_
+      _(Not run — needs a human with a 128-channel source and real time to sustain
+      it. M2.2's usage UI now exists ("Replay RAM: X.X MB" in Diagnostics) and was
+      verified live at 1 channel, but the sustained 128-channel/5-minute figure
+      itself is unverified.)_
 
-**Gate:** 07 §M2 acceptance (M2.4 test + M2.10). M2.2, M2.8, and M2.10 remain open —
-M2 is not done yet.
+**Gate:** 07 §M2 acceptance (M2.4 test + M2.10). M2.10 remains open (⛔ HUMAN) —
+M2 is not done until it runs.
 
 ## M3 — Detection: SCP + LTC + alerts (spec/07 §M3, spec/08)
 

@@ -14,5 +14,6 @@ cpal.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 thread-priority.workspace = true
+sysinfo.workspace = true
 
 [dev-dependencies]
