@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 
 use mictrace_core::project::ChannelEntry;
+use mictrace_engine::decimate::WaveformColumn;
 use mictrace_engine::meters::MeterFrame;
 use mictrace_engine::mixbus::ListenSelection;
 
@@ -58,6 +59,35 @@ pub fn build_channel_cards(
             }
         })
         .collect()
+}
+
+/// Re-decimates the engine's signed min/max waveform columns to the card's
+/// pixel width (spec/05 §5.2): unipolar `max(|min|, |max|)` per column — the
+/// card's half-waveform rendering choice; the engine keeps the signed pair —
+/// then the *max* over each pixel's bucket of columns, so a short transient
+/// survives shrinking rather than being averaged flat. `out` is cleared and
+/// refilled with exactly `width_px` amplitudes, oldest first (right edge =
+/// now); reusing one buffer across cards keeps painting allocation-free per
+/// frame once its capacity settles. When `width_px` exceeds the column count
+/// each column just spans several pixels; empty input yields all zeros — the
+/// spec's "flat when silent" baseline.
+pub fn card_waveform_amplitudes(columns: &[WaveformColumn], width_px: usize, out: &mut Vec<f32>) {
+    out.clear();
+    if columns.is_empty() {
+        out.resize(width_px, 0.0);
+        return;
+    }
+    let n = columns.len();
+    for px in 0..width_px {
+        // Bucket [lo, hi): at least one column, never past the end.
+        let lo = px * n / width_px;
+        let hi = ((px + 1) * n / width_px).max(lo + 1).min(n);
+        let mut amp = 0.0f32;
+        for column in &columns[lo..hi] {
+            amp = amp.max(column.min.abs().max(column.max.abs()));
+        }
+        out.push(amp);
+    }
 }
 
 /// Applies a 🎧 click to the current selection (spec/05-desktop-ui.md §5.2):
@@ -173,6 +203,59 @@ mod tests {
         let selection = apply_card_click(&selection, 5, true);
         let selection = apply_card_click(&selection, 7, true);
         assert_eq!(selection, ListenSelection::None);
+    }
+
+    fn column(min: f32, max: f32) -> WaveformColumn {
+        WaveformColumn { min, max }
+    }
+
+    #[test]
+    fn waveform_amplitude_is_unipolar_max_of_abs_min_and_abs_max() {
+        // A negative-dominated column must read at |min| (spec/05 §5.2:
+        // unipolar max(|min|, |max|)), not at its smaller positive peak.
+        let mut out = Vec::new();
+        card_waveform_amplitudes(&[column(-0.8, 0.3)], 1, &mut out);
+        assert_eq!(out, vec![0.8]);
+        card_waveform_amplitudes(&[column(-0.2, 0.6)], 1, &mut out);
+        assert_eq!(out, vec![0.6]);
+    }
+
+    #[test]
+    fn waveform_redecimation_keeps_the_bucket_max_so_transients_survive() {
+        // 6 columns → 3 px: each pixel takes the loudest of its two columns.
+        let columns = [
+            column(-0.1, 0.1),
+            column(-0.9, 0.2), // spike lands in px 0
+            column(0.0, 0.0),
+            column(-0.05, 0.4),
+            column(-0.3, 0.3),
+            column(0.0, 0.05),
+        ];
+        let mut out = Vec::new();
+        card_waveform_amplitudes(&columns, 3, &mut out);
+        assert_eq!(out, vec![0.9, 0.4, 0.3]);
+    }
+
+    #[test]
+    fn waveform_wider_than_columns_spans_each_column_over_pixels() {
+        let columns = [column(-0.5, 0.1), column(0.0, 0.25)];
+        let mut out = Vec::new();
+        card_waveform_amplitudes(&columns, 4, &mut out);
+        assert_eq!(out, vec![0.5, 0.5, 0.25, 0.25]);
+    }
+
+    #[test]
+    fn waveform_silence_and_empty_input_read_flat() {
+        let mut out = vec![9.9]; // stale contents must be cleared
+        card_waveform_amplitudes(&[], 5, &mut out);
+        assert_eq!(out, vec![0.0; 5]);
+
+        let silent = [column(0.0, 0.0); 4];
+        card_waveform_amplitudes(&silent, 2, &mut out);
+        assert_eq!(out, vec![0.0; 2]);
+
+        card_waveform_amplitudes(&silent, 0, &mut out);
+        assert!(out.is_empty());
     }
 
     #[test]

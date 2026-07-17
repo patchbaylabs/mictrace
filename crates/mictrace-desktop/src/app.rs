@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use mictrace_core::diagnostics::LogRing;
 use mictrace_core::patch::Patch;
 use mictrace_core::project::ChannelEntry;
+use mictrace_engine::decimate::WaveformColumn;
 use mictrace_engine::mixbus::ListenSelection;
 use mictrace_engine::replay::{channel_ring_path, ReplayFlusher, ReplayWriter};
 use mictrace_engine::ring::SampleRing;
@@ -14,8 +15,8 @@ use mictrace_engine::transport::{TransportCommand, TransportState};
 use mictrace_server::capture::{self, CaptureHost};
 use mictrace_server::device::{self, DeviceInfo, DeviceKind};
 use mictrace_server::engine_thread::{
-    self, EngineThreadHandle, LatestMeters, LatestTransport, PendingImpulse, SharedSelection,
-    TickLoad, TransportControl,
+    self, EngineThreadHandle, LatestMeters, LatestTransport, LatestWaveforms, PendingImpulse,
+    SharedSelection, TickLoad, TransportControl, CARD_WAVEFORM_COLUMNS,
 };
 use mictrace_server::latency::{self, LatencyResult};
 use mictrace_server::replay_flusher::{
@@ -24,7 +25,9 @@ use mictrace_server::replay_flusher::{
 
 use crate::keymap::{command_for_key, UiCommand};
 use crate::patch_editor;
-use crate::viewmodel::{apply_card_click, build_channel_cards, ChannelCardVm, ListenState};
+use crate::viewmodel::{
+    apply_card_click, build_channel_cards, card_waveform_amplitudes, ChannelCardVm, ListenState,
+};
 
 /// M1 has no persisted project yet (M2+ wires load/save into the UI), so the
 /// grid starts sized to the default input device's channel count (falling
@@ -55,6 +58,9 @@ struct AudioSession {
     transport: TransportControl,
     /// Latest-wins transport state for the strip readout.
     transport_view: LatestTransport,
+    /// Latest-wins per-channel card waveform windows (spec/05 §5.2, M2.6),
+    /// snapshotted per card each frame like `meters`.
+    waveforms: LatestWaveforms,
     /// T2 (spec/01 §threads): stopped (with a final msync pass) on teardown.
     replay_flusher: ReplayFlusherHandle,
     /// Keeps the per-channel `ReplayFlusher` mappings registered while the
@@ -185,6 +191,12 @@ pub struct MictraceApp {
     /// next `update()`.
     latency_test_requested: Arc<AtomicBool>,
     pending_command: Option<UiCommand>,
+    /// Reused scratch for the card half-waveform paint path (spec/05 §5.2):
+    /// each card's window snapshot and its re-decimated per-pixel amplitudes
+    /// land here, cleared and refilled card by card, so a steady-state frame
+    /// allocates nothing for waveforms (§5.10's "keep painting O(columns)").
+    waveform_columns: Vec<WaveformColumn>,
+    waveform_amps: Vec<f32>,
 }
 
 impl MictraceApp {
@@ -227,6 +239,8 @@ impl MictraceApp {
             latency_test: Arc::new(Mutex::new(LatencyTestState::Idle)),
             latency_test_requested: Arc::new(AtomicBool::new(false)),
             pending_command: None,
+            waveform_columns: Vec::with_capacity(CARD_WAVEFORM_COLUMNS),
+            waveform_amps: Vec::new(),
         }
     }
 
@@ -254,7 +268,7 @@ impl MictraceApp {
                     replay_flusher::spawn(flush_targets.clone(), FLUSH_INTERVAL);
 
                 let transport = TransportControl::default();
-                let (engine, meters, tick_load, pending_impulse, transport_view) =
+                let (engine, meters, tick_load, pending_impulse, transport_view, waveforms) =
                     engine_thread::spawn(
                         host.input_rings().to_vec(),
                         self.patch.clone(),
@@ -274,6 +288,7 @@ impl MictraceApp {
                     pending_impulse,
                     transport,
                     transport_view,
+                    waveforms,
                     replay_flusher,
                     flush_targets,
                     flush_stats,
@@ -502,6 +517,45 @@ impl MictraceApp {
                 ui.label(format!("{:.1} dB  pk {:.1}", card.rms_db, card.peak_db));
                 if card.clip {
                     ui.colored_label(egui::Color32::RED, "CLIP");
+                }
+
+                // Half-waveform (spec/05 §5.2): the last ~60 s as a unipolar
+                // envelope — baseline at the bottom, flat when silent,
+                // spikes on program — re-decimated UI-side to this strip's
+                // pixel width from the latest-wins window snapshot. Painted
+                // directly with `Painter`, O(pixel columns) per §5.10; both
+                // scratch buffers live on `self`, so steady-state frames
+                // allocate nothing here.
+                let (rect, _resp) =
+                    ui.allocate_exact_size(egui::vec2(130.0, 22.0), egui::Sense::hover());
+                ui.painter()
+                    .rect_filled(rect, 2.0, egui::Color32::from_gray(28));
+                if let Some(session) = &self.audio {
+                    session
+                        .waveforms
+                        .snapshot_channel(card.channel, &mut self.waveform_columns);
+                    let width_px = rect.width().round().max(1.0) as usize;
+                    card_waveform_amplitudes(
+                        &self.waveform_columns,
+                        width_px,
+                        &mut self.waveform_amps,
+                    );
+                    let count = self.waveform_amps.len().max(1) as f32;
+                    let stroke = egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(120, 200, 140));
+                    for (i, &amp) in self.waveform_amps.iter().enumerate() {
+                        let height = amp.clamp(0.0, 1.0) * (rect.height() - 1.0);
+                        if height <= 0.0 {
+                            continue;
+                        }
+                        let x = rect.left() + (i as f32 + 0.5) * rect.width() / count;
+                        ui.painter().line_segment(
+                            [
+                                egui::pos2(x, rect.bottom()),
+                                egui::pos2(x, rect.bottom() - height),
+                            ],
+                            stroke,
+                        );
+                    }
                 }
 
                 // Listening state is shown via the button's fill color

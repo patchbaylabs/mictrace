@@ -423,8 +423,54 @@ program material found it practically imperceptible for this product's actual us
       `cargo clippy --workspace --all-targets -- -D warnings`, and
       `cargo test --workspace` (all 16 suites, including the 4-test
       no_alloc) are clean; loom/miri not run per instructions.)_
-- [ ] **M2.6** Card half-waveform: unipolar `max(|min|,|max|)` per column, ~60 s
+- [x] (2026-07-16) **M2.6** Card half-waveform: unipolar `max(|min|,|max|)` per column, ~60 s
       window, UI-side re-decimation to card width (05 §5.2)
+      _(Wires M2.5's `ChannelDecimator` onto T1 and renders the card strip.
+      Server (`engine_thread.rs`): the tick thread owns one decimator per
+      channel and feeds it the same live drained block the meters and replay
+      ring see — the grid keeps showing live even while a listener is in
+      replay (05 §5.4). Completed columns publish to the new
+      `LatestWaveforms` — per-channel fixed rings of
+      `CARD_WAVEFORM_COLUMNS` (60 s × 60 col/s = 3600) addressed by the
+      decimator's absolute column index, latest-wins per 05 §5.10 like
+      `LatestMeters` but as rings because columns arrive ~60/s/channel and
+      the UI only wants the current window, never a delta backlog. The lock
+      brackets only the O(columns-this-tick) append (one or two stores) or
+      one window memcpy on snapshot — never DSP; `snapshot_channel` copies
+      into a caller-reused buffer (allocation-free once capacity settles),
+      oldest-first with `{0,0}` silent padding for a session younger than
+      60 s, so right edge = now always holds. The signed pair crosses the
+      whole pipe; unipolar conversion happens only at paint per 05 §5.2.
+      `engine_thread::spawn` now returns a 6-tuple (`LatestWaveforms`
+      appended) — the only production call site (app.rs) and all inline
+      tests were updated, but any future out-of-tree caller must
+      destructure six elements. The decimator's 1 Hz `TimelinePoint`s are
+      computed on T1 but intentionally not published yet — M2.7 (their
+      consumer) owns that plumbing. Desktop:
+      `viewmodel::card_waveform_amplitudes` is the pure UI-side
+      re-decimation — `max(|min|,|max|)` per column, then bucket-max to
+      pixel width so transients survive shrinking instead of averaging
+      flat; handles width > columns (each column spans pixels), empty input
+      (flat zeros), and zero width. `app.rs` paints a 130×22 strip per card
+      from the baseline up with `Painter::line_segment`, O(pixel columns)
+      per 05 §5.10; the window snapshot and amplitude buffers are two
+      `MictraceApp` scratch `Vec`s reused across cards, so steady-state
+      frames allocate nothing for waveforms. Tests: `LatestWaveforms`
+      ordering/silent-padding, wrap-eviction with absolute indices, unknown
+      channel; a bounded-wait `spawn` integration test asserting the tick
+      thread publishes columns showing a live signal's extremes; and four
+      re-decimation unit tests (unipolar choice of the dominant extreme,
+      bucket-max transient survival, wider-than-columns spanning,
+      flat-when-silent/empty/zero-width). RT-path note: decimation adds
+      pure per-sample compares on T1 (M2.5's no_alloc coverage) plus an
+      uncontended mutex append at most ~60×/s/channel; the server tick
+      loop itself has no no_alloc harness (that test is engine-only,
+      unchanged and green). Waveform paint was verified by the unit/
+      integration tests above, not by launching the GUI with live audio
+      hardware. `cargo fmt`,
+      `cargo clippy --workspace --all-targets -- -D warnings`, and
+      `cargo test --workspace` (all suites, no_alloc included) are clean;
+      loom/miri not run per instructions.)_
 - [ ] **M2.7** Transport strip: LIVE/⏪10s/⏯/cursor time/5-min scrub bar/export;
       amber styling while in replay; grid keeps showing live meters (05 §5.4)
 - [ ] **M2.8** `--replay-ram` flag (01 §memory); replay files deleted on clean exit

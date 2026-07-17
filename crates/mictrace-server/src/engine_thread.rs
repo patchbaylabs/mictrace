@@ -6,9 +6,11 @@
 //! feeds the monitor mix from either the live tap or the local listener's
 //! replay cursor (spec/02 §2.3, M2.3), writes the mixed block to the output
 //! ring (clock-slip compensation happens inside `OutputRings::push_frame`),
-//! and republishes `MeterFrame`s + the transport state to latest-wins slots
-//! at 30 Hz — decoupled from the tick rate so a busy UI drops frames instead
-//! of lagging (spec/05-desktop-ui.md §5.10).
+//! runs each channel's decimator over the drained block (spec/02 §2.7,
+//! publishing completed waveform columns to [`LatestWaveforms`] for the card
+//! half-waveform, M2.6), and republishes `MeterFrame`s + the transport state
+//! to latest-wins slots at 30 Hz — decoupled from the tick rate so a busy UI
+//! drops frames instead of lagging (spec/05-desktop-ui.md §5.10).
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -17,6 +19,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use mictrace_core::patch::Patch;
+use mictrace_engine::decimate::{ChannelDecimator, WaveformColumn, WAVEFORM_COLUMNS_PER_SEC};
 use mictrace_engine::meters::MeterFrame;
 use mictrace_engine::mixbus::ListenSelection;
 use mictrace_engine::replay::{i16_to_f32, ReplayWriter};
@@ -52,6 +55,85 @@ impl LatestMeters {
     /// held across painting.
     pub fn snapshot(&self) -> Vec<MeterFrame> {
         self.0.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+}
+
+/// Card half-waveform window (spec/05 §5.2: "last ~60 s").
+pub const CARD_WAVEFORM_SECS: u32 = 60;
+/// Columns retained per channel for the card window (60 s × 60 col/s).
+pub const CARD_WAVEFORM_COLUMNS: usize = (CARD_WAVEFORM_SECS * WAVEFORM_COLUMNS_PER_SEC) as usize;
+
+/// One channel's published waveform window: a fixed ring addressed by the
+/// decimator's absolute column index (`slot = index % len`), so appends are
+/// pure overwrites and eviction of the oldest column is implicit.
+struct WaveformSlot {
+    columns: Vec<WaveformColumn>,
+    /// One past the newest published column's absolute index.
+    end: u64,
+}
+
+/// Latest-wins snapshot of every channel's card waveform window (05 §5.10:
+/// frame channels are latest-wins, never an unboundedly queued backlog) —
+/// the same pattern as [`LatestMeters`], but as per-channel fixed rings
+/// rather than a whole-frame `Vec` because columns arrive one at a time
+/// (~60/s per channel) and the UI only ever wants the current window, not a
+/// backlog of deltas. Cheap to clone; every clone shares the same slots.
+#[derive(Clone)]
+pub struct LatestWaveforms(Arc<Mutex<Vec<WaveformSlot>>>);
+
+impl LatestWaveforms {
+    /// One fixed [`CARD_WAVEFORM_COLUMNS`]-column ring per channel, allocated
+    /// up front so appends and snapshots never grow anything. Unwritten slots
+    /// hold `{0.0, 0.0}` — a session younger than the window reads as silence
+    /// on the left, which the card draws as the spec's flat baseline.
+    pub fn new(channel_count: usize) -> Self {
+        let slots = (0..channel_count)
+            .map(|_| WaveformSlot {
+                columns: vec![WaveformColumn { min: 0.0, max: 0.0 }; CARD_WAVEFORM_COLUMNS],
+                end: 0,
+            })
+            .collect();
+        Self(Arc::new(Mutex::new(slots)))
+    }
+
+    /// Tick-thread side: publishes freshly completed columns with absolute
+    /// indices `first..first + columns.len()`. The lock brackets only this
+    /// O(columns-this-tick) copy — at ~60 columns/s per channel that's one
+    /// or two stores per call, never the whole window — so it can't stall
+    /// the RT path behind a UI snapshot for longer than one window memcpy.
+    fn append(&self, channel: usize, first: u64, columns: &[WaveformColumn]) {
+        let mut slots = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(slot) = slots.get_mut(channel) else {
+            return;
+        };
+        let len = slot.columns.len() as u64;
+        for (k, &column) in columns.iter().enumerate() {
+            let index = first + k as u64;
+            slot.columns[(index % len) as usize] = column;
+        }
+        slot.end = slot.end.max(first + columns.len() as u64);
+    }
+
+    /// Snapshot for the UI's `ViewModel` layer: copies channel `channel`'s
+    /// full window into `out` (cleared first; capacity is retained, so a
+    /// buffer reused across frames makes this allocation-free once it has
+    /// grown to the window size), oldest column first — right edge = now.
+    /// Columns not yet emitted read as `{0.0, 0.0}` (flat baseline). Returns
+    /// one past the newest column's absolute index; an unknown channel
+    /// leaves `out` empty and returns 0.
+    pub fn snapshot_channel(&self, channel: u32, out: &mut Vec<WaveformColumn>) -> u64 {
+        out.clear();
+        let slots = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(slot) = slots.get(channel as usize) else {
+            return 0;
+        };
+        let len = slot.columns.len() as u64;
+        // The window is [end - len, end); absolute index `i` lives in slot
+        // `i % len`, and `(end + j) % len` walks those slots oldest→newest.
+        for j in 0..len {
+            out.push(slot.columns[((slot.end + j) % len) as usize]);
+        }
+        slot.end
     }
 }
 
@@ -316,7 +398,8 @@ fn fill_replay_block(
 // Nine arguments: each is a distinct, individually-owned wire into the tick
 // loop with exactly one production call site (`app.rs`); a bundling struct
 // would only move the same nine names one level down. Revisit if T1 grows
-// more inputs (SCP/LTC/decimator land through M2/M3).
+// more inputs (SCP/LTC land through M3; the decimator is owned inside the
+// thread and surfaces only as the returned `LatestWaveforms`).
 #[allow(clippy::too_many_arguments)]
 pub fn spawn(
     device_rings: Vec<Arc<SampleRing>>,
@@ -334,9 +417,12 @@ pub fn spawn(
     TickLoad,
     PendingImpulse,
     LatestTransport,
+    LatestWaveforms,
 ) {
     let meters = LatestMeters::default();
     let meters_for_thread = meters.clone();
+    let waveforms = LatestWaveforms::new(channel_count);
+    let waveforms_for_thread = waveforms.clone();
     let tick_load = TickLoad::default();
     let tick_load_for_thread = tick_load.clone();
     let pending_impulse = PendingImpulse::default();
@@ -358,6 +444,12 @@ pub fn spawn(
             let mut refs: Vec<&SampleRing> = Vec::with_capacity(channel_count);
 
             let mut writers = replay_writers;
+            // Per-channel decimators (spec/02 §2.7), fully sized in `new` so
+            // `process_block` never allocates on this thread (M2.5's
+            // no_alloc coverage).
+            let mut decimators: Vec<ChannelDecimator> = (0..channel_count)
+                .map(|ch| ChannelDecimator::new(ch as u32, sample_rate, block_len))
+                .collect();
             let mut transport = Transport::new();
             let mut replay_i16 = vec![0i16; block_len];
             // The absolute sample clock (u64 samples since engine start,
@@ -436,6 +528,21 @@ pub fn spawn(
                         writer.append(tick.channel_block(ch));
                     }
                 }
+
+                // Decimation (spec/02 §2.7): the card waveform sees the same
+                // live drained block the meters and replay ring saw — the
+                // grid keeps showing *live* even while a listener is in
+                // replay (spec/05 §5.4). Completed columns publish
+                // immediately; they arrive at ~60/s per channel, so this is
+                // already self-paced — no 30 Hz decoupling needed. The 1 Hz
+                // timeline points stay unpublished until their consumer
+                // (M2.7's timeline window) lands.
+                for (ch, decimator) in decimators.iter_mut().enumerate() {
+                    let block = decimator.process_block(tick.channel_block(ch));
+                    if !block.columns.is_empty() {
+                        waveforms_for_thread.append(ch, block.first_column, block.columns);
+                    }
+                }
                 live_edge += block_len as u64;
 
                 next_tick += TICK_INTERVAL;
@@ -460,6 +567,7 @@ pub fn spawn(
         tick_load,
         pending_impulse,
         latest_transport,
+        waveforms,
     )
 }
 
@@ -525,6 +633,99 @@ mod tests {
         assert_eq!(pending.take_next(), None);
     }
 
+    fn column(min: f32, max: f32) -> WaveformColumn {
+        WaveformColumn { min, max }
+    }
+
+    #[test]
+    fn latest_waveforms_snapshot_is_oldest_first_with_silent_left_padding() {
+        let waveforms = LatestWaveforms::new(1);
+        waveforms.append(0, 0, &[column(-0.3, 0.1), column(-0.1, 0.7)]);
+
+        let mut out = Vec::new();
+        let end = waveforms.snapshot_channel(0, &mut out);
+        assert_eq!(end, 2);
+        assert_eq!(out.len(), CARD_WAVEFORM_COLUMNS);
+        // Right edge = now: the two published columns are the newest two.
+        assert_eq!(out[CARD_WAVEFORM_COLUMNS - 2], column(-0.3, 0.1));
+        assert_eq!(out[CARD_WAVEFORM_COLUMNS - 1], column(-0.1, 0.7));
+        // Everything older than the session reads as the silent baseline.
+        assert!(out[..CARD_WAVEFORM_COLUMNS - 2]
+            .iter()
+            .all(|c| *c == column(0.0, 0.0)));
+    }
+
+    #[test]
+    fn latest_waveforms_window_wraps_and_keeps_only_the_newest_columns() {
+        let waveforms = LatestWaveforms::new(1);
+        let total = CARD_WAVEFORM_COLUMNS as u64 + 5;
+        for i in 0..total {
+            let v = i as f32 / total as f32;
+            waveforms.append(0, i, &[column(-v, v)]);
+        }
+
+        let mut out = Vec::new();
+        let end = waveforms.snapshot_channel(0, &mut out);
+        assert_eq!(end, total);
+        assert_eq!(out.len(), CARD_WAVEFORM_COLUMNS);
+        // Oldest surviving column is absolute index 5; newest is total - 1.
+        assert_eq!(out[0], column(-(5.0 / total as f32), 5.0 / total as f32));
+        let newest = (total - 1) as f32 / total as f32;
+        assert_eq!(out[CARD_WAVEFORM_COLUMNS - 1], column(-newest, newest));
+    }
+
+    #[test]
+    fn latest_waveforms_unknown_channel_reads_empty() {
+        let waveforms = LatestWaveforms::new(1);
+        // Stale contents must be cleared even when the channel is unknown.
+        let mut out = vec![column(1.0, 1.0)];
+        assert_eq!(waveforms.snapshot_channel(7, &mut out), 0);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn spawn_publishes_card_waveform_columns() {
+        // A loud alternating signal: the first completed column (800 drained
+        // samples at 48 kHz) must show both extremes.
+        let device_rings: Vec<Arc<SampleRing>> = vec![Arc::new(SampleRing::new(8192))];
+        for i in 0..4800 {
+            device_rings[0].push(if i % 2 == 0 { 0.8 } else { -0.8 });
+        }
+        let mut patch = Patch::new();
+        patch.map_one_to_one(1);
+        let patch = Arc::new(Mutex::new(patch));
+        let output = Arc::new(OutputRings::new(4096));
+
+        let (handle, _meters, _tick_load, _pending_impulse, _transport, waveforms) = spawn(
+            device_rings,
+            patch,
+            1,
+            output,
+            48_000,
+            240,
+            SharedSelection::default(),
+            vec![],
+            TransportControl::default(),
+        );
+
+        // Wait (bounded) for the tick thread to complete and publish a column.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut columns = Vec::new();
+        let mut loud = false;
+        while !loud && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            waveforms.snapshot_channel(0, &mut columns);
+            loud = columns.iter().any(|c| c.max > 0.5 && c.min < -0.5);
+        }
+        handle.stop();
+
+        assert!(
+            loud,
+            "the tick thread should have published a waveform column showing the signal"
+        );
+        assert_eq!(columns.len(), CARD_WAVEFORM_COLUMNS);
+    }
+
     #[test]
     fn spawn_runs_ticks_and_stops_cleanly() {
         let device_rings: Vec<Arc<SampleRing>> =
@@ -542,7 +743,7 @@ mod tests {
         let selection = SharedSelection::default();
         selection.set(ListenSelection::solo(0));
 
-        let (handle, meters, _tick_load, _pending_impulse, _transport) = spawn(
+        let (handle, meters, _tick_load, _pending_impulse, _transport, _waveforms) = spawn(
             device_rings,
             patch,
             2,
@@ -586,7 +787,7 @@ mod tests {
         selection.set(ListenSelection::solo(0));
         let control = TransportControl::default();
 
-        let (handle, _meters, _tick_load, _pending_impulse, latest_transport) = spawn(
+        let (handle, _meters, _tick_load, _pending_impulse, latest_transport, _waveforms) = spawn(
             device_rings,
             patch,
             1,
@@ -675,7 +876,7 @@ mod tests {
         let selection = SharedSelection::default();
         selection.set(ListenSelection::solo(0));
 
-        let (handle, meters, _tick_load, _pending_impulse, _transport) = spawn(
+        let (handle, meters, _tick_load, _pending_impulse, _transport, _waveforms) = spawn(
             device_rings,
             patch,
             2,
