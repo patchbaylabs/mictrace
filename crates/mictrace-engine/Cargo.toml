@@ -10,9 +10,6 @@ publish.workspace = true
 # DSP + buffers. No I/O, no UI, no network. Keep dependency-light (01-architecture.md).
 [dependencies]
 crossbeam-utils.workspace = true
-# Replay ring files are the crate's one sanctioned piece of I/O
-# (01-architecture.md §replay storage picks memmap2 explicitly).
-memmap2.workspace = true
 
 [dev-dependencies]
 loom.workspace = true

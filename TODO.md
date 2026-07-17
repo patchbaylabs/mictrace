@@ -215,376 +215,80 @@ program material found it practically imperceptible for this product's actual us
 
 ## M2 — Instant Replay + waveforms (spec/07 §M2)
 
-- [x] (2026-07-16) **M2.1** `engine/replay.rs`: mmap ring file per channel (`replay/ch_NNN.ring`),
-      header page (magic/version/rate/write-cursor), f32→i16 append, absolute-sample-
-      time addressing (02 §2.3). Tests: wraparound, reopen-after-crash reads valid.
-      _(The reopen-after-crash test simulates a crash by dropping the writer with
-      no flush/finalize — and also verifies a reader over the live, still-mapped
-      file — but a hard `kill -9` / power-loss test isn't possible in-process;
-      crash durability of dirty pages ultimately depends on the OS having written
-      them back, which is M2.2's flusher's job. The two `no_alloc` tests now
-      serialize on a `Mutex` because they share the process-global allocation
-      counter — the pre-existing tick test was failing spuriously once a second
-      test ran concurrently in the same binary. The writer's cursor is kept in
-      the struct and mirrored to the header non-atomically — fine for the single
-      tick-thread writer plus read-only readers, but M2.3's cross-thread playback
-      should keep reads on the tick thread or add synchronization. `memmap2` 0.9
-      added to workspace deps (the crate spec/01 explicitly names); `Cargo.lock`
-      updated accordingly. f32→i16 uses symmetric ±32767 scaling with
-      round-half-away clamped at ±1.0 — M2.4's WAV export should reuse
-      `f32_to_i16`/`i16_to_f32` for bit-exactness.
-      Unresolved review finding: the writer-side atomic stores in
-      `ReplayWriter::append` (reserve + write cursors) go through
-      `map::atomic_u64`, which derives its `&AtomicU64` from a *shared* `&[u8]`
-      obtained via `MmapMut`'s `Deref` — `slice::as_ptr`'s contract forbids
-      writes through pointers derived from it, and under Stacked/Tree Borrows
-      mutating through a provenance chain that passes through a shared `&[u8]`
-      (no `UnsafeCell` at that type) is undefined behavior. It doesn't
-      miscompile on current toolchains (the `readonly` attribute is call-scoped,
-      and Miri can't observe mmap memory), but it is latent UB inside the one
-      `#[allow(unsafe_code)]` module whose SAFETY comments are supposed to be
-      airtight per M0.3, and the existing SAFETY comment doesn't address write
-      provenance at all. Fix: add a mutable variant in `mod map` (e.g.
-      `atomic_u64_mut` taking `&mut` and using `as_mut_ptr()`) so stores go
-      through write-capable provenance, keeping the shared-reference version
-      for reader-side loads only.)_
-- [x] (2026-07-16) **M2.2** Replay flusher thread (T2): lazy `msync`, low priority
-      _(Two pieces. Engine: `replay::ReplayFlusher`, a flush-only handle that
-      opens its own read-write mapping of a channel's ring file — needed
-      because the live `ReplayWriter` is owned `&mut` by the tick thread, so
-      T2 can't call `ReplayWriter::flush`; both mappings share the same
-      page-cache pages, so `msync` through the second mapping writes back
-      exactly what the tick thread dirtied with zero RT-path involvement.
-      Header validation was factored into `validate_header`, shared by
-      `ReplayReader::open` and `ReplayFlusher::open`. Server:
-      `replay_flusher.rs` hosts T2 per the engine_thread.rs pattern —
-      `thread-priority` `Min` (inverse of T1's SCHED_FIFO elevation),
-      `FLUSH_INTERVAL` = 2 s (spawn takes an interval so tests run fast),
-      Condvar-based stop that interrupts a mid-interval wait and always runs
-      one final flush pass before joining, so a clean exit leaves every ring
-      synced. `FlushTargets` is the shared channel→flusher map (insert/
-      remove live while T2 runs; the lock is only held to snapshot Arc
-      clones, never across an msync, so registration can't stall behind a
-      slow disk and a removal mid-pass just lets the in-flight flush finish
-      on its Arc). `FlushStats` (passes/errors counters, TickLoad-style
-      atomics) feeds the future Diagnostics window and the tests; msync
-      errors are counted + traced, never fatal to the other channels.
-      `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings`,
-      and `cargo test --workspace` are all clean (15/15 suites ok,
-      including `tests/no_alloc.rs` — the tick/append paths were not
-      touched). Tests cannot observe msync durability directly (no
-      in-process power-loss simulation), so they verify behavioral
-      contracts instead: pass counting, non-corruption of written data,
-      churn tolerance, and shutdown semantics; real power-loss durability
-      is implicitly part of M2.10's human soak. Note
-      the M2.1 provenance finding on `map::atomic_u64` writer-side stores
-      remains unresolved — M2.2 adds no new atomics and doesn't touch it.
-      **T2 is mechanism-only as of this task**: nothing in the live app
-      calls `replay_flusher::spawn` or registers `FlushTargets` yet — same
-      status as M2.1's `ReplayWriter`, which is also not yet created by the
-      tick loop, so there is currently nothing to flush. Wiring the whole
-      replay write side into the live session (per-channel `ReplayWriter`
-      creation, `FlushTargets` registration, T2 spawn/stop alongside T1 in
-      `mictrace-desktop`) is owned by M2.3 — see that item.)_
-- [x] (2026-07-16) **M2.3** Replay read path: per-listener replay cursor feeds mixbus instead of
-      live tap; seek + play (scrub); LIVE snap-back (02 §2.3, 05 §5.4).
-      Also owns wiring the M2.1/M2.2 mechanisms into the live session (the
-      read path needs populated rings, so this lands first): create a
-      `ReplayWriter` per patched channel and feed it from the tick loop,
-      register each ring's `ReplayFlusher` in `FlushTargets`, and spawn/stop
-      T2 (`replay_flusher::spawn`) alongside T1 in the desktop app
-      (`app.rs`) — until then [T2] from spec/01 §threads does not run.
-      _(New `engine/transport.rs`: a per-listener `Transport` state machine
-      (Live / Replay{cursor, playing}) orthogonal to `ListenSelection` per
-      05 §5.4 ("replay applies to the current listen selection"); commands
-      Live/Seek/JumpBack/TogglePlay; every change is applied across two
-      ticks — old source ramped 1→0 to exactly zero, then new source 0→1 —
-      so live↔replay, scrub, and pause/resume are click-free by
-      construction (asserted quantitatively in
-      `tests/replay_playback.rs::every_transition_is_click_free`); the
-      cost is ~5 ms of added transition latency, and a command landing
-      mid-fade simply replaces the staged target. Pause is
-      modeled as a `Silence` tap so it rides the same fade path. The cursor
-      clamps to (and holds at) the live edge; only LIVE snaps back.
-      `EngineTick::run_with(inputs, selection, MixTap{Live/Replay/Silence},
-      fade)` picks which pre-allocated per-channel scratch feeds the mix —
-      meters always run on the live blocks (05 §5.4: the grid keeps showing
-      *now*) — and `run` is now the unfaded live special case. Playback
-      reads go through the tick thread's own `ReplayWriter::read_at`
-      (same-thread, so the M2.1 note about cross-thread playback
-      synchronization is moot for the local listener; network listeners in
-      M4 will use `ReplayReader`'s seqlock path). Server: T1 owns the
-      writers, appends every channel's drained block each tick, keeps the
-      absolute `live_edge` sample clock, drains a `TransportControl`
-      command queue once per tick, and publishes `LatestTransport` at the
-      meter cadence; `engine_thread::spawn` now takes 9 args (one
-      production call site) behind a scoped
-      `#[allow(clippy::too_many_arguments)]` with a justification comment.
-      Desktop wiring: `create_replay_rings` makes one ring
-      per configured channel at session start (all channels, not just
-      currently-patched ones, deviating from this task's "per patched
-      channel" phrasing — the patch is live-editable and re-creating
-      a ring mid-session would truncate under live mappings, which
-      replay.rs's safety contract forbids; unpatched channels just record
-      silence) under `$TMPDIR/mictrace-replay-<pid>/`, registers each
-      `ReplayFlusher` in `FlushTargets`, and spawns/stops T2 with the
-      session; per-channel ring-creation failures are log-and-continue
-      (that channel simply has no replay). Clean stop deletes the session's
-      replay dir (M2.8 adds pinning + `--replay-ram`; project-dir placement
-      waits for persisted projects). Minimal M2.3 control surface pending
-      M2.7's real strip: `UiCommand::Transport{Live,JumpBack10s,TogglePlay}`
-      on L/R/P plus a LIVE/amber-REPLAY readout line, and Diagnostics now
-      shows T2 flush passes/errors. `tests/no_alloc.rs` gained a third test
-      covering the full playback tick (transport plan + ring read + i16→f32
-      fill + faded replay mix); it exposed that `ChannelMeter`'s RMS-window
-      deque allocates until the 300 ms window first fills (~60 ticks), so
-      that test warms up past it — a latent init-phase alloc the original
-      one-tick-warmup test never saw, worth knowing for M1.4's claim:
-      steady-state is allocation-free, but "init" lasts 300 ms of ticks.
-      One server test
-      (`replay_writers_record_and_transport_reports_replay_state`) is
-      timing-based with a bounded 5 s wait. The pre-existing M2.1
-      `map::atomic_u64` write-provenance finding remains unresolved —
-      untouched by this task; local playback reads avoid it entirely by
-      going through the same-thread `ReplayWriter`.)_
-- [x] (2026-07-16) **M2.4** `export_wav(range, path)` — sample-accurate WAV i16; test against a
+- [x] (2026-07-17) **M2.1** `engine/replay.rs`: in-RAM i16 ring per channel (u64 monotonic
+      write cursor), f32→i16 append, absolute-sample-time addressing (02 §2.3).
+      Tests: wraparound reads valid, reads behind cursor are exact.
+      _(Landed by resolving this branch's spec divergence (PR #1) toward `main`: the
+      branch was built against the pre-`b49111a` spec (mmap ring files + a T2 msync
+      flusher), with an all-RAM backing already implemented behind it (originally
+      `--replay-ram`, the branch's M2.8). Resolution made RAM the *only* backing per
+      the revised spec/01 §memory budget: `mod map` (mmap), `ReplayFlusher`, and
+      `mictrace-server/src/replay_flusher.rs` (T2) are deleted outright;
+      `ReplayWriter`/`ReplayReader` lost their `WriterStorage`/`ReaderStorage` enums
+      (one variant left, so each collapsed to a single `Arc<ReplayRing>`) and the
+      `_ram` naming (`create_ram`→`create`, `open_ram`→`open`,
+      `ReplayRamHandle`→`ReplayHandle`) since RAM is no longer a special mode.
+      `memmap2` dropped from the workspace entirely. The seqlock protocol (reserve
+      cursor published before sample stores, write cursor after) and every test
+      carried over unchanged — the RAM backing's tests already covered wraparound,
+      concurrent torn-read safety, and bit-for-bit WAV export, so removing the file
+      backing meant deleting its half of each test, not writing new ones.
+      `mictrace-engine`'s `#![deny(unsafe_code)]` (added for the mmap module) reverts
+      to `#![forbid(unsafe_code)]` — nothing in the crate needs `unsafe` anymore.
+      `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings`, and
+      `cargo test --workspace` are all clean.)_
+- [ ] **M2.2** Replay RAM accounting: configurable window length, per-channel +
+      total usage computed and surfaced to the UI (01 §memory)
+      _(Not implemented by the branch or this resolution — the branch's M2.8 only
+      added a `--replay-ram`/disk toggle, never a usage readout or configurable
+      window length. Genuinely open; pick up next.)_
+- [x] (2026-07-17) **M2.3** Replay read path: per-listener replay cursor feeds mixbus instead of
+      live tap; seek + play (scrub); LIVE snap-back (02 §2.3, 05 §5.4)
+      _(Backing-agnostic as designed — `engine/transport.rs`'s `Transport` state
+      machine, the click-free two-tick fade, and the tick-thread wiring in
+      `mictrace-server`/`mictrace-desktop` needed no changes for the RAM-only
+      resolution beyond dropping the T2/flusher registration calls and switching
+      tests off file-path-based ring construction.)_
+- [x] (2026-07-17) **M2.4** `export_wav(range, path)` — sample-accurate WAV i16; test against a
       reference capture bit-for-bit
-      _(`ReplayReader::export_wav(range, path)` in `engine/replay.rs`, per
-      spec/02 §2.3's placement of export on the read-only reader path.
-      Sample-accurate by construction: the WAV payload is the ring's i16
-      samples verbatim (the one f32→i16 conversion happened in
-      `ReplayWriter::append`), preceded by a canonical 44-byte mono PCM
-      header. Strict availability contract: an empty, reversed,
-      not-yet-recorded, or (partly) overwritten range is `InvalidInput` —
-      never padded or silence-filled — and the whole range is copied by a
-      single seqlock-validated `read_at`, so an export racing the live
-      writer either captures a simultaneously-valid range or fails cleanly
-      ("aged out while copying"); a failed export never leaves a file at
-      `path`. Header sizes are checked (data chunk + RIFF overhead must fit
-      u32), so a hypothetical >4 GB range errors instead of wrapping.
-      Tests construct the expected WAV independently, field by field from
-      the RIFF spec (not via the production header helper), push known
-      marker samples through the real append path, and compare
-      `fs::read(out)` bit-for-bit — the 07 §M2 acceptance test — plus:
-      export-while-recording (writer live), a range physically straddling
-      the ring's wrap point exported after a simulated crash (writer
-      dropped, no flush), all rejection cases, and no-file-left-behind on
-      failure. Mechanism-only, like M2.1/M2.2 were: nothing in the live
-      app calls `export_wav` yet — the UI entry point (transport-strip
-      export button / timeline drag-select) is owned by M2.7, so no
-      server/desktop wiring was added and the RT path, no_alloc tests,
-      and the unsafe surface are untouched. Export loads the whole range
-      into memory before writing (bounded by ring capacity, ~28.8 MB for
-      the standard 300 s @ 48 kHz ring) — chosen deliberately so the
-      seqlock check makes the export atomic against the live writer; a
-      chunked variant would allow torn-across-chunks exports. The test's
-      reversed-range case carries a scoped
-      `#[allow(clippy::reversed_empty_ranges)]` because the reversed
-      literal is the input under test. The pre-existing M2.1
-      `map::atomic_u64` write-provenance finding remains unresolved and
-      untouched. `cargo fmt`,
-      `cargo clippy --workspace --all-targets -- -D warnings`, and
-      `cargo test --workspace` (all 16 suites, including no_alloc) are
-      clean; loom/miri not run per instructions.)_
+      _(Backing-agnostic; carried over unchanged except construction now goes
+      through the RAM-only `ReplayReader::open(&handle)`.)_
 - [x] (2026-07-16) **M2.5** `engine/decimate.rs`: one pass → 60 col/s min/max waveform + 1 Hz
       timeline series (RMS/peak; SCP joins in M3) (02 §2.7)
-      _(`decimate::ChannelDecimator`: `process_block` makes exactly one pass
-      over each tick's samples, feeding two accumulators at once — a signed
-      min/max pair emitted every `sample_rate / 60` samples (exact at both
-      nominal rates: 800 @ 48 kHz, 735 @ 44.1 kHz; the signed pair is kept
-      per 05 §5.2 — the card's unipolar `max(|min|,|max|)` is M2.6's UI-side
-      rendering choice) and a 1 Hz `TimelinePoint { rms_db, peak_db }` using
-      the same dB convention as meters (`meters::linear_to_db`/`FLOOR_DB`
-      made `pub(crate)` and shared; SCP score joins the series in M3, RF/
-      battery join from telemetry outside the crate). Both series are
-      addressed by absolute index on the engine's sample clock — column `i`
-      covers samples `[i·spc, (i+1)·spc)`, point `i` covers second `i` — so
-      "jump to where the alert fired" stays exact arithmetic against
-      replay/meter time. Each decimator retains a fixed window as a
-      pre-allocated ring (waveform: 300 s × 60 = 18 000 columns ≈ 144 KB/ch,
-      sized to the full replay/timeline horizon of 05 §5.3 rather than the
-      card's 60 s, which is just a suffix; timeline: 300 points per 02 §2.7)
-      with `column(i)`/`point(i)` random access returning `None` once
-      evicted, plus `DecimatedBlock` borrowing this call's fresh emissions
-      for streaming consumers. Everything is sized in `new(channel,
-      sample_rate, max_block_len)` — even the first emission doesn't
-      allocate — and `tests/no_alloc.rs` gained a fourth test asserting a
-      full second of emitting ticks allocates nothing. Mechanism-only like
-      M2.1/M2.2/M2.4: nothing instantiates it on the live tick path yet —
-      wiring into T1 and snapshot plumbing to the UI is owned by the
-      consumers (M2.6 card half-waveform / M2.7 transport-timeline), so
-      tick.rs and the server are untouched. Unit tests: exact column length
-      at both rates, exact min/max across a column spanning tick blocks,
-      60 columns + 1 point per second with contiguous absolute indices,
-      sine RMS/peak within 0.1 dB of analytic (−9.03/−6.02 @ amp 0.5),
-      silence at the −120 dB floor, multi-column single block, window
-      eviction with indices still counting, and a degenerate sample_rate=0
-      guard. `cargo fmt`,
-      `cargo clippy --workspace --all-targets -- -D warnings`, and
-      `cargo test --workspace` (all 16 suites, including the 4-test
-      no_alloc) are clean; loom/miri not run per instructions.)_
+      _(Untouched by the resolution — never touched replay storage.)_
 - [x] (2026-07-16) **M2.6** Card half-waveform: unipolar `max(|min|,|max|)` per column, ~60 s
       window, UI-side re-decimation to card width (05 §5.2)
-      _(Wires M2.5's `ChannelDecimator` onto T1 and renders the card strip.
-      Server (`engine_thread.rs`): the tick thread owns one decimator per
-      channel and feeds it the same live drained block the meters and replay
-      ring see — the grid keeps showing live even while a listener is in
-      replay (05 §5.4). Completed columns publish to the new
-      `LatestWaveforms` — per-channel fixed rings of
-      `CARD_WAVEFORM_COLUMNS` (60 s × 60 col/s = 3600) addressed by the
-      decimator's absolute column index, latest-wins per 05 §5.10 like
-      `LatestMeters` but as rings because columns arrive ~60/s/channel and
-      the UI only wants the current window, never a delta backlog. The lock
-      brackets only the O(columns-this-tick) append (one or two stores) or
-      one window memcpy on snapshot — never DSP; `snapshot_channel` copies
-      into a caller-reused buffer (allocation-free once capacity settles),
-      oldest-first with `{0,0}` silent padding for a session younger than
-      60 s, so right edge = now always holds. The signed pair crosses the
-      whole pipe; unipolar conversion happens only at paint per 05 §5.2.
-      `engine_thread::spawn` now returns a 6-tuple (`LatestWaveforms`
-      appended) — the only production call site (app.rs) and all inline
-      tests were updated, but any future out-of-tree caller must
-      destructure six elements. The decimator's 1 Hz `TimelinePoint`s are
-      computed on T1 but intentionally not published yet — M2.7 (their
-      consumer) owns that plumbing. Desktop:
-      `viewmodel::card_waveform_amplitudes` is the pure UI-side
-      re-decimation — `max(|min|,|max|)` per column, then bucket-max to
-      pixel width so transients survive shrinking instead of averaging
-      flat; handles width > columns (each column spans pixels), empty input
-      (flat zeros), and zero width. `app.rs` paints a 130×22 strip per card
-      from the baseline up with `Painter::line_segment`, O(pixel columns)
-      per 05 §5.10; the window snapshot and amplitude buffers are two
-      `MictraceApp` scratch `Vec`s reused across cards, so steady-state
-      frames allocate nothing for waveforms. Tests: `LatestWaveforms`
-      ordering/silent-padding, wrap-eviction with absolute indices, unknown
-      channel; a bounded-wait `spawn` integration test asserting the tick
-      thread publishes columns showing a live signal's extremes; and four
-      re-decimation unit tests (unipolar choice of the dominant extreme,
-      bucket-max transient survival, wider-than-columns spanning,
-      flat-when-silent/empty/zero-width). RT-path note: decimation adds
-      pure per-sample compares on T1 (M2.5's no_alloc coverage) plus an
-      uncontended mutex append at most ~60×/s/channel; the server tick
-      loop itself has no no_alloc harness (that test is engine-only,
-      unchanged and green). Waveform paint was verified by the unit/
-      integration tests above, not by launching the GUI with live audio
-      hardware. `cargo fmt`,
-      `cargo clippy --workspace --all-targets -- -D warnings`, and
-      `cargo test --workspace` (all suites, no_alloc included) are clean;
-      loom/miri not run per instructions.)_
-- [x] (2026-07-16) **M2.7** Transport strip: LIVE/⏪10s/⏯/cursor time/5-min scrub bar/export;
+      _(Untouched by the resolution.)_
+- [x] (2026-07-17) **M2.7** Transport strip: LIVE/⏪10s/⏯/cursor time/5-min scrub bar/export;
       amber styling while in replay; grid keeps showing live meters (05 §5.4)
-      _(The full always-visible strip replaces M2.3's minimal readout.
-      Per the X.3 convention every control dispatches a `UiCommand`
-      (keymap.rs), sharing one path with keys: the existing L/R/P commands
-      plus new `TransportSeek(u64)` (scrub-bar clicks/drags — not key-bound)
-      and `TransportExport` (bound to E and the [Export] button).
-      `viewmodel.rs` holds the pure, UI-free strip logic:
-      `build_transport_strip` (amber/in-replay flag, `-MM:SS.T` cursor time,
-      cursor + recorded fractions across the 5-min bar =
-      `replay::REPLAY_SECONDS`), `scrub_seek_sample` (its inverse, bar
-      fraction → absolute sample; engine `Seek` still clamps to the live
-      edge), and `export_plan` — export follows §5.4's "applies to the
-      current listen selection" (falling back to the focused channel), range
-      = cursor→now in replay ("scrub back to just before the crackle, hit
-      export") or the whole retained window when live. `app.rs` paints the
-      strip (amber frame + wash in replay, dimmed unrecorded left extent on
-      a young session's bar, ASCII labels per the existing font-coverage
-      note) and runs exports on a worker thread — never inline in
-      `update()`, since one export copies up to ~28.8 MB/channel — opening
-      fresh `ReplayReader`s that coexist with the live writers
-      (seqlock-validated reads), clamping each channel's range to what its
-      ring still holds (empty overlap = per-channel error, never silence),
-      writing `mictrace-chNNN-<start>-<end>.wav` into the home dir (temp
-      dir as fallback) — there is no project dir yet and the replay dir is
-      deleted on stop, so M2.8+/project persistence should move exports
-      there per 02 §2.3 — and posting a one-line status the strip
-      displays. The `[export]` range itself is a design decision: §5.4
-      leaves it unspecified, so it is cursor→live-edge while in replay
-      (§2.3's shop workflow: scrub to just before the crackle, hit export)
-      and the whole retained 5-min window while live. An export worker
-      racing `stop_audio` is benign on unix (readers hold
-      unlinked-but-mapped files), but on Windows a still-open reader could
-      make the replay-dir delete fail — already logged-and-continued.
-      Drag-scrubbing sends a `Seek` per frame — intentional (commands
-      compose; the transport's fade machinery re-runs), at the cost of
-      rapid staged fades while dragging. The grid keeps showing live
-      meters during replay by
-      construction (meters tap the drained live blocks before the transport
-      picks the mix source); a new engine_thread test locks §5.4 in by
-      asserting loud live meters *while* the transport reports replay.
-      Further tests: keymap E-binding, 9 strip/scrub/export-plan viewmodel
-      units (incl. the spec's `-02:31.4` formatting), and 4 real-ring-file
-      export-worker tests (bit-len WAV via the M2.4 path, stale-range clamp,
-      per-channel failure isolation, aged-out rejection). The new
-      meters-stay-live test and one pre-existing server test are
-      timing-based with bounded 5 s waits. `cargo fmt --check`,
-      `cargo clippy --workspace --all-targets -- -D warnings`, and
-      `cargo test --workspace` (16 suites, incl. the 4-test no_alloc — the
-      strip adds nothing to the RT path beyond the existing command
-      queue — and replay_playback) are clean; loom/miri not run per
-      instructions. The pre-existing M2.1 `map::atomic_u64`
-      write-provenance finding remains unresolved and untouched.)_
-- [x] (2026-07-16) **M2.8** `--replay-ram` flag (01 §memory); replay files deleted on clean exit
-      unless pinned (02 §2.3)
-      _(The no_alloc harness now counts only the measuring thread's
-      allocations via a const-initialized thread-local gate: adding the
-      5th test exposed a pre-existing flake where libtest's own
-      worker-thread spawning allocated on other threads mid-window under
-      `--workspace` load (observed once, then 4 clean full-workspace
-      runs); the RT claim was always about the tick thread's own
-      behavior, so this strengthens rather than weakens the tests.
-      Pinned replay files stay in the session's temp dir
-      (`mictrace-replay-<pid>`) — there is no project dir until project
-      persistence lands, so an OS temp cleaner could eventually remove
-      pinned rings; the pin button's hover text shows the exact path. In
-      RAM mode the pin control is replaced by a "RAM replay (not kept on
-      exit)" label (rings cannot outlive the process) and T2 still
-      spawns with zero flush targets so teardown is uniform —
-      Diagnostics will show flush passes ticking with 0 errors. No
-      free-RAM (≥ 16 GB) check at startup; a refused per-channel
-      allocation degrades to that channel having no replay, same as a
-      failed ring file. RAM capacity is the full 300 s window
-      (28.8 MB/ch @ 48 kHz, identical to disk). UI behavior verified by
-      compile + unit-tested logic and a real-binary bad-flag run, not by
-      driving the GUI with live audio. The pre-existing M2.1
-      `map::atomic_u64` write-provenance finding is untouched (RAM mode
-      sidesteps mmap entirely).)_
+      _(Backing-agnostic per the branch's own notes; the resolution removed the pin
+      toggle entirely (`UiCommand::ToggleReplayPin`, the disk-vs-RAM pin button)
+      since it only ever meant something for the now-deleted disk backing — "pin"
+      per the revised spec/02 §2.3 is "export it" (this task's existing [Export]
+      button), not a toggle. The strip now always shows a "RAM replay (not kept on
+      exit)" readout. Export-worker tests were rewritten from real ring files to
+      `ReplayHandle`s; behavior is otherwise unchanged.)_
+- [ ] **M2.8** Low-memory guard: warn when window length × channel count exceeds
+      available RAM; replay is transient, "pin" = export to WAV (02 §2.3)
+      _(Not implemented. The branch's M2.8 built `--replay-ram` + disk-pin plumbing
+      instead of this spec item; that plumbing is now deleted (RAM is unconditional,
+      pin removed per M2.7's note above). The actual low-memory guard — checking
+      available RAM against window×channel size and warning in the UI — is still
+      open.)_
 - [x] (2026-07-17) **M2.9** Criterion bench: replay write throughput, 128 ch sustained
-      _(`crates/mictrace-engine/benches/replay_write.rs`: each iteration
-      appends one ~5 ms tick block (240 frames) to 128 full-size 300 s
-      disk-backed rings via the real `ReplayWriter::append` — the exact
-      per-tick replay work T1 does. Setup pre-fills every ring to
-      capacity (~3.7 GB, sparse-file pages faulted up front) so the
-      measured loop is pure steady-state: wraparound arithmetic plus
-      re-dirtying resident pages, no first-touch faults. CI's
-      `bench-compare` job gained a second step wired identically to the
-      M1.11 tick step (the tick step itself is untouched): hard-fail
-      past the same spec-grounded 1,250,000 ns ceiling — replay append
-      runs *inside* the 5 ms tick whose budget that is, so the whole
-      tick's ceiling bounds the component a fortiori (the spec defines
-      no finer per-component budget) — and a non-fatal >150% warning
-      against `benches/replay_write_baseline_ns.txt`. Baseline recorded
-      from a local Apple-silicon run: 32,819 ns/iter measured, 33000
-      stored — ~2.6% of the tick budget, i.e. ~61 KB of i16 stores per
-      tick across all 128 channels. `msync` cost is deliberately absent:
-      that's T2's job (M2.2), off the tick path; the sustained-SSD
-      question including writeback is M2.10's human soak. Because the
-      baseline is a local Apple-silicon figure, CI's shared Linux
-      runners may exceed the non-fatal 150% warning threshold on their
-      first run — the warning text tells reviewers to update the
-      baseline file if so — while the hard ceiling has ~38x headroom
-      over the measured figure. Bench setup writes ~3.7 GB of ring
-      files to the OS temp dir and removes them afterward; CI runner
-      disk (~14 GB free) covers this. The workflow YAML was validated
-      with ruby's parser and the new CI step's parse logic was checked
-      against the actual bencher output line format. `cargo fmt`,
-      `cargo clippy --workspace --all-targets -- -D warnings` (exit 0),
-      and `cargo test --workspace` (16 suites, exit 0) are all clean;
-      loom/miri not run per instructions.)_
-- [ ] **M2.10** ⛔ HUMAN SSD soak: 128 ch × 5 min sustained on a mid-range SSD;
-      scrub-to-any-point < 100 ms
+      _(`benches/replay_write.rs` re-pointed from disk-backed to RAM-backed rings —
+      same 128-channel, 240-frame-tick-block shape, same CI wiring (hard-fail at the
+      1,250,000 ns tick ceiling, non-fatal >150% warning against the baseline file).
+      Baseline re-measured on the same local Apple-silicon host post-resolution:
+      24,959 ns/iter (down from the disk-backed 32,819 ns/iter — no page-fault/msync-
+      adjacent overhead to pay), baseline file updated to 25000.)_
+- [ ] **M2.10** ⛔ HUMAN RAM soak: 128 ch × 5 min rolling window sustained — memory
+      stable at budget (~3.7 GB, usage visible in UI); scrub-to-any-point < 100 ms
+      _(Not run — needs a human, and M2.2's usage UI doesn't exist yet to visually
+      confirm "usage visible in UI" per the gate.)_
 
-**Gate:** 07 §M2 acceptance (M2.4 test + M2.10).
+**Gate:** 07 §M2 acceptance (M2.4 test + M2.10). M2.2, M2.8, and M2.10 remain open —
+M2 is not done yet.
 
 ## M3 — Detection: SCP + LTC + alerts (spec/07 §M3, spec/08)
 
