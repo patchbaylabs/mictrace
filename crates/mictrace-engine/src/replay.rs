@@ -581,7 +581,22 @@ mod tests {
         }
     }
 
+    // Real root cause of the 60-minute CI miri timeout (the concurrent test
+    // above was a red herring — it now runs in well under a second): this
+    // test's whole point is the full-size 300 s default (48 000 × 300 =
+    // 14.4M `AtomicI16` elements), and allocating+initializing that many
+    // elements one at a time through Miri's interpreter never finished in
+    // a 41+ minute run before the job got killed. The arithmetic and
+    // metadata this test checks need no allocation at that scale to verify
+    // — every other test already exercises the real read/write/seqlock
+    // code paths Miri cares about, at capacities from 16 to a few thousand.
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "allocates the full 14.4M-sample default ring; \
+                   impractically slow under Miri's interpreter, and adds no \
+                   UB coverage beyond what the smaller-capacity tests already give"
+    )]
     fn create_defaults_to_300s_capacity() {
         let (writer, handle) = ReplayWriter::create(48_000).unwrap();
         assert_eq!(writer.capacity_samples(), 48_000 * REPLAY_SECONDS);
