@@ -3,8 +3,10 @@
 //! channel) or multi (sum of selected channels, each with its own trim) — and
 //! selections are fully independent of one another: soloing a channel for one
 //! listener never affects any other. Output is a soft-clipped dual-mono block
-//! (per-channel pan is a v2 nicety per spec). Replay-cursor listening lands
-//! with the M2 instant-replay ring.
+//! (per-channel pan is a v2 nicety per spec). Replay-cursor listening (spec
+//! §2.8's third mode) is the same selection fed from the replay rings instead
+//! of the live tap — see `crate::transport` for the per-listener cursor and
+//! `EngineTick::run_with` for the tap switch.
 
 use std::collections::HashMap;
 

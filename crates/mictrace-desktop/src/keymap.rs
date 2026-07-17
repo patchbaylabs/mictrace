@@ -10,6 +10,12 @@ pub enum UiCommand {
     ToggleSoloFocused,
     ToggleMultiFocused,
     ClearSelection,
+    /// Transport (spec/05 §5.4): snap back to live.
+    TransportLive,
+    /// Transport: rewind 10 s and play (the strip's `<<10 s`).
+    TransportJumpBack10s,
+    /// Transport: play/pause the replay cursor.
+    TransportTogglePlay,
 }
 
 /// Maps a key press to a `UiCommand`, or `None` if this key isn't bound.
@@ -24,6 +30,9 @@ pub fn command_for_key(key: egui::Key, modifiers: egui::Modifiers) -> Option<UiC
         }
         egui::Key::Space | egui::Key::Enter => Some(UiCommand::ToggleSoloFocused),
         egui::Key::Escape => Some(UiCommand::ClearSelection),
+        egui::Key::L => Some(UiCommand::TransportLive),
+        egui::Key::R => Some(UiCommand::TransportJumpBack10s),
+        egui::Key::P => Some(UiCommand::TransportTogglePlay),
         _ => None,
     }
 }
@@ -84,6 +93,23 @@ mod tests {
         assert_eq!(
             command_for_key(egui::Key::Escape, egui::Modifiers::default()),
             Some(UiCommand::ClearSelection)
+        );
+    }
+
+    #[test]
+    fn transport_keys_map_to_transport_commands() {
+        let none = egui::Modifiers::default();
+        assert_eq!(
+            command_for_key(egui::Key::L, none),
+            Some(UiCommand::TransportLive)
+        );
+        assert_eq!(
+            command_for_key(egui::Key::R, none),
+            Some(UiCommand::TransportJumpBack10s)
+        );
+        assert_eq!(
+            command_for_key(egui::Key::P, none),
+            Some(UiCommand::TransportTogglePlay)
         );
     }
 

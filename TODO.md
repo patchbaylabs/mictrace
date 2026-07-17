@@ -286,7 +286,7 @@ program material found it practically imperceptible for this product's actual us
       replay write side into the live session (per-channel `ReplayWriter`
       creation, `FlushTargets` registration, T2 spawn/stop alongside T1 in
       `mictrace-desktop`) is owned by M2.3 — see that item.)_
-- [ ] **M2.3** Replay read path: per-listener replay cursor feeds mixbus instead of
+- [x] (2026-07-16) **M2.3** Replay read path: per-listener replay cursor feeds mixbus instead of
       live tap; seek + play (scrub); LIVE snap-back (02 §2.3, 05 §5.4).
       Also owns wiring the M2.1/M2.2 mechanisms into the live session (the
       read path needs populated rings, so this lands first): create a
@@ -294,6 +294,59 @@ program material found it practically imperceptible for this product's actual us
       register each ring's `ReplayFlusher` in `FlushTargets`, and spawn/stop
       T2 (`replay_flusher::spawn`) alongside T1 in the desktop app
       (`app.rs`) — until then [T2] from spec/01 §threads does not run.
+      _(New `engine/transport.rs`: a per-listener `Transport` state machine
+      (Live / Replay{cursor, playing}) orthogonal to `ListenSelection` per
+      05 §5.4 ("replay applies to the current listen selection"); commands
+      Live/Seek/JumpBack/TogglePlay; every change is applied across two
+      ticks — old source ramped 1→0 to exactly zero, then new source 0→1 —
+      so live↔replay, scrub, and pause/resume are click-free by
+      construction (asserted quantitatively in
+      `tests/replay_playback.rs::every_transition_is_click_free`); the
+      cost is ~5 ms of added transition latency, and a command landing
+      mid-fade simply replaces the staged target. Pause is
+      modeled as a `Silence` tap so it rides the same fade path. The cursor
+      clamps to (and holds at) the live edge; only LIVE snaps back.
+      `EngineTick::run_with(inputs, selection, MixTap{Live/Replay/Silence},
+      fade)` picks which pre-allocated per-channel scratch feeds the mix —
+      meters always run on the live blocks (05 §5.4: the grid keeps showing
+      *now*) — and `run` is now the unfaded live special case. Playback
+      reads go through the tick thread's own `ReplayWriter::read_at`
+      (same-thread, so the M2.1 note about cross-thread playback
+      synchronization is moot for the local listener; network listeners in
+      M4 will use `ReplayReader`'s seqlock path). Server: T1 owns the
+      writers, appends every channel's drained block each tick, keeps the
+      absolute `live_edge` sample clock, drains a `TransportControl`
+      command queue once per tick, and publishes `LatestTransport` at the
+      meter cadence; `engine_thread::spawn` now takes 9 args (one
+      production call site) behind a scoped
+      `#[allow(clippy::too_many_arguments)]` with a justification comment.
+      Desktop wiring: `create_replay_rings` makes one ring
+      per configured channel at session start (all channels, not just
+      currently-patched ones, deviating from this task's "per patched
+      channel" phrasing — the patch is live-editable and re-creating
+      a ring mid-session would truncate under live mappings, which
+      replay.rs's safety contract forbids; unpatched channels just record
+      silence) under `$TMPDIR/mictrace-replay-<pid>/`, registers each
+      `ReplayFlusher` in `FlushTargets`, and spawns/stops T2 with the
+      session; per-channel ring-creation failures are log-and-continue
+      (that channel simply has no replay). Clean stop deletes the session's
+      replay dir (M2.8 adds pinning + `--replay-ram`; project-dir placement
+      waits for persisted projects). Minimal M2.3 control surface pending
+      M2.7's real strip: `UiCommand::Transport{Live,JumpBack10s,TogglePlay}`
+      on L/R/P plus a LIVE/amber-REPLAY readout line, and Diagnostics now
+      shows T2 flush passes/errors. `tests/no_alloc.rs` gained a third test
+      covering the full playback tick (transport plan + ring read + i16→f32
+      fill + faded replay mix); it exposed that `ChannelMeter`'s RMS-window
+      deque allocates until the 300 ms window first fills (~60 ticks), so
+      that test warms up past it — a latent init-phase alloc the original
+      one-tick-warmup test never saw, worth knowing for M1.4's claim:
+      steady-state is allocation-free, but "init" lasts 300 ms of ticks.
+      One server test
+      (`replay_writers_record_and_transport_reports_replay_state`) is
+      timing-based with a bounded 5 s wait. The pre-existing M2.1
+      `map::atomic_u64` write-provenance finding remains unresolved —
+      untouched by this task; local playback reads avoid it entirely by
+      going through the same-thread `ReplayWriter`.)_
 - [ ] **M2.4** `export_wav(range, path)` — sample-accurate WAV i16; test against a
       reference capture bit-for-bit
 - [ ] **M2.5** `engine/decimate.rs`: one pass → 60 col/s min/max waveform + 1 Hz

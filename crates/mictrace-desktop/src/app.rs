@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -7,13 +8,19 @@ use mictrace_core::diagnostics::LogRing;
 use mictrace_core::patch::Patch;
 use mictrace_core::project::ChannelEntry;
 use mictrace_engine::mixbus::ListenSelection;
+use mictrace_engine::replay::{channel_ring_path, ReplayFlusher, ReplayWriter};
 use mictrace_engine::ring::SampleRing;
+use mictrace_engine::transport::{TransportCommand, TransportState};
 use mictrace_server::capture::{self, CaptureHost};
 use mictrace_server::device::{self, DeviceInfo, DeviceKind};
 use mictrace_server::engine_thread::{
-    self, EngineThreadHandle, LatestMeters, PendingImpulse, SharedSelection, TickLoad,
+    self, EngineThreadHandle, LatestMeters, LatestTransport, PendingImpulse, SharedSelection,
+    TickLoad, TransportControl,
 };
 use mictrace_server::latency::{self, LatencyResult};
+use mictrace_server::replay_flusher::{
+    self, FlushStats, FlushTargets, ReplayFlusherHandle, FLUSH_INTERVAL,
+};
 
 use crate::keymap::{command_for_key, UiCommand};
 use crate::patch_editor;
@@ -43,6 +50,62 @@ struct AudioSession {
     meters: LatestMeters,
     tick_load: TickLoad,
     pending_impulse: PendingImpulse,
+    /// Local listener's transport command queue (spec/05 §5.4) — the tick
+    /// thread drains it into its `Transport` each tick.
+    transport: TransportControl,
+    /// Latest-wins transport state for the strip readout.
+    transport_view: LatestTransport,
+    /// T2 (spec/01 §threads): stopped (with a final msync pass) on teardown.
+    replay_flusher: ReplayFlusherHandle,
+    /// Keeps the per-channel `ReplayFlusher` mappings registered while the
+    /// session runs; dropped after T2 stops so no mapping outlives teardown.
+    flush_targets: FlushTargets,
+    flush_stats: FlushStats,
+    /// This session's replay ring directory, deleted on clean stop
+    /// (spec/02 §2.3 "deleted on clean exit"; M2.8 adds pinning). `None` if
+    /// the directory couldn't be created (replay disabled, audio still runs).
+    replay_dir: Option<PathBuf>,
+}
+
+/// Creates the session's replay ring files — one `ReplayWriter` per channel
+/// (spec/02 §2.3; every channel gets one since the patch is live-editable
+/// and re-creating a ring mid-session would truncate under live mappings,
+/// which `mictrace_engine::replay`'s safety contract forbids) — and
+/// registers each ring's `ReplayFlusher` for T2. Failures are per-channel
+/// and non-fatal: a channel without a ring simply has no replay (logged),
+/// and monitoring is never blocked on disk problems.
+fn create_replay_rings(
+    channel_count: usize,
+    sample_rate: u32,
+    flush_targets: &FlushTargets,
+) -> (Vec<Option<ReplayWriter>>, Option<PathBuf>) {
+    let dir = std::env::temp_dir().join(format!("mictrace-replay-{}", std::process::id()));
+    if let Err(err) = std::fs::create_dir_all(&dir) {
+        tracing::warn!("replay disabled: could not create replay dir {dir:?}: {err}");
+        return (vec![], None);
+    }
+    let mut writers = Vec::with_capacity(channel_count);
+    for channel in 0..channel_count as u32 {
+        let path = channel_ring_path(&dir, channel);
+        match ReplayWriter::create(&path, sample_rate) {
+            Ok(writer) => {
+                match ReplayFlusher::open(&path) {
+                    Ok(flusher) => flush_targets.insert(channel, flusher),
+                    // Recording still works; only lazy msync is lost for
+                    // this channel (a crash-without-power-loss keeps data).
+                    Err(err) => {
+                        tracing::warn!("replay flusher unavailable for channel {channel}: {err}")
+                    }
+                }
+                writers.push(Some(writer));
+            }
+            Err(err) => {
+                tracing::warn!("replay disabled for channel {channel}: {err}");
+                writers.push(None);
+            }
+        }
+    }
+    (writers, Some(dir))
 }
 
 /// The latency loopback test blocks its thread for ~300ms and must not race
@@ -66,6 +129,10 @@ struct DiagnosticsStats {
     output_underruns: u64,
     tick_load_fraction: f32,
     tick_load_last_duration: Duration,
+    /// T2's completed msync passes / failed msyncs (a failing disk shows up
+    /// here long before anyone scrubs).
+    replay_flush_passes: u64,
+    replay_flush_errors: u64,
     /// Lowest-numbered unpatched device input, if any — the one the latency
     /// test will use for its loopback cable.
     spare_input: Option<u16>,
@@ -177,21 +244,40 @@ impl MictraceApp {
             Ok(host) => {
                 let sample_rate = host.sample_rate();
                 let block_len = (sample_rate as usize * TICK_BLOCK_MS / 1000).max(1);
-                let (engine, meters, tick_load, pending_impulse) = engine_thread::spawn(
-                    host.input_rings().to_vec(),
-                    self.patch.clone(),
-                    self.channels.len(),
-                    host.output().clone(),
-                    sample_rate,
-                    block_len,
-                    self.shared_selection.clone(),
-                );
+
+                // Replay write side (M2.1/M2.2 wired live here, per M2.3):
+                // rings + T2 flusher come up with the session.
+                let flush_targets = FlushTargets::default();
+                let (replay_writers, replay_dir) =
+                    create_replay_rings(self.channels.len(), sample_rate, &flush_targets);
+                let (replay_flusher, flush_stats) =
+                    replay_flusher::spawn(flush_targets.clone(), FLUSH_INTERVAL);
+
+                let transport = TransportControl::default();
+                let (engine, meters, tick_load, pending_impulse, transport_view) =
+                    engine_thread::spawn(
+                        host.input_rings().to_vec(),
+                        self.patch.clone(),
+                        self.channels.len(),
+                        host.output().clone(),
+                        sample_rate,
+                        block_len,
+                        self.shared_selection.clone(),
+                        replay_writers,
+                        transport.clone(),
+                    );
                 self.audio = Some(AudioSession {
                     capture: host,
                     engine,
                     meters,
                     tick_load,
                     pending_impulse,
+                    transport,
+                    transport_view,
+                    replay_flusher,
+                    flush_targets,
+                    flush_stats,
+                    replay_dir,
                 });
             }
             Err(err) => self.audio_error = Some(err.to_string()),
@@ -200,9 +286,33 @@ impl MictraceApp {
 
     fn stop_audio(&mut self) {
         if let Some(session) = self.audio.take() {
-            session.engine.stop();
-            drop(session.capture);
+            let AudioSession {
+                capture,
+                engine,
+                replay_flusher,
+                flush_targets,
+                replay_dir,
+                ..
+            } = session;
+            // Teardown order matters: stop T1 first (drops the writers'
+            // mappings), then T2 (which runs one final msync pass), then
+            // release the flusher mappings, and only then delete the ring
+            // files — no mapping may outlive its file per
+            // `mictrace_engine::replay`'s safety contract (unlink itself is
+            // fine on unix, but keeping the order strict keeps it fine
+            // everywhere).
+            engine.stop();
+            replay_flusher.stop();
+            drop(flush_targets);
+            drop(capture);
             capture::stop_all_on_this_thread();
+            if let Some(dir) = replay_dir {
+                // Clean exit deletes the session's replay files (spec/02
+                // §2.3); M2.8 adds the "unless pinned" escape hatch.
+                if let Err(err) = std::fs::remove_dir_all(&dir) {
+                    tracing::warn!("could not remove replay dir {dir:?}: {err}");
+                }
+            }
         }
         self.last_latency = None;
         self.latency_error = None;
@@ -238,6 +348,8 @@ impl MictraceApp {
             output_underruns: session.capture.output().underruns(),
             tick_load_fraction: session.tick_load.load_fraction(),
             tick_load_last_duration: session.tick_load.last_duration(),
+            replay_flush_passes: session.flush_stats.passes(),
+            replay_flush_errors: session.flush_stats.errors(),
             spare_input,
         });
         self.diagnostics_last_refresh = now;
@@ -315,6 +427,26 @@ impl MictraceApp {
     }
 
     fn handle_command(&mut self, cmd: UiCommand) {
+        // Transport commands go straight to the tick thread's queue (M2.3);
+        // they need a running session but not any channels/focus state.
+        match cmd {
+            UiCommand::TransportLive
+            | UiCommand::TransportJumpBack10s
+            | UiCommand::TransportTogglePlay => {
+                if let Some(session) = &self.audio {
+                    let transport_cmd = match cmd {
+                        UiCommand::TransportLive => TransportCommand::Live,
+                        UiCommand::TransportTogglePlay => TransportCommand::TogglePlay,
+                        _ => TransportCommand::JumpBack(
+                            u64::from(session.capture.sample_rate()) * 10,
+                        ),
+                    };
+                    session.transport.send(transport_cmd);
+                }
+                return;
+            }
+            _ => {}
+        }
         if self.channels.is_empty() {
             return;
         }
@@ -333,6 +465,10 @@ impl MictraceApp {
                 self.set_selection(next);
             }
             UiCommand::ClearSelection => self.set_selection(ListenSelection::None),
+            // Already dispatched (and returned) above.
+            UiCommand::TransportLive
+            | UiCommand::TransportJumpBack10s
+            | UiCommand::TransportTogglePlay => {}
         }
     }
 
@@ -435,6 +571,36 @@ impl eframe::App for MictraceApp {
             });
             if let Some(err) = &self.audio_error {
                 ui.colored_label(egui::Color32::RED, err);
+            }
+
+            // Minimal transport strip (M2.3 control surface; the full
+            // LIVE/rewind/scrub/export strip is M2.7 — spec/05 §5.4). While
+            // in replay the readout is prominently amber; the grid above
+            // keeps showing live meters regardless.
+            if let Some(session) = &self.audio {
+                let snapshot = session.transport_view.snapshot();
+                ui.horizontal(|ui| {
+                    match snapshot.state {
+                        TransportState::Live => {
+                            ui.colored_label(egui::Color32::from_rgb(46, 200, 87), "LIVE");
+                        }
+                        TransportState::Replay { cursor, playing } => {
+                            let rate = session.capture.sample_rate().max(1);
+                            let behind_secs =
+                                snapshot.live_edge.saturating_sub(cursor) as f64 / f64::from(rate);
+                            ui.colored_label(
+                                egui::Color32::from_rgb(255, 179, 0),
+                                format!(
+                                    "REPLAY -{:02}:{:04.1} ({})",
+                                    (behind_secs / 60.0) as u64,
+                                    behind_secs % 60.0,
+                                    if playing { "playing" } else { "paused" },
+                                ),
+                            );
+                        }
+                    }
+                    ui.small("keys: R = back 10 s, P = play/pause, L = LIVE");
+                });
             }
             ui.separator();
 
@@ -574,6 +740,10 @@ impl eframe::App for MictraceApp {
                                     "Tick load: {:.0}% ({:.2} ms / 5 ms budget)",
                                     stats.tick_load_fraction * 100.0,
                                     stats.tick_load_last_duration.as_secs_f32() * 1000.0
+                                ));
+                                ui.label(format!(
+                                    "Replay flush passes: {}   msync errors: {}",
+                                    stats.replay_flush_passes, stats.replay_flush_errors
                                 ));
                             }
                             None => {

@@ -11,6 +11,7 @@ pub mod mixbus;
 pub mod replay;
 pub mod ring;
 pub mod tick;
+pub mod transport;
 
 /// Remaining DSP modules (scp, ltc, decimate) land starting M2/M3.
 pub fn crate_name() -> &'static str {
