@@ -24,6 +24,18 @@ pub enum UiCommand {
     /// Transport: export the current listen selection's replay audio to WAV
     /// (the strip's `[export]`, wired to M2.4's `export_wav`).
     TransportExport,
+    /// Exclusive-solos an explicit channel, regardless of keyboard focus
+    /// (unlike `ToggleSoloFocused`, which always acts on the focused card).
+    /// Not key-bound — produced by clicking/dragging in a channel's
+    /// waveform/scrub window (spec/05 §5.3): scrubbing there is meant to be
+    /// "click a moment, hear it" WaveTool-style, so the click also solos
+    /// that channel rather than requiring it be soloed first.
+    SoloChannel(u32),
+    /// Exports one explicit channel's replay audio to WAV, regardless of
+    /// the current listen selection (unlike `TransportExport`, which
+    /// exports whatever's selected). Not key-bound — produced by a
+    /// waveform window's own `[Export]` button.
+    ExportChannel(u32),
 }
 
 /// Maps a key press to a `UiCommand`, or `None` if this key isn't bound.

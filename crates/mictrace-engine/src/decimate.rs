@@ -87,11 +87,28 @@ impl ChannelDecimator {
     /// engine tick's fixed block length); it sizes the per-call emission
     /// buffers so the steady state never allocates. Larger blocks still
     /// decimate correctly — they just may allocate to grow those buffers.
-    pub fn new(channel: u32, sample_rate: u32, max_block_len: usize) -> Self {
+    ///
+    /// `window_secs` sizes *both* retained windows (waveform columns and
+    /// timeline points scale together — spec/02 §2.7 ties them to the same
+    /// replay/timeline horizon, M2.2's `--replay-seconds`) rather than the
+    /// crate's documented 300 s defaults ([`WAVEFORM_WINDOW_SECS`] /
+    /// [`TIMELINE_WINDOW_SECS`]), so a caller whose replay ring is
+    /// configured to a different length can keep the waveform/timeline
+    /// history in sync with what's actually still in the ring — a per-
+    /// channel scrub window plotted against a shorter or longer window than
+    /// the ring holds would either show stale padding or be unable to reach
+    /// audio the ring still has.
+    pub fn new(channel: u32, sample_rate: u32, max_block_len: usize, window_secs: u32) -> Self {
+        // `.max(1)`: a zero window would make both retained rings
+        // zero-length, and every later `% history.len()` a division by
+        // zero — clamped rather than treated as an error since `new` is
+        // otherwise infallible and a degenerate window is still a
+        // well-defined (if useless) one-column/one-point history.
+        let window_secs = window_secs.max(1);
         let samples_per_column = u64::from(sample_rate / WAVEFORM_COLUMNS_PER_SEC).max(1);
         let samples_per_point = u64::from(sample_rate).max(1);
-        let column_window = (WAVEFORM_COLUMNS_PER_SEC as usize) * (WAVEFORM_WINDOW_SECS as usize);
-        let point_window = TIMELINE_WINDOW_SECS as usize;
+        let column_window = (WAVEFORM_COLUMNS_PER_SEC as usize) * (window_secs as usize);
+        let point_window = window_secs as usize;
         let max_cols_per_block = max_block_len as u64 / samples_per_column + 2;
         let max_points_per_block = max_block_len as u64 / samples_per_point + 2;
         Self {
@@ -272,18 +289,18 @@ mod tests {
     fn column_length_is_exact_at_both_supported_rates() {
         // 60 col/s divides both nominal rates exactly (spec/02 §2.1).
         assert_eq!(
-            ChannelDecimator::new(0, 48_000, 240).samples_per_column(),
+            ChannelDecimator::new(0, 48_000, 240, WAVEFORM_WINDOW_SECS).samples_per_column(),
             800
         );
         assert_eq!(
-            ChannelDecimator::new(0, 44_100, 240).samples_per_column(),
+            ChannelDecimator::new(0, 44_100, 240, WAVEFORM_WINDOW_SECS).samples_per_column(),
             735
         );
     }
 
     #[test]
     fn column_min_max_is_exact_even_when_the_column_spans_blocks() {
-        let mut dec = ChannelDecimator::new(0, 48_000, 240);
+        let mut dec = ChannelDecimator::new(0, 48_000, 240, WAVEFORM_WINDOW_SECS);
         // One 800-sample column, fed in 240-sample tick blocks: the min lands
         // in the first block, the max in the last.
         let mut samples = vec![0.1f32; 800];
@@ -303,7 +320,7 @@ mod tests {
     #[test]
     fn one_second_yields_sixty_columns_and_one_point() {
         let sample_rate = 48_000;
-        let mut dec = ChannelDecimator::new(0, sample_rate, 240);
+        let mut dec = ChannelDecimator::new(0, sample_rate, 240, WAVEFORM_WINDOW_SECS);
         let samples = sine(0.5, 1000.0, sample_rate, sample_rate as usize);
         let (columns, points) = feed(&mut dec, &samples, 240);
         assert_eq!(columns.len(), WAVEFORM_COLUMNS_PER_SEC as usize);
@@ -319,7 +336,7 @@ mod tests {
     #[test]
     fn sine_timeline_point_reports_known_rms_and_peak() {
         let sample_rate = 48_000;
-        let mut dec = ChannelDecimator::new(0, sample_rate, 240);
+        let mut dec = ChannelDecimator::new(0, sample_rate, 240, WAVEFORM_WINDOW_SECS);
         // Amplitude 0.5 ⇒ peak −6.02 dBFS, RMS 0.5/√2 ⇒ −9.03 dBFS. 1 kHz
         // divides 48 kHz exactly, so one second holds whole cycles and the
         // discrete RMS matches the analytic value tightly.
@@ -350,7 +367,7 @@ mod tests {
     #[test]
     fn silence_reads_floor_on_the_timeline() {
         let sample_rate = 48_000;
-        let mut dec = ChannelDecimator::new(0, sample_rate, 240);
+        let mut dec = ChannelDecimator::new(0, sample_rate, 240, WAVEFORM_WINDOW_SECS);
         let samples = vec![0.0f32; sample_rate as usize];
         let (columns, points) = feed(&mut dec, &samples, 240);
         assert_eq!(points[0].1.rms_db, FLOOR_DB);
@@ -363,7 +380,7 @@ mod tests {
 
     #[test]
     fn a_block_larger_than_a_column_emits_multiple_columns() {
-        let mut dec = ChannelDecimator::new(0, 48_000, 2400);
+        let mut dec = ChannelDecimator::new(0, 48_000, 2400, WAVEFORM_WINDOW_SECS);
         let mut samples = vec![0.0f32; 2400]; // exactly 3 columns of 800
         samples[100] = -0.2; // column 0
         samples[900] = 0.4; // column 1
@@ -380,7 +397,7 @@ mod tests {
     fn windows_evict_oldest_but_absolute_indices_keep_counting() {
         // sample_rate 60 ⇒ 1 sample/column, 60 samples/point: the whole
         // 300 s waveform window (18 000 columns) fits in 18 000 samples.
-        let mut dec = ChannelDecimator::new(0, 60, 64);
+        let mut dec = ChannelDecimator::new(0, 60, 64, WAVEFORM_WINDOW_SECS);
         let window = (WAVEFORM_COLUMNS_PER_SEC as u64) * u64::from(WAVEFORM_WINDOW_SECS);
         let total = window + 100;
         let samples: Vec<f32> = (0..total).map(|i| (i % 128) as f32 / 128.0).collect();
@@ -403,10 +420,42 @@ mod tests {
         assert!(dec.point(dec.points_end() - 1).is_some());
     }
 
+    /// `window_secs` actually drives the retained history size — not still
+    /// hardcoded to the crate's 300 s defaults — so a caller whose replay
+    /// ring is configured shorter (M2.2's `--replay-seconds`) gets a
+    /// waveform/timeline window that matches, rather than one padded with
+    /// 300 s of stale zeros the ring never held.
+    #[test]
+    fn window_secs_scales_the_retained_history_not_the_300s_defaults() {
+        // sample_rate 60 ⇒ 1 sample/column, 60 samples/point, same shape as
+        // the eviction test above but with a 10 s window instead of 300 s.
+        let short_window_secs = 10;
+        let mut dec = ChannelDecimator::new(0, 60, 64, short_window_secs);
+        let window = (WAVEFORM_COLUMNS_PER_SEC as u64) * u64::from(short_window_secs);
+        assert_eq!(window, 600, "sanity: this test's window really is short");
+        let total = window + 50;
+        let samples: Vec<f32> = (0..total).map(|i| (i % 128) as f32 / 128.0).collect();
+        let _ = feed(&mut dec, &samples, 64);
+
+        assert_eq!(dec.columns_end(), total);
+        assert_eq!(
+            dec.columns_start(),
+            50,
+            "retained window should be the requested 10 s (600 columns), not 300 s"
+        );
+        assert!(dec.column(49).is_none(), "evicted column must read None");
+        let oldest = dec.column(50).map(|c| c.max);
+        assert_eq!(oldest, Some(50.0 / 128.0));
+
+        // Timeline: a 10 s point window over 10-ish emitted points.
+        assert_eq!(dec.points_end(), total / 60);
+        assert_eq!(dec.points_start(), (total / 60).saturating_sub(10));
+    }
+
     #[test]
     fn point_indices_stay_contiguous_across_many_blocks() {
         let sample_rate = 48_000;
-        let mut dec = ChannelDecimator::new(0, sample_rate, 240);
+        let mut dec = ChannelDecimator::new(0, sample_rate, 240, WAVEFORM_WINDOW_SECS);
         let samples = sine(0.25, 440.0, sample_rate, 3 * sample_rate as usize);
         let (_columns, points) = feed(&mut dec, &samples, 240);
         assert_eq!(points.len(), 3);
@@ -423,7 +472,7 @@ mod tests {
 
     #[test]
     fn zero_sample_rate_does_not_panic_or_divide_by_zero() {
-        let mut dec = ChannelDecimator::new(0, 0, 16);
+        let mut dec = ChannelDecimator::new(0, 0, 16, WAVEFORM_WINDOW_SECS);
         // Degenerate but must stay well-defined: 1 sample per column/point.
         let out = dec.process_block(&[0.5, -0.5]);
         assert_eq!(out.columns.len(), 2);

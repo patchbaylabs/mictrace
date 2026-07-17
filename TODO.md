@@ -305,6 +305,32 @@ program material found it practically imperceptible for this product's actual us
       button), not a toggle. The strip now always shows a "RAM replay (not kept on
       exit)" readout. Export-worker tests were rewritten from real ring files to
       `ReplayHandle`s; behavior is otherwise unchanged.)_
+      Follow-up UX revision: the always-visible strip was moved off the main
+      screen per user feedback — it crowded the channel grid it sat above,
+      and a global strip covering "whatever's currently selected" doesn't
+      match spec/05 §5.2's actual design (a per-card control opening a
+      dedicated per-channel window) or the WaveTool reference this product
+      follows. Replaced with: (1) a minimal main-screen status line — just
+      the LIVE/REPLAY readout, no buttons, no scrub bar (L/R/P/E keyboard
+      shortcuts untouched); (2) a new "Scrub" button on each card, next to
+      🎧, opening a per-channel waveform/scrub window — a scoped-down slice
+      of spec/05 §5.3's Timeline Window (audio lane only; SCP/RF lanes stay
+      M3.13's job), multiple may be open at once (§5.1). Scrubbing there
+      solos that channel and seeks in one motion (`UiCommand::SoloChannel`)
+      — WaveTool's "click a moment, hear it" — since there is still only one
+      shared per-listener replay cursor (§5.4's architecture untouched, just
+      relocated in the UI). The waveform plot now spans the *actual*
+      configured replay window rather than a hardcoded 60 s/300 s slice:
+      `ChannelDecimator`, `LatestWaveforms`, and every viewmodel transport/
+      scrub function gained an explicit `window_secs` parameter (previously
+      `WAVEFORM_WINDOW_SECS`/`SCRUB_BAR_SECONDS` constants), threaded from
+      `--replay-seconds` (M2.2) end to end. Verified live: running the real
+      binary, opening a channel's Scrub window, and clicking its waveform
+      correctly seeked (main-screen readout flipped to "REPLAY -02:29.1
+      (playing)"), auto-soloed (🎧 turned amber), and the window's own
+      Export button ran a real export — which correctly rejected a range
+      the live writer had overwritten mid-copy rather than exporting torn
+      audio (the seqlock protection working as designed, not a bug).
 - [x] (2026-07-17) **M2.8** Low-memory guard: warn when window length × channel count exceeds
       available RAM; replay is transient, "pin" = export to WAV (02 §2.3)
       _(`mictrace-server::memory::available_bytes()` (new module, `sysinfo`,
