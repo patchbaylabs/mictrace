@@ -29,11 +29,12 @@
 //! (playback/scrub/export — M2.3/M2.4) open the same file read-only via
 //! `ReplayReader`.
 
+use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
-use std::io;
+use std::io::{self, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{fence, Ordering};
+use std::sync::atomic::{fence, AtomicU64, Ordering};
 
 use memmap2::{Mmap, MmapMut};
 
@@ -137,6 +138,10 @@ fn invalid_data(msg: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg)
 }
 
+fn invalid_input(msg: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, msg)
+}
+
 fn get_u32(bytes: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
 }
@@ -180,6 +185,69 @@ fn read_ring(bytes: &[u8], capacity: u64, cursor: u64, start: u64, out: &mut [i1
         *slot = i16::from_le_bytes([bytes[off], bytes[off + 1]]);
     }
     n
+}
+
+/// A canonical PCM WAV header is exactly 44 bytes: `RIFF` chunk header +
+/// `fmt ` chunk (16-byte PCM layout) + `data` chunk header.
+const WAV_HEADER_BYTES: usize = 44;
+/// RIFF chunk size excludes the 8-byte `RIFF`+size prefix, so it is the
+/// remaining 36 header bytes plus the data payload.
+const WAV_RIFF_OVERHEAD: u32 = WAV_HEADER_BYTES as u32 - 8;
+
+/// Canonical 44-byte header for a mono 16-bit PCM WAV stream. `byte_rate`
+/// is `sample_rate * BYTES_PER_SAMPLE`, pre-computed (checked) by the
+/// caller so this stays infallible.
+fn wav_header(sample_rate: u32, byte_rate: u32, data_bytes: u32) -> [u8; WAV_HEADER_BYTES] {
+    let mut header = [0u8; WAV_HEADER_BYTES];
+    header[0..4].copy_from_slice(b"RIFF");
+    header[4..8].copy_from_slice(&(WAV_RIFF_OVERHEAD + data_bytes).to_le_bytes());
+    header[8..12].copy_from_slice(b"WAVE");
+    header[12..16].copy_from_slice(b"fmt ");
+    header[16..20].copy_from_slice(&16u32.to_le_bytes()); // fmt chunk size
+    header[20..22].copy_from_slice(&1u16.to_le_bytes()); // format: PCM
+    header[22..24].copy_from_slice(&1u16.to_le_bytes()); // channels: mono
+    header[24..28].copy_from_slice(&sample_rate.to_le_bytes());
+    header[28..32].copy_from_slice(&byte_rate.to_le_bytes());
+    header[32..34].copy_from_slice(&(BYTES_PER_SAMPLE as u16).to_le_bytes()); // block align
+    header[34..36].copy_from_slice(&16u16.to_le_bytes()); // bits per sample
+    header[36..40].copy_from_slice(b"data");
+    header[40..44].copy_from_slice(&data_bytes.to_le_bytes());
+    header
+}
+
+/// Staging path for an atomic WAV export: a hidden sibling of `path` (same
+/// directory, so the final `rename` never crosses a filesystem), made unique
+/// by pid plus a process-wide counter so concurrent exports never collide.
+fn wav_staging_path(path: &Path) -> io::Result<PathBuf> {
+    static EXPORT_SEQ: AtomicU64 = AtomicU64::new(0);
+    let name = path.file_name().ok_or_else(|| {
+        invalid_input(format!(
+            "replay export path {} has no file name",
+            path.display()
+        ))
+    })?;
+    let mut staged = OsString::from(".");
+    staged.push(name);
+    staged.push(format!(
+        ".{}-{}.tmp",
+        std::process::id(),
+        EXPORT_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    Ok(path.with_file_name(staged))
+}
+
+/// Writes `bytes` to `staging`, syncs them to disk, and renames onto `path`
+/// — the write-new-then-rename idiom, so `path` itself is only ever touched
+/// by the final atomic rename. Split out so `export_wav` can clean up
+/// `staging` on any error with a single `inspect_err`.
+fn write_staged_then_rename(staging: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = File::create(staging)?;
+    file.write_all(bytes)?;
+    // Contents reach disk before the rename publishes them, so a power cut
+    // right after a successful export cannot leave an empty `path`.
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(staging, path)
 }
 
 /// Owning writer for one channel's replay ring. Exactly one exists per
@@ -493,6 +561,95 @@ impl ReplayReader {
             return 0;
         }
         n
+    }
+
+    /// Exports absolute sample times `[range.start, range.end)` to `path` as
+    /// a mono 16-bit PCM WAV file at the ring's native rate (spec/02 §2.3:
+    /// "any time range → WAV (i16) via `export_wav(range, path)`" — the
+    /// "save this crackle for the shop" workflow). Sample-accurate by
+    /// construction: the payload is the ring's i16 samples verbatim — the
+    /// f32 → i16 conversion happened once, in [`ReplayWriter::append`] — so
+    /// sample `t` of the ring is byte-for-byte sample `t - range.start` of
+    /// the file.
+    ///
+    /// The whole range must be readable in one piece; a range that is empty,
+    /// not yet recorded, or (partly) overwritten — including aging out mid-
+    /// copy under a live writer — is `InvalidInput`, never padded or
+    /// silence-filled. On any error `path` is untouched: the WAV is staged
+    /// in a hidden temp file beside it and renamed into place only once
+    /// fully written and synced, so a failed export preserves a pre-existing
+    /// file at `path`, never creates one, and never leaves a partial WAV
+    /// (the staging file is removed on failure). Not an RT
+    /// method: it allocates and does file I/O, so it runs on a UI/worker
+    /// thread, exactly like [`open`](Self::open).
+    pub fn export_wav(&self, range: Range<u64>, path: &Path) -> io::Result<()> {
+        if range.start >= range.end {
+            return Err(invalid_input(format!(
+                "empty replay export range {}..{}",
+                range.start, range.end
+            )));
+        }
+        let n_samples = range.end - range.start;
+        let data_bytes = n_samples
+            .checked_mul(BYTES_PER_SAMPLE as u64)
+            .and_then(|bytes| u32::try_from(bytes).ok())
+            .and_then(|bytes| bytes.checked_add(WAV_RIFF_OVERHEAD).map(|_| bytes))
+            .ok_or_else(|| {
+                invalid_input(format!(
+                    "replay export range of {n_samples} samples does not fit a WAV data chunk"
+                ))
+            })?;
+        let byte_rate = self
+            .sample_rate
+            .checked_mul(BYTES_PER_SAMPLE as u32)
+            .ok_or_else(|| {
+                invalid_data(format!(
+                    "replay ring sample rate {} overflows the WAV byte rate",
+                    self.sample_rate
+                ))
+            })?;
+
+        // Pre-checks give precise errors; the single `read_at` below is the
+        // authority (it re-validates seqlock-style against a live writer).
+        let valid = self.valid_range();
+        if range.end > valid.end {
+            return Err(invalid_input(format!(
+                "replay export range {}..{} not yet recorded (write cursor at {})",
+                range.start, range.end, valid.end
+            )));
+        }
+        if range.start < valid.start {
+            return Err(invalid_input(format!(
+                "replay export range {}..{} overwritten (ring now holds {}..{})",
+                range.start, range.end, valid.start, valid.end
+            )));
+        }
+        let mut samples = vec![0i16; n_samples as usize];
+        // One read for the whole range so the export is atomic: every
+        // exported sample was simultaneously valid. The cursor only grows,
+        // so after the checks above the read either returns everything or
+        // detects that `range.start` aged out while copying.
+        if self.read_at(range.start, &mut samples) != samples.len() {
+            return Err(invalid_input(format!(
+                "replay export range {}..{} overwritten while copying",
+                range.start, range.end
+            )));
+        }
+
+        let mut bytes = Vec::with_capacity(WAV_HEADER_BYTES + data_bytes as usize);
+        bytes.extend_from_slice(&wav_header(self.sample_rate, byte_rate, data_bytes));
+        for sample in samples {
+            bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        // Stage beside `path` and rename into place: `path` is only ever
+        // touched by the final atomic rename, so a failed export (disk
+        // full, crash mid-write) can neither destroy a pre-existing file at
+        // `path` nor leave a truncated WAV there.
+        let staging = wav_staging_path(path)?;
+        write_staged_then_rename(&staging, path, &bytes).inspect_err(|_| {
+            // Never leave the staging file behind a failed export.
+            let _ = std::fs::remove_file(&staging);
+        })
     }
 }
 
@@ -845,5 +1002,172 @@ mod tests {
         let tmp = TempRing::new("zero-args");
         assert!(ReplayWriter::create(tmp.path(), 0).is_err());
         assert!(ReplayWriter::create_with_capacity(tmp.path(), 48_000, 0).is_err());
+    }
+
+    /// Reference WAV built independently of the production `wav_header`
+    /// helper: every field is written out literally from the RIFF/WAVE spec
+    /// (mono PCM, 16-bit), so the bit-for-bit comparisons below would catch
+    /// a header bug even if `export_wav` and its header helper agreed with
+    /// each other.
+    fn reference_wav(sample_rate: u32, payload: &[i16]) -> Vec<u8> {
+        let data_len = (payload.len() * 2) as u32;
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_len).to_le_bytes()); // chunk size
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes()); // fmt payload size (PCM)
+        wav.extend_from_slice(&1u16.to_le_bytes()); // audio format: PCM
+        wav.extend_from_slice(&1u16.to_le_bytes()); // channels: 1
+        wav.extend_from_slice(&sample_rate.to_le_bytes());
+        wav.extend_from_slice(&(sample_rate * 2).to_le_bytes()); // byte rate
+        wav.extend_from_slice(&2u16.to_le_bytes()); // block align
+        wav.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        for sample in payload {
+            wav.extend_from_slice(&sample.to_le_bytes());
+        }
+        wav
+    }
+
+    /// The M2 gate test (spec/07 §M2: "exported WAV is sample-accurate
+    /// against a reference capture"): known samples go in through the real
+    /// append path, and the exported file must equal the independently
+    /// constructed reference byte sequence exactly.
+    #[test]
+    fn export_wav_matches_a_reference_capture_bit_for_bit() {
+        let ring = TempRing::new("export-reference");
+        let out = TempRing::new("export-reference-out");
+        let mut writer = ReplayWriter::create_with_capacity(ring.path(), 48_000, 1024).unwrap();
+        let samples: Vec<f32> = (0..480).map(marker).collect();
+        // Through the append path in tick-sized blocks, as recording does.
+        for chunk in samples.chunks(120) {
+            writer.append(chunk);
+        }
+
+        // The writer stays live: this is export-while-recording, the shape
+        // M2.7's transport-strip export button will use.
+        let reader = ReplayReader::open(ring.path()).unwrap();
+        reader.export_wav(120..360, out.path()).unwrap();
+
+        let payload: Vec<i16> = (120..360).map(|t| t as i16).collect();
+        assert_eq!(
+            std::fs::read(out.path()).unwrap(),
+            reference_wav(48_000, &payload)
+        );
+
+        // A different sub-range (and the full range) are exact too — the
+        // range is arbitrary per spec/02 §2.3.
+        reader.export_wav(0..480, out.path()).unwrap();
+        let payload: Vec<i16> = (0..480).map(|t| t as i16).collect();
+        assert_eq!(
+            std::fs::read(out.path()).unwrap(),
+            reference_wav(48_000, &payload)
+        );
+    }
+
+    #[test]
+    fn export_wav_is_seamless_across_the_wrap_point_and_after_a_crash() {
+        let ring = TempRing::new("export-wrap");
+        let out = TempRing::new("export-wrap-out");
+        let mut writer = ReplayWriter::create_with_capacity(ring.path(), 44_100, 64).unwrap();
+        let samples: Vec<f32> = (0..100).map(marker).collect();
+        for chunk in samples.chunks(10) {
+            writer.append(chunk);
+        }
+        // "Crash": no flush, no finalize — export must still be exact.
+        drop(writer);
+
+        let reader = ReplayReader::open(ring.path()).unwrap();
+        assert_eq!(reader.valid_range(), 36..100);
+        // 36..100 physically straddles the wrap at absolute time 64; the
+        // exported payload must be seamless across it.
+        reader.export_wav(36..100, out.path()).unwrap();
+        let payload: Vec<i16> = (36..100).map(|t| t as i16).collect();
+        assert_eq!(
+            std::fs::read(out.path()).unwrap(),
+            reference_wav(44_100, &payload)
+        );
+    }
+
+    #[test]
+    fn export_wav_rejects_empty_unrecorded_or_overwritten_ranges() {
+        let ring = TempRing::new("export-bad-ranges");
+        let out = TempRing::new("export-bad-ranges-out");
+        let mut writer = ReplayWriter::create_with_capacity(ring.path(), 48_000, 64).unwrap();
+        let samples: Vec<f32> = (0..100).map(marker).collect();
+        writer.append(&samples);
+        let reader = ReplayReader::open(ring.path()).unwrap();
+        assert_eq!(reader.valid_range(), 36..100);
+
+        // Empty and reversed ranges. The reversed literal is the point here
+        // (a caller-side bug `export_wav` must reject), not an iteration bug.
+        #[allow(clippy::reversed_empty_ranges)]
+        for range in [50..50, 60..50] {
+            let err = reader.export_wav(range, out.path()).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+        // Past the write cursor: not yet recorded.
+        let err = reader.export_wav(90..110, out.path()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        // Fully and partially overwritten history. Sample-accuracy means
+        // refusing, never silence-filling the missing head.
+        for range in [0..30, 30..50] {
+            let err = reader.export_wav(range, out.path()).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+        // No failed export may leave a file behind.
+        assert!(!out.path().exists());
+
+        // The precise boundaries still work.
+        assert!(reader.export_wav(36..100, out.path()).is_ok());
+    }
+
+    /// The write-staged-then-rename discipline: a failed export must leave
+    /// whatever was at `path` exactly as it was (M2.4's data-loss trap is a
+    /// truncate-in-place write that fails halfway) and clean up its staging
+    /// file, while a successful export atomically replaces `path`.
+    #[test]
+    fn export_wav_failure_preserves_destination_and_leaves_no_staging_litter() {
+        let ring = TempRing::new("export-atomic");
+        let out = TempRing::new("export-atomic-out");
+        let mut writer = ReplayWriter::create_with_capacity(ring.path(), 48_000, 64).unwrap();
+        let samples: Vec<f32> = (0..100).map(marker).collect();
+        writer.append(&samples);
+        let reader = ReplayReader::open(ring.path()).unwrap();
+
+        // Validation-stage failure over a pre-existing file: byte-identical
+        // survival, where truncate-in-place would have emptied it.
+        std::fs::write(out.path(), b"precious").unwrap();
+        reader.export_wav(90..110, out.path()).unwrap_err();
+        assert_eq!(std::fs::read(out.path()).unwrap(), b"precious");
+
+        // I/O-stage failure, after the samples were read and staged: make
+        // the final rename fail by putting a directory at `path`.
+        std::fs::remove_file(out.path()).unwrap();
+        std::fs::create_dir(out.path()).unwrap();
+        assert!(reader.export_wav(36..100, out.path()).is_err());
+        assert!(out.path().is_dir(), "failed export must not disturb `path`");
+        // ...and the staging temp file must have been removed again.
+        let name = out
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let litter: Vec<String> = std::fs::read_dir(out.path().parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|entry| entry.contains(&name) && *entry != name)
+            .collect();
+        assert_eq!(litter, Vec::<String>::new());
+        std::fs::remove_dir(out.path()).unwrap();
+
+        // A successful export atomically replaces a pre-existing file.
+        std::fs::write(out.path(), b"stale non-WAV bytes").unwrap();
+        reader.export_wav(36..100, out.path()).unwrap();
+        assert!(std::fs::read(out.path()).unwrap().starts_with(b"RIFF"));
     }
 }

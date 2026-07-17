@@ -347,8 +347,45 @@ program material found it practically imperceptible for this product's actual us
       `map::atomic_u64` write-provenance finding remains unresolved —
       untouched by this task; local playback reads avoid it entirely by
       going through the same-thread `ReplayWriter`.)_
-- [ ] **M2.4** `export_wav(range, path)` — sample-accurate WAV i16; test against a
+- [x] (2026-07-16) **M2.4** `export_wav(range, path)` — sample-accurate WAV i16; test against a
       reference capture bit-for-bit
+      _(`ReplayReader::export_wav(range, path)` in `engine/replay.rs`, per
+      spec/02 §2.3's placement of export on the read-only reader path.
+      Sample-accurate by construction: the WAV payload is the ring's i16
+      samples verbatim (the one f32→i16 conversion happened in
+      `ReplayWriter::append`), preceded by a canonical 44-byte mono PCM
+      header. Strict availability contract: an empty, reversed,
+      not-yet-recorded, or (partly) overwritten range is `InvalidInput` —
+      never padded or silence-filled — and the whole range is copied by a
+      single seqlock-validated `read_at`, so an export racing the live
+      writer either captures a simultaneously-valid range or fails cleanly
+      ("aged out while copying"); a failed export never leaves a file at
+      `path`. Header sizes are checked (data chunk + RIFF overhead must fit
+      u32), so a hypothetical >4 GB range errors instead of wrapping.
+      Tests construct the expected WAV independently, field by field from
+      the RIFF spec (not via the production header helper), push known
+      marker samples through the real append path, and compare
+      `fs::read(out)` bit-for-bit — the 07 §M2 acceptance test — plus:
+      export-while-recording (writer live), a range physically straddling
+      the ring's wrap point exported after a simulated crash (writer
+      dropped, no flush), all rejection cases, and no-file-left-behind on
+      failure. Mechanism-only, like M2.1/M2.2 were: nothing in the live
+      app calls `export_wav` yet — the UI entry point (transport-strip
+      export button / timeline drag-select) is owned by M2.7, so no
+      server/desktop wiring was added and the RT path, no_alloc tests,
+      and the unsafe surface are untouched. Export loads the whole range
+      into memory before writing (bounded by ring capacity, ~28.8 MB for
+      the standard 300 s @ 48 kHz ring) — chosen deliberately so the
+      seqlock check makes the export atomic against the live writer; a
+      chunked variant would allow torn-across-chunks exports. The test's
+      reversed-range case carries a scoped
+      `#[allow(clippy::reversed_empty_ranges)]` because the reversed
+      literal is the input under test. The pre-existing M2.1
+      `map::atomic_u64` write-provenance finding remains unresolved and
+      untouched. `cargo fmt`,
+      `cargo clippy --workspace --all-targets -- -D warnings`, and
+      `cargo test --workspace` (all 16 suites, including no_alloc) are
+      clean; loom/miri not run per instructions.)_
 - [ ] **M2.5** `engine/decimate.rs`: one pass → 60 col/s min/max waveform + 1 Hz
       timeline series (RMS/peak; SCP joins in M3) (02 §2.7)
 - [ ] **M2.6** Card half-waveform: unipolar `max(|min|,|max|)` per column, ~60 s
