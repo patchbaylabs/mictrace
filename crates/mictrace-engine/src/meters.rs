@@ -13,10 +13,11 @@ pub const PEAK_DECAY_DB_PER_SEC: f32 = 20.0;
 pub const CLIP_THRESHOLD_DB: f32 = -0.1;
 /// Consecutive samples at/above `CLIP_THRESHOLD_DB` needed to set the sticky flag.
 pub const CLIP_CONSECUTIVE: u32 = 3;
-/// Silence floor so `20 * log10(0)` doesn't produce `-inf`.
-const FLOOR_DB: f32 = -120.0;
+/// Silence floor so `20 * log10(0)` doesn't produce `-inf`. Shared with
+/// `decimate.rs` so meters and the timeline series use one dB convention.
+pub(crate) const FLOOR_DB: f32 = -120.0;
 
-fn linear_to_db(x: f32) -> f32 {
+pub(crate) fn linear_to_db(x: f32) -> f32 {
     (20.0 * x.max(10f32.powf(FLOOR_DB / 20.0)).log10()).max(FLOOR_DB)
 }
 

@@ -6,6 +6,7 @@
 // `#[allow(unsafe_code)]` on `replay::map`. Everything else stays safe.
 #![deny(unsafe_code)]
 
+pub mod decimate;
 pub mod meters;
 pub mod mixbus;
 pub mod replay;
@@ -13,7 +14,7 @@ pub mod ring;
 pub mod tick;
 pub mod transport;
 
-/// Remaining DSP modules (scp, ltc, decimate) land starting M2/M3.
+/// Remaining DSP modules (scp, ltc) land in M3.
 pub fn crate_name() -> &'static str {
     env!("CARGO_PKG_NAME")
 }

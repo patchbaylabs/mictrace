@@ -32,6 +32,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
 #[global_allocator]
 static GLOBAL: CountingAllocator = CountingAllocator;
 
+use mictrace_engine::decimate::ChannelDecimator;
 use mictrace_engine::mixbus::ListenSelection;
 use mictrace_engine::replay::{i16_to_f32, ReplayWriter};
 use mictrace_engine::ring::SampleRing;
@@ -72,6 +73,39 @@ fn engine_tick_run_allocates_nothing_after_init() {
     assert_eq!(
         before, after,
         "EngineTick::run must not allocate once warmed up"
+    );
+}
+
+/// M2.5's RT contract: the decimator runs on the tick path per spec/02 §2.1,
+/// so `process_block` must be pure compares/stores into the buffers sized in
+/// `new` — including on ticks that complete and emit columns and timeline
+/// points (every buffer is pre-sized, so not even the first emission
+/// allocates; no warm-up tick is needed).
+#[test]
+fn decimator_process_block_allocates_nothing_after_init() {
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let block_len = 240;
+    let mut dec = ChannelDecimator::new(0, 48_000, block_len);
+    let block: Vec<f32> = (0..block_len)
+        .map(|i| (i as f32 * 0.01).sin() * 0.5)
+        .collect();
+
+    let before = ALLOC_COUNT.load(Ordering::SeqCst);
+    // A full second of ticks: 60 column emissions and one timeline point.
+    let mut emitted_columns = 0usize;
+    let mut emitted_points = 0usize;
+    for _ in 0..(48_000 / block_len) {
+        let out = dec.process_block(&block);
+        emitted_columns += out.columns.len();
+        emitted_points += out.points.len();
+    }
+    let after = ALLOC_COUNT.load(Ordering::SeqCst);
+
+    assert_eq!(emitted_columns, 60);
+    assert_eq!(emitted_points, 1);
+    assert_eq!(
+        before, after,
+        "ChannelDecimator::process_block must never allocate after new"
     );
 }
 

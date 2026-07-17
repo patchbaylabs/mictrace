@@ -386,8 +386,43 @@ program material found it practically imperceptible for this product's actual us
       `cargo clippy --workspace --all-targets -- -D warnings`, and
       `cargo test --workspace` (all 16 suites, including no_alloc) are
       clean; loom/miri not run per instructions.)_
-- [ ] **M2.5** `engine/decimate.rs`: one pass → 60 col/s min/max waveform + 1 Hz
+- [x] (2026-07-16) **M2.5** `engine/decimate.rs`: one pass → 60 col/s min/max waveform + 1 Hz
       timeline series (RMS/peak; SCP joins in M3) (02 §2.7)
+      _(`decimate::ChannelDecimator`: `process_block` makes exactly one pass
+      over each tick's samples, feeding two accumulators at once — a signed
+      min/max pair emitted every `sample_rate / 60` samples (exact at both
+      nominal rates: 800 @ 48 kHz, 735 @ 44.1 kHz; the signed pair is kept
+      per 05 §5.2 — the card's unipolar `max(|min|,|max|)` is M2.6's UI-side
+      rendering choice) and a 1 Hz `TimelinePoint { rms_db, peak_db }` using
+      the same dB convention as meters (`meters::linear_to_db`/`FLOOR_DB`
+      made `pub(crate)` and shared; SCP score joins the series in M3, RF/
+      battery join from telemetry outside the crate). Both series are
+      addressed by absolute index on the engine's sample clock — column `i`
+      covers samples `[i·spc, (i+1)·spc)`, point `i` covers second `i` — so
+      "jump to where the alert fired" stays exact arithmetic against
+      replay/meter time. Each decimator retains a fixed window as a
+      pre-allocated ring (waveform: 300 s × 60 = 18 000 columns ≈ 144 KB/ch,
+      sized to the full replay/timeline horizon of 05 §5.3 rather than the
+      card's 60 s, which is just a suffix; timeline: 300 points per 02 §2.7)
+      with `column(i)`/`point(i)` random access returning `None` once
+      evicted, plus `DecimatedBlock` borrowing this call's fresh emissions
+      for streaming consumers. Everything is sized in `new(channel,
+      sample_rate, max_block_len)` — even the first emission doesn't
+      allocate — and `tests/no_alloc.rs` gained a fourth test asserting a
+      full second of emitting ticks allocates nothing. Mechanism-only like
+      M2.1/M2.2/M2.4: nothing instantiates it on the live tick path yet —
+      wiring into T1 and snapshot plumbing to the UI is owned by the
+      consumers (M2.6 card half-waveform / M2.7 transport-timeline), so
+      tick.rs and the server are untouched. Unit tests: exact column length
+      at both rates, exact min/max across a column spanning tick blocks,
+      60 columns + 1 point per second with contiguous absolute indices,
+      sine RMS/peak within 0.1 dB of analytic (−9.03/−6.02 @ amp 0.5),
+      silence at the −120 dB floor, multi-column single block, window
+      eviction with indices still counting, and a degenerate sample_rate=0
+      guard. `cargo fmt`,
+      `cargo clippy --workspace --all-targets -- -D warnings`, and
+      `cargo test --workspace` (all 16 suites, including the 4-test
+      no_alloc) are clean; loom/miri not run per instructions.)_
 - [ ] **M2.6** Card half-waveform: unipolar `max(|min|,|max|)` per column, ~60 s
       window, UI-side re-decimation to card width (05 §5.2)
 - [ ] **M2.7** Transport strip: LIVE/⏪10s/⏯/cursor time/5-min scrub bar/export;
