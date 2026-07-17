@@ -43,8 +43,8 @@ fn bench_full_tick(c: &mut Criterion) {
             || refill(&rings),
             |()| {
                 let (frames, out) = tick.run(&refs, &selection);
-                criterion::black_box(frames);
-                criterion::black_box(out);
+                std::hint::black_box(frames);
+                std::hint::black_box(out);
             },
             BatchSize::SmallInput,
         );
