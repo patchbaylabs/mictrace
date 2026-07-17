@@ -165,4 +165,10 @@ jobs:
       - name: cargo miri test (mictrace-engine)
         run: cargo +nightly miri test -p mictrace-engine
         env:
-          MIRIFLAGS: -Zmiri-strict-provenance
+          # -disable-isolation: replay.rs's export_wav tests do real file
+          # I/O (staged-write-then-rename, read-back verification) as part
+          # of what they're testing — Miri's default sandbox blocks real
+          # filesystem syscalls (`unlink` etc.) outright, which isn't a UB
+          # finding, just isolation doing its job. Disabling it lets those
+          # tests actually run under Miri instead of erroring out.
+          MIRIFLAGS: -Zmiri-strict-provenance -Zmiri-disable-isolation
