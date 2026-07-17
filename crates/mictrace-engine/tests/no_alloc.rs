@@ -58,7 +58,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
 #[global_allocator]
 static GLOBAL: CountingAllocator = CountingAllocator;
 
-use mictrace_engine::decimate::ChannelDecimator;
+use mictrace_engine::decimate::{ChannelDecimator, WAVEFORM_WINDOW_SECS};
 use mictrace_engine::mixbus::ListenSelection;
 use mictrace_engine::replay::{i16_to_f32, ReplayWriter};
 use mictrace_engine::ring::SampleRing;
@@ -109,7 +109,7 @@ fn engine_tick_run_allocates_nothing_after_init() {
 fn decimator_process_block_allocates_nothing_after_init() {
     let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
     let block_len = 240;
-    let mut dec = ChannelDecimator::new(0, 48_000, block_len);
+    let mut dec = ChannelDecimator::new(0, 48_000, block_len, WAVEFORM_WINDOW_SECS);
     let block: Vec<f32> = (0..block_len)
         .map(|i| (i as f32 * 0.01).sin() * 0.5)
         .collect();

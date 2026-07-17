@@ -82,14 +82,24 @@ struct WaveformSlot {
 pub struct LatestWaveforms(Arc<Mutex<Vec<WaveformSlot>>>);
 
 impl LatestWaveforms {
-    /// One fixed [`CARD_WAVEFORM_COLUMNS`]-column ring per channel, allocated
-    /// up front so appends and snapshots never grow anything. Unwritten slots
-    /// hold `{0.0, 0.0}` — a session younger than the window reads as silence
-    /// on the left, which the card draws as the spec's flat baseline.
-    pub fn new(channel_count: usize) -> Self {
+    /// One fixed ring per channel — `window_secs * WAVEFORM_COLUMNS_PER_SEC`
+    /// columns, matching the session's actual replay window (M2.2's
+    /// `--replay-seconds`) rather than the card's fixed ~60 s view — sized
+    /// up front so appends and snapshots never grow anything. Unwritten
+    /// slots hold `{0.0, 0.0}` — a session younger than the window reads as
+    /// silence on the left, which the card (and the per-channel scrub
+    /// window, M2.7's spec/05 §5.3 slice) draw as the flat baseline. The
+    /// card takes only the newest [`CARD_WAVEFORM_COLUMNS`] of whatever
+    /// `snapshot_channel` returns — the ring itself is sized to the whole
+    /// window so the scrub window can see all of it.
+    pub fn new(channel_count: usize, window_secs: u32) -> Self {
+        // `.max(1)`: mirrors `ChannelDecimator::new`'s guard — a zero
+        // window would make `columns.len()` zero and every `% len` in
+        // `append`/`snapshot_channel` a division by zero.
+        let window_columns = (window_secs.max(1) as usize) * (WAVEFORM_COLUMNS_PER_SEC as usize);
         let slots = (0..channel_count)
             .map(|_| WaveformSlot {
-                columns: vec![WaveformColumn { min: 0.0, max: 0.0 }; CARD_WAVEFORM_COLUMNS],
+                columns: vec![WaveformColumn { min: 0.0, max: 0.0 }; window_columns],
                 end: 0,
             })
             .collect();
@@ -394,10 +404,17 @@ fn fill_replay_block(
 /// drop when the thread exits; any [`ReplayHandle`](mictrace_engine::replay::ReplayHandle)
 /// a caller kept (e.g. for the export worker) keeps the ring's memory alive
 /// past that.
+///
+/// `replay_window_secs` must match the window `replay_writers` were actually
+/// created with (M2.2's `--replay-seconds`) — it sizes the decimators' and
+/// [`LatestWaveforms`]' retained history to the same span, so the per-
+/// channel scrub window (spec/05 §5.3) can plot exactly what the replay
+/// ring still holds instead of a window that runs short or pads with stale
+/// zeros.
 //
-// Nine arguments: each is a distinct, individually-owned wire into the tick
+// Ten arguments: each is a distinct, individually-owned wire into the tick
 // loop with exactly one production call site (`app.rs`); a bundling struct
-// would only move the same nine names one level down. Revisit if T1 grows
+// would only move the same ten names one level down. Revisit if T1 grows
 // more inputs (SCP/LTC land through M3; the decimator is owned inside the
 // thread and surfaces only as the returned `LatestWaveforms`).
 #[allow(clippy::too_many_arguments)]
@@ -408,6 +425,7 @@ pub fn spawn(
     output: Arc<OutputRings>,
     sample_rate: u32,
     block_len: usize,
+    replay_window_secs: u32,
     selection: SharedSelection,
     replay_writers: Vec<Option<ReplayWriter>>,
     transport_control: TransportControl,
@@ -421,7 +439,7 @@ pub fn spawn(
 ) {
     let meters = LatestMeters::default();
     let meters_for_thread = meters.clone();
-    let waveforms = LatestWaveforms::new(channel_count);
+    let waveforms = LatestWaveforms::new(channel_count, replay_window_secs);
     let waveforms_for_thread = waveforms.clone();
     let tick_load = TickLoad::default();
     let tick_load_for_thread = tick_load.clone();
@@ -448,7 +466,9 @@ pub fn spawn(
             // `process_block` never allocates on this thread (M2.5's
             // no_alloc coverage).
             let mut decimators: Vec<ChannelDecimator> = (0..channel_count)
-                .map(|ch| ChannelDecimator::new(ch as u32, sample_rate, block_len))
+                .map(|ch| {
+                    ChannelDecimator::new(ch as u32, sample_rate, block_len, replay_window_secs)
+                })
                 .collect();
             let mut transport = Transport::new();
             let mut replay_i16 = vec![0i16; block_len];
@@ -639,7 +659,7 @@ mod tests {
 
     #[test]
     fn latest_waveforms_snapshot_is_oldest_first_with_silent_left_padding() {
-        let waveforms = LatestWaveforms::new(1);
+        let waveforms = LatestWaveforms::new(1, CARD_WAVEFORM_SECS);
         waveforms.append(0, 0, &[column(-0.3, 0.1), column(-0.1, 0.7)]);
 
         let mut out = Vec::new();
@@ -657,7 +677,7 @@ mod tests {
 
     #[test]
     fn latest_waveforms_window_wraps_and_keeps_only_the_newest_columns() {
-        let waveforms = LatestWaveforms::new(1);
+        let waveforms = LatestWaveforms::new(1, CARD_WAVEFORM_SECS);
         let total = CARD_WAVEFORM_COLUMNS as u64 + 5;
         for i in 0..total {
             let v = i as f32 / total as f32;
@@ -676,7 +696,7 @@ mod tests {
 
     #[test]
     fn latest_waveforms_unknown_channel_reads_empty() {
-        let waveforms = LatestWaveforms::new(1);
+        let waveforms = LatestWaveforms::new(1, CARD_WAVEFORM_SECS);
         // Stale contents must be cleared even when the channel is unknown.
         let mut out = vec![column(1.0, 1.0)];
         assert_eq!(waveforms.snapshot_channel(7, &mut out), 0);
@@ -703,6 +723,7 @@ mod tests {
             output,
             48_000,
             240,
+            CARD_WAVEFORM_SECS,
             SharedSelection::default(),
             vec![],
             TransportControl::default(),
@@ -750,6 +771,7 @@ mod tests {
             output.clone(),
             48_000,
             240,
+            CARD_WAVEFORM_SECS,
             selection,
             vec![],
             TransportControl::default(),
@@ -787,6 +809,7 @@ mod tests {
             output,
             48_000,
             240,
+            CARD_WAVEFORM_SECS,
             selection,
             vec![Some(writer)],
             control.clone(),
@@ -870,6 +893,7 @@ mod tests {
             output,
             48_000,
             240,
+            CARD_WAVEFORM_SECS,
             selection,
             vec![Some(writer)],
             control.clone(),
@@ -977,6 +1001,7 @@ mod tests {
             output.clone(),
             48_000,
             240,
+            CARD_WAVEFORM_SECS,
             selection,
             vec![],
             TransportControl::default(),

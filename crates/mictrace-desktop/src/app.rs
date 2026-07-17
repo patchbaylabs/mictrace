@@ -26,7 +26,8 @@ use crate::keymap::{command_for_key, UiCommand};
 use crate::patch_editor;
 use crate::viewmodel::{
     apply_card_click, build_channel_cards, build_transport_strip, card_waveform_amplitudes,
-    export_plan, scrub_seek_sample, ChannelCardVm, ExportPlan, ListenState,
+    export_plan, export_range, scrub_seek_sample, scrub_window_amplitudes, ChannelCardVm,
+    ExportPlan, ListenState,
 };
 
 /// M1 has no persisted project yet (M2+ wires load/save into the UI), so the
@@ -307,15 +308,33 @@ pub struct MictraceApp {
     /// next `update()`.
     latency_test_requested: Arc<AtomicBool>,
     pending_command: Option<UiCommand>,
+    /// Cross-viewport-closure command relay: a deferred viewport's closure
+    /// can't call `&mut self` methods (same reason `pending_command` exists
+    /// for keyboard events), and unlike `pending_command` a scrub click in a
+    /// waveform window needs to queue *two* commands at once (solo this
+    /// channel, then seek) — so this is a queue, not a single slot, and
+    /// every open waveform window's closure shares the same clone of it.
+    /// Drained in FIFO order at the top of `update()`.
+    pending_ui_commands: Arc<Mutex<Vec<UiCommand>>>,
     /// Reused scratch for the card half-waveform paint path (spec/05 §5.2):
     /// each card's window snapshot and its re-decimated per-pixel amplitudes
     /// land here, cleared and refilled card by card, so a steady-state frame
     /// allocates nothing for waveforms (§5.10's "keep painting O(columns)").
     waveform_columns: Vec<WaveformColumn>,
     waveform_amps: Vec<f32>,
-    /// The transport strip's one-line export result ("Exporting…", "Exported
-    /// 2 file(s) to …", or an error), written by the export worker thread
-    /// (see `start_export`) and displayed under the strip until superseded.
+    /// Channels with an open per-channel waveform/scrub window (spec/05
+    /// §5.3's Timeline Window, scoped for M2 to just the audio lane — SCP/RF
+    /// lanes land in M3.13). Toggled by each card's "Scrub" button; multiple
+    /// may be open at once (spec/05 §5.1). Unlike `show_diagnostics`'s
+    /// checkbox, there's no per-window close-request handling — closing via
+    /// the OS window chrome doesn't clear the entry here, matching how
+    /// Diagnostics already doesn't react to its own close button either;
+    /// the card's toggle button is the one source of truth either way.
+    open_waveform_windows: std::collections::BTreeSet<u32>,
+    /// The one-line export result ("Exporting…", "Exported 2 file(s) to …",
+    /// or an error), written by the export worker thread (see
+    /// `spawn_export`) and displayed under the main-screen status line and
+    /// in every open waveform window until superseded.
     export_status: Arc<Mutex<Option<String>>>,
 }
 
@@ -360,8 +379,10 @@ impl MictraceApp {
             latency_test: Arc::new(Mutex::new(LatencyTestState::Idle)),
             latency_test_requested: Arc::new(AtomicBool::new(false)),
             pending_command: None,
+            pending_ui_commands: Arc::new(Mutex::new(Vec::new())),
             waveform_columns: Vec::with_capacity(CARD_WAVEFORM_COLUMNS),
             waveform_amps: Vec::new(),
+            open_waveform_windows: std::collections::BTreeSet::new(),
             export_status: Arc::new(Mutex::new(None)),
         }
     }
@@ -409,6 +430,17 @@ impl MictraceApp {
                     create_replay_rings(channel_count, sample_rate, self.replay_window_secs);
                 let replay_ram_bytes = replay.total_ram_bytes();
 
+                // engine_thread::spawn's window param is u32 (matching the
+                // decimator's/LatestWaveforms' column-count math), while
+                // replay_window_secs is u64 (matching the replay ring's own
+                // capacity math, which can legitimately span more seconds
+                // than fit in u32 for a pathological --replay-seconds) — a
+                // saturating cast is fine here: nobody configures a window
+                // anywhere near u32::MAX seconds (136 years), and a
+                // clamped-down decimator window is still self-consistent
+                // (just degrades to matching u32::MAX instead of panicking).
+                let replay_window_secs_u32 =
+                    u32::try_from(self.replay_window_secs).unwrap_or(u32::MAX);
                 let transport = TransportControl::default();
                 let (engine, meters, tick_load, pending_impulse, transport_view, waveforms) =
                     engine_thread::spawn(
@@ -418,6 +450,7 @@ impl MictraceApp {
                         host.output().clone(),
                         sample_rate,
                         block_len,
+                        replay_window_secs_u32,
                         self.shared_selection.clone(),
                         replay_writers,
                         transport.clone(),
@@ -456,6 +489,10 @@ impl MictraceApp {
             // drops — nothing to clean up on disk.
             drop(replay);
         }
+        // No live session means no live waveforms to plot — close whatever
+        // per-channel scrub windows were open rather than leaving them
+        // showing a frozen last frame.
+        self.open_waveform_windows.clear();
         self.last_latency = None;
         self.latency_error = None;
         *self.latency_test.lock().unwrap_or_else(|p| p.into_inner()) = LatencyTestState::Idle;
@@ -595,6 +632,13 @@ impl MictraceApp {
                 self.start_export();
                 return;
             }
+            // Per-channel export (a waveform window's own [Export] button):
+            // UI-side like TransportExport, but scoped to exactly that
+            // channel regardless of what's currently selected.
+            UiCommand::ExportChannel(channel) => {
+                self.export_channel_now(channel);
+                return;
+            }
             _ => {}
         }
         if self.channels.is_empty() {
@@ -615,12 +659,21 @@ impl MictraceApp {
                 self.set_selection(next);
             }
             UiCommand::ClearSelection => self.set_selection(ListenSelection::None),
+            // A waveform window's scrub click (spec/05 §5.3): exclusive-
+            // solos the channel that window belongs to, the same semantics
+            // as a plain (non-⌘) card click, so "click a moment, hear it"
+            // microphone-tracking-tool-style works regardless of keyboard focus.
+            UiCommand::SoloChannel(channel) => {
+                let next = apply_card_click(&self.selection, channel, false);
+                self.set_selection(next);
+            }
             // Already dispatched (and returned) above.
             UiCommand::TransportLive
             | UiCommand::TransportJumpBack10s
             | UiCommand::TransportTogglePlay
             | UiCommand::TransportSeek(_)
-            | UiCommand::TransportExport => {}
+            | UiCommand::TransportExport
+            | UiCommand::ExportChannel(_) => {}
         }
     }
 
@@ -628,28 +681,22 @@ impl MictraceApp {
         *self.export_status.lock().unwrap_or_else(|p| p.into_inner()) = Some(status.to_string());
     }
 
-    /// Kicks off the strip's [export] (spec/05 §5.4, wired to M2.4's
-    /// `export_wav`) on a worker thread — never inline in `update()`, since
-    /// an export copies up to ~28.8 MB per channel and does file I/O. The
-    /// worker posts its one-line result into `export_status` for the strip.
-    /// A worker racing `stop_audio` is benign: it holds its own clone of the
+    /// Runs one export (spec/05 §5.4 / §5.3, wired to M2.4's `export_wav`)
+    /// on a worker thread — never inline in `update()`, since an export
+    /// copies up to ~28.8 MB per channel and does file I/O. The worker
+    /// posts its one-line result into `export_status`, shown under the
+    /// main-screen status line and in every open waveform window. A worker
+    /// racing `stop_audio` is benign: it holds its own clone of the
     /// session's `ReplayHandle`s, which keeps each ring's memory alive even
-    /// after `stop_audio` drops the session.
-    fn start_export(&mut self) {
+    /// after `stop_audio` drops the session. Shared by both
+    /// `start_export` (current listen selection) and `export_channel_now`
+    /// (one explicit channel, from a waveform window's own button) so the
+    /// worker-thread/status-string mechanics live in exactly one place.
+    fn spawn_export(&self, plan: ExportPlan) {
         let Some(session) = &self.audio else {
             return;
         };
         let store = session.replay.clone();
-        let snapshot = session.transport_view.snapshot();
-        let sample_rate = session.capture.sample_rate();
-        let focused = self
-            .channels
-            .get(self.focused_index)
-            .map(|ch| u32::from(ch.id));
-        let Some(plan) = export_plan(&self.selection, focused, snapshot, sample_rate) else {
-            self.set_export_status("Nothing to export yet");
-            return;
-        };
         self.set_export_status("Exporting…");
         let status = self.export_status.clone();
         let out_dir = export_output_dir();
@@ -659,138 +706,97 @@ impl MictraceApp {
         });
     }
 
-    /// The Instant Replay transport strip (spec/05 §5.4):
-    /// `[LIVE] [<<10 s] [play/pause] [cursor time] [scrub bar 5 min]
-    /// [export]` — always visible while audio runs, prominently amber while
-    /// in replay. The channel grid above keeps rendering *live* meters
-    /// regardless (§5.4: "you must never lose sight of now") — only the
-    /// monitored audio is historical. Every control returns a `UiCommand`
-    /// (§5.10: keys, clicks, and future OSC share one path) for the caller
-    /// to dispatch through `handle_command`, exactly like a key press.
-    fn show_transport_strip(&mut self, ui: &mut egui::Ui) -> Option<UiCommand> {
+    /// The main-screen [export] (spec/05 §5.4): applies to the current
+    /// listen selection, falling back to the keyboard-focused channel.
+    fn start_export(&mut self) {
         let Some(session) = &self.audio else {
-            return None;
+            return;
         };
         let snapshot = session.transport_view.snapshot();
         let sample_rate = session.capture.sample_rate();
-        let vm = build_transport_strip(snapshot, sample_rate);
-        let mut cmd = None;
+        let focused = self
+            .channels
+            .get(self.focused_index)
+            .map(|ch| u32::from(ch.id));
+        let Some(plan) = export_plan(
+            &self.selection,
+            focused,
+            snapshot,
+            sample_rate,
+            self.replay_window_secs,
+        ) else {
+            self.set_export_status("Nothing to export yet");
+            return;
+        };
+        self.spawn_export(plan);
+    }
+
+    /// A waveform window's own [Export] (spec/05 §5.3): exactly the one
+    /// channel that window belongs to, using the same cursor→now-in-replay
+    /// / whole-window-while-live range rule `export_plan` uses for the main
+    /// selection (`export_range` factors that rule out so the two never
+    /// drift apart).
+    fn export_channel_now(&mut self, channel: u32) {
+        let Some(session) = &self.audio else {
+            return;
+        };
+        let snapshot = session.transport_view.snapshot();
+        let sample_rate = session.capture.sample_rate();
+        let range = export_range(snapshot, sample_rate, self.replay_window_secs);
+        if range.start >= range.end {
+            self.set_export_status("Nothing to export yet");
+            return;
+        }
+        self.spawn_export(ExportPlan {
+            channels: vec![channel],
+            range,
+        });
+    }
+
+    /// Minimal LIVE/REPLAY status line (spec/05 §5.4's interactive strip —
+    /// LIVE/<<10s/play-pause/scrub bar/export — moved into per-channel
+    /// waveform windows, spec/05 §5.3, per M2's UX resolution: the
+    /// always-visible strip was crowding the channel grid it sits above,
+    /// and per-channel windows are closer to both the spec's actual
+    /// Timeline Window design and the microphone tracking tool reference this product
+    /// follows). This keeps just enough on the main screen that you can
+    /// tell at a glance whether you're hearing live or historical audio,
+    /// without drawing any buttons of its own — L/R/P/E still work exactly
+    /// as before (`command_for_key` → `pending_command` → `handle_command`,
+    /// untouched by this), they just have no corresponding widgets here
+    /// anymore.
+    fn show_transport_status(&mut self, ui: &mut egui::Ui) {
+        let Some(session) = &self.audio else {
+            return;
+        };
+        let snapshot = session.transport_view.snapshot();
+        let sample_rate = session.capture.sample_rate();
+        let vm = build_transport_strip(snapshot, sample_rate, self.replay_window_secs);
 
         let amber = egui::Color32::from_rgb(255, 179, 0);
         let live_green = egui::Color32::from_rgb(46, 200, 87);
         let readout_color = if vm.in_replay { amber } else { live_green };
-        egui::Frame::group(ui.style())
-            .stroke(if vm.in_replay {
-                egui::Stroke::new(2.0_f32, amber)
-            } else {
-                ui.style().visuals.window_stroke
-            })
-            .fill(if vm.in_replay {
-                // A dark amber wash so the whole strip — not just the
-                // readout — reads as "you are listening to the past".
-                egui::Color32::from_rgb(58, 42, 6)
-            } else {
-                ui.style().visuals.panel_fill
-            })
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    // ASCII/emoji-safe labels rather than the spec sketch's
-                    // dingbats (⏪/⏯/●): see the "pk" font-coverage comment
-                    // in `show_card`.
-                    let live_button = egui::Button::new("LIVE").fill(if vm.in_replay {
-                        ui.visuals().widgets.inactive.bg_fill
-                    } else {
-                        egui::Color32::from_rgb(21, 89, 45)
-                    });
-                    if ui.add(live_button).clicked() {
-                        cmd = Some(UiCommand::TransportLive);
-                    }
-                    if ui.button("<< 10 s").clicked() {
-                        cmd = Some(UiCommand::TransportJumpBack10s);
-                    }
-                    let play_label = if vm.in_replay && vm.playing {
-                        "Pause"
-                    } else {
-                        "Play"
-                    };
-                    if ui.button(play_label).clicked() {
-                        cmd = Some(UiCommand::TransportTogglePlay);
-                    }
-
-                    // Cursor time: "LIVE", or "-MM:SS.T (playing|paused)".
-                    let readout = if vm.in_replay {
-                        format!(
-                            "REPLAY {} ({})",
-                            vm.cursor_label,
-                            if vm.playing { "playing" } else { "paused" }
-                        )
-                    } else {
-                        vm.cursor_label.clone()
-                    };
-                    ui.colored_label(readout_color, readout);
-
-                    // 5-min scrub bar: right edge = now; the dimmed left part
-                    // is the not-yet-recorded extent of a young session.
-                    // Click or drag = seek there and play (spec/02 §2.3:
-                    // scrubbing = seek + play) through the same UiCommand
-                    // path as everything else.
-                    let (rect, response) = ui.allocate_exact_size(
-                        egui::vec2(240.0, 20.0),
-                        egui::Sense::click_and_drag(),
-                    );
-                    let painter = ui.painter();
-                    painter.rect_filled(rect, 3.0, egui::Color32::from_gray(24));
-                    let recorded_w = rect.width() * vm.recorded_fraction.clamp(0.0, 1.0);
-                    painter.rect_filled(
-                        egui::Rect::from_min_max(
-                            egui::pos2(rect.right() - recorded_w, rect.top()),
-                            rect.max,
-                        ),
-                        3.0,
-                        egui::Color32::from_gray(60),
-                    );
-                    let cursor_x = rect.left() + rect.width() * vm.cursor_fraction.clamp(0.0, 1.0);
-                    painter.line_segment(
-                        [
-                            egui::pos2(cursor_x, rect.top()),
-                            egui::pos2(cursor_x, rect.bottom()),
-                        ],
-                        egui::Stroke::new(2.0_f32, readout_color),
-                    );
-                    if response.clicked() || response.dragged() {
-                        if let Some(pos) = response.interact_pointer_pos() {
-                            let fraction = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
-                            cmd = Some(UiCommand::TransportSeek(scrub_seek_sample(
-                                fraction,
-                                snapshot.live_edge,
-                                sample_rate,
-                            )));
-                        }
-                    }
-
-                    if ui.button("Export").clicked() {
-                        cmd = Some(UiCommand::TransportExport);
-                    }
-
-                    // Spec/02 §2.3: replay is transient — nothing here
-                    // outlives the process, so "pin" means "export it" (the
-                    // button above), not a toggle that could keep files
-                    // around.
-                    ui.small("RAM replay (not kept on exit)");
-                });
-                ui.horizontal(|ui| {
-                    ui.small("keys: L = LIVE, R = back 10 s, P = play/pause, E = export");
-                    let status = self
-                        .export_status
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .clone();
-                    if let Some(status) = status {
-                        ui.small(status);
-                    }
-                });
-            });
-        cmd
+        let readout = if vm.in_replay {
+            format!(
+                "REPLAY {} ({})",
+                vm.cursor_label,
+                if vm.playing { "playing" } else { "paused" }
+            )
+        } else {
+            vm.cursor_label.clone()
+        };
+        ui.horizontal(|ui| {
+            ui.colored_label(readout_color, readout);
+            ui.small("keys: L = LIVE, R = back 10 s, P = play/pause, E = export");
+            let status = self
+                .export_status
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            if let Some(status) = status {
+                ui.small(status);
+            }
+        });
     }
 
     fn show_card(&mut self, ui: &mut egui::Ui, card: &ChannelCardVm, index: usize) {
@@ -864,20 +870,201 @@ impl MictraceApp {
                     }
                 }
 
-                // Listening state is shown via the button's fill color
-                // rather than an appended glyph (e.g. "🎧●"), for the same
-                // font-coverage reason — a color fill can't fail to render.
-                let button = egui::Button::new("🎧").fill(match card.listen {
-                    ListenState::None => ui.visuals().widgets.inactive.bg_fill,
-                    ListenState::Soloed => egui::Color32::from_rgb(255, 179, 0),
-                    ListenState::Multi => egui::Color32::from_rgb(46, 139, 87),
+                ui.horizontal(|ui| {
+                    // Listening state is shown via the button's fill color
+                    // rather than an appended glyph (e.g. "🎧●"), for the
+                    // same font-coverage reason — a color fill can't fail
+                    // to render.
+                    let button = egui::Button::new("🎧").fill(match card.listen {
+                        ListenState::None => ui.visuals().widgets.inactive.bg_fill,
+                        ListenState::Soloed => egui::Color32::from_rgb(255, 179, 0),
+                        ListenState::Multi => egui::Color32::from_rgb(46, 139, 87),
+                    });
+                    if ui.add(button).clicked() {
+                        let multi = ui.input(|i| i.modifiers.command);
+                        let next = apply_card_click(&self.selection, card.channel, multi);
+                        self.set_selection(next);
+                    }
+
+                    // Waveform/scrub window (spec/05 §5.3's per-channel
+                    // Timeline Window, scoped for M2 to just the audio lane
+                    // — SCP/RF lanes land in M3.13): opens or closes a
+                    // separate viewport plotting this channel's full replay
+                    // buffer, scrubbable microphone-tracking-tool-style. Moved here (M2's UX
+                    // resolution) instead of living in the old always-
+                    // visible main-screen strip, so it doesn't compete with
+                    // the grid for space and multiple channels can be open
+                    // at once (spec/05 §5.1: "Timeline Window ... multiple
+                    // may be open"). ASCII label rather than an icon, to
+                    // sidestep the font-coverage gap noted above for
+                    // anything past common emoji like 🎧.
+                    let scrub_open = self.open_waveform_windows.contains(&card.channel);
+                    let scrub_button = egui::Button::new("Scrub").fill(if scrub_open {
+                        egui::Color32::from_rgb(70, 130, 180)
+                    } else {
+                        ui.visuals().widgets.inactive.bg_fill
+                    });
+                    if ui.add(scrub_button).clicked() {
+                        if scrub_open {
+                            self.open_waveform_windows.remove(&card.channel);
+                        } else {
+                            self.open_waveform_windows.insert(card.channel);
+                        }
+                    }
                 });
-                if ui.add(button).clicked() {
-                    let multi = ui.input(|i| i.modifiers.command);
-                    let next = apply_card_click(&self.selection, card.channel, multi);
-                    self.set_selection(next);
-                }
             });
+    }
+
+    /// Per-channel waveform/scrub windows (spec/05 §5.3's Timeline Window,
+    /// scoped for M2 to just the audio lane): one deferred viewport per
+    /// channel in `open_waveform_windows`, each plotting that channel's
+    /// full replay buffer (spec/01 §memory budget's configurable window,
+    /// M2.2 — `self.replay_window_secs`, not a hardcoded 60 s/5 min slice)
+    /// as a mirrored min/max waveform, click/drag-to-scrub. A scrub click
+    /// solos that channel and seeks there in one motion (microphone-tracking-tool-style —
+    /// see `UiCommand::SoloChannel`'s doc comment); Play/Pause and LIVE act
+    /// on the one shared per-listener transport (spec/05 §5.4's design —
+    /// there is only one replay cursor, whichever channel(s) are
+    /// currently selected), and Export is scoped to just this channel
+    /// (`UiCommand::ExportChannel`).
+    ///
+    /// Each deferred viewport closure can't call `&mut self` methods (the
+    /// same constraint the existing Diagnostics/Patch-editor viewports
+    /// work around), so clicks here go through `pending_ui_commands`
+    /// instead of `handle_command` directly — drained at the top of the
+    /// next `update()`.
+    fn show_waveform_windows(&mut self, ctx: &egui::Context) {
+        let Some(session) = &self.audio else {
+            return;
+        };
+        let sample_rate = session.capture.sample_rate();
+        let live_edge = session.transport_view.snapshot().live_edge;
+        let waveforms = session.waveforms.clone();
+        let window_secs = self.replay_window_secs;
+        let export_status = self.export_status.clone();
+
+        // Snapshot the open set: a window's own closure queues
+        // insert/remove-adjacent commands (via ExportChannel/SoloChannel)
+        // but never mutates `open_waveform_windows` directly, so iterating
+        // a clone here isn't strictly required for borrow-checking — done
+        // anyway so a future close-request handler can safely shrink the
+        // real set mid-loop without this needing to change.
+        for channel in self.open_waveform_windows.clone() {
+            let Some(name) = self
+                .channels
+                .iter()
+                .find(|ch| u32::from(ch.id) == channel)
+                .map(|ch| ch.name.clone())
+            else {
+                continue;
+            };
+            let waveforms = waveforms.clone();
+            let pending = self.pending_ui_commands.clone();
+            let export_status = export_status.clone();
+            let title = name.clone();
+            ctx.show_viewport_deferred(
+                egui::ViewportId::from_hash_of(("waveform-window", channel)),
+                egui::ViewportBuilder::default()
+                    .with_title(format!("{title} — waveform"))
+                    .with_inner_size([640.0, 240.0]),
+                move |ctx, _class| {
+                    // A scrub view is for navigating recent history, not
+                    // reading live meters — 15 Hz is plenty and cheaper
+                    // than matching the 30 Hz meter cadence the main window
+                    // uses.
+                    ctx.request_repaint_after(Duration::from_millis(66));
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.heading(&title);
+                        ui.horizontal(|ui| {
+                            if ui.button("LIVE").clicked() {
+                                pending
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .push(UiCommand::TransportLive);
+                            }
+                            if ui.button("Play/Pause").clicked() {
+                                pending
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .push(UiCommand::TransportTogglePlay);
+                            }
+                            if ui.button("Export").clicked() {
+                                pending
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .push(UiCommand::ExportChannel(channel));
+                            }
+                            let status = export_status
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .clone();
+                            if let Some(status) = status {
+                                ui.small(status);
+                            }
+                        });
+
+                        // Bipolar waveform, mirrored above/below a center
+                        // baseline (microphone-tracking-tool-style — unlike the card's
+                        // collapsed-to-unipolar half-waveform, M2.6). Local
+                        // scratch buffers rather than reusing `self`'s card
+                        // scratch: this closure has no access to `self`, and
+                        // a per-repaint allocation here is fine — this is
+                        // UI paint work at ~15 Hz, not the audio tick path
+                        // the crate's no-alloc guarantees actually cover.
+                        let mut columns = Vec::new();
+                        waveforms.snapshot_channel(channel, &mut columns);
+                        let (rect, response) = ui.allocate_exact_size(
+                            ui.available_size().max(egui::vec2(200.0, 80.0)),
+                            egui::Sense::click_and_drag(),
+                        );
+                        let painter = ui.painter();
+                        painter.rect_filled(rect, 2.0, egui::Color32::from_gray(20));
+                        let width_px = rect.width().round().max(1.0) as usize;
+                        let mut amps = Vec::new();
+                        scrub_window_amplitudes(&columns, width_px, &mut amps);
+                        let mid_y = rect.center().y;
+                        let half_h = rect.height() / 2.0 - 1.0;
+                        let stroke =
+                            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(120, 200, 140));
+                        for (i, &(lo, hi)) in amps.iter().enumerate() {
+                            let x = rect.left() + i as f32 + 0.5;
+                            let y_lo = mid_y - lo.clamp(-1.0, 1.0) * half_h;
+                            let y_hi = mid_y - hi.clamp(-1.0, 1.0) * half_h;
+                            painter
+                                .line_segment([egui::pos2(x, y_lo), egui::pos2(x, y_hi)], stroke);
+                        }
+                        painter.line_segment(
+                            [
+                                egui::pos2(rect.left(), mid_y),
+                                egui::pos2(rect.right(), mid_y),
+                            ],
+                            egui::Stroke::new(1.0_f32, egui::Color32::from_gray(60)),
+                        );
+
+                        // Click or drag anywhere on the plot = seek there
+                        // and solo this channel in one motion (spec/02
+                        // §2.3: "scrubbing = seek + play"; the solo half is
+                        // this window's own addition — see
+                        // `UiCommand::SoloChannel`).
+                        if response.clicked() || response.dragged() {
+                            if let Some(pos) = response.interact_pointer_pos() {
+                                let fraction =
+                                    ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+                                let sample = scrub_seek_sample(
+                                    fraction,
+                                    live_edge,
+                                    sample_rate,
+                                    window_secs,
+                                );
+                                let mut queue = pending.lock().unwrap_or_else(|p| p.into_inner());
+                                queue.push(UiCommand::SoloChannel(channel));
+                                queue.push(UiCommand::TransportSeek(sample));
+                            }
+                        }
+                    });
+                },
+            );
+        }
     }
 }
 
@@ -912,6 +1099,19 @@ impl eframe::App for MictraceApp {
             }
         });
         if let Some(cmd) = self.pending_command.take() {
+            self.handle_command(cmd);
+        }
+        // Commands queued by a waveform window's closure (scrub clicks,
+        // its Play/Pause/LIVE/Export buttons) — see `pending_ui_commands`'s
+        // doc comment. Drained in FIFO order, same as a scrub click's
+        // solo-then-seek pair needs to land in that order.
+        let queued_commands: Vec<UiCommand> = std::mem::take(
+            &mut *self
+                .pending_ui_commands
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()),
+        );
+        for cmd in queued_commands {
             self.handle_command(cmd);
         }
         self.poll_latency_test();
@@ -956,15 +1156,12 @@ impl eframe::App for MictraceApp {
                 );
             }
 
-            // Instant Replay transport strip (M2.7 — spec/05 §5.4):
-            // LIVE / << 10 s / play-pause / cursor time / 5-min scrub bar /
-            // export, prominently amber while in replay. The grid below
-            // keeps showing *live* meters regardless — only the monitored
-            // audio is historical. Strip clicks dispatch through the same
-            // `UiCommand` path as key presses (§5.10).
-            if let Some(strip_cmd) = self.show_transport_strip(ui) {
-                self.handle_command(strip_cmd);
-            }
+            // Minimal LIVE/REPLAY status line — see `show_transport_status`'s
+            // doc comment for why this isn't the full interactive strip
+            // anymore. The grid below keeps showing *live* meters
+            // regardless (§5.4: "you must never lose sight of now") — only
+            // the monitored audio is historical.
+            self.show_transport_status(ui);
             ui.separator();
 
             ui.label("Audio devices");
@@ -1027,6 +1224,11 @@ impl eframe::App for MictraceApp {
                 },
             );
         }
+
+        // Per-channel waveform/scrub windows (spec/05 §5.3, M2's UX
+        // resolution) — one deferred viewport per entry in
+        // `open_waveform_windows`, toggled from each card's "Scrub" button.
+        self.show_waveform_windows(ctx);
 
         // Second deferred viewport with animated content: the multi-window bet
         // validation (05 §5.10, 07 §M0). Always shown so it's exercised on every
@@ -1395,5 +1597,40 @@ mod tests {
                 ch.id
             );
         }
+    }
+
+    /// A waveform window's scrub click (`UiCommand::SoloChannel`) must solo
+    /// that exact channel through the same exclusive-solo/toggle-off
+    /// semantics as a plain card click — regardless of keyboard focus,
+    /// which is the whole point of routing scrub clicks through this
+    /// command instead of `ToggleSoloFocused`.
+    #[test]
+    fn solo_channel_command_exclusively_solos_regardless_of_focus() {
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        assert!(
+            app.focused_index != 3,
+            "sanity: the test channel isn't already focus-adjacent"
+        );
+        app.handle_command(UiCommand::SoloChannel(3));
+        assert_eq!(app.selection, ListenSelection::Solo(3));
+
+        // Scrubbing a different channel's window replaces the solo, same as
+        // clicking a different card.
+        app.handle_command(UiCommand::SoloChannel(5));
+        assert_eq!(app.selection, ListenSelection::Solo(5));
+
+        // Scrubbing the already-soloed channel's window releases it, same
+        // as clicking the same card twice.
+        app.handle_command(UiCommand::SoloChannel(5));
+        assert_eq!(app.selection, ListenSelection::None);
+    }
+
+    #[test]
+    fn export_channel_now_rejects_an_empty_range_without_a_running_session() {
+        // No audio session running: `export_channel_now` must return early
+        // (no session to read from) rather than panic on `session.audio`.
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        app.export_channel_now(7);
+        assert!(app.audio.is_none(), "sanity: still no session");
     }
 }
