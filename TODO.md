@@ -215,28 +215,167 @@ program material found it practically imperceptible for this product's actual us
 
 ## M2 — Instant Replay + waveforms (spec/07 §M2)
 
-- [ ] **M2.1** `engine/replay.rs`: in-RAM i16 ring per channel (u64 monotonic write
-      cursor), f32→i16 append, absolute-sample-time addressing (02 §2.3).
+- [x] (2026-07-17) **M2.1** `engine/replay.rs`: in-RAM i16 ring per channel (u64 monotonic
+      write cursor), f32→i16 append, absolute-sample-time addressing (02 §2.3).
       Tests: wraparound reads valid, reads behind cursor are exact.
-- [ ] **M2.2** Replay RAM accounting: configurable window length, per-channel +
+      _(Landed by resolving this branch's spec divergence (PR #1) toward `main`: the
+      branch was built against the pre-`b49111a` spec (mmap ring files + a T2 msync
+      flusher), with an all-RAM backing already implemented behind it (originally
+      `--replay-ram`, the branch's M2.8). Resolution made RAM the *only* backing per
+      the revised spec/01 §memory budget: `mod map` (mmap), `ReplayFlusher`, and
+      `mictrace-server/src/replay_flusher.rs` (T2) are deleted outright;
+      `ReplayWriter`/`ReplayReader` lost their `WriterStorage`/`ReaderStorage` enums
+      (one variant left, so each collapsed to a single `Arc<ReplayRing>`) and the
+      `_ram` naming (`create_ram`→`create`, `open_ram`→`open`,
+      `ReplayRamHandle`→`ReplayHandle`) since RAM is no longer a special mode.
+      `memmap2` dropped from the workspace entirely. The seqlock protocol (reserve
+      cursor published before sample stores, write cursor after) and every test
+      carried over unchanged — the RAM backing's tests already covered wraparound,
+      concurrent torn-read safety, and bit-for-bit WAV export, so removing the file
+      backing meant deleting its half of each test, not writing new ones.
+      `mictrace-engine`'s `#![deny(unsafe_code)]` (added for the mmap module) reverts
+      to `#![forbid(unsafe_code)]` — nothing in the crate needs `unsafe` anymore.
+      `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings`, and
+      `cargo test --workspace` are all clean.
+      Follow-up: CI's `miri` job (`cargo +nightly miri test -p mictrace-engine`,
+      the whole crate, not just `ring.rs` despite the job's name) hit the
+      GitHub Actions 60-minute job ceiling post-resolution. Root cause: `mmap`
+      was never actually interpretable by Miri, so the crate's Miri run had
+      silently never exercised anything past that failure before — deleting
+      `mod map` made the crate genuinely Miri-clean for the first time, which
+      surfaced two real, previously-invisible issues on the same CI run:
+      (1) `replay::tests::create_defaults_to_300s_capacity` allocates the full
+      300 s/48 kHz default ring (14.4M `AtomicI16` elements) — that allocation
+      alone ran 41+ minutes under Miri's interpreter before the job was
+      killed; `#[cfg_attr(miri, ignore)]`'d, since the arithmetic it checks
+      needs no allocation at that scale and every other test already
+      exercises the real read/write/seqlock paths at capacities from 16 to a
+      few thousand. (2) Three unrelated tests
+      (`meters::silence_reads_floor_and_no_clip`,
+      `meters::rms_window_forgets_old_loud_blocks`,
+      `decimate::silence_reads_floor_on_the_timeline`) failed outright under
+      Miri: `linear_to_db`'s floor case computed
+      `log10(x.max(floor_linear))` and relied on that round-tripping to
+      bit-exact `FLOOR_DB`, which happens to hold under native libm but not
+      under Miri's — a real, pre-existing (M1.2) numerical fragility that
+      Miri simply never got the chance to catch before. Fixed by making
+      `linear_to_db` short-circuit to the exact `FLOOR_DB` constant at/below
+      the floor's linear equivalent instead of trusting the round-trip.
+      (`replay.rs`'s own concurrent seqlock test was also `#[cfg(miri)]`-
+      scaled down first, on the reasonable but ultimately wrong guess that
+      it was the timeout's cause — it wasn't the dominant cost, but the
+      scaling is still a legitimate improvement, kept.) Verified locally with
+      `cargo test --workspace` (real Miri itself not re-run locally — no
+      network access to install the nightly+Miri toolchain in this
+      environment — confirmed instead via the actual CI run that reproduced
+      both issues).)_
+- [x] (2026-07-17) **M2.2** Replay RAM accounting: configurable window length, per-channel +
       total usage computed and surfaced to the UI (01 §memory)
-- [ ] **M2.3** Replay read path: per-listener replay cursor feeds mixbus instead of
+      _(`--replay-seconds=N` (cli.rs) makes the window configurable, defaulting to
+      `REPLAY_SECONDS` (300 s); `ReplayHandle::ram_bytes()` and the free
+      `replay::ram_bytes_for(sample_rate, window_secs)` give per-channel usage
+      before and after a ring exists, and `ReplayStore::total_ram_bytes()` sums
+      the session's actual usage. Surfaced in the Diagnostics window ("Replay
+      RAM: X.X MB") and, when low, as a banner in the main window (see M2.8).
+      Verified live: running the real binary on this machine, a 1-channel
+      session reported exactly 28.8 MB, matching spec/01's own worked example.)_
+- [x] (2026-07-17) **M2.3** Replay read path: per-listener replay cursor feeds mixbus instead of
       live tap; seek + play (scrub); LIVE snap-back (02 §2.3, 05 §5.4)
-- [ ] **M2.4** `export_wav(range, path)` — sample-accurate WAV i16; test against a
+      _(Backing-agnostic as designed — `engine/transport.rs`'s `Transport` state
+      machine, the click-free two-tick fade, and the tick-thread wiring in
+      `mictrace-server`/`mictrace-desktop` needed no changes for the RAM-only
+      resolution beyond dropping the T2/flusher registration calls and switching
+      tests off file-path-based ring construction.)_
+- [x] (2026-07-17) **M2.4** `export_wav(range, path)` — sample-accurate WAV i16; test against a
       reference capture bit-for-bit
-- [ ] **M2.5** `engine/decimate.rs`: one pass → 60 col/s min/max waveform + 1 Hz
+      _(Backing-agnostic; carried over unchanged except construction now goes
+      through the RAM-only `ReplayReader::open(&handle)`.)_
+- [x] (2026-07-16) **M2.5** `engine/decimate.rs`: one pass → 60 col/s min/max waveform + 1 Hz
       timeline series (RMS/peak; SCP joins in M3) (02 §2.7)
-- [ ] **M2.6** Card half-waveform: unipolar `max(|min|,|max|)` per column, ~60 s
+      _(Untouched by the resolution — never touched replay storage.)_
+- [x] (2026-07-16) **M2.6** Card half-waveform: unipolar `max(|min|,|max|)` per column, ~60 s
       window, UI-side re-decimation to card width (05 §5.2)
-- [ ] **M2.7** Transport strip: LIVE/⏪10s/⏯/cursor time/5-min scrub bar/export;
+      _(Untouched by the resolution.)_
+- [x] (2026-07-17) **M2.7** Transport strip: LIVE/⏪10s/⏯/cursor time/5-min scrub bar/export;
       amber styling while in replay; grid keeps showing live meters (05 §5.4)
-- [ ] **M2.8** Low-memory guard: warn when window length × channel count exceeds
+      _(Backing-agnostic per the branch's own notes; the resolution removed the pin
+      toggle entirely (`UiCommand::ToggleReplayPin`, the disk-vs-RAM pin button)
+      since it only ever meant something for the now-deleted disk backing — "pin"
+      per the revised spec/02 §2.3 is "export it" (this task's existing [Export]
+      button), not a toggle. The strip now always shows a "RAM replay (not kept on
+      exit)" readout. Export-worker tests were rewritten from real ring files to
+      `ReplayHandle`s; behavior is otherwise unchanged.)_
+      Follow-up UX revision: the always-visible strip was moved off the main
+      screen per user feedback — it crowded the channel grid it sat above,
+      and a global strip covering "whatever's currently selected" doesn't
+      match spec/05 §5.2's actual design (a per-card control opening a
+      dedicated per-channel window) or the reference product this design
+      follows. Replaced with: (1) a minimal main-screen status line — just
+      the LIVE/REPLAY readout, no buttons, no scrub bar (L/R/P/E keyboard
+      shortcuts untouched); (2) a new "Scrub" button on each card, next to
+      🎧, opening a per-channel waveform/scrub window — a scoped-down slice
+      of spec/05 §5.3's Timeline Window (audio lane only; SCP/RF lanes stay
+      M3.13's job), multiple may be open at once (§5.1). Scrubbing there
+      solos that channel and seeks in one motion (`UiCommand::SoloChannel`)
+      — the familiar "click a moment, hear it" — since there is still only one
+      shared per-listener replay cursor (§5.4's architecture untouched, just
+      relocated in the UI). The waveform plot now spans the *actual*
+      configured replay window rather than a hardcoded 60 s/300 s slice:
+      `ChannelDecimator`, `LatestWaveforms`, and every viewmodel transport/
+      scrub function gained an explicit `window_secs` parameter (previously
+      `WAVEFORM_WINDOW_SECS`/`SCRUB_BAR_SECONDS` constants), threaded from
+      `--replay-seconds` (M2.2) end to end. Verified live: running the real
+      binary, opening a channel's Scrub window, and clicking its waveform
+      correctly seeked (main-screen readout flipped to "REPLAY -02:29.1
+      (playing)"), auto-soloed (🎧 turned amber), and the window's own
+      Export button ran a real export — which correctly rejected a range
+      the live writer had overwritten mid-copy rather than exporting torn
+      audio (the seqlock protection working as designed, not a bug).
+      Second follow-up (per user feedback): the scrub window's Export
+      button now pops a native Save-As dialog (`rfd`) so the user can
+      rename/relocate the file, instead of auto-naming into
+      `export_output_dir()` (still the dialog's default starting
+      directory). The main screen's whole-selection export (`E` key,
+      `UiCommand::TransportExport`/`start_export`/`export_plan`, multi-
+      channel auto-named) was removed outright at the user's request — it
+      had no visible button, only the undocumented `E` shortcut, so the
+      per-channel scrub-window Export is now the one export path. `L/R/P`
+      keyboard shortcuts are unaffected; a new `>>10s`/`TransportJumpForward10s`
+      (`TransportCommand::JumpForward`) button was added alongside them for
+      the scrub window's full transport bar (`|< << || > >> >|`).
+- [x] (2026-07-17) **M2.8** Low-memory guard: warn when window length × channel count exceeds
       available RAM; replay is transient, "pin" = export to WAV (02 §2.3)
-- [ ] **M2.9** Criterion bench: replay write throughput, 128 ch sustained
+      _(`mictrace-server::memory::available_bytes()` (new module, `sysinfo`,
+      isolated so the dependency doesn't spread past this one file) reports
+      free system RAM cross-platform. `start_audio` compares the theoretical
+      need (`needed_replay_ram_bytes`, i.e. window × channel count × 2 B/sample
+      — computed before any ring exists, so a degraded per-channel allocation
+      can't under-report the real ask) against it; a `None` report (query
+      itself looks broken) is treated as "don't know," never as "fine." The
+      guard is advisory — the session still starts either way, matching the
+      spec's "warn," not "block." A yellow banner in the main window plus a
+      line in Diagnostics surface it; "pin" = export to WAV was already true
+      once M2.7's pin-to-disk toggle was removed in the resolution — nothing
+      further needed there. No fixed threshold beyond "needed > available";
+      not tested against an artificially constrained machine (no reliable
+      cross-platform way to fake `sysinfo`'s report in a unit test), so the
+      comparison itself is trusted but its trigger point is unverified live.)_
+- [x] (2026-07-17) **M2.9** Criterion bench: replay write throughput, 128 ch sustained
+      _(`benches/replay_write.rs` re-pointed from disk-backed to RAM-backed rings —
+      same 128-channel, 240-frame-tick-block shape, same CI wiring (hard-fail at the
+      1,250,000 ns tick ceiling, non-fatal >150% warning against the baseline file).
+      Baseline re-measured on the same local Apple-silicon host post-resolution:
+      24,959 ns/iter (down from the disk-backed 32,819 ns/iter — no page-fault/msync-
+      adjacent overhead to pay), baseline file updated to 25000.)_
 - [ ] **M2.10** ⛔ HUMAN RAM soak: 128 ch × 5 min rolling window sustained — memory
       stable at budget (~3.7 GB, usage visible in UI); scrub-to-any-point < 100 ms
+      _(Not run — needs a human with a 128-channel source and real time to sustain
+      it. M2.2's usage UI now exists ("Replay RAM: X.X MB" in Diagnostics) and was
+      verified live at 1 channel, but the sustained 128-channel/5-minute figure
+      itself is unverified.)_
 
-**Gate:** 07 §M2 acceptance (M2.4 test + M2.10).
+**Gate:** 07 §M2 acceptance (M2.4 test + M2.10). M2.10 remains open (⛔ HUMAN) —
+M2 is not done until it runs.
 
 ## M3 — Detection: SCP + LTC + alerts (spec/07 §M3, spec/08)
 

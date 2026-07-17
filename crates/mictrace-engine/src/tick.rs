@@ -16,10 +16,29 @@ use crate::meters::{ChannelMeter, MeterFrame};
 use crate::mixbus::{soft_clip, ListenSelection};
 use crate::ring::SampleRing;
 
+/// Which per-channel blocks feed the monitor mix this tick (spec/02 §2.3:
+/// "a replay cursor per listener feeds the monitor mix *instead of* the live
+/// tap"). The engine never reads the replay rings itself — the host fills
+/// the selected channels' blocks via [`EngineTick::replay_block_mut`] before
+/// the tick when this is `Replay` (the rings' `ReplayWriter`s live on the
+/// same thread, so those reads are plain same-thread copies).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MixTap {
+    /// The blocks just drained from the input rings.
+    Live,
+    /// The pre-filled replay scratch blocks.
+    Replay,
+    /// Zeros (replay is paused). Metering still runs on the live blocks —
+    /// the grid must keep showing *now* even while the audio is historical
+    /// (spec/05 §5.4).
+    Silence,
+}
+
 pub struct EngineTick {
     block_len: usize,
     meters: Vec<ChannelMeter>,
     scratch: Vec<Vec<f32>>,
+    replay_scratch: Vec<Vec<f32>>,
     frames: Vec<MeterFrame>,
     mix_scratch: Vec<[f32; 2]>,
 }
@@ -30,6 +49,9 @@ impl EngineTick {
             .map(|c| ChannelMeter::new(c as u32, sample_rate))
             .collect();
         let scratch = (0..channel_count)
+            .map(|_| vec![0.0f32; block_len])
+            .collect();
+        let replay_scratch = (0..channel_count)
             .map(|_| vec![0.0f32; block_len])
             .collect();
         let frames = vec![
@@ -46,6 +68,7 @@ impl EngineTick {
             block_len,
             meters,
             scratch,
+            replay_scratch,
             frames,
             mix_scratch,
         }
@@ -59,14 +82,46 @@ impl EngineTick {
         self.block_len
     }
 
-    /// One tick. `inputs[ch]` is the ring for channel `ch`; missing/short
-    /// entries underrun as silence rather than panicking. Returns the fresh
-    /// per-channel meter frames and the mixed dual-mono output block, both
-    /// borrowed from buffers owned by `self`.
+    /// The live block last drained for channel `ch` (empty if out of range).
+    /// The host's replay write path appends exactly this to the channel's
+    /// `ReplayWriter` after each tick (spec/02 §2.1's "replay ring" stage).
+    pub fn channel_block(&self, ch: usize) -> &[f32] {
+        self.scratch.get(ch).map_or(&[], |b| b.as_slice())
+    }
+
+    /// The replay scratch block for channel `ch`, for the host to fill (from
+    /// the channel's replay ring at the transport cursor) before a
+    /// [`MixTap::Replay`] tick. Pre-allocated in `new`; filling it is pure
+    /// stores, keeping the tick path allocation-free.
+    pub fn replay_block_mut(&mut self, ch: usize) -> Option<&mut [f32]> {
+        self.replay_scratch.get_mut(ch).map(|b| b.as_mut_slice())
+    }
+
+    /// One live tick: [`run_with`](Self::run_with) at the live tap, unfaded.
     pub fn run(
         &mut self,
         inputs: &[&SampleRing],
         selection: &ListenSelection,
+    ) -> (&[MeterFrame], &[[f32; 2]]) {
+        self.run_with(inputs, selection, MixTap::Live, (1.0, 1.0))
+    }
+
+    /// One tick. `inputs[ch]` is the ring for channel `ch`; missing/short
+    /// entries underrun as silence rather than panicking. Every input ring is
+    /// always drained and metered — the tap only decides what feeds the
+    /// monitor mix, never what the grid shows (spec/05 §5.4: while in replay
+    /// "the grid keeps showing *live* meters"). `fade` is a linear gain ramp
+    /// `(start, end)` applied across the mixed block after the soft clip;
+    /// the transport (`crate::transport`) uses it to make live/replay
+    /// switches, seeks, and pause/resume click-free. Returns the fresh
+    /// per-channel meter frames and the mixed dual-mono output block, both
+    /// borrowed from buffers owned by `self`.
+    pub fn run_with(
+        &mut self,
+        inputs: &[&SampleRing],
+        selection: &ListenSelection,
+        tap: MixTap,
+        fade: (f32, f32),
     ) -> (&[MeterFrame], &[[f32; 2]]) {
         for ch in 0..self.scratch.len() {
             let buf = &mut self.scratch[ch];
@@ -81,28 +136,42 @@ impl EngineTick {
             *slot = [0.0, 0.0];
         }
 
-        match selection {
-            ListenSelection::None => {}
-            ListenSelection::Solo(channel) => {
-                if let Some(buf) = self.scratch.get(*channel as usize) {
-                    for (slot, &s) in self.mix_scratch.iter_mut().zip(buf.iter()) {
-                        slot[0] = s;
+        // Field-disjoint borrows: `source` borrows only the chosen scratch
+        // field, so `self.mix_scratch` stays mutably borrowable below.
+        let source = match tap {
+            MixTap::Live => Some(&self.scratch),
+            MixTap::Replay => Some(&self.replay_scratch),
+            MixTap::Silence => None,
+        };
+        if let Some(source) = source {
+            match selection {
+                ListenSelection::None => {}
+                ListenSelection::Solo(channel) => {
+                    if let Some(buf) = source.get(*channel as usize) {
+                        for (slot, &s) in self.mix_scratch.iter_mut().zip(buf.iter()) {
+                            slot[0] = s;
+                        }
                     }
                 }
-            }
-            ListenSelection::Multi(trims) => {
-                for (channel, trim) in trims {
-                    if let Some(buf) = self.scratch.get(*channel as usize) {
-                        for (slot, &s) in self.mix_scratch.iter_mut().zip(buf.iter()) {
-                            slot[0] += s * trim;
+                ListenSelection::Multi(trims) => {
+                    for (channel, trim) in trims {
+                        if let Some(buf) = source.get(*channel as usize) {
+                            for (slot, &s) in self.mix_scratch.iter_mut().zip(buf.iter()) {
+                                slot[0] += s * trim;
+                            }
                         }
                     }
                 }
             }
         }
 
-        for slot in self.mix_scratch.iter_mut() {
-            let clipped = soft_clip(slot[0]);
+        // Soft clip, then the fade ramp — post-clip so a ramp-down truly
+        // lands on zero at the block's last sample (the click-free contract).
+        let (fade_start, fade_end) = fade;
+        let denom = self.mix_scratch.len().saturating_sub(1).max(1) as f32;
+        for (i, slot) in self.mix_scratch.iter_mut().enumerate() {
+            let gain = fade_start + (fade_end - fade_start) * (i as f32 / denom);
+            let clipped = soft_clip(slot[0]) * gain;
             *slot = [clipped, clipped];
         }
 
@@ -152,6 +221,75 @@ mod tests {
             assert!((frame[0] - 0.3).abs() < 1e-5);
             assert_eq!(frame[0], frame[1]);
         }
+    }
+
+    #[test]
+    fn replay_tap_mixes_replay_blocks_but_meters_stay_live() {
+        let ring0 = ring_with(&[0.8; 8]); // hot live input
+        let inputs: Vec<&SampleRing> = vec![&ring0];
+        let mut tick = EngineTick::new(1, 8, 48_000);
+        if let Some(block) = tick.replay_block_mut(0) {
+            block.fill(0.25);
+        }
+        let (frames, out) = tick.run_with(
+            &inputs,
+            &ListenSelection::solo(0),
+            MixTap::Replay,
+            (1.0, 1.0),
+        );
+        for frame in out {
+            assert!(
+                (frame[0] - 0.25).abs() < 1e-5,
+                "mix must come from the replay block, got {}",
+                frame[0]
+            );
+        }
+        // The grid must keep showing *now*: the meter saw the 0.8 live block.
+        assert!(frames[0].peak_db > -3.0, "got {}", frames[0].peak_db);
+    }
+
+    #[test]
+    fn silence_tap_outputs_zeros_despite_hot_inputs() {
+        let ring0 = ring_with(&[0.9; 8]);
+        let inputs: Vec<&SampleRing> = vec![&ring0];
+        let mut tick = EngineTick::new(1, 8, 48_000);
+        if let Some(block) = tick.replay_block_mut(0) {
+            block.fill(0.9); // stale replay data must not leak either
+        }
+        let (_frames, out) = tick.run_with(
+            &inputs,
+            &ListenSelection::solo(0),
+            MixTap::Silence,
+            (1.0, 1.0),
+        );
+        assert!(out.iter().all(|f| *f == [0.0, 0.0]));
+    }
+
+    #[test]
+    fn fade_ramp_hits_exact_endpoints() {
+        let ring0 = ring_with(&[0.5; 8]);
+        let inputs: Vec<&SampleRing> = vec![&ring0];
+        let mut tick = EngineTick::new(1, 8, 48_000);
+        // Ramp-down: full gain at sample 0, exactly zero at the last sample.
+        let (_f, out) = tick.run_with(&inputs, &ListenSelection::solo(0), MixTap::Live, (1.0, 0.0));
+        assert!((out[0][0] - 0.5).abs() < 1e-5, "got {}", out[0][0]);
+        assert_eq!(out[7][0], 0.0, "ramp-down must land on exactly zero");
+        // Ramp-up: exactly zero at sample 0.
+        let ring0 = ring_with(&[0.5; 8]);
+        let inputs: Vec<&SampleRing> = vec![&ring0];
+        let (_f, out) = tick.run_with(&inputs, &ListenSelection::solo(0), MixTap::Live, (0.0, 1.0));
+        assert_eq!(out[0][0], 0.0, "ramp-up must start from exactly zero");
+        assert!((out[7][0] - 0.5).abs() < 1e-5, "got {}", out[7][0]);
+    }
+
+    #[test]
+    fn channel_block_exposes_the_drained_live_block() {
+        let ring0 = ring_with(&[0.3; 4]);
+        let inputs: Vec<&SampleRing> = vec![&ring0];
+        let mut tick = EngineTick::new(1, 4, 48_000);
+        let _ = tick.run(&inputs, &ListenSelection::None);
+        assert_eq!(tick.channel_block(0), &[0.3; 4]);
+        assert!(tick.channel_block(99).is_empty(), "OOB reads as empty");
     }
 
     #[test]

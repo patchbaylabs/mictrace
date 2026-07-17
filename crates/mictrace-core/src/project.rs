@@ -116,20 +116,22 @@ impl Default for Autosave {
 mod tests {
     use super::*;
 
+    /// Unique per call — PID plus a process-wide counter, not a timestamp:
+    /// two parallel test threads can read identical `SystemTime` nanos, and
+    /// colliding paths also collide on `save`'s derived `.tmp` file (one
+    /// thread's rename consumes the other's temp file).
     fn temp_path(name: &str) -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         std::env::temp_dir().join(format!(
             "mictrace-test-{}-{}-{name}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock")
-                .as_nanos()
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ))
     }
 
     #[test]
     fn save_then_load_round_trips() {
-        let path = temp_path("project.mictrace");
+        let path = temp_path("round-trip.mictrace");
         let mut project = Project::default();
         project.patch.set(1, 1);
         project.channels.push(ChannelEntry {
@@ -144,7 +146,7 @@ mod tests {
 
     #[test]
     fn second_save_rotates_previous_into_bak() {
-        let path = temp_path("project.mictrace");
+        let path = temp_path("rotate-bak.mictrace");
         let mut first = Project::default();
         first.channels.push(ChannelEntry {
             id: 1,

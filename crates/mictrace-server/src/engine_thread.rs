@@ -1,9 +1,15 @@
 //! Engine tick thread — T1 (spec/01-architecture.md §threads): a plain OS
 //! thread (not async), woken every ~5 ms with elevated priority. Each wake:
-//! drains input rings through `EngineTick` (meters + mix), writes the mixed
-//! block to the output ring (clock-slip compensation happens inside
-//! `OutputRings::push_frame`), and republishes `MeterFrame`s to a
-//! latest-wins slot at 30 Hz — decoupled from the tick rate so a busy UI
+//! drains input rings through `EngineTick` (meters + mix), appends each
+//! channel's drained block to its in-RAM replay ring (spec/02 §2.1's replay
+//! stage — no flusher thread, nothing to sync to disk), feeds the monitor
+//! mix from either the live tap or the local listener's
+//! replay cursor (spec/02 §2.3, M2.3), writes the mixed block to the output
+//! ring (clock-slip compensation happens inside `OutputRings::push_frame`),
+//! runs each channel's decimator over the drained block (spec/02 §2.7,
+//! publishing completed waveform columns to [`LatestWaveforms`] for the card
+//! half-waveform, M2.6), and republishes `MeterFrame`s + the transport state
+//! to latest-wins slots at 30 Hz — decoupled from the tick rate so a busy UI
 //! drops frames instead of lagging (spec/05-desktop-ui.md §5.10).
 
 use std::collections::VecDeque;
@@ -13,10 +19,13 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use mictrace_core::patch::Patch;
+use mictrace_engine::decimate::{ChannelDecimator, WaveformColumn, WAVEFORM_COLUMNS_PER_SEC};
 use mictrace_engine::meters::MeterFrame;
 use mictrace_engine::mixbus::ListenSelection;
+use mictrace_engine::replay::{i16_to_f32, ReplayWriter};
 use mictrace_engine::ring::SampleRing;
-use mictrace_engine::tick::EngineTick;
+use mictrace_engine::tick::{EngineTick, MixTap};
+use mictrace_engine::transport::{TapSource, Transport, TransportCommand, TransportState};
 
 use crate::capture::OutputRings;
 
@@ -46,6 +55,95 @@ impl LatestMeters {
     /// held across painting.
     pub fn snapshot(&self) -> Vec<MeterFrame> {
         self.0.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+}
+
+/// Card half-waveform window (spec/05 §5.2: "last ~60 s").
+pub const CARD_WAVEFORM_SECS: u32 = 60;
+/// Columns retained per channel for the card window (60 s × 60 col/s).
+pub const CARD_WAVEFORM_COLUMNS: usize = (CARD_WAVEFORM_SECS * WAVEFORM_COLUMNS_PER_SEC) as usize;
+
+/// One channel's published waveform window: a fixed ring addressed by the
+/// decimator's absolute column index (`slot = index % len`), so appends are
+/// pure overwrites and eviction of the oldest column is implicit.
+struct WaveformSlot {
+    columns: Vec<WaveformColumn>,
+    /// One past the newest published column's absolute index.
+    end: u64,
+}
+
+/// Latest-wins snapshot of every channel's card waveform window (05 §5.10:
+/// frame channels are latest-wins, never an unboundedly queued backlog) —
+/// the same pattern as [`LatestMeters`], but as per-channel fixed rings
+/// rather than a whole-frame `Vec` because columns arrive one at a time
+/// (~60/s per channel) and the UI only ever wants the current window, not a
+/// backlog of deltas. Cheap to clone; every clone shares the same slots.
+#[derive(Clone)]
+pub struct LatestWaveforms(Arc<Mutex<Vec<WaveformSlot>>>);
+
+impl LatestWaveforms {
+    /// One fixed ring per channel — `window_secs * WAVEFORM_COLUMNS_PER_SEC`
+    /// columns, matching the session's actual replay window (M2.2's
+    /// `--replay-seconds`) rather than the card's fixed ~60 s view — sized
+    /// up front so appends and snapshots never grow anything. Unwritten
+    /// slots hold `{0.0, 0.0}` — a session younger than the window reads as
+    /// silence on the left, which the card (and the per-channel scrub
+    /// window, M2.7's spec/05 §5.3 slice) draw as the flat baseline. The
+    /// card takes only the newest [`CARD_WAVEFORM_COLUMNS`] of whatever
+    /// `snapshot_channel` returns — the ring itself is sized to the whole
+    /// window so the scrub window can see all of it.
+    pub fn new(channel_count: usize, window_secs: u32) -> Self {
+        // `.max(1)`: mirrors `ChannelDecimator::new`'s guard — a zero
+        // window would make `columns.len()` zero and every `% len` in
+        // `append`/`snapshot_channel` a division by zero.
+        let window_columns = (window_secs.max(1) as usize) * (WAVEFORM_COLUMNS_PER_SEC as usize);
+        let slots = (0..channel_count)
+            .map(|_| WaveformSlot {
+                columns: vec![WaveformColumn { min: 0.0, max: 0.0 }; window_columns],
+                end: 0,
+            })
+            .collect();
+        Self(Arc::new(Mutex::new(slots)))
+    }
+
+    /// Tick-thread side: publishes freshly completed columns with absolute
+    /// indices `first..first + columns.len()`. The lock brackets only this
+    /// O(columns-this-tick) copy — at ~60 columns/s per channel that's one
+    /// or two stores per call, never the whole window — so it can't stall
+    /// the RT path behind a UI snapshot for longer than one window memcpy.
+    fn append(&self, channel: usize, first: u64, columns: &[WaveformColumn]) {
+        let mut slots = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(slot) = slots.get_mut(channel) else {
+            return;
+        };
+        let len = slot.columns.len() as u64;
+        for (k, &column) in columns.iter().enumerate() {
+            let index = first + k as u64;
+            slot.columns[(index % len) as usize] = column;
+        }
+        slot.end = slot.end.max(first + columns.len() as u64);
+    }
+
+    /// Snapshot for the UI's `ViewModel` layer: copies channel `channel`'s
+    /// full window into `out` (cleared first; capacity is retained, so a
+    /// buffer reused across frames makes this allocation-free once it has
+    /// grown to the window size), oldest column first — right edge = now.
+    /// Columns not yet emitted read as `{0.0, 0.0}` (flat baseline). Returns
+    /// one past the newest column's absolute index; an unknown channel
+    /// leaves `out` empty and returns 0.
+    pub fn snapshot_channel(&self, channel: u32, out: &mut Vec<WaveformColumn>) -> u64 {
+        out.clear();
+        let slots = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(slot) = slots.get(channel as usize) else {
+            return 0;
+        };
+        let len = slot.columns.len() as u64;
+        // The window is [end - len, end); absolute index `i` lives in slot
+        // `i % len`, and `(end + j) % len` walks those slots oldest→newest.
+        for j in 0..len {
+            out.push(slot.columns[((slot.end + j) % len) as usize]);
+        }
+        slot.end
     }
 }
 
@@ -90,6 +188,55 @@ impl TickLoad {
     /// falling behind and resyncing rather than sleeping at all.
     pub fn load_fraction(&self) -> f32 {
         self.last_duration().as_secs_f32() / TICK_INTERVAL.as_secs_f32()
+    }
+}
+
+/// The local listener's transport command queue (spec/05 §5.4's strip;
+/// spec/05 §5.10: every UI action is a `UiCommand`, and transport ones land
+/// here). The UI pushes; the tick thread drains the whole queue once per
+/// tick into its `Transport` — the lock brackets only that O(few-commands)
+/// hand-off, never the tick's DSP or an msync. A queue rather than a
+/// latest-wins slot because commands compose (seek then pause must do both).
+#[derive(Clone, Default)]
+pub struct TransportControl(Arc<Mutex<Vec<TransportCommand>>>);
+
+impl TransportControl {
+    pub fn send(&self, cmd: TransportCommand) {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).push(cmd);
+    }
+
+    /// Tick-thread side: applies and clears every queued command.
+    /// `Vec::drain` frees nothing (`TransportCommand` is `Copy` and the
+    /// capacity is kept), so this stays allocation-free on the RT path.
+    fn apply_to(&self, transport: &mut Transport, live_edge: u64) {
+        let mut queue = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        for cmd in queue.drain(..) {
+            transport.command(cmd, live_edge);
+        }
+    }
+}
+
+/// What the transport strip renders (spec/05 §5.4): the listener's state
+/// plus the live edge, so "how far behind now" is plain arithmetic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TransportSnapshot {
+    pub state: TransportState,
+    /// Absolute sample time of "now" on the replay clock.
+    pub live_edge: u64,
+}
+
+/// Latest-wins snapshot of the transport state, published at the meter
+/// cadence (same pattern as [`LatestMeters`]).
+#[derive(Clone, Default)]
+pub struct LatestTransport(Arc<Mutex<TransportSnapshot>>);
+
+impl LatestTransport {
+    fn publish(&self, snapshot: TransportSnapshot) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = snapshot;
+    }
+
+    pub fn snapshot(&self) -> TransportSnapshot {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner())
     }
 }
 
@@ -193,6 +340,54 @@ fn elevate_to_realtime() {
     }
 }
 
+/// Fills the tick's replay scratch for every channel in `selection` from its
+/// replay ring at absolute time `start` (spec/02 §2.3: the replay cursor
+/// feeds the monitor mix instead of the live tap). Reads go through the
+/// same-thread `ReplayWriter`s — no cross-thread reader, no synchronization.
+/// Missing writers or short reads (the seek aged out of the 300 s window, or
+/// the cursor is holding at the live edge) pad with silence, never panic.
+fn fill_replay_blocks(
+    tick: &mut EngineTick,
+    writers: &[Option<ReplayWriter>],
+    selection: &ListenSelection,
+    start: u64,
+    i16_scratch: &mut [i16],
+) {
+    match selection {
+        ListenSelection::None => {}
+        ListenSelection::Solo(channel) => {
+            fill_replay_block(tick, writers, *channel, start, i16_scratch);
+        }
+        ListenSelection::Multi(trims) => {
+            for &channel in trims.keys() {
+                fill_replay_block(tick, writers, channel, start, i16_scratch);
+            }
+        }
+    }
+}
+
+fn fill_replay_block(
+    tick: &mut EngineTick,
+    writers: &[Option<ReplayWriter>],
+    channel: u32,
+    start: u64,
+    i16_scratch: &mut [i16],
+) {
+    let Some(block) = tick.replay_block_mut(channel as usize) else {
+        return;
+    };
+    let n = writers
+        .get(channel as usize)
+        .and_then(|w| w.as_ref())
+        .map_or(0, |w| w.read_at(start, i16_scratch));
+    for (slot, &sample) in block.iter_mut().zip(i16_scratch[..n].iter()) {
+        *slot = i16_to_f32(sample);
+    }
+    for slot in block[n..].iter_mut() {
+        *slot = 0.0;
+    }
+}
+
 /// Spawns T1. `device_rings[i]` is the ring for physical device input `i`;
 /// each tick, the patch is consulted to fan those out into `channel_count`
 /// logical channels for `EngineTick` (spec/04-data-model.md §Patch: "editing
@@ -200,6 +395,29 @@ fn elevate_to_realtime() {
 /// unpatched channel reads a permanently-empty ring, which `EngineTick`
 /// already treats as silence. The mixed output goes to `output.push_frame`
 /// each tick.
+///
+/// `replay_writers[ch]` is channel `ch`'s replay ring (created by the host
+/// before spawn; `None` disables replay for that channel, e.g. its
+/// allocation was refused). The tick thread owns the writers outright —
+/// appends *and* playback reads happen here, on this one thread, which is
+/// what keeps the replay ring free of cross-thread write/read races. Writers
+/// drop when the thread exits; any [`ReplayHandle`](mictrace_engine::replay::ReplayHandle)
+/// a caller kept (e.g. for the export worker) keeps the ring's memory alive
+/// past that.
+///
+/// `replay_window_secs` must match the window `replay_writers` were actually
+/// created with (M2.2's `--replay-seconds`) — it sizes the decimators' and
+/// [`LatestWaveforms`]' retained history to the same span, so the per-
+/// channel scrub window (spec/05 §5.3) can plot exactly what the replay
+/// ring still holds instead of a window that runs short or pads with stale
+/// zeros.
+//
+// Ten arguments: each is a distinct, individually-owned wire into the tick
+// loop with exactly one production call site (`app.rs`); a bundling struct
+// would only move the same ten names one level down. Revisit if T1 grows
+// more inputs (SCP/LTC land through M3; the decimator is owned inside the
+// thread and surfaces only as the returned `LatestWaveforms`).
+#[allow(clippy::too_many_arguments)]
 pub fn spawn(
     device_rings: Vec<Arc<SampleRing>>,
     patch: SharedPatch,
@@ -207,14 +425,28 @@ pub fn spawn(
     output: Arc<OutputRings>,
     sample_rate: u32,
     block_len: usize,
+    replay_window_secs: u32,
     selection: SharedSelection,
-) -> (EngineThreadHandle, LatestMeters, TickLoad, PendingImpulse) {
+    replay_writers: Vec<Option<ReplayWriter>>,
+    transport_control: TransportControl,
+) -> (
+    EngineThreadHandle,
+    LatestMeters,
+    TickLoad,
+    PendingImpulse,
+    LatestTransport,
+    LatestWaveforms,
+) {
     let meters = LatestMeters::default();
     let meters_for_thread = meters.clone();
+    let waveforms = LatestWaveforms::new(channel_count, replay_window_secs);
+    let waveforms_for_thread = waveforms.clone();
     let tick_load = TickLoad::default();
     let tick_load_for_thread = tick_load.clone();
     let pending_impulse = PendingImpulse::default();
     let pending_impulse_for_thread = pending_impulse.clone();
+    let latest_transport = LatestTransport::default();
+    let latest_transport_for_thread = latest_transport.clone();
     let stop = Arc::new(AtomicBool::new(false));
     let stop_for_thread = stop.clone();
 
@@ -228,6 +460,27 @@ pub fn spawn(
             // stand-in ring for any channel with no current patch entry.
             let silent_ring = SampleRing::new(2);
             let mut refs: Vec<&SampleRing> = Vec::with_capacity(channel_count);
+
+            let mut writers = replay_writers;
+            // Per-channel decimators (spec/02 §2.7), fully sized in `new` so
+            // `process_block` never allocates on this thread (M2.5's
+            // no_alloc coverage).
+            let mut decimators: Vec<ChannelDecimator> = (0..channel_count)
+                .map(|ch| {
+                    ChannelDecimator::new(ch as u32, sample_rate, block_len, replay_window_secs)
+                })
+                .collect();
+            let mut transport = Transport::new();
+            let mut replay_i16 = vec![0i16; block_len];
+            // The absolute sample clock (u64 samples since engine start,
+            // spec/02 §2.3) — one block per tick, shared with the writers'
+            // cursors since each gets exactly one block appended per tick.
+            let mut live_edge: u64 = writers
+                .iter()
+                .flatten()
+                .map(ReplayWriter::write_cursor)
+                .max()
+                .unwrap_or(0);
 
             let mut next_tick = Instant::now();
             let mut next_meter_emit = Instant::now();
@@ -247,7 +500,23 @@ pub fn spawn(
                 }
 
                 let current_selection = selection.get();
-                let (frames, mix) = tick.run(&refs, &current_selection);
+                transport_control.apply_to(&mut transport, live_edge);
+                let plan = transport.tick(block_len as u64, live_edge);
+                let tap = match plan.source {
+                    TapSource::Live => MixTap::Live,
+                    TapSource::Silence => MixTap::Silence,
+                    TapSource::Replay { start } => {
+                        fill_replay_blocks(
+                            &mut tick,
+                            &writers,
+                            &current_selection,
+                            start,
+                            &mut replay_i16,
+                        );
+                        MixTap::Replay
+                    }
+                };
+                let (frames, mix) = tick.run_with(&refs, &current_selection, tap, plan.fade);
 
                 // A queued latency-test impulse takes priority over the real
                 // mix, sample-for-sample, until it's drained — see
@@ -263,9 +532,38 @@ pub fn spawn(
                 let now = Instant::now();
                 if now >= next_meter_emit {
                     meters_for_thread.publish(frames);
+                    latest_transport_for_thread.publish(TransportSnapshot {
+                        state: transport.state(),
+                        live_edge,
+                    });
                     next_meter_emit = now + METER_EMIT_INTERVAL;
                 }
                 tick_load_for_thread.record(tick_start.elapsed());
+
+                // Replay write path (spec/02 §2.1): append each channel's
+                // just-drained block. After `run_with` returns, its borrows
+                // have ended, so `channel_block` is free to re-borrow.
+                for (ch, writer) in writers.iter_mut().enumerate() {
+                    if let Some(writer) = writer {
+                        writer.append(tick.channel_block(ch));
+                    }
+                }
+
+                // Decimation (spec/02 §2.7): the card waveform sees the same
+                // live drained block the meters and replay ring saw — the
+                // grid keeps showing *live* even while a listener is in
+                // replay (spec/05 §5.4). Completed columns publish
+                // immediately; they arrive at ~60/s per channel, so this is
+                // already self-paced — no 30 Hz decoupling needed. The 1 Hz
+                // timeline points stay unpublished until their consumer
+                // (M2.7's timeline window) lands.
+                for (ch, decimator) in decimators.iter_mut().enumerate() {
+                    let block = decimator.process_block(tick.channel_block(ch));
+                    if !block.columns.is_empty() {
+                        waveforms_for_thread.append(ch, block.first_column, block.columns);
+                    }
+                }
+                live_edge += block_len as u64;
 
                 next_tick += TICK_INTERVAL;
                 let now = Instant::now();
@@ -288,6 +586,8 @@ pub fn spawn(
         meters,
         tick_load,
         pending_impulse,
+        latest_transport,
+        waveforms,
     )
 }
 
@@ -353,6 +653,100 @@ mod tests {
         assert_eq!(pending.take_next(), None);
     }
 
+    fn column(min: f32, max: f32) -> WaveformColumn {
+        WaveformColumn { min, max }
+    }
+
+    #[test]
+    fn latest_waveforms_snapshot_is_oldest_first_with_silent_left_padding() {
+        let waveforms = LatestWaveforms::new(1, CARD_WAVEFORM_SECS);
+        waveforms.append(0, 0, &[column(-0.3, 0.1), column(-0.1, 0.7)]);
+
+        let mut out = Vec::new();
+        let end = waveforms.snapshot_channel(0, &mut out);
+        assert_eq!(end, 2);
+        assert_eq!(out.len(), CARD_WAVEFORM_COLUMNS);
+        // Right edge = now: the two published columns are the newest two.
+        assert_eq!(out[CARD_WAVEFORM_COLUMNS - 2], column(-0.3, 0.1));
+        assert_eq!(out[CARD_WAVEFORM_COLUMNS - 1], column(-0.1, 0.7));
+        // Everything older than the session reads as the silent baseline.
+        assert!(out[..CARD_WAVEFORM_COLUMNS - 2]
+            .iter()
+            .all(|c| *c == column(0.0, 0.0)));
+    }
+
+    #[test]
+    fn latest_waveforms_window_wraps_and_keeps_only_the_newest_columns() {
+        let waveforms = LatestWaveforms::new(1, CARD_WAVEFORM_SECS);
+        let total = CARD_WAVEFORM_COLUMNS as u64 + 5;
+        for i in 0..total {
+            let v = i as f32 / total as f32;
+            waveforms.append(0, i, &[column(-v, v)]);
+        }
+
+        let mut out = Vec::new();
+        let end = waveforms.snapshot_channel(0, &mut out);
+        assert_eq!(end, total);
+        assert_eq!(out.len(), CARD_WAVEFORM_COLUMNS);
+        // Oldest surviving column is absolute index 5; newest is total - 1.
+        assert_eq!(out[0], column(-(5.0 / total as f32), 5.0 / total as f32));
+        let newest = (total - 1) as f32 / total as f32;
+        assert_eq!(out[CARD_WAVEFORM_COLUMNS - 1], column(-newest, newest));
+    }
+
+    #[test]
+    fn latest_waveforms_unknown_channel_reads_empty() {
+        let waveforms = LatestWaveforms::new(1, CARD_WAVEFORM_SECS);
+        // Stale contents must be cleared even when the channel is unknown.
+        let mut out = vec![column(1.0, 1.0)];
+        assert_eq!(waveforms.snapshot_channel(7, &mut out), 0);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn spawn_publishes_card_waveform_columns() {
+        // A loud alternating signal: the first completed column (800 drained
+        // samples at 48 kHz) must show both extremes.
+        let device_rings: Vec<Arc<SampleRing>> = vec![Arc::new(SampleRing::new(8192))];
+        for i in 0..4800 {
+            device_rings[0].push(if i % 2 == 0 { 0.8 } else { -0.8 });
+        }
+        let mut patch = Patch::new();
+        patch.map_one_to_one(1);
+        let patch = Arc::new(Mutex::new(patch));
+        let output = Arc::new(OutputRings::new(4096));
+
+        let (handle, _meters, _tick_load, _pending_impulse, _transport, waveforms) = spawn(
+            device_rings,
+            patch,
+            1,
+            output,
+            48_000,
+            240,
+            CARD_WAVEFORM_SECS,
+            SharedSelection::default(),
+            vec![],
+            TransportControl::default(),
+        );
+
+        // Wait (bounded) for the tick thread to complete and publish a column.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut columns = Vec::new();
+        let mut loud = false;
+        while !loud && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            waveforms.snapshot_channel(0, &mut columns);
+            loud = columns.iter().any(|c| c.max > 0.5 && c.min < -0.5);
+        }
+        handle.stop();
+
+        assert!(
+            loud,
+            "the tick thread should have published a waveform column showing the signal"
+        );
+        assert_eq!(columns.len(), CARD_WAVEFORM_COLUMNS);
+    }
+
     #[test]
     fn spawn_runs_ticks_and_stops_cleanly() {
         let device_rings: Vec<Arc<SampleRing>> =
@@ -370,14 +764,17 @@ mod tests {
         let selection = SharedSelection::default();
         selection.set(ListenSelection::solo(0));
 
-        let (handle, meters, _tick_load, _pending_impulse) = spawn(
+        let (handle, meters, _tick_load, _pending_impulse, _transport, _waveforms) = spawn(
             device_rings,
             patch,
             2,
             output.clone(),
             48_000,
             240,
+            CARD_WAVEFORM_SECS,
             selection,
+            vec![],
+            TransportControl::default(),
         );
 
         // Give it a few tick intervals to actually run.
@@ -386,6 +783,199 @@ mod tests {
 
         // Something must have made it to the output ring and/or the meters.
         assert!(output.pop_frame() != [0.0, 0.0] || !meters.snapshot().is_empty());
+    }
+
+    #[test]
+    fn replay_writers_record_and_transport_reports_replay_state() {
+        use mictrace_engine::replay::{ReplayReader, ReplayWriter};
+        use mictrace_engine::transport::TransportState;
+
+        let (writer, ring_handle) = ReplayWriter::create_with_capacity(48_000, 48_000)
+            .unwrap_or_else(|e| panic!("create ring: {e}"));
+
+        let device_rings: Vec<Arc<SampleRing>> = vec![Arc::new(SampleRing::new(4096))];
+        let mut patch = Patch::new();
+        patch.map_one_to_one(1);
+        let patch = Arc::new(Mutex::new(patch));
+        let output = Arc::new(OutputRings::new(4096));
+        let selection = SharedSelection::default();
+        selection.set(ListenSelection::solo(0));
+        let control = TransportControl::default();
+
+        let (handle, _meters, _tick_load, _pending_impulse, latest_transport, _waveforms) = spawn(
+            device_rings,
+            patch,
+            1,
+            output,
+            48_000,
+            240,
+            CARD_WAVEFORM_SECS,
+            selection,
+            vec![Some(writer)],
+            control.clone(),
+        );
+
+        // Let a few ticks record, then scrub back to the start.
+        std::thread::sleep(TICK_INTERVAL * 10);
+        control.send(TransportCommand::Seek(0));
+
+        // Wait (bounded) for the 30 Hz publisher to show the replay state.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut snapshot = latest_transport.snapshot();
+        while !matches!(snapshot.state, TransportState::Replay { .. }) && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+            snapshot = latest_transport.snapshot();
+        }
+        assert!(
+            matches!(snapshot.state, TransportState::Replay { playing: true, .. }),
+            "transport should report replay after a seek, got {:?}",
+            snapshot.state
+        );
+        assert!(snapshot.live_edge > 0, "live edge should have advanced");
+
+        handle.stop();
+
+        // stop() joined the thread and dropped the writer; the handle keeps
+        // the ring's memory alive so a reader still sees everything appended.
+        let reader = ReplayReader::open(&ring_handle);
+        assert!(
+            reader.write_cursor() > 0,
+            "the tick loop should have appended blocks to the replay ring"
+        );
+        assert_eq!(reader.write_cursor() % 240, 0, "whole blocks only");
+    }
+
+    // Spec/05 §5.4: "While in replay, the grid keeps showing *live* meters
+    // (you must never lose sight of now)" — the meter path taps the drained
+    // live blocks regardless of what the transport feeds the monitor mix.
+    //
+    // The recorded history and the live signal are deliberately *different*
+    // so the test discriminates: the ring starts empty, so the first ticks
+    // drain (and record) silence; only then does loud live audio arrive, and
+    // the listener seeks back to the silent start and pauses there. The
+    // transport therefore never feeds the monitor mix anything loud — an
+    // implementation that metered the replay scratch or the monitor mix
+    // instead of the drained live blocks would read silence and fail.
+    //
+    // One trap the assertion must dodge: the RMS meter integrates a 300 ms
+    // sliding window (meters::RMS_WINDOW_MS), so for ~300 ms after the
+    // transition into replay the meters read loud from *pre-transition* live
+    // audio no matter what they tap. Sampling `in_replay && loud` at the
+    // first instant both hold would pass on that leaked window alone; the
+    // test instead waits until replay is reported and then a further 2× the
+    // window, so any loudness it then sees can only come from blocks metered
+    // while the transport was already in replay.
+    #[test]
+    fn meters_keep_showing_live_audio_while_transport_is_in_replay() {
+        use mictrace_engine::replay::ReplayWriter;
+        use mictrace_engine::transport::TransportState;
+
+        let (writer, _handle) = ReplayWriter::create_with_capacity(48_000, 48_000)
+            .unwrap_or_else(|e| panic!("create ring: {e}"));
+
+        // Starts empty: the tick thread underruns to silence, so the replay
+        // ring's opening region records as silence.
+        let device_rings: Vec<Arc<SampleRing>> = vec![Arc::new(SampleRing::new(1 << 20))];
+        let device_rings_pusher = Arc::clone(&device_rings[0]);
+        let mut patch = Patch::new();
+        patch.map_one_to_one(1);
+        let patch = Arc::new(Mutex::new(patch));
+        let output = Arc::new(OutputRings::new(4096));
+        let selection = SharedSelection::default();
+        selection.set(ListenSelection::solo(0));
+        let control = TransportControl::default();
+
+        let (handle, meters, _tick_load, _pending_impulse, latest_transport, _waveforms) = spawn(
+            device_rings,
+            patch,
+            1,
+            output,
+            48_000,
+            240,
+            CARD_WAVEFORM_SECS,
+            selection,
+            vec![Some(writer)],
+            control.clone(),
+        );
+
+        // Let a few ticks record silence, then make the live input loud:
+        // 10 s of a ±0.5 square wave (the tick thread drains 48 k samples/s,
+        // so it stays loud for the whole bounded wait below).
+        std::thread::sleep(TICK_INTERVAL * 10);
+        for i in 0..480_000 {
+            device_rings_pusher.push(if i % 2 == 0 { 0.5 } else { -0.5 });
+        }
+
+        // Scrub back into the silent opening region and pause there, pinning
+        // the replay cursor on history that never gets loud.
+        control.send(TransportCommand::Seek(0));
+        control.send(TransportCommand::TogglePlay);
+
+        // Wait (bounded) until the transport reports the paused replay.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut in_replay = false;
+        while !in_replay && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            in_replay = matches!(
+                latest_transport.snapshot().state,
+                TransportState::Replay { playing: false, .. }
+            );
+        }
+        assert!(in_replay, "transport never reported the paused replay");
+
+        // Outlast the leaked pre-transition window (see the comment above):
+        // 2× the 300 ms RMS window means every sample still integrated was
+        // metered while in replay. The 10 s of pushed live audio drains at
+        // 48 k samples/s, so the live signal is still loud long past this.
+        std::thread::sleep(Duration::from_millis(600));
+
+        // ±0.5 square ≈ -6 dB RMS with the window full; -20 dB leaves
+        // headroom. Snapshot the meters before stop() so both reads see the
+        // running tick thread, then re-check we were still in replay.
+        let loud = meters
+            .snapshot()
+            .iter()
+            .any(|f| f.channel == 0 && f.rms_db > -20.0);
+        let still_in_replay = matches!(
+            latest_transport.snapshot().state,
+            TransportState::Replay { playing: false, .. }
+        );
+        handle.stop();
+
+        assert!(still_in_replay, "transport left replay during the wait");
+        assert!(
+            loud,
+            "the grid's meters must keep showing the live signal while the listener's \
+             transport is in replay (spec/05 §5.4)"
+        );
+    }
+
+    #[test]
+    fn transport_control_queues_and_snapshot_defaults_to_live() {
+        use mictrace_engine::transport::TransportState;
+
+        let control = TransportControl::default();
+        control.send(TransportCommand::Seek(1_000));
+        control.send(TransportCommand::TogglePlay);
+        let mut transport = Transport::new();
+        control.apply_to(&mut transport, 48_000);
+        // Both commands applied in order: seek then pause.
+        assert!(matches!(
+            transport.tick(240, 48_000).source,
+            TapSource::Live // ramp-down tick of the old (live) source
+        ));
+        // Queue drained: a second apply is a no-op.
+        control.apply_to(&mut transport, 48_000);
+
+        let latest = LatestTransport::default();
+        assert_eq!(
+            latest.snapshot(),
+            TransportSnapshot {
+                state: TransportState::Live,
+                live_edge: 0
+            }
+        );
     }
 
     #[test]
@@ -404,14 +994,17 @@ mod tests {
         let selection = SharedSelection::default();
         selection.set(ListenSelection::solo(0));
 
-        let (handle, meters, _tick_load, _pending_impulse) = spawn(
+        let (handle, meters, _tick_load, _pending_impulse, _transport, _waveforms) = spawn(
             device_rings,
             patch,
             2,
             output.clone(),
             48_000,
             240,
+            CARD_WAVEFORM_SECS,
             selection,
+            vec![],
+            TransportControl::default(),
         );
         std::thread::sleep(TICK_INTERVAL * 10);
         handle.stop();
