@@ -6,8 +6,6 @@
 //! replay reads through the same-thread `ReplayWriter`, appends after the
 //! mix), just synchronously and with recognizable per-tick signal values.
 
-use std::path::{Path, PathBuf};
-
 use mictrace_engine::mixbus::ListenSelection;
 use mictrace_engine::replay::{i16_to_f32, ReplayWriter};
 use mictrace_engine::ring::SampleRing;
@@ -18,29 +16,6 @@ const BLOCK: usize = 240;
 const SAMPLE_RATE: u32 = 48_000;
 /// i16 quantization error of the replay ring, plus float slack.
 const REPLAY_TOLERANCE: f32 = 2.0 / 32767.0;
-
-struct TempRing(PathBuf);
-
-impl TempRing {
-    fn new(name: &str) -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "mictrace-playback-{}-{name}.ring",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&path);
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempRing {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
 
 /// The value tick `i`'s whole input block carries — recognizable so the
 /// output tells us exactly *which moment* the mix is playing.
@@ -61,16 +36,13 @@ struct Session {
 }
 
 impl Session {
-    fn new(ring_path: &Path) -> Self {
+    fn new() -> Self {
         Self {
             tick: EngineTick::new(1, BLOCK, SAMPLE_RATE),
             ring: SampleRing::new(2048),
-            writer: ReplayWriter::create_with_capacity(
-                ring_path,
-                SAMPLE_RATE,
-                u64::from(SAMPLE_RATE),
-            )
-            .unwrap_or_else(|e| panic!("create replay ring: {e}")),
+            writer: ReplayWriter::create_with_capacity(SAMPLE_RATE, u64::from(SAMPLE_RATE))
+                .unwrap_or_else(|e| panic!("create replay ring: {e}"))
+                .0,
             transport: Transport::new(),
             selection: ListenSelection::solo(0),
             live_edge: 0,
@@ -132,8 +104,7 @@ fn assert_flat(block: &[f32], expected: f32, what: &str) {
 
 #[test]
 fn seek_replays_history_and_live_snaps_back() {
-    let tmp = TempRing::new("seek-live");
-    let mut session = Session::new(tmp.path());
+    let mut session = Session::new();
 
     // 100 ticks of live listening; the ring now holds ticks 0..100.
     for i in 0..100u64 {
@@ -169,8 +140,7 @@ fn seek_replays_history_and_live_snaps_back() {
 
 #[test]
 fn every_transition_is_click_free() {
-    let tmp = TempRing::new("click-free");
-    let mut session = Session::new(tmp.path());
+    let mut session = Session::new();
 
     // Record everything the listener hears across live -> seek -> pause ->
     // resume -> jump-back -> LIVE, then scan for sample-to-sample jumps. The
@@ -214,8 +184,7 @@ fn every_transition_is_click_free() {
 
 #[test]
 fn pause_is_silence_and_resume_continues_from_the_cursor() {
-    let tmp = TempRing::new("pause-resume");
-    let mut session = Session::new(tmp.path());
+    let mut session = Session::new();
     for _ in 0..50 {
         session.run_tick();
     }
@@ -245,8 +214,7 @@ fn pause_is_silence_and_resume_continues_from_the_cursor() {
 
 #[test]
 fn replay_cursor_holding_at_the_live_edge_pads_with_silence() {
-    let tmp = TempRing::new("edge-hold");
-    let mut session = Session::new(tmp.path());
+    let mut session = Session::new();
     for _ in 0..20 {
         session.run_tick();
     }

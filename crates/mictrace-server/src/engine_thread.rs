@@ -1,9 +1,9 @@
 //! Engine tick thread — T1 (spec/01-architecture.md §threads): a plain OS
 //! thread (not async), woken every ~5 ms with elevated priority. Each wake:
 //! drains input rings through `EngineTick` (meters + mix), appends each
-//! channel's drained block to its replay ring (spec/02 §2.1's replay stage;
-//! the low-priority T2 thread in `replay_flusher` msyncs those pages later),
-//! feeds the monitor mix from either the live tap or the local listener's
+//! channel's drained block to its in-RAM replay ring (spec/02 §2.1's replay
+//! stage — no flusher thread, nothing to sync to disk), feeds the monitor
+//! mix from either the live tap or the local listener's
 //! replay cursor (spec/02 §2.3, M2.3), writes the mixed block to the output
 //! ring (clock-slip compensation happens inside `OutputRings::push_frame`),
 //! runs each channel's decimator over the drained block (spec/02 §2.7,
@@ -387,13 +387,13 @@ fn fill_replay_block(
 /// each tick.
 ///
 /// `replay_writers[ch]` is channel `ch`'s replay ring (created by the host
-/// before spawn; `None` disables replay for that channel, e.g. its file
-/// couldn't be created). The tick thread owns the writers outright — appends
-/// *and* playback reads happen here, on this one thread, which is what keeps
-/// the replay ring free of cross-thread write/read races (T2 only ever
-/// msyncs through its own mapping). Writers drop when the thread exits, so
-/// after [`EngineThreadHandle::stop`] returns the ring files have no live
-/// writer mappings left.
+/// before spawn; `None` disables replay for that channel, e.g. its
+/// allocation was refused). The tick thread owns the writers outright —
+/// appends *and* playback reads happen here, on this one thread, which is
+/// what keeps the replay ring free of cross-thread write/read races. Writers
+/// drop when the thread exits; any [`ReplayHandle`](mictrace_engine::replay::ReplayHandle)
+/// a caller kept (e.g. for the export worker) keeps the ring's memory alive
+/// past that.
 //
 // Nine arguments: each is a distinct, individually-owned wire into the tick
 // loop with exactly one production call site (`app.rs`); a bundling struct
@@ -765,17 +765,10 @@ mod tests {
 
     #[test]
     fn replay_writers_record_and_transport_reports_replay_state() {
-        use mictrace_engine::replay::{channel_ring_path, ReplayReader, ReplayWriter};
+        use mictrace_engine::replay::{ReplayReader, ReplayWriter};
         use mictrace_engine::transport::TransportState;
 
-        let dir = std::env::temp_dir().join(format!(
-            "mictrace-engine-thread-replay-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("mkdir: {e}"));
-        let ring_path = channel_ring_path(&dir, 0);
-        let writer = ReplayWriter::create_with_capacity(&ring_path, 48_000, 48_000)
+        let (writer, ring_handle) = ReplayWriter::create_with_capacity(48_000, 48_000)
             .unwrap_or_else(|e| panic!("create ring: {e}"));
 
         let device_rings: Vec<Arc<SampleRing>> = vec![Arc::new(SampleRing::new(4096))];
@@ -820,17 +813,14 @@ mod tests {
 
         handle.stop();
 
-        // stop() joined the thread, so the writer has been dropped and the
-        // ring file (header cursor included) reflects everything appended.
-        let reader = ReplayReader::open(&ring_path).unwrap_or_else(|e| panic!("reopen ring: {e}"));
+        // stop() joined the thread and dropped the writer; the handle keeps
+        // the ring's memory alive so a reader still sees everything appended.
+        let reader = ReplayReader::open(&ring_handle);
         assert!(
             reader.write_cursor() > 0,
             "the tick loop should have appended blocks to the replay ring"
         );
         assert_eq!(reader.write_cursor() % 240, 0, "whole blocks only");
-
-        drop(reader);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // Spec/05 §5.4: "While in replay, the grid keeps showing *live* meters
@@ -855,18 +845,11 @@ mod tests {
     // while the transport was already in replay.
     #[test]
     fn meters_keep_showing_live_audio_while_transport_is_in_replay() {
-        use mictrace_engine::replay::{channel_ring_path, ReplayWriter};
+        use mictrace_engine::replay::ReplayWriter;
         use mictrace_engine::transport::TransportState;
 
-        let dir = std::env::temp_dir().join(format!(
-            "mictrace-engine-thread-live-meters-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("mkdir: {e}"));
-        let writer =
-            ReplayWriter::create_with_capacity(&channel_ring_path(&dir, 0), 48_000, 48_000)
-                .unwrap_or_else(|e| panic!("create ring: {e}"));
+        let (writer, _handle) = ReplayWriter::create_with_capacity(48_000, 48_000)
+            .unwrap_or_else(|e| panic!("create ring: {e}"));
 
         // Starts empty: the tick thread underruns to silence, so the replay
         // ring's opening region records as silence.
@@ -942,7 +925,6 @@ mod tests {
             "the grid's meters must keep showing the live signal while the listener's \
              transport is in replay (spec/05 §5.4)"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1,10 +1,7 @@
-//! DSP + buffers. No UI, no network; the only I/O is replay's mmap-backed
-//! ring files (see spec/01-architecture.md).
+//! DSP + buffers. No I/O, no UI, no network (see spec/01-architecture.md).
+//! Replay (§2.3) is RAM-resident, so the crate needs no `unsafe` for it.
 #![deny(clippy::unwrap_used, clippy::expect_used)]
-// `deny` rather than `forbid` since M2.1: replay's mmap construction needs
-// `unsafe`, isolated per M0.3 behind the single narrowly-scoped
-// `#[allow(unsafe_code)]` on `replay::map`. Everything else stays safe.
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
 pub mod decimate;
 pub mod meters;

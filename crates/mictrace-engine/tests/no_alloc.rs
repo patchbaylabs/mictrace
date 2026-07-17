@@ -135,60 +135,23 @@ fn decimator_process_block_allocates_nothing_after_init() {
 }
 
 /// M2.1's RT contract: the replay append path runs inside the engine tick, so
-/// it must be pure stores into the pre-sized mapping — no allocation, ever,
-/// including across the wraparound (which is just index arithmetic, not a
-/// buffer move).
+/// it must be pure atomic stores into the ring sized once at construction —
+/// no allocation, ever, including across the wraparound (which is just index
+/// arithmetic, not a buffer move) — and the same for the M2.3 playback reads
+/// through the writer.
 #[test]
-fn replay_append_allocates_nothing_after_init() {
-    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
-    let path = std::env::temp_dir().join(format!(
-        "mictrace-noalloc-replay-{}.ring",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&path);
-
-    // Capacity chosen so the appends below wrap several times.
-    let mut writer = match ReplayWriter::create_with_capacity(&path, 48_000, 1024) {
-        Ok(w) => w,
-        Err(e) => panic!("could not create replay ring for no-alloc test: {e}"),
-    };
-    let block: Vec<f32> = (0..240).map(|i| (i as f32 * 0.01).sin() * 0.5).collect();
-
-    // Warm-up append, mirroring the tick harness above.
-    writer.append(&block);
-
-    let (allocs, _) = allocations_during(|| {
-        for _ in 0..8 {
-            writer.append(&block);
-        }
-    });
-
-    assert_eq!(
-        allocs, 0,
-        "ReplayWriter::append must not allocate once the ring exists"
-    );
-
-    drop(writer);
-    let _ = std::fs::remove_file(&path);
-}
-
-/// M2.8's `--replay-ram` backend shares M2.1's tick-path contract: appends
-/// (and the M2.3 playback reads through the writer) are plain atomic
-/// stores/loads into the slice sized once in `create_ram`, so nothing on the
-/// tick path may allocate once the ring exists — wraps included.
-#[test]
-fn ram_replay_append_and_read_allocate_nothing_after_init() {
+fn replay_append_and_read_allocate_nothing_after_init() {
     let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
 
     // Capacity chosen so the appends below wrap several times.
-    let (mut writer, _handle) = match ReplayWriter::create_ram_with_capacity(48_000, 1024) {
+    let (mut writer, _handle) = match ReplayWriter::create_with_capacity(48_000, 1024) {
         Ok(pair) => pair,
-        Err(e) => panic!("could not create RAM replay ring for no-alloc test: {e}"),
+        Err(e) => panic!("could not create replay ring for no-alloc test: {e}"),
     };
     let block: Vec<f32> = (0..240).map(|i| (i as f32 * 0.01).sin() * 0.5).collect();
     let mut out = [0i16; 240];
 
-    // Warm-up, mirroring the file-backed test above.
+    // Warm-up append, mirroring the tick harness above.
     writer.append(&block);
     let _ = writer.read_at(writer.write_cursor() - 240, &mut out);
 
@@ -201,7 +164,7 @@ fn ram_replay_append_and_read_allocate_nothing_after_init() {
 
     assert_eq!(
         allocs, 0,
-        "the RAM replay append/read path must not allocate once the ring exists"
+        "ReplayWriter::append/read_at must not allocate once the ring exists"
     );
 }
 
@@ -215,13 +178,8 @@ fn replay_playback_tick_allocates_nothing_after_init() {
     let channel_count = 4;
     let block_len = 240;
 
-    let path = std::env::temp_dir().join(format!(
-        "mictrace-noalloc-playback-{}.ring",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&path);
-    let mut writer = match ReplayWriter::create_with_capacity(&path, 48_000, 4096) {
-        Ok(w) => w,
+    let (mut writer, _handle) = match ReplayWriter::create_with_capacity(48_000, 4096) {
+        Ok(pair) => pair,
         Err(e) => panic!("could not create replay ring for no-alloc test: {e}"),
     };
 
@@ -309,7 +267,4 @@ fn replay_playback_tick_allocates_nothing_after_init() {
         allocs, 0,
         "the replay playback tick path must not allocate once warmed up"
     );
-
-    drop(writer);
-    let _ = std::fs::remove_file(&path);
 }
