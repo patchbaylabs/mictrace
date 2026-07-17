@@ -833,6 +833,118 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // Spec/05 §5.4: "While in replay, the grid keeps showing *live* meters
+    // (you must never lose sight of now)" — the meter path taps the drained
+    // live blocks regardless of what the transport feeds the monitor mix.
+    //
+    // The recorded history and the live signal are deliberately *different*
+    // so the test discriminates: the ring starts empty, so the first ticks
+    // drain (and record) silence; only then does loud live audio arrive, and
+    // the listener seeks back to the silent start and pauses there. The
+    // transport therefore never feeds the monitor mix anything loud — an
+    // implementation that metered the replay scratch or the monitor mix
+    // instead of the drained live blocks would read silence and fail.
+    //
+    // One trap the assertion must dodge: the RMS meter integrates a 300 ms
+    // sliding window (meters::RMS_WINDOW_MS), so for ~300 ms after the
+    // transition into replay the meters read loud from *pre-transition* live
+    // audio no matter what they tap. Sampling `in_replay && loud` at the
+    // first instant both hold would pass on that leaked window alone; the
+    // test instead waits until replay is reported and then a further 2× the
+    // window, so any loudness it then sees can only come from blocks metered
+    // while the transport was already in replay.
+    #[test]
+    fn meters_keep_showing_live_audio_while_transport_is_in_replay() {
+        use mictrace_engine::replay::{channel_ring_path, ReplayWriter};
+        use mictrace_engine::transport::TransportState;
+
+        let dir = std::env::temp_dir().join(format!(
+            "mictrace-engine-thread-live-meters-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("mkdir: {e}"));
+        let writer =
+            ReplayWriter::create_with_capacity(&channel_ring_path(&dir, 0), 48_000, 48_000)
+                .unwrap_or_else(|e| panic!("create ring: {e}"));
+
+        // Starts empty: the tick thread underruns to silence, so the replay
+        // ring's opening region records as silence.
+        let device_rings: Vec<Arc<SampleRing>> = vec![Arc::new(SampleRing::new(1 << 20))];
+        let device_rings_pusher = Arc::clone(&device_rings[0]);
+        let mut patch = Patch::new();
+        patch.map_one_to_one(1);
+        let patch = Arc::new(Mutex::new(patch));
+        let output = Arc::new(OutputRings::new(4096));
+        let selection = SharedSelection::default();
+        selection.set(ListenSelection::solo(0));
+        let control = TransportControl::default();
+
+        let (handle, meters, _tick_load, _pending_impulse, latest_transport, _waveforms) = spawn(
+            device_rings,
+            patch,
+            1,
+            output,
+            48_000,
+            240,
+            selection,
+            vec![Some(writer)],
+            control.clone(),
+        );
+
+        // Let a few ticks record silence, then make the live input loud:
+        // 10 s of a ±0.5 square wave (the tick thread drains 48 k samples/s,
+        // so it stays loud for the whole bounded wait below).
+        std::thread::sleep(TICK_INTERVAL * 10);
+        for i in 0..480_000 {
+            device_rings_pusher.push(if i % 2 == 0 { 0.5 } else { -0.5 });
+        }
+
+        // Scrub back into the silent opening region and pause there, pinning
+        // the replay cursor on history that never gets loud.
+        control.send(TransportCommand::Seek(0));
+        control.send(TransportCommand::TogglePlay);
+
+        // Wait (bounded) until the transport reports the paused replay.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut in_replay = false;
+        while !in_replay && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            in_replay = matches!(
+                latest_transport.snapshot().state,
+                TransportState::Replay { playing: false, .. }
+            );
+        }
+        assert!(in_replay, "transport never reported the paused replay");
+
+        // Outlast the leaked pre-transition window (see the comment above):
+        // 2× the 300 ms RMS window means every sample still integrated was
+        // metered while in replay. The 10 s of pushed live audio drains at
+        // 48 k samples/s, so the live signal is still loud long past this.
+        std::thread::sleep(Duration::from_millis(600));
+
+        // ±0.5 square ≈ -6 dB RMS with the window full; -20 dB leaves
+        // headroom. Snapshot the meters before stop() so both reads see the
+        // running tick thread, then re-check we were still in replay.
+        let loud = meters
+            .snapshot()
+            .iter()
+            .any(|f| f.channel == 0 && f.rms_db > -20.0);
+        let still_in_replay = matches!(
+            latest_transport.snapshot().state,
+            TransportState::Replay { playing: false, .. }
+        );
+        handle.stop();
+
+        assert!(still_in_replay, "transport left replay during the wait");
+        assert!(
+            loud,
+            "the grid's meters must keep showing the live signal while the listener's \
+             transport is in replay (spec/05 §5.4)"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn transport_control_queues_and_snapshot_defaults_to_live() {
         use mictrace_engine::transport::TransportState;

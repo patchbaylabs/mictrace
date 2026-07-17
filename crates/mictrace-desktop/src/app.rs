@@ -1,5 +1,6 @@
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -9,9 +10,9 @@ use mictrace_core::patch::Patch;
 use mictrace_core::project::ChannelEntry;
 use mictrace_engine::decimate::WaveformColumn;
 use mictrace_engine::mixbus::ListenSelection;
-use mictrace_engine::replay::{channel_ring_path, ReplayFlusher, ReplayWriter};
+use mictrace_engine::replay::{channel_ring_path, ReplayFlusher, ReplayReader, ReplayWriter};
 use mictrace_engine::ring::SampleRing;
-use mictrace_engine::transport::{TransportCommand, TransportState};
+use mictrace_engine::transport::TransportCommand;
 use mictrace_server::capture::{self, CaptureHost};
 use mictrace_server::device::{self, DeviceInfo, DeviceKind};
 use mictrace_server::engine_thread::{
@@ -26,7 +27,8 @@ use mictrace_server::replay_flusher::{
 use crate::keymap::{command_for_key, UiCommand};
 use crate::patch_editor;
 use crate::viewmodel::{
-    apply_card_click, build_channel_cards, card_waveform_amplitudes, ChannelCardVm, ListenState,
+    apply_card_click, build_channel_cards, build_transport_strip, card_waveform_amplitudes,
+    export_plan, scrub_seek_sample, ChannelCardVm, ExportPlan, ListenState,
 };
 
 /// M1 has no persisted project yet (M2+ wires load/save into the UI), so the
@@ -114,6 +116,85 @@ fn create_replay_rings(
     (writers, Some(dir))
 }
 
+/// Where the transport strip's exports land (spec/02 §2.3's "save this
+/// crackle for the shop" — the file must survive the session, so never the
+/// replay dir, which is deleted on clean stop): the user's home directory,
+/// falling back to the temp dir when the platform reports none. Project
+/// persistence (M2.8+) will move this into the project dir per §2.3.
+fn export_output_dir() -> PathBuf {
+    std::env::home_dir().unwrap_or_else(std::env::temp_dir)
+}
+
+/// Runs one strip export (M2.4's `ReplayReader::export_wav` per channel of
+/// `plan`) and returns the strip's one-line status. Worker-thread only: each
+/// export copies up to the whole 300 s ring (~28.8 MB @ 48 kHz) plus file
+/// I/O. The readers opened here safely coexist with the live tick-thread
+/// writers — reads are seqlock-validated, and a range the writer overwrites
+/// mid-copy fails that channel's export cleanly rather than exporting torn
+/// audio. Failures are per-channel: one bad ring never blocks the others.
+fn run_export(replay_dir: &Path, out_dir: &Path, plan: &ExportPlan) -> String {
+    if let Err(err) = std::fs::create_dir_all(out_dir) {
+        return format!(
+            "Export failed: could not create {}: {err}",
+            out_dir.display()
+        );
+    }
+    let mut exported = 0usize;
+    let mut errors: Vec<String> = Vec::new();
+    for &channel in &plan.channels {
+        match export_channel(replay_dir, out_dir, channel, &plan.range) {
+            Ok(path) => {
+                exported += 1;
+                tracing::info!("exported channel {channel} to {path:?}");
+            }
+            // 1-indexed for display, matching the card/patch-editor labels.
+            Err(err) => errors.push(format!("ch {}: {err}", channel + 1)),
+        }
+    }
+    if errors.is_empty() {
+        format!("Exported {exported} file(s) to {}", out_dir.display())
+    } else {
+        format!(
+            "Exported {exported} file(s) to {}; failed {}",
+            out_dir.display(),
+            errors.join("; ")
+        )
+    }
+}
+
+/// Exports one channel's `range`, clamped to what its ring still holds — the
+/// UI's plan was made against a slightly stale snapshot, and under a live
+/// writer the window keeps moving, so the overlap is what's honestly
+/// exportable (an empty overlap is an error, never a silence-filled WAV;
+/// `export_wav` re-validates the final clamp seqlock-style anyway). The
+/// filename encodes the channel (1-indexed for humans) and the absolute
+/// sample range, so repeated exports of the same audio overwrite their own
+/// file instead of piling up.
+fn export_channel(
+    replay_dir: &Path,
+    out_dir: &Path,
+    channel: u32,
+    range: &Range<u64>,
+) -> std::io::Result<PathBuf> {
+    let reader = ReplayReader::open(&channel_ring_path(replay_dir, channel))?;
+    let valid = reader.valid_range();
+    let clamped = range.start.max(valid.start)..range.end.min(valid.end);
+    if clamped.start >= clamped.end {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "range no longer in the replay window",
+        ));
+    }
+    let path = out_dir.join(format!(
+        "mictrace-ch{:03}-{}-{}.wav",
+        channel + 1,
+        clamped.start,
+        clamped.end
+    ));
+    reader.export_wav(clamped, &path)?;
+    Ok(path)
+}
+
 /// The latency loopback test blocks its thread for ~300ms and must not race
 /// the engine tick thread's reads/writes on the audio rings (see
 /// `mictrace_server::latency::run_loopback_test`'s doc comment), so it runs
@@ -197,6 +278,10 @@ pub struct MictraceApp {
     /// allocates nothing for waveforms (§5.10's "keep painting O(columns)").
     waveform_columns: Vec<WaveformColumn>,
     waveform_amps: Vec<f32>,
+    /// The transport strip's one-line export result ("Exporting…", "Exported
+    /// 2 file(s) to …", or an error), written by the export worker thread
+    /// (see `start_export`) and displayed under the strip until superseded.
+    export_status: Arc<Mutex<Option<String>>>,
 }
 
 impl MictraceApp {
@@ -241,6 +326,7 @@ impl MictraceApp {
             pending_command: None,
             waveform_columns: Vec::with_capacity(CARD_WAVEFORM_COLUMNS),
             waveform_amps: Vec::new(),
+            export_status: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -447,17 +533,25 @@ impl MictraceApp {
         match cmd {
             UiCommand::TransportLive
             | UiCommand::TransportJumpBack10s
-            | UiCommand::TransportTogglePlay => {
+            | UiCommand::TransportTogglePlay
+            | UiCommand::TransportSeek(_) => {
                 if let Some(session) = &self.audio {
                     let transport_cmd = match cmd {
                         UiCommand::TransportLive => TransportCommand::Live,
                         UiCommand::TransportTogglePlay => TransportCommand::TogglePlay,
+                        UiCommand::TransportSeek(sample) => TransportCommand::Seek(sample),
                         _ => TransportCommand::JumpBack(
                             u64::from(session.capture.sample_rate()) * 10,
                         ),
                     };
                     session.transport.send(transport_cmd);
                 }
+                return;
+            }
+            // Export is UI-side work (M2.4's read path), not a tick-thread
+            // transport change, so it never touches the command queue.
+            UiCommand::TransportExport => {
+                self.start_export();
                 return;
             }
             _ => {}
@@ -483,8 +577,177 @@ impl MictraceApp {
             // Already dispatched (and returned) above.
             UiCommand::TransportLive
             | UiCommand::TransportJumpBack10s
-            | UiCommand::TransportTogglePlay => {}
+            | UiCommand::TransportTogglePlay
+            | UiCommand::TransportSeek(_)
+            | UiCommand::TransportExport => {}
         }
+    }
+
+    fn set_export_status(&self, status: &str) {
+        *self.export_status.lock().unwrap_or_else(|p| p.into_inner()) = Some(status.to_string());
+    }
+
+    /// Kicks off the strip's [export] (spec/05 §5.4, wired to M2.4's
+    /// `export_wav`) on a worker thread — never inline in `update()`, since
+    /// an export copies up to ~28.8 MB per channel and does file I/O. The
+    /// worker posts its one-line result into `export_status` for the strip.
+    /// A worker racing `stop_audio` is benign: its `ReplayReader`s were
+    /// opened before the ring dir is deleted (an unlinked-but-mapped file
+    /// stays readable on unix), and a reader that fails to open afterwards
+    /// just reports that channel's export as failed.
+    fn start_export(&mut self) {
+        let Some(session) = &self.audio else {
+            return;
+        };
+        let Some(replay_dir) = session.replay_dir.clone() else {
+            self.set_export_status("Export unavailable: replay is disabled");
+            return;
+        };
+        let snapshot = session.transport_view.snapshot();
+        let sample_rate = session.capture.sample_rate();
+        let focused = self
+            .channels
+            .get(self.focused_index)
+            .map(|ch| u32::from(ch.id));
+        let Some(plan) = export_plan(&self.selection, focused, snapshot, sample_rate) else {
+            self.set_export_status("Nothing to export yet");
+            return;
+        };
+        self.set_export_status("Exporting…");
+        let status = self.export_status.clone();
+        let out_dir = export_output_dir();
+        std::thread::spawn(move || {
+            let message = run_export(&replay_dir, &out_dir, &plan);
+            *status.lock().unwrap_or_else(|p| p.into_inner()) = Some(message);
+        });
+    }
+
+    /// The Instant Replay transport strip (spec/05 §5.4):
+    /// `[LIVE] [<<10 s] [play/pause] [cursor time] [scrub bar 5 min]
+    /// [export]` — always visible while audio runs, prominently amber while
+    /// in replay. The channel grid above keeps rendering *live* meters
+    /// regardless (§5.4: "you must never lose sight of now") — only the
+    /// monitored audio is historical. Every control returns a `UiCommand`
+    /// (§5.10: keys, clicks, and future OSC share one path) for the caller
+    /// to dispatch through `handle_command`, exactly like a key press.
+    fn show_transport_strip(&mut self, ui: &mut egui::Ui) -> Option<UiCommand> {
+        let Some(session) = &self.audio else {
+            return None;
+        };
+        let snapshot = session.transport_view.snapshot();
+        let sample_rate = session.capture.sample_rate();
+        let vm = build_transport_strip(snapshot, sample_rate);
+        let mut cmd = None;
+
+        let amber = egui::Color32::from_rgb(255, 179, 0);
+        let live_green = egui::Color32::from_rgb(46, 200, 87);
+        let readout_color = if vm.in_replay { amber } else { live_green };
+        egui::Frame::group(ui.style())
+            .stroke(if vm.in_replay {
+                egui::Stroke::new(2.0_f32, amber)
+            } else {
+                ui.style().visuals.window_stroke
+            })
+            .fill(if vm.in_replay {
+                // A dark amber wash so the whole strip — not just the
+                // readout — reads as "you are listening to the past".
+                egui::Color32::from_rgb(58, 42, 6)
+            } else {
+                ui.style().visuals.panel_fill
+            })
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    // ASCII/emoji-safe labels rather than the spec sketch's
+                    // dingbats (⏪/⏯/●): see the "pk" font-coverage comment
+                    // in `show_card`.
+                    let live_button = egui::Button::new("LIVE").fill(if vm.in_replay {
+                        ui.visuals().widgets.inactive.bg_fill
+                    } else {
+                        egui::Color32::from_rgb(21, 89, 45)
+                    });
+                    if ui.add(live_button).clicked() {
+                        cmd = Some(UiCommand::TransportLive);
+                    }
+                    if ui.button("<< 10 s").clicked() {
+                        cmd = Some(UiCommand::TransportJumpBack10s);
+                    }
+                    let play_label = if vm.in_replay && vm.playing {
+                        "Pause"
+                    } else {
+                        "Play"
+                    };
+                    if ui.button(play_label).clicked() {
+                        cmd = Some(UiCommand::TransportTogglePlay);
+                    }
+
+                    // Cursor time: "LIVE", or "-MM:SS.T (playing|paused)".
+                    let readout = if vm.in_replay {
+                        format!(
+                            "REPLAY {} ({})",
+                            vm.cursor_label,
+                            if vm.playing { "playing" } else { "paused" }
+                        )
+                    } else {
+                        vm.cursor_label.clone()
+                    };
+                    ui.colored_label(readout_color, readout);
+
+                    // 5-min scrub bar: right edge = now; the dimmed left part
+                    // is the not-yet-recorded extent of a young session.
+                    // Click or drag = seek there and play (spec/02 §2.3:
+                    // scrubbing = seek + play) through the same UiCommand
+                    // path as everything else.
+                    let (rect, response) = ui.allocate_exact_size(
+                        egui::vec2(240.0, 20.0),
+                        egui::Sense::click_and_drag(),
+                    );
+                    let painter = ui.painter();
+                    painter.rect_filled(rect, 3.0, egui::Color32::from_gray(24));
+                    let recorded_w = rect.width() * vm.recorded_fraction.clamp(0.0, 1.0);
+                    painter.rect_filled(
+                        egui::Rect::from_min_max(
+                            egui::pos2(rect.right() - recorded_w, rect.top()),
+                            rect.max,
+                        ),
+                        3.0,
+                        egui::Color32::from_gray(60),
+                    );
+                    let cursor_x = rect.left() + rect.width() * vm.cursor_fraction.clamp(0.0, 1.0);
+                    painter.line_segment(
+                        [
+                            egui::pos2(cursor_x, rect.top()),
+                            egui::pos2(cursor_x, rect.bottom()),
+                        ],
+                        egui::Stroke::new(2.0_f32, readout_color),
+                    );
+                    if response.clicked() || response.dragged() {
+                        if let Some(pos) = response.interact_pointer_pos() {
+                            let fraction = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+                            cmd = Some(UiCommand::TransportSeek(scrub_seek_sample(
+                                fraction,
+                                snapshot.live_edge,
+                                sample_rate,
+                            )));
+                        }
+                    }
+
+                    if ui.button("Export").clicked() {
+                        cmd = Some(UiCommand::TransportExport);
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.small("keys: L = LIVE, R = back 10 s, P = play/pause, E = export");
+                    let status = self
+                        .export_status
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone();
+                    if let Some(status) = status {
+                        ui.small(status);
+                    }
+                });
+            });
+        cmd
     }
 
     fn show_card(&mut self, ui: &mut egui::Ui, card: &ChannelCardVm, index: usize) {
@@ -627,34 +890,14 @@ impl eframe::App for MictraceApp {
                 ui.colored_label(egui::Color32::RED, err);
             }
 
-            // Minimal transport strip (M2.3 control surface; the full
-            // LIVE/rewind/scrub/export strip is M2.7 — spec/05 §5.4). While
-            // in replay the readout is prominently amber; the grid above
-            // keeps showing live meters regardless.
-            if let Some(session) = &self.audio {
-                let snapshot = session.transport_view.snapshot();
-                ui.horizontal(|ui| {
-                    match snapshot.state {
-                        TransportState::Live => {
-                            ui.colored_label(egui::Color32::from_rgb(46, 200, 87), "LIVE");
-                        }
-                        TransportState::Replay { cursor, playing } => {
-                            let rate = session.capture.sample_rate().max(1);
-                            let behind_secs =
-                                snapshot.live_edge.saturating_sub(cursor) as f64 / f64::from(rate);
-                            ui.colored_label(
-                                egui::Color32::from_rgb(255, 179, 0),
-                                format!(
-                                    "REPLAY -{:02}:{:04.1} ({})",
-                                    (behind_secs / 60.0) as u64,
-                                    behind_secs % 60.0,
-                                    if playing { "playing" } else { "paused" },
-                                ),
-                            );
-                        }
-                    }
-                    ui.small("keys: R = back 10 s, P = play/pause, L = LIVE");
-                });
+            // Instant Replay transport strip (M2.7 — spec/05 §5.4):
+            // LIVE / << 10 s / play-pause / cursor time / 5-min scrub bar /
+            // export, prominently amber while in replay. The grid below
+            // keeps showing *live* meters regardless — only the monitored
+            // audio is historical. Strip clicks dispatch through the same
+            // `UiCommand` path as key presses (§5.10).
+            if let Some(strip_cmd) = self.show_transport_strip(ui) {
+                self.handle_command(strip_cmd);
             }
             ui.separator();
 
@@ -918,6 +1161,116 @@ mod tests {
             patched_input_xruns(&rings, &patch),
             rings[0].overruns() + rings[1].overruns()
         );
+    }
+
+    /// Self-cleaning replay dir with one real ring file for export tests;
+    /// unique per test so parallel runners never collide.
+    struct TempReplayDir(PathBuf);
+
+    impl TempReplayDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "mictrace-app-{name}-{}-{}",
+                std::process::id(),
+                std::thread::current()
+                    .name()
+                    .unwrap_or("t")
+                    .replace(':', "_")
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("mkdir {dir:?}: {e}"));
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempReplayDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn run_export_writes_a_wav_through_the_m24_read_path() {
+        let dir = TempReplayDir::new("export-ok");
+        let mut writer =
+            ReplayWriter::create_with_capacity(&channel_ring_path(&dir.0, 0), 48_000, 48_000)
+                .unwrap_or_else(|e| panic!("create ring: {e}"));
+        writer.append(&[0.25_f32; 4_800]);
+
+        let out_dir = dir.0.join("out");
+        let plan = ExportPlan {
+            channels: vec![0],
+            range: 0..4_800,
+        };
+        // The live writer stays open: strip exports run against a recording
+        // session, and `ReplayReader` coexists with it by design.
+        let message = run_export(&dir.0, &out_dir, &plan);
+
+        // Filename is channel (1-indexed) + the clamped absolute range.
+        let wav = out_dir.join("mictrace-ch001-0-4800.wav");
+        let bytes = std::fs::read(&wav).unwrap_or_else(|e| panic!("exported wav: {e}"));
+        // 44-byte canonical header + 4800 i16 samples.
+        assert_eq!(bytes.len(), 44 + 4_800 * 2);
+        assert!(message.contains("Exported 1 file(s)"), "got: {message}");
+        assert!(message.contains(&out_dir.display().to_string()));
+    }
+
+    #[test]
+    fn run_export_clamps_to_what_the_ring_still_holds() {
+        let dir = TempReplayDir::new("export-clamp");
+        let mut writer =
+            ReplayWriter::create_with_capacity(&channel_ring_path(&dir.0, 0), 48_000, 1_000)
+                .unwrap_or_else(|e| panic!("create ring: {e}"));
+        // 2500 samples through a 1000-sample ring: only 1500..2500 survive.
+        writer.append(&[0.5_f32; 2_500]);
+
+        let out_dir = dir.0.join("out");
+        let plan = ExportPlan {
+            channels: vec![0],
+            range: 0..2_500, // the UI's stale snapshot wanted everything
+        };
+        let message = run_export(&dir.0, &out_dir, &plan);
+        assert!(
+            out_dir.join("mictrace-ch001-1500-2500.wav").exists(),
+            "export should clamp to the surviving range; got: {message}"
+        );
+    }
+
+    #[test]
+    fn run_export_reports_per_channel_failures_without_blocking_others() {
+        let dir = TempReplayDir::new("export-partial");
+        let mut writer =
+            ReplayWriter::create_with_capacity(&channel_ring_path(&dir.0, 1), 48_000, 48_000)
+                .unwrap_or_else(|e| panic!("create ring: {e}"));
+        writer.append(&[0.1_f32; 480]);
+
+        let out_dir = dir.0.join("out");
+        let plan = ExportPlan {
+            channels: vec![0, 1], // channel 0 has no ring file at all
+            range: 0..480,
+        };
+        let message = run_export(&dir.0, &out_dir, &plan);
+        assert!(
+            out_dir.join("mictrace-ch002-0-480.wav").exists(),
+            "the healthy channel must still export; got: {message}"
+        );
+        assert!(
+            message.contains("Exported 1 file(s)") && message.contains("ch 1:"),
+            "the missing ring must be reported (1-indexed), got: {message}"
+        );
+    }
+
+    #[test]
+    fn export_channel_rejects_a_fully_aged_out_range() {
+        let dir = TempReplayDir::new("export-aged");
+        let mut writer =
+            ReplayWriter::create_with_capacity(&channel_ring_path(&dir.0, 0), 48_000, 1_000)
+                .unwrap_or_else(|e| panic!("create ring: {e}"));
+        writer.append(&[0.5_f32; 5_000]); // valid range is now 4000..5000
+
+        let err = export_channel(&dir.0, &dir.0, 0, &(0..500))
+            .expect_err("a range with no overlap left must fail, not export silence");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
 
     // Regression test for the M1 channel-indexing bug: `ChannelEntry` ids

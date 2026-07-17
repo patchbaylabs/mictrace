@@ -5,13 +5,21 @@
 //! without a UI context; `app.rs` only paints it.
 
 use std::collections::HashMap;
+use std::ops::Range;
 
 use mictrace_core::project::ChannelEntry;
 use mictrace_engine::decimate::WaveformColumn;
 use mictrace_engine::meters::MeterFrame;
 use mictrace_engine::mixbus::ListenSelection;
+use mictrace_engine::replay::REPLAY_SECONDS;
+use mictrace_engine::transport::TransportState;
+use mictrace_server::engine_thread::TransportSnapshot;
 
 const FLOOR_DB: f32 = -120.0;
+
+/// The scrub bar spans the whole replay retention window (spec/05 §5.4's
+/// "scrub bar 5 min" is exactly spec/02 §2.3's rolling 300 s ring).
+pub const SCRUB_BAR_SECONDS: u64 = REPLAY_SECONDS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ListenState {
@@ -88,6 +96,129 @@ pub fn card_waveform_amplitudes(columns: &[WaveformColumn], width_px: usize, out
         }
         out.push(amp);
     }
+}
+
+/// What the transport strip paints (spec/05 §5.4:
+/// `[LIVE] [<<10 s] [play/pause] [cursor time] [scrub bar 5 min] [export]`).
+/// Pure data derived from one `TransportSnapshot`, so the strip's readout,
+/// amber state, and scrub-bar geometry are all testable without a UI.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TransportStripVm {
+    /// The strip is prominently amber while this is set (§5.4).
+    pub in_replay: bool,
+    /// Whether the replay cursor is advancing; always `false` while live.
+    pub playing: bool,
+    /// The strip's cursor time: "LIVE", or "-MM:SS.T" behind now (§5.4's
+    /// `-02:31.4` readout).
+    pub cursor_label: String,
+    /// Cursor position across the scrub bar: 0 = the left edge (5 min ago),
+    /// 1 = the right edge (now). Live pins to 1; cursors older than the
+    /// window clamp to 0.
+    pub cursor_fraction: f32,
+    /// How much of the bar, right-aligned, holds recorded audio — a session
+    /// younger than 5 min hasn't filled the window yet, and the bar shows
+    /// the unrecorded left part dimmed.
+    pub recorded_fraction: f32,
+}
+
+/// Samples spanned by the 5-min scrub bar (never 0, so fractions are safe).
+fn scrub_window_samples(sample_rate: u32) -> u64 {
+    (SCRUB_BAR_SECONDS * u64::from(sample_rate)).max(1)
+}
+
+/// Formats "how far behind now" for the strip: `-MM:SS.T` (§5.4).
+fn behind_label(behind_samples: u64, sample_rate: u32) -> String {
+    let behind_secs = behind_samples as f64 / f64::from(sample_rate.max(1));
+    format!(
+        "-{:02}:{:04.1}",
+        (behind_secs / 60.0) as u64,
+        behind_secs % 60.0
+    )
+}
+
+/// Derives the transport strip's view model from the tick thread's latest
+/// snapshot. All positions are absolute sample times on the engine-start
+/// clock (spec/02 §2.3); the bar's right edge is always `live_edge` = now.
+pub fn build_transport_strip(snapshot: TransportSnapshot, sample_rate: u32) -> TransportStripVm {
+    let window = scrub_window_samples(sample_rate);
+    let recorded_fraction = (snapshot.live_edge.min(window) as f64 / window as f64) as f32;
+    match snapshot.state {
+        TransportState::Live => TransportStripVm {
+            in_replay: false,
+            playing: false,
+            cursor_label: "LIVE".to_string(),
+            cursor_fraction: 1.0,
+            recorded_fraction,
+        },
+        TransportState::Replay { cursor, playing } => {
+            let behind = snapshot.live_edge.saturating_sub(cursor);
+            TransportStripVm {
+                in_replay: true,
+                playing,
+                cursor_label: behind_label(behind, sample_rate),
+                cursor_fraction: (1.0 - behind as f64 / window as f64).max(0.0) as f32,
+                recorded_fraction,
+            }
+        }
+    }
+}
+
+/// Maps a click/drag at `fraction` (0 = left edge, 1 = right edge) of the
+/// 5-min scrub bar to the absolute sample time to seek to. The inverse of
+/// [`TransportStripVm::cursor_fraction`]; saturates at sample 0 for a young
+/// session (the engine's `Seek` additionally clamps to the live edge, and a
+/// seek older than the ring just plays silence until surviving audio —
+/// spec/02 §2.3).
+pub fn scrub_seek_sample(fraction: f32, live_edge: u64, sample_rate: u32) -> u64 {
+    let window = scrub_window_samples(sample_rate);
+    let behind = ((1.0 - f64::from(fraction.clamp(0.0, 1.0))) * window as f64).round() as u64;
+    live_edge.saturating_sub(behind)
+}
+
+/// One strip [export] press, resolved to concrete work (spec/05 §5.4 +
+/// spec/02 §2.3's `export_wav`): which channels, and which absolute sample
+/// range. Channels sorted for deterministic output filenames.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportPlan {
+    pub channels: Vec<u32>,
+    pub range: Range<u64>,
+}
+
+/// Resolves the strip's [export] against the current state. Per §5.4 the
+/// transport "applies to the current listen selection", so export does too;
+/// with nothing selected it falls back to the keyboard-focused channel so
+/// the button always has a sensible target. The range is the audio the
+/// operator is anchored to: in replay, cursor → now (scrub back to just
+/// before the crackle, hit export, get everything from there to now —
+/// §2.3's "save this crackle for the shop"); live, the whole retained 5-min
+/// window. Returns `None` when there is nothing to export (no target
+/// channel, or an empty range such as replay paused exactly at the live
+/// edge with nothing behind it). Each channel's range is later clamped to
+/// what its ring still holds by the export worker.
+pub fn export_plan(
+    selection: &ListenSelection,
+    focused_channel: Option<u32>,
+    snapshot: TransportSnapshot,
+    sample_rate: u32,
+) -> Option<ExportPlan> {
+    let mut channels: Vec<u32> = match selection {
+        ListenSelection::Solo(channel) => vec![*channel],
+        ListenSelection::Multi(trims) => trims.keys().copied().collect(),
+        ListenSelection::None => vec![focused_channel?],
+    };
+    channels.sort_unstable();
+    let range = match snapshot.state {
+        TransportState::Replay { cursor, .. } => cursor..snapshot.live_edge,
+        TransportState::Live => {
+            snapshot
+                .live_edge
+                .saturating_sub(scrub_window_samples(sample_rate))..snapshot.live_edge
+        }
+    };
+    if channels.is_empty() || range.start >= range.end {
+        return None;
+    }
+    Some(ExportPlan { channels, range })
 }
 
 /// Applies a 🎧 click to the current selection (spec/05-desktop-ui.md §5.2):
@@ -256,6 +387,152 @@ mod tests {
 
         card_waveform_amplitudes(&silent, 0, &mut out);
         assert!(out.is_empty());
+    }
+
+    const RATE: u32 = 48_000;
+    /// Samples in the 5-min scrub window at 48 kHz.
+    const WINDOW: u64 = SCRUB_BAR_SECONDS * RATE as u64;
+
+    fn snap(state: TransportState, live_edge: u64) -> TransportSnapshot {
+        TransportSnapshot { state, live_edge }
+    }
+
+    #[test]
+    fn strip_live_pins_cursor_to_now_and_reads_live() {
+        let vm = build_transport_strip(snap(TransportState::Live, 2 * WINDOW), RATE);
+        assert!(!vm.in_replay);
+        assert!(!vm.playing);
+        assert_eq!(vm.cursor_label, "LIVE");
+        assert_eq!(vm.cursor_fraction, 1.0);
+        assert_eq!(vm.recorded_fraction, 1.0);
+    }
+
+    #[test]
+    fn strip_young_session_shows_partial_recorded_extent() {
+        // 150 s recorded of the 300 s bar → the right half holds audio.
+        let vm = build_transport_strip(snap(TransportState::Live, WINDOW / 2), RATE);
+        assert!((vm.recorded_fraction - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn strip_replay_formats_the_spec_cursor_time() {
+        // Spec/05 §5.4's example readout: 2 min 31.4 s behind now.
+        let behind = (151.4 * f64::from(RATE)) as u64;
+        let live_edge = 2 * WINDOW;
+        let state = TransportState::Replay {
+            cursor: live_edge - behind,
+            playing: true,
+        };
+        let vm = build_transport_strip(snap(state, live_edge), RATE);
+        assert!(vm.in_replay);
+        assert!(vm.playing);
+        assert_eq!(vm.cursor_label, "-02:31.4");
+        // 151.4 s behind on a 300 s bar.
+        let expected = 1.0 - 151.4 / 300.0;
+        assert!((f64::from(vm.cursor_fraction) - expected).abs() < 1e-4);
+    }
+
+    #[test]
+    fn strip_cursor_older_than_the_window_clamps_to_the_left_edge() {
+        let state = TransportState::Replay {
+            cursor: 0,
+            playing: false,
+        };
+        let vm = build_transport_strip(snap(state, 3 * WINDOW), RATE);
+        assert_eq!(vm.cursor_fraction, 0.0);
+        assert!(!vm.playing);
+    }
+
+    #[test]
+    fn scrub_seek_sample_inverts_the_bar_fractions() {
+        let live_edge = 2 * WINDOW;
+        assert_eq!(scrub_seek_sample(1.0, live_edge, RATE), live_edge);
+        assert_eq!(scrub_seek_sample(0.0, live_edge, RATE), live_edge - WINDOW);
+        assert_eq!(
+            scrub_seek_sample(0.5, live_edge, RATE),
+            live_edge - WINDOW / 2
+        );
+        // A session younger than the bar saturates at sample 0 instead of
+        // wrapping; out-of-range fractions clamp.
+        assert_eq!(scrub_seek_sample(0.0, WINDOW / 4, RATE), 0);
+        assert_eq!(scrub_seek_sample(7.0, live_edge, RATE), live_edge);
+        assert_eq!(scrub_seek_sample(-3.0, live_edge, RATE), live_edge - WINDOW);
+    }
+
+    #[test]
+    fn export_plan_in_replay_covers_cursor_to_now_for_the_selection() {
+        let live_edge = 2 * WINDOW;
+        let state = TransportState::Replay {
+            cursor: live_edge - 1_000,
+            playing: true,
+        };
+        let plan = export_plan(
+            &ListenSelection::solo(3),
+            Some(9),
+            snap(state, live_edge),
+            RATE,
+        )
+        .unwrap_or_else(|| panic!("solo selection in replay must export"));
+        assert_eq!(plan.channels, vec![3]);
+        assert_eq!(plan.range, live_edge - 1_000..live_edge);
+    }
+
+    #[test]
+    fn export_plan_live_covers_the_whole_window_and_sorts_multi_channels() {
+        let live_edge = 2 * WINDOW;
+        let multi = ListenSelection::multi([(7, 1.0), (2, 1.0)]);
+        let plan = export_plan(&multi, None, snap(TransportState::Live, live_edge), RATE)
+            .unwrap_or_else(|| panic!("multi selection live must export"));
+        assert_eq!(plan.channels, vec![2, 7]);
+        assert_eq!(plan.range, live_edge - WINDOW..live_edge);
+    }
+
+    #[test]
+    fn export_plan_falls_back_to_the_focused_channel() {
+        let live_edge = WINDOW / 2; // young session: range starts at 0
+        let plan = export_plan(
+            &ListenSelection::None,
+            Some(5),
+            snap(TransportState::Live, live_edge),
+            RATE,
+        )
+        .unwrap_or_else(|| panic!("focused fallback must export"));
+        assert_eq!(plan.channels, vec![5]);
+        assert_eq!(plan.range, 0..live_edge);
+
+        // No selection and no focus → nothing to target.
+        assert_eq!(
+            export_plan(
+                &ListenSelection::None,
+                None,
+                snap(TransportState::Live, live_edge),
+                RATE
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn export_plan_rejects_empty_ranges() {
+        // Replay paused exactly at the live edge: nothing behind the cursor.
+        let state = TransportState::Replay {
+            cursor: WINDOW,
+            playing: false,
+        };
+        assert_eq!(
+            export_plan(&ListenSelection::solo(0), None, snap(state, WINDOW), RATE),
+            None
+        );
+        // Live with nothing recorded yet.
+        assert_eq!(
+            export_plan(
+                &ListenSelection::solo(0),
+                None,
+                snap(TransportState::Live, 0),
+                RATE
+            ),
+            None
+        );
     }
 
     #[test]

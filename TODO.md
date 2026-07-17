@@ -471,8 +471,59 @@ program material found it practically imperceptible for this product's actual us
       `cargo clippy --workspace --all-targets -- -D warnings`, and
       `cargo test --workspace` (all suites, no_alloc included) are clean;
       loom/miri not run per instructions.)_
-- [ ] **M2.7** Transport strip: LIVE/⏪10s/⏯/cursor time/5-min scrub bar/export;
+- [x] (2026-07-16) **M2.7** Transport strip: LIVE/⏪10s/⏯/cursor time/5-min scrub bar/export;
       amber styling while in replay; grid keeps showing live meters (05 §5.4)
+      _(The full always-visible strip replaces M2.3's minimal readout.
+      Per the X.3 convention every control dispatches a `UiCommand`
+      (keymap.rs), sharing one path with keys: the existing L/R/P commands
+      plus new `TransportSeek(u64)` (scrub-bar clicks/drags — not key-bound)
+      and `TransportExport` (bound to E and the [Export] button).
+      `viewmodel.rs` holds the pure, UI-free strip logic:
+      `build_transport_strip` (amber/in-replay flag, `-MM:SS.T` cursor time,
+      cursor + recorded fractions across the 5-min bar =
+      `replay::REPLAY_SECONDS`), `scrub_seek_sample` (its inverse, bar
+      fraction → absolute sample; engine `Seek` still clamps to the live
+      edge), and `export_plan` — export follows §5.4's "applies to the
+      current listen selection" (falling back to the focused channel), range
+      = cursor→now in replay ("scrub back to just before the crackle, hit
+      export") or the whole retained window when live. `app.rs` paints the
+      strip (amber frame + wash in replay, dimmed unrecorded left extent on
+      a young session's bar, ASCII labels per the existing font-coverage
+      note) and runs exports on a worker thread — never inline in
+      `update()`, since one export copies up to ~28.8 MB/channel — opening
+      fresh `ReplayReader`s that coexist with the live writers
+      (seqlock-validated reads), clamping each channel's range to what its
+      ring still holds (empty overlap = per-channel error, never silence),
+      writing `mictrace-chNNN-<start>-<end>.wav` into the home dir (temp
+      dir as fallback) — there is no project dir yet and the replay dir is
+      deleted on stop, so M2.8+/project persistence should move exports
+      there per 02 §2.3 — and posting a one-line status the strip
+      displays. The `[export]` range itself is a design decision: §5.4
+      leaves it unspecified, so it is cursor→live-edge while in replay
+      (§2.3's shop workflow: scrub to just before the crackle, hit export)
+      and the whole retained 5-min window while live. An export worker
+      racing `stop_audio` is benign on unix (readers hold
+      unlinked-but-mapped files), but on Windows a still-open reader could
+      make the replay-dir delete fail — already logged-and-continued.
+      Drag-scrubbing sends a `Seek` per frame — intentional (commands
+      compose; the transport's fade machinery re-runs), at the cost of
+      rapid staged fades while dragging. The grid keeps showing live
+      meters during replay by
+      construction (meters tap the drained live blocks before the transport
+      picks the mix source); a new engine_thread test locks §5.4 in by
+      asserting loud live meters *while* the transport reports replay.
+      Further tests: keymap E-binding, 9 strip/scrub/export-plan viewmodel
+      units (incl. the spec's `-02:31.4` formatting), and 4 real-ring-file
+      export-worker tests (bit-len WAV via the M2.4 path, stale-range clamp,
+      per-channel failure isolation, aged-out rejection). The new
+      meters-stay-live test and one pre-existing server test are
+      timing-based with bounded 5 s waits. `cargo fmt --check`,
+      `cargo clippy --workspace --all-targets -- -D warnings`, and
+      `cargo test --workspace` (16 suites, incl. the 4-test no_alloc — the
+      strip adds nothing to the RT path beyond the existing command
+      queue — and replay_playback) are clean; loom/miri not run per
+      instructions. The pre-existing M2.1 `map::atomic_u64`
+      write-provenance finding remains unresolved and untouched.)_
 - [ ] **M2.8** `--replay-ram` flag (01 §memory); replay files deleted on clean exit
       unless pinned (02 §2.3)
 - [ ] **M2.9** Criterion bench: replay write throughput, 128 ch sustained

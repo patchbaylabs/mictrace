@@ -16,6 +16,14 @@ pub enum UiCommand {
     TransportJumpBack10s,
     /// Transport: play/pause the replay cursor.
     TransportTogglePlay,
+    /// Transport: seek the replay cursor to an absolute sample time and play
+    /// from there (spec/02 §2.3: "scrubbing = seek + play"). Not key-bound —
+    /// produced by clicks/drags on the strip's 5-min scrub bar, which go
+    /// through this one command path like every other action (§5.10).
+    TransportSeek(u64),
+    /// Transport: export the current listen selection's replay audio to WAV
+    /// (the strip's `[export]`, wired to M2.4's `export_wav`).
+    TransportExport,
 }
 
 /// Maps a key press to a `UiCommand`, or `None` if this key isn't bound.
@@ -33,6 +41,7 @@ pub fn command_for_key(key: egui::Key, modifiers: egui::Modifiers) -> Option<UiC
         egui::Key::L => Some(UiCommand::TransportLive),
         egui::Key::R => Some(UiCommand::TransportJumpBack10s),
         egui::Key::P => Some(UiCommand::TransportTogglePlay),
+        egui::Key::E => Some(UiCommand::TransportExport),
         _ => None,
     }
 }
@@ -110,6 +119,10 @@ mod tests {
         assert_eq!(
             command_for_key(egui::Key::P, none),
             Some(UiCommand::TransportTogglePlay)
+        );
+        assert_eq!(
+            command_for_key(egui::Key::E, none),
+            Some(UiCommand::TransportExport)
         );
     }
 
