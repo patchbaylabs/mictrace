@@ -16,7 +16,10 @@ fn main() -> eframe::Result<()> {
     };
 
     let log_ring = mictrace_core::diagnostics::init_tracing();
-    tracing::info!("mictrace starting");
+    tracing::info!(
+        replay_window_secs = cli_options.replay_window_secs,
+        "mictrace starting"
+    );
 
     let devices = mictrace_server::device::enumerate_devices();
     tracing::info!("enumerated {} audio device(s)", devices.len());

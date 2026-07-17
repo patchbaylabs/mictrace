@@ -41,6 +41,15 @@ pub const REPLAY_SECONDS: u64 = 300;
 
 const BYTES_PER_SAMPLE: usize = 2;
 
+/// Bytes one channel's ring occupies for `window_secs` at `sample_rate`
+/// (spec/01 §memory budget: "48 000 Hz × 2 B × 300 s = 28.8 MB per
+/// channel"). Exposed so a caller can size the low-memory guard (02 §2.3,
+/// M2.8) *before* any ring is actually created, not just read back an
+/// already-allocated [`ReplayHandle`]'s size.
+pub fn ram_bytes_for(sample_rate: u32, window_secs: u64) -> u64 {
+    u64::from(sample_rate) * window_secs * BYTES_PER_SAMPLE as u64
+}
+
 /// f32 sample (nominal ±1.0 full scale) → i16, clamped then rounded.
 #[inline]
 pub fn f32_to_i16(sample: f32) -> i16 {
@@ -128,6 +137,12 @@ impl ReplayHandle {
 
     pub fn capacity_samples(&self) -> u64 {
         self.0.capacity_samples
+    }
+
+    /// RAM this ring actually occupies (spec/01 §memory budget), for the
+    /// UI's replay usage readout (02 §2.3, M2.2).
+    pub fn ram_bytes(&self) -> u64 {
+        self.0.capacity_samples * BYTES_PER_SAMPLE as u64
     }
 }
 
@@ -534,6 +549,23 @@ mod tests {
     /// recognizable absolute-time markers in assertions.
     fn marker(i: u64) -> f32 {
         i as f32 / 32767.0
+    }
+
+    #[test]
+    fn ram_bytes_for_matches_the_spec_arithmetic() {
+        // spec/01 §memory budget: "48 000 Hz × 2 B × 300 s = 28.8 MB per channel".
+        assert_eq!(
+            ram_bytes_for(48_000, REPLAY_SECONDS),
+            28_800_000,
+            "48 kHz @ 300 s must be exactly 28.8 MB"
+        );
+        assert_eq!(ram_bytes_for(48_000, 1), 96_000);
+    }
+
+    #[test]
+    fn handle_ram_bytes_matches_actual_capacity() {
+        let (_writer, handle) = ReplayWriter::create_with_capacity(48_000, 1024).unwrap();
+        assert_eq!(handle.ram_bytes(), 1024 * 2);
     }
 
     #[test]
