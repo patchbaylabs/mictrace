@@ -236,7 +236,21 @@ program material found it practically imperceptible for this product's actual us
       `mictrace-engine`'s `#![deny(unsafe_code)]` (added for the mmap module) reverts
       to `#![forbid(unsafe_code)]` — nothing in the crate needs `unsafe` anymore.
       `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings`, and
-      `cargo test --workspace` are all clean.)_
+      `cargo test --workspace` are all clean.
+      Follow-up: CI's `miri` job (`cargo +nightly miri test -p mictrace-engine`,
+      the whole crate, not just `ring.rs` despite the job's name) hit the
+      GitHub Actions 60-minute job ceiling post-resolution. Root cause: `mmap`
+      was never actually interpretable by Miri, so the crate's Miri run had
+      silently never exercised anything past that failure before — deleting
+      `mod map` made the crate genuinely Miri-clean for the first time, which
+      is what surfaced `replay.rs`'s `concurrent_reader_never_observes_torn_or_overwritten_samples`
+      test as impractically slow under Miri's per-access data-race-detection
+      interpreter (two real OS threads racing ~262 000 atomic stores/loads).
+      Fixed by `#[cfg(miri)]`-scaling that one test's ring/block/total sizes
+      down (~500x fewer total atomic ops) — same seqlock code path, same UB
+      class under test, far fewer iterations of it. Not re-verified locally
+      (no `rustup`/Miri toolchain available in this environment); relying on
+      CI to confirm the timeout is resolved.)_
 - [x] (2026-07-17) **M2.2** Replay RAM accounting: configurable window length, per-channel +
       total usage computed and surfaced to the UI (01 §memory)
       _(`--replay-seconds=N` (cli.rs) makes the window configurable, defaulting to

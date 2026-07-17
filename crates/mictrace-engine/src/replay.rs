@@ -709,14 +709,41 @@ mod tests {
     /// as valid — every sample it reports must equal its absolute-time
     /// marker. Reads the writer laps mid-copy come back as 0, never as
     /// garbage — the seqlock protocol's whole point.
+    ///
+    /// Sizes are scaled way down under Miri: this test's whole point is two
+    /// real OS threads racing on genuine atomics, which is exactly the case
+    /// Miri's interpreter (data-race detection on every access, across a
+    /// real thread interleaving) is slowest at — the full native-size loop
+    /// pushed a CI run past the 60-minute job ceiling once mmap stopped
+    /// making the crate Miri-incompatible outright (mmap's `MmapMut` was
+    /// never actually interpretable by Miri, so this cost was never paid
+    /// before the RAM-only backing made the whole crate real Miri-clean).
+    /// The scaled-down run still wraps the ring many times over and still
+    /// races real appends against real reads — same seqlock code path,
+    /// same UB class Miri is checking for — just far fewer iterations of it.
     #[test]
     fn concurrent_reader_never_observes_torn_or_overwritten_samples() {
+        #[cfg(miri)]
+        const CAPACITY: u64 = 64;
+        #[cfg(not(miri))]
         const CAPACITY: u64 = 4096;
+        #[cfg(miri)]
+        const BLOCK: u64 = 8;
+        #[cfg(not(miri))]
         const BLOCK: u64 = 128;
+        #[cfg(miri)]
+        const TOTAL: u64 = 512;
+        #[cfg(not(miri))]
         const TOTAL: u64 = 256 * 1024;
+        #[cfg(miri)]
+        const OUT_LEN: usize = 32;
+        #[cfg(not(miri))]
+        const OUT_LEN: usize = 512;
         // Markers must fit i16, so absolute time wraps at a period coprime
         // enough with CAPACITY that aliased slots always hold a *different*
-        // marker than the one overwritten.
+        // marker than the one overwritten. CAPACITY is always a power of
+        // two here and PERIOD is odd, so gcd(CAPACITY, PERIOD) == 1 holds
+        // for both the full-size and Miri-scaled runs.
         const PERIOD: u64 = 20_011;
 
         let (mut writer, handle) = ReplayWriter::create_with_capacity(48_000, CAPACITY).unwrap();
@@ -738,7 +765,7 @@ mod tests {
             });
             s.spawn(|| {
                 barrier.wait();
-                let mut out = [0i16; 512];
+                let mut out = [0i16; OUT_LEN];
                 loop {
                     let cursor = reader.write_cursor();
                     if cursor >= TOTAL {
