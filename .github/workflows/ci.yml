@@ -119,6 +119,33 @@ jobs:
             echo "::warning::tick bench measured ${measured_ns} ns/iter, over 150% of the recorded baseline (${baseline_ns} ns in benches/baseline_ns.txt). If this is an intentional perf tradeoff, update that file in this PR; otherwise investigate the regression."
           fi
 
+      # M2.9: replay write throughput — one tick's 240-frame append across 128
+      # full-size disk rings (crates/mictrace-engine/benches/replay_write.rs),
+      # gated the same two ways as the tick bench above: (1) a hard ceiling at
+      # the spec CPU budget (replay append runs inside that same 5ms tick, so
+      # 25% of one tick bounds it a fortiori); (2) a non-fatal heads-up past
+      # 150% of benches/replay_write_baseline_ns.txt's last known-good figure.
+      - name: cargo bench (replay write, 128ch)
+        run: |
+          set -euo pipefail
+          cargo bench -p mictrace-engine --bench replay_write -- --output-format bencher | tee replay_bench_output.txt
+
+          line=$(grep 'ns/iter' replay_bench_output.txt | tail -n1)
+          measured_ns=$(echo "$line" | sed -E 's/.*bench:[[:space:]]*([0-9,]+) ns.*/\1/' | tr -d ',')
+          echo "measured: ${measured_ns} ns/iter"
+
+          ceiling_ns=1250000
+          if [ "$measured_ns" -gt "$ceiling_ns" ]; then
+            echo "::error::replay write bench measured ${measured_ns} ns/iter, over the spec CPU budget ceiling of ${ceiling_ns} ns (25% of a 5ms tick, 01-architecture.md — replay append is part of that tick)"
+            exit 1
+          fi
+
+          baseline_ns=$(head -n1 crates/mictrace-engine/benches/replay_write_baseline_ns.txt)
+          warn_threshold=$((baseline_ns * 3 / 2))
+          if [ "$measured_ns" -gt "$warn_threshold" ]; then
+            echo "::warning::replay write bench measured ${measured_ns} ns/iter, over 150% of the recorded baseline (${baseline_ns} ns in benches/replay_write_baseline_ns.txt). If this is an intentional perf tradeoff, update that file in this PR; otherwise investigate the regression."
+          fi
+
   miri:
     name: miri (mictrace-engine ring.rs)
     runs-on: ubuntu-latest
@@ -138,4 +165,10 @@ jobs:
       - name: cargo miri test (mictrace-engine)
         run: cargo +nightly miri test -p mictrace-engine
         env:
-          MIRIFLAGS: -Zmiri-strict-provenance
+          # -disable-isolation: replay.rs's export_wav tests do real file
+          # I/O (staged-write-then-rename, read-back verification) as part
+          # of what they're testing — Miri's default sandbox blocks real
+          # filesystem syscalls (`unlink` etc.) outright, which isn't a UB
+          # finding, just isolation doing its job. Disabling it lets those
+          # tests actually run under Miri instead of erroring out.
+          MIRIFLAGS: -Zmiri-strict-provenance -Zmiri-disable-isolation

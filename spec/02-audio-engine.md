@@ -47,7 +47,7 @@ badly drifting device pair is visible rather than mysterious.
 Rolling **300 s** per channel, always recording, playback while recording continues.
 
 - Storage: one in-RAM ring buffer per channel, int16 native-rate, 28.8 MB @ 48 kHz
-  (3.7 GB @ 128 ch). Replay is deliberately RAM-resident (microphone-tracking-tool-style): no disk
+  (3.7 GB @ 128 ch). Replay is deliberately RAM-resident: no disk
   I/O in the audio path, no SSD wear, no file lifecycle to manage. The write cursor
   is a u64 monotonic sample count.
 - Writer: engine tick appends converted i16 blocks. Readers (playback/scrub/export)

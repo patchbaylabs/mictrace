@@ -13,7 +13,7 @@
 | Audio codec (network) | **Opus** (`audiopus`/`opus` crate)                                   | 5–20 ms frames, excellent at 64–128 kbps, the standard for low-latency streaming                                                                                                    |
 | Serialization         | **serde + postcard** (wire), **serde + JSON** (config/project files) | Compact binary on the wire, human-readable on disk                                                                                                                                  |
 | Discovery             | **mDNS/Bonjour** (`mdns-sd`)                                         | `_mictrace._udp.local`, zero-config on LAN                                                                                                                                          |
-| Replay storage        | **in-RAM ring buffers** (plain heap)                                 | ~3.7 GB @ 128 ch × 5 min is fine on a show machine; no disk in the audio path, no SSD wear (a microphone tracking tool does the same and shows RAM usage); see § Memory budget                        |
+| Replay storage        | **in-RAM ring buffers** (plain heap)                                 | ~3.7 GB @ 128 ch × 5 min is fine on a show machine; no disk in the audio path, no SSD wear; see § Memory budget                                                                     |
 
 ## Cargo workspace
 
@@ -118,13 +118,13 @@ whole 128-ch DSP chain on an M1-class machine. `criterion` benches in
 ## Memory budget
 
 Replay is the big consumer. Store int16 at native sample rate, **resident in RAM**
-(microphone-tracking-tool-style — no disk in the audio path, no wear on show-critical SSDs):
+(no disk in the audio path, no wear on show-critical SSDs):
 
 - 48 000 Hz × 2 B × 300 s = **28.8 MB per channel**
 - × 128 channels = **3.7 GB** → plain heap ring buffers, one per channel, written
   sequentially by the engine tick. Nothing touches disk until the user exports a clip.
-- The UI shows current replay RAM usage (as a microphone tracking tool does); the replay window length
-  is configurable so smaller machines can trade duration for memory.
+- The UI shows current replay RAM usage; the replay window length is configurable
+  so smaller machines can trade duration for memory.
 - RAM also holds: decimated timeline series (trivial) and per-channel DSP state.
 
 ## Configuration & persistence

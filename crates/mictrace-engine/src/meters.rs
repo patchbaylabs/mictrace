@@ -13,11 +13,24 @@ pub const PEAK_DECAY_DB_PER_SEC: f32 = 20.0;
 pub const CLIP_THRESHOLD_DB: f32 = -0.1;
 /// Consecutive samples at/above `CLIP_THRESHOLD_DB` needed to set the sticky flag.
 pub const CLIP_CONSECUTIVE: u32 = 3;
-/// Silence floor so `20 * log10(0)` doesn't produce `-inf`.
-const FLOOR_DB: f32 = -120.0;
+/// Silence floor so `20 * log10(0)` doesn't produce `-inf`. Shared with
+/// `decimate.rs` so meters and the timeline series use one dB convention.
+pub(crate) const FLOOR_DB: f32 = -120.0;
 
-fn linear_to_db(x: f32) -> f32 {
-    (20.0 * x.max(10f32.powf(FLOOR_DB / 20.0)).log10()).max(FLOOR_DB)
+pub(crate) fn linear_to_db(x: f32) -> f32 {
+    // Short-circuits to the exact `FLOOR_DB` constant at/below the floor's
+    // linear equivalent, rather than computing `log10(x.max(floor_linear))`
+    // and hoping it rounds back to bit-exact `FLOOR_DB` — `log10`/`powf` are
+    // libm calls, and that round-trip isn't guaranteed to land on the same
+    // bit pattern across implementations (it happens to on the usual native
+    // targets, but not under Miri's, which surfaced this as a spurious
+    // `assert_eq!` failure on silence — a real fragility, not a Miri quirk).
+    let floor_linear = db_to_linear(FLOOR_DB);
+    if x <= floor_linear {
+        FLOOR_DB
+    } else {
+        (20.0 * x.log10()).max(FLOOR_DB)
+    }
 }
 
 fn db_to_linear(db: f32) -> f32 {

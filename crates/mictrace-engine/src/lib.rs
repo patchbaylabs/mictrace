@@ -1,13 +1,17 @@
 //! DSP + buffers. No I/O, no UI, no network (see spec/01-architecture.md).
+//! Replay (§2.3) is RAM-resident, so the crate needs no `unsafe` for it.
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 #![forbid(unsafe_code)]
 
+pub mod decimate;
 pub mod meters;
 pub mod mixbus;
+pub mod replay;
 pub mod ring;
 pub mod tick;
+pub mod transport;
 
-/// Remaining DSP modules (scp, ltc, decimate, replay) land starting M2/M3.
+/// Remaining DSP modules (scp, ltc) land in M3.
 pub fn crate_name() -> &'static str {
     env!("CARGO_PKG_NAME")
 }

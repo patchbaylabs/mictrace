@@ -5,10 +5,14 @@
 //! without a UI context; `app.rs` only paints it.
 
 use std::collections::HashMap;
+use std::ops::Range;
 
 use mictrace_core::project::ChannelEntry;
+use mictrace_engine::decimate::WaveformColumn;
 use mictrace_engine::meters::MeterFrame;
 use mictrace_engine::mixbus::ListenSelection;
+use mictrace_engine::transport::TransportState;
+use mictrace_server::engine_thread::TransportSnapshot;
 
 const FLOOR_DB: f32 = -120.0;
 
@@ -58,6 +62,177 @@ pub fn build_channel_cards(
             }
         })
         .collect()
+}
+
+/// Re-decimates the engine's signed min/max waveform columns to the card's
+/// pixel width (spec/05 §5.2): unipolar `max(|min|, |max|)` per column — the
+/// card's half-waveform rendering choice; the engine keeps the signed pair —
+/// then the *max* over each pixel's bucket of columns, so a short transient
+/// survives shrinking rather than being averaged flat. `out` is cleared and
+/// refilled with exactly `width_px` amplitudes, oldest first (right edge =
+/// now); reusing one buffer across cards keeps painting allocation-free per
+/// frame once its capacity settles. When `width_px` exceeds the column count
+/// each column just spans several pixels; empty input yields all zeros — the
+/// spec's "flat when silent" baseline.
+pub fn card_waveform_amplitudes(columns: &[WaveformColumn], width_px: usize, out: &mut Vec<f32>) {
+    out.clear();
+    if columns.is_empty() {
+        out.resize(width_px, 0.0);
+        return;
+    }
+    let n = columns.len();
+    for px in 0..width_px {
+        // Bucket [lo, hi): at least one column, never past the end.
+        let lo = px * n / width_px;
+        let hi = ((px + 1) * n / width_px).max(lo + 1).min(n);
+        let mut amp = 0.0f32;
+        for column in &columns[lo..hi] {
+            amp = amp.max(column.min.abs().max(column.max.abs()));
+        }
+        out.push(amp);
+    }
+}
+
+/// Re-decimates the engine's signed min/max waveform columns to a scrub
+/// window's pixel width, keeping the sign (spec/05 §5.3's per-channel scrub
+/// window mirrors the waveform above/below a center baseline, microphone-tracking-tool-
+/// style — unlike the card's collapsed-to-unipolar half-waveform, M2.6).
+/// Bucketing is otherwise identical to [`card_waveform_amplitudes`]: each
+/// pixel takes the *extremes* over its bucket of columns (`min` of mins,
+/// `max` of maxes) so a short transient survives shrinking, `out` is
+/// cleared and refilled with exactly `width_px` pairs oldest-first (right
+/// edge = now, so reusing one buffer across repaints stays allocation-free
+/// once its capacity settles), and empty input yields all-zero (flat)
+/// pairs.
+pub fn scrub_window_amplitudes(
+    columns: &[WaveformColumn],
+    width_px: usize,
+    out: &mut Vec<(f32, f32)>,
+) {
+    out.clear();
+    if columns.is_empty() {
+        out.resize(width_px, (0.0, 0.0));
+        return;
+    }
+    let n = columns.len();
+    for px in 0..width_px {
+        // Bucket [lo, hi): at least one column, never past the end.
+        let lo = px * n / width_px;
+        let hi = ((px + 1) * n / width_px).max(lo + 1).min(n);
+        let mut lo_amp = 0.0f32;
+        let mut hi_amp = 0.0f32;
+        for column in &columns[lo..hi] {
+            lo_amp = lo_amp.min(column.min);
+            hi_amp = hi_amp.max(column.max);
+        }
+        out.push((lo_amp, hi_amp));
+    }
+}
+
+/// What a transport readout paints (spec/05 §5.4's strip; M2's later
+/// resolution moved the interactive scrub bar into per-channel waveform
+/// windows — spec/05 §5.3 — and kept only this minimal LIVE/REPLAY +
+/// cursor-time readout on the main screen). Pure data derived from one
+/// `TransportSnapshot`, so the readout's state and every scrub window's
+/// geometry are testable without a UI.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TransportStripVm {
+    /// Prominently amber while this is set (§5.4).
+    pub in_replay: bool,
+    /// Whether the replay cursor is advancing; always `false` while live.
+    pub playing: bool,
+    /// "LIVE", or "-MM:SS.T" behind now (§5.4's `-02:31.4` readout).
+    pub cursor_label: String,
+    /// Cursor position across a scrub window of `window_secs` ending at
+    /// `live_edge`: 0 = the left edge (`window_secs` ago), 1 = the right
+    /// edge (now). Live pins to 1; cursors older than the window clamp to
+    /// 0. Used by each per-channel waveform window's own scrub geometry —
+    /// the main-screen readout doesn't paint a bar, but the value is
+    /// cheap to compute either way.
+    pub cursor_fraction: f32,
+    /// How much of the window, right-aligned, holds recorded audio — a
+    /// session younger than `window_secs` hasn't filled it yet, and a scrub
+    /// window shows the unrecorded left part dimmed.
+    pub recorded_fraction: f32,
+}
+
+/// Samples spanned by a `window_secs`-long scrub window (never 0, so
+/// fractions are safe). Every caller passes the session's actual configured
+/// replay window (M2.2's `--replay-seconds`), not a hardcoded default, so a
+/// scrub window always covers exactly what its channel's replay ring holds.
+fn scrub_window_samples(sample_rate: u32, window_secs: u64) -> u64 {
+    (window_secs * u64::from(sample_rate)).max(1)
+}
+
+/// Formats "how far behind now" for the strip: `-MM:SS.T` (§5.4).
+fn behind_label(behind_samples: u64, sample_rate: u32) -> String {
+    let behind_secs = behind_samples as f64 / f64::from(sample_rate.max(1));
+    format!(
+        "-{:02}:{:04.1}",
+        (behind_secs / 60.0) as u64,
+        behind_secs % 60.0
+    )
+}
+
+/// Derives a transport readout's view model from the tick thread's latest
+/// snapshot. All positions are absolute sample times on the engine-start
+/// clock (spec/02 §2.3); the window's right edge is always `live_edge` = now.
+pub fn build_transport_strip(
+    snapshot: TransportSnapshot,
+    sample_rate: u32,
+    window_secs: u64,
+) -> TransportStripVm {
+    let window = scrub_window_samples(sample_rate, window_secs);
+    let recorded_fraction = (snapshot.live_edge.min(window) as f64 / window as f64) as f32;
+    match snapshot.state {
+        TransportState::Live => TransportStripVm {
+            in_replay: false,
+            playing: false,
+            cursor_label: "LIVE".to_string(),
+            cursor_fraction: 1.0,
+            recorded_fraction,
+        },
+        TransportState::Replay { cursor, playing } => {
+            let behind = snapshot.live_edge.saturating_sub(cursor);
+            TransportStripVm {
+                in_replay: true,
+                playing,
+                cursor_label: behind_label(behind, sample_rate),
+                cursor_fraction: (1.0 - behind as f64 / window as f64).max(0.0) as f32,
+                recorded_fraction,
+            }
+        }
+    }
+}
+
+/// Maps a click/drag at `fraction` (0 = left edge, 1 = right edge) of a
+/// `window_secs`-long scrub window to the absolute sample time to seek to.
+/// The inverse of [`TransportStripVm::cursor_fraction`]; saturates at sample
+/// 0 for a young session (the engine's `Seek` additionally clamps to the
+/// live edge, and a seek older than the ring just plays silence until
+/// surviving audio — spec/02 §2.3).
+pub fn scrub_seek_sample(fraction: f32, live_edge: u64, sample_rate: u32, window_secs: u64) -> u64 {
+    let window = scrub_window_samples(sample_rate, window_secs);
+    let behind = ((1.0 - f64::from(fraction.clamp(0.0, 1.0))) * window as f64).round() as u64;
+    live_edge.saturating_sub(behind)
+}
+
+/// The absolute sample range one export covers for the *current* transport
+/// state (§2.3's range rule: replay is cursor→now, live is the whole
+/// retained window). Used by the per-channel waveform window's own Export
+/// (Save-As) button — the one remaining export path since the main
+/// screen's whole-selection `E` shortcut was removed (it had no visible
+/// button and duplicated this same rule across multiple channels at once).
+pub fn export_range(snapshot: TransportSnapshot, sample_rate: u32, window_secs: u64) -> Range<u64> {
+    match snapshot.state {
+        TransportState::Replay { cursor, .. } => cursor..snapshot.live_edge,
+        TransportState::Live => {
+            snapshot
+                .live_edge
+                .saturating_sub(scrub_window_samples(sample_rate, window_secs))
+                ..snapshot.live_edge
+        }
+    }
 }
 
 /// Applies a 🎧 click to the current selection (spec/05-desktop-ui.md §5.2):
@@ -173,6 +348,214 @@ mod tests {
         let selection = apply_card_click(&selection, 5, true);
         let selection = apply_card_click(&selection, 7, true);
         assert_eq!(selection, ListenSelection::None);
+    }
+
+    fn column(min: f32, max: f32) -> WaveformColumn {
+        WaveformColumn { min, max }
+    }
+
+    #[test]
+    fn waveform_amplitude_is_unipolar_max_of_abs_min_and_abs_max() {
+        // A negative-dominated column must read at |min| (spec/05 §5.2:
+        // unipolar max(|min|, |max|)), not at its smaller positive peak.
+        let mut out = Vec::new();
+        card_waveform_amplitudes(&[column(-0.8, 0.3)], 1, &mut out);
+        assert_eq!(out, vec![0.8]);
+        card_waveform_amplitudes(&[column(-0.2, 0.6)], 1, &mut out);
+        assert_eq!(out, vec![0.6]);
+    }
+
+    #[test]
+    fn waveform_redecimation_keeps_the_bucket_max_so_transients_survive() {
+        // 6 columns → 3 px: each pixel takes the loudest of its two columns.
+        let columns = [
+            column(-0.1, 0.1),
+            column(-0.9, 0.2), // spike lands in px 0
+            column(0.0, 0.0),
+            column(-0.05, 0.4),
+            column(-0.3, 0.3),
+            column(0.0, 0.05),
+        ];
+        let mut out = Vec::new();
+        card_waveform_amplitudes(&columns, 3, &mut out);
+        assert_eq!(out, vec![0.9, 0.4, 0.3]);
+    }
+
+    #[test]
+    fn waveform_wider_than_columns_spans_each_column_over_pixels() {
+        let columns = [column(-0.5, 0.1), column(0.0, 0.25)];
+        let mut out = Vec::new();
+        card_waveform_amplitudes(&columns, 4, &mut out);
+        assert_eq!(out, vec![0.5, 0.5, 0.25, 0.25]);
+    }
+
+    #[test]
+    fn waveform_silence_and_empty_input_read_flat() {
+        let mut out = vec![9.9]; // stale contents must be cleared
+        card_waveform_amplitudes(&[], 5, &mut out);
+        assert_eq!(out, vec![0.0; 5]);
+
+        let silent = [column(0.0, 0.0); 4];
+        card_waveform_amplitudes(&silent, 2, &mut out);
+        assert_eq!(out, vec![0.0; 2]);
+
+        card_waveform_amplitudes(&silent, 0, &mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn scrub_window_amplitude_keeps_sign_unlike_the_cards_unipolar_view() {
+        // Same negative-dominated column as the unipolar test above, but the
+        // scrub window must report both real extremes, not just |min|.
+        let mut out = Vec::new();
+        scrub_window_amplitudes(&[column(-0.8, 0.3)], 1, &mut out);
+        assert_eq!(out, vec![(-0.8, 0.3)]);
+    }
+
+    #[test]
+    fn scrub_window_redecimation_keeps_the_bucket_extremes_so_transients_survive() {
+        // 6 columns → 3 px: each pixel takes the loudest excursion on each
+        // side of its two columns (mirrors the card's bucket-max test, but
+        // signed).
+        let columns = [
+            column(-0.1, 0.1),
+            column(-0.9, 0.2), // spike lands in px 0
+            column(0.0, 0.0),
+            column(-0.05, 0.4),
+            column(-0.3, 0.3),
+            column(0.0, 0.05),
+        ];
+        let mut out = Vec::new();
+        scrub_window_amplitudes(&columns, 3, &mut out);
+        assert_eq!(out, vec![(-0.9, 0.2), (-0.05, 0.4), (-0.3, 0.3)]);
+    }
+
+    #[test]
+    fn scrub_window_wider_than_columns_spans_each_column_over_pixels() {
+        let columns = [column(-0.5, 0.1), column(-0.1, 0.25)];
+        let mut out = Vec::new();
+        scrub_window_amplitudes(&columns, 4, &mut out);
+        assert_eq!(
+            out,
+            vec![(-0.5, 0.1), (-0.5, 0.1), (-0.1, 0.25), (-0.1, 0.25)]
+        );
+    }
+
+    #[test]
+    fn scrub_window_silence_and_empty_input_read_flat() {
+        let mut out = vec![(9.9, 9.9)]; // stale contents must be cleared
+        scrub_window_amplitudes(&[], 5, &mut out);
+        assert_eq!(out, vec![(0.0, 0.0); 5]);
+
+        let silent = [column(0.0, 0.0); 4];
+        scrub_window_amplitudes(&silent, 2, &mut out);
+        assert_eq!(out, vec![(0.0, 0.0); 2]);
+
+        scrub_window_amplitudes(&silent, 0, &mut out);
+        assert!(out.is_empty());
+    }
+
+    const RATE: u32 = 48_000;
+    /// The window length every test below assumes — spec/02's standard
+    /// 300 s ring; production callers pass the session's actual configured
+    /// `replay_window_secs` (M2.2) instead of this fixed value.
+    const WINDOW_SECS: u64 = 300;
+    /// Samples in the `WINDOW_SECS` window at 48 kHz.
+    const WINDOW: u64 = WINDOW_SECS * RATE as u64;
+
+    fn snap(state: TransportState, live_edge: u64) -> TransportSnapshot {
+        TransportSnapshot { state, live_edge }
+    }
+
+    #[test]
+    fn strip_live_pins_cursor_to_now_and_reads_live() {
+        let vm = build_transport_strip(snap(TransportState::Live, 2 * WINDOW), RATE, WINDOW_SECS);
+        assert!(!vm.in_replay);
+        assert!(!vm.playing);
+        assert_eq!(vm.cursor_label, "LIVE");
+        assert_eq!(vm.cursor_fraction, 1.0);
+        assert_eq!(vm.recorded_fraction, 1.0);
+    }
+
+    #[test]
+    fn strip_young_session_shows_partial_recorded_extent() {
+        // 150 s recorded of the 300 s window → the right half holds audio.
+        let vm = build_transport_strip(snap(TransportState::Live, WINDOW / 2), RATE, WINDOW_SECS);
+        assert!((vm.recorded_fraction - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn strip_replay_formats_the_spec_cursor_time() {
+        // Spec/05 §5.4's example readout: 2 min 31.4 s behind now.
+        let behind = (151.4 * f64::from(RATE)) as u64;
+        let live_edge = 2 * WINDOW;
+        let state = TransportState::Replay {
+            cursor: live_edge - behind,
+            playing: true,
+        };
+        let vm = build_transport_strip(snap(state, live_edge), RATE, WINDOW_SECS);
+        assert!(vm.in_replay);
+        assert!(vm.playing);
+        assert_eq!(vm.cursor_label, "-02:31.4");
+        // 151.4 s behind on a 300 s window.
+        let expected = 1.0 - 151.4 / 300.0;
+        assert!((f64::from(vm.cursor_fraction) - expected).abs() < 1e-4);
+    }
+
+    #[test]
+    fn strip_cursor_older_than_the_window_clamps_to_the_left_edge() {
+        let state = TransportState::Replay {
+            cursor: 0,
+            playing: false,
+        };
+        let vm = build_transport_strip(snap(state, 3 * WINDOW), RATE, WINDOW_SECS);
+        assert_eq!(vm.cursor_fraction, 0.0);
+        assert!(!vm.playing);
+    }
+
+    #[test]
+    fn scrub_seek_sample_inverts_the_bar_fractions() {
+        let live_edge = 2 * WINDOW;
+        assert_eq!(
+            scrub_seek_sample(1.0, live_edge, RATE, WINDOW_SECS),
+            live_edge
+        );
+        assert_eq!(
+            scrub_seek_sample(0.0, live_edge, RATE, WINDOW_SECS),
+            live_edge - WINDOW
+        );
+        assert_eq!(
+            scrub_seek_sample(0.5, live_edge, RATE, WINDOW_SECS),
+            live_edge - WINDOW / 2
+        );
+        // A session younger than the window saturates at sample 0 instead of
+        // wrapping; out-of-range fractions clamp.
+        assert_eq!(scrub_seek_sample(0.0, WINDOW / 4, RATE, WINDOW_SECS), 0);
+        assert_eq!(
+            scrub_seek_sample(7.0, live_edge, RATE, WINDOW_SECS),
+            live_edge
+        );
+        assert_eq!(
+            scrub_seek_sample(-3.0, live_edge, RATE, WINDOW_SECS),
+            live_edge - WINDOW
+        );
+    }
+
+    #[test]
+    fn export_range_covers_cursor_to_now_in_replay_and_the_whole_window_live() {
+        let live_edge = 2 * WINDOW;
+        let state = TransportState::Replay {
+            cursor: live_edge - 1_000,
+            playing: true,
+        };
+        assert_eq!(
+            export_range(snap(state, live_edge), RATE, WINDOW_SECS),
+            live_edge - 1_000..live_edge
+        );
+        assert_eq!(
+            export_range(snap(TransportState::Live, live_edge), RATE, WINDOW_SECS),
+            live_edge - WINDOW..live_edge
+        );
     }
 
     #[test]
