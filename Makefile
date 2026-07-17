@@ -1,4 +1,5 @@
-.PHONY: help build check run test test-engine bench fmt fmt-check clippy lint miri loom \
+.PHONY: help build check run test test-engine bench bench-tick bench-replay bench-compare \
+        fmt fmt-check clippy lint miri loom dep-direction \
         fixtures-sync fixtures-new fixtures-import fixtures-gen calibrate ci clean
 
 help:
@@ -8,19 +9,23 @@ help:
 	@echo "  run             run the desktop app (mictrace-desktop)"
 	@echo "  test            cargo test --workspace"
 	@echo "  test-engine     cargo test -p mictrace-engine"
-	@echo "  bench           criterion tick benchmark (mictrace-engine)"
+	@echo "  bench           alias for bench-tick"
+	@echo "  bench-tick      criterion tick benchmark (mictrace-engine), raw output"
+	@echo "  bench-replay    criterion replay-write benchmark (mictrace-engine), raw output"
+	@echo "  bench-compare   both benches with CI's ceiling/baseline checks"
 	@echo "  fmt             cargo fmt --all"
 	@echo "  fmt-check       cargo fmt --all -- --check"
 	@echo "  clippy          cargo clippy --workspace --all-targets -D warnings"
 	@echo "  lint            fmt-check + clippy"
-	@echo "  miri            miri test on mictrace-engine (ring.rs UB checks)"
-	@echo "  loom            loom concurrency test on mictrace-engine (opt-in, slow)"
+	@echo "  dep-direction   verify engine/proto stay dependency-light (CI parity)"
+	@echo "  miri            miri test on mictrace-engine, full crate (CI parity)"
+	@echo "  loom            loom concurrency test on ring.rs (opt-in locally, not in CI)"
 	@echo "  fixtures-sync   fetch fixtures.lock's pinned revision into .fixtures/"
 	@echo "  fixtures-new    scaffold a new fixture (CLASS=... SLUG=...)"
 	@echo "  fixtures-import import a *.mtfixture bundle (FILE=...)"
 	@echo "  fixtures-gen    synthesize fixtures at test time"
 	@echo "  calibrate       sweep + generate scp_defaults.rs"
-	@echo "  ci              run the checks CI runs (fmt-check, clippy, test)"
+	@echo "  ci              everything CI runs: lint, test, dep-direction, bench-compare, miri"
 	@echo "  clean           cargo clean"
 
 build:
@@ -38,8 +43,38 @@ test:
 test-engine:
 	cargo test -p mictrace-engine
 
-bench:
+bench: bench-tick
+
+bench-tick:
 	cargo bench -p mictrace-engine --bench tick
+
+bench-replay:
+	cargo bench -p mictrace-engine --bench replay_write
+
+# Mirrors the bench-compare job in .github/workflows/ci.yml: hard-fail past the
+# spec CPU-budget ceiling (25% of a 5ms tick, 01-architecture.md), non-fatal
+# warning past 150% of the recorded baseline file.
+bench-compare:
+	@set -euo pipefail; \
+	ceiling_ns=1250000; \
+	run() { \
+		name="$$1"; bench="$$2"; baseline_file="$$3"; \
+		cargo bench -p mictrace-engine --bench "$$bench" -- --output-format bencher | tee /tmp/mictrace_bench_$$bench.txt; \
+		line=$$(grep 'ns/iter' /tmp/mictrace_bench_$$bench.txt | tail -n1); \
+		measured_ns=$$(echo "$$line" | sed -E 's/.*bench:[[:space:]]*([0-9,]+) ns.*/\1/' | tr -d ','); \
+		echo "$$name measured: $${measured_ns} ns/iter"; \
+		if [ "$$measured_ns" -gt "$$ceiling_ns" ]; then \
+			echo "ERROR: $$name measured $${measured_ns} ns/iter, over the spec CPU budget ceiling of $${ceiling_ns} ns"; \
+			exit 1; \
+		fi; \
+		baseline_ns=$$(head -n1 "$$baseline_file"); \
+		warn_threshold=$$((baseline_ns * 3 / 2)); \
+		if [ "$$measured_ns" -gt "$$warn_threshold" ]; then \
+			echo "WARNING: $$name measured $${measured_ns} ns/iter, over 150% of the recorded baseline ($${baseline_ns} ns in $$baseline_file)"; \
+		fi; \
+	}; \
+	run "tick" "tick" "crates/mictrace-engine/benches/baseline_ns.txt"; \
+	run "replay write" "replay_write" "crates/mictrace-engine/benches/replay_write_baseline_ns.txt"
 
 fmt:
 	cargo fmt --all
@@ -52,11 +87,36 @@ clippy:
 
 lint: fmt-check clippy
 
-miri:
-	cargo +nightly miri test -p mictrace-engine
+# Mirrors the dependency-direction job in .github/workflows/ci.yml: fail if
+# mictrace-engine or mictrace-proto transitively pull in a known-heavy crate.
+dep-direction:
+	@set -euo pipefail; \
+	heavy="cpal eframe egui glow wgpu winit tokio quinn quinn-proto opus audiopus mdns-sd rusqlite reqwest"; \
+	fail=0; \
+	for crate in mictrace-engine mictrace-proto; do \
+		deps=$$(cargo tree -p "$$crate" --prefix none | tail -n +2 | awk '{print $$1}' | sort -u); \
+		for h in $$heavy; do \
+			if echo "$$deps" | grep -qx "$$h"; then \
+				echo "ERROR: $$crate must stay dependency-light but transitively depends on '$$h'"; \
+				fail=1; \
+			fi; \
+		done; \
+	done; \
+	exit $$fail
 
+# Mirrors the miri job in .github/workflows/ci.yml, including the isolation
+# flag replay.rs's export_wav tests need for real file I/O.
+miri:
+	MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-disable-isolation" cargo +nightly miri test -p mictrace-engine
+
+# `--lib ring::loom_tests` matters (see ring.rs's loom_tests doc comment):
+# without it, --cfg loom applies to every target in the crate, including
+# benches/integration tests that link the plain (non-test) lib artifact,
+# which never gets dev-dependencies visible — the plain lib won't see `loom`
+# at all, and non-loom tests would try to drive loom's runtime outside a
+# model and panic. Not run in CI: loom's state-space exploration is slow.
 loom:
-	RUSTFLAGS="--cfg loom" cargo test --release -p mictrace-engine
+	RUSTFLAGS="--cfg loom" cargo test --release -p mictrace-engine --lib ring::loom_tests
 
 fixtures-sync:
 	cargo xtask fixture sync
@@ -73,7 +133,7 @@ fixtures-gen:
 calibrate:
 	cargo xtask calibrate
 
-ci: lint test
+ci: lint test dep-direction bench-compare miri
 
 clean:
 	cargo clean

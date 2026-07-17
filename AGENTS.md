@@ -81,7 +81,7 @@ telemetry ← server
 - `ring.rs`'s hand-rolled atomics are checked two ways, both required before touching
   that file:
   - `cargo +nightly miri test -p mictrace-engine` (CI-enforced)
-  - `RUSTFLAGS="--cfg loom" cargo test --release -p mictrace-engine` (opt-in locally,
+  - `RUSTFLAGS="--cfg loom" cargo test --release -p mictrace-engine --lib ring::loom_tests` (opt-in locally,
     slow state-space exploration, not run in CI)
 - Format and lint (both CI-gated, `-D warnings` on clippy):
   ```

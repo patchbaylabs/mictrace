@@ -25,5 +25,10 @@ harness = false
 
 [lints.rust]
 # `--cfg loom` is how `RUSTFLAGS="--cfg loom" cargo test --release -p
-# mictrace-engine` opts into the loom-driven interleaving tests in ring.rs.
+# mictrace-engine --lib ring::loom_tests` opts into the loom-driven
+# interleaving tests in ring.rs. `--lib ring::loom_tests` matters (see
+# ring.rs's loom_tests doc comment): without it, `--cfg loom` applies to
+# every target in the crate, including benches/integration tests that link
+# the plain (non-test) lib artifact — which never gets dev-dependencies —
+# and the plain lib won't see `loom` at all.
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)"] }
