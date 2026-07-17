@@ -130,6 +130,14 @@ impl OutputRings {
         self.underruns.load(Ordering::Relaxed)
     }
 
+    /// Zeroes both counters (Diagnostics' "Reset stats" button) — see
+    /// `SampleRing::reset_overruns`'s doc comment for why `Relaxed` is fine
+    /// here despite racing the RT callback/tick thread.
+    pub fn reset_counters(&self) {
+        self.slips.store(0, Ordering::Relaxed);
+        self.underruns.store(0, Ordering::Relaxed);
+    }
+
     /// Called from the engine tick thread after mixing. Applies watermark
     /// clock-slip compensation before writing.
     pub fn push_frame(&self, frame: [f32; 2]) {
@@ -424,6 +432,21 @@ mod tests {
         let out = OutputRings::new(8);
         assert_eq!(out.pop_frame(), [0.0, 0.0]);
         assert_eq!(out.underruns(), 1);
+    }
+
+    #[test]
+    fn reset_counters_zeroes_both_slips_and_underruns() {
+        let out = OutputRings::new(8);
+        out.push_frame([0.3, 0.3]); // low-watermark duplicate: counts a slip, pushes 2 frames
+        assert_eq!(out.slips(), 1);
+        out.pop_frame(); // one of the two duplicated frames
+        out.pop_frame(); // the other
+        out.pop_frame(); // ring now empty: counts an underrun
+        assert_eq!(out.underruns(), 1);
+
+        out.reset_counters();
+        assert_eq!(out.slips(), 0);
+        assert_eq!(out.underruns(), 0);
     }
 
     #[test]

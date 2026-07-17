@@ -68,6 +68,17 @@ impl SampleRing {
         self.overruns.load(Ordering::Relaxed)
     }
 
+    /// Zeroes the overrun counter (Diagnostics' "Reset stats" button) — lets
+    /// an operator clear a one-time startup burst without restarting the
+    /// session, so the counter reflects "since I last reset" rather than
+    /// "since the process started." Never called from an RT thread, but
+    /// `Relaxed` is fine either way: this only ever races the same producer
+    /// that increments it, and losing/duplicating one increment around a
+    /// reset is inconsequential for a diagnostics counter.
+    pub fn reset_overruns(&self) {
+        self.overruns.store(0, Ordering::Relaxed);
+    }
+
     /// Producer side: push one sample. Never blocks, never allocates. If the
     /// ring is full this overwrites the oldest unread sample and counts it.
     pub fn push(&self, sample: f32) {
@@ -192,6 +203,20 @@ mod tests {
             drained.push(s);
         }
         assert_eq!(drained, vec![4.0, 5.0, 6.0, 7.0]);
+    }
+
+    #[test]
+    fn reset_overruns_zeroes_the_counter_without_disturbing_the_ring() {
+        let ring = SampleRing::new(4);
+        for i in 0..8 {
+            ring.push(i as f32);
+        }
+        assert_eq!(ring.overruns(), 4);
+        ring.reset_overruns();
+        assert_eq!(ring.overruns(), 0);
+        // Unread samples are untouched by a reset — it only clears the
+        // counter, not the ring's actual contents.
+        assert_eq!(ring.pop(), Some(4.0));
     }
 
     #[test]

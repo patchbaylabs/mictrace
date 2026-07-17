@@ -217,52 +217,12 @@ pub fn scrub_seek_sample(fraction: f32, live_edge: u64, sample_rate: u32, window
     live_edge.saturating_sub(behind)
 }
 
-/// One export press, resolved to concrete work (spec/05 §5.4 + spec/02
-/// §2.3's `export_wav`): which channels, and which absolute sample range.
-/// Channels sorted for deterministic output filenames.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExportPlan {
-    pub channels: Vec<u32>,
-    pub range: Range<u64>,
-}
-
-/// Resolves an export press against the current state. Per §5.4 the
-/// transport "applies to the current listen selection", so export does too;
-/// with nothing selected it falls back to the keyboard-focused channel so
-/// the button always has a sensible target. The range is the audio the
-/// operator is anchored to: in replay, cursor → now (scrub back to just
-/// before the crackle, hit export, get everything from there to now —
-/// §2.3's "save this crackle for the shop"); live, the whole retained
-/// `window_secs` window. Returns `None` when there is nothing to export (no
-/// target channel, or an empty range such as replay paused exactly at the
-/// live edge with nothing behind it). Each channel's range is later clamped
-/// to what its ring still holds by the export worker.
-pub fn export_plan(
-    selection: &ListenSelection,
-    focused_channel: Option<u32>,
-    snapshot: TransportSnapshot,
-    sample_rate: u32,
-    window_secs: u64,
-) -> Option<ExportPlan> {
-    let mut channels: Vec<u32> = match selection {
-        ListenSelection::Solo(channel) => vec![*channel],
-        ListenSelection::Multi(trims) => trims.keys().copied().collect(),
-        ListenSelection::None => vec![focused_channel?],
-    };
-    channels.sort_unstable();
-    let range = export_range(snapshot, sample_rate, window_secs);
-    if channels.is_empty() || range.start >= range.end {
-        return None;
-    }
-    Some(ExportPlan { channels, range })
-}
-
 /// The absolute sample range one export covers for the *current* transport
-/// state, independent of which/how-many channels it targets (§2.3's range
-/// rule: replay is cursor→now, live is the whole retained window). Factored
-/// out of [`export_plan`] so the per-channel waveform window's own,
-/// single-channel export button can build an [`ExportPlan`] against exactly
-/// this rule without duplicating it.
+/// state (§2.3's range rule: replay is cursor→now, live is the whole
+/// retained window). Used by the per-channel waveform window's own Export
+/// (Save-As) button — the one remaining export path since the main
+/// screen's whole-selection `E` shortcut was removed (it had no visible
+/// button and duplicated this same rule across multiple channels at once).
 pub fn export_range(snapshot: TransportSnapshot, sample_rate: u32, window_secs: u64) -> Range<u64> {
     match snapshot.state {
         TransportState::Replay { cursor, .. } => cursor..snapshot.live_edge,
@@ -582,94 +542,19 @@ mod tests {
     }
 
     #[test]
-    fn export_plan_in_replay_covers_cursor_to_now_for_the_selection() {
+    fn export_range_covers_cursor_to_now_in_replay_and_the_whole_window_live() {
         let live_edge = 2 * WINDOW;
         let state = TransportState::Replay {
             cursor: live_edge - 1_000,
             playing: true,
         };
-        let plan = export_plan(
-            &ListenSelection::solo(3),
-            Some(9),
-            snap(state, live_edge),
-            RATE,
-            WINDOW_SECS,
-        )
-        .unwrap_or_else(|| panic!("solo selection in replay must export"));
-        assert_eq!(plan.channels, vec![3]);
-        assert_eq!(plan.range, live_edge - 1_000..live_edge);
-    }
-
-    #[test]
-    fn export_plan_live_covers_the_whole_window_and_sorts_multi_channels() {
-        let live_edge = 2 * WINDOW;
-        let multi = ListenSelection::multi([(7, 1.0), (2, 1.0)]);
-        let plan = export_plan(
-            &multi,
-            None,
-            snap(TransportState::Live, live_edge),
-            RATE,
-            WINDOW_SECS,
-        )
-        .unwrap_or_else(|| panic!("multi selection live must export"));
-        assert_eq!(plan.channels, vec![2, 7]);
-        assert_eq!(plan.range, live_edge - WINDOW..live_edge);
-    }
-
-    #[test]
-    fn export_plan_falls_back_to_the_focused_channel() {
-        let live_edge = WINDOW / 2; // young session: range starts at 0
-        let plan = export_plan(
-            &ListenSelection::None,
-            Some(5),
-            snap(TransportState::Live, live_edge),
-            RATE,
-            WINDOW_SECS,
-        )
-        .unwrap_or_else(|| panic!("focused fallback must export"));
-        assert_eq!(plan.channels, vec![5]);
-        assert_eq!(plan.range, 0..live_edge);
-
-        // No selection and no focus → nothing to target.
         assert_eq!(
-            export_plan(
-                &ListenSelection::None,
-                None,
-                snap(TransportState::Live, live_edge),
-                RATE,
-                WINDOW_SECS,
-            ),
-            None
+            export_range(snap(state, live_edge), RATE, WINDOW_SECS),
+            live_edge - 1_000..live_edge
         );
-    }
-
-    #[test]
-    fn export_plan_rejects_empty_ranges() {
-        // Replay paused exactly at the live edge: nothing behind the cursor.
-        let state = TransportState::Replay {
-            cursor: WINDOW,
-            playing: false,
-        };
         assert_eq!(
-            export_plan(
-                &ListenSelection::solo(0),
-                None,
-                snap(state, WINDOW),
-                RATE,
-                WINDOW_SECS,
-            ),
-            None
-        );
-        // Live with nothing recorded yet.
-        assert_eq!(
-            export_plan(
-                &ListenSelection::solo(0),
-                None,
-                snap(TransportState::Live, 0),
-                RATE,
-                WINDOW_SECS,
-            ),
-            None
+            export_range(snap(TransportState::Live, live_edge), RATE, WINDOW_SECS),
+            live_edge - WINDOW..live_edge
         );
     }
 

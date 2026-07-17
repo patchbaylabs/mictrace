@@ -331,6 +331,18 @@ program material found it practically imperceptible for this product's actual us
       Export button ran a real export — which correctly rejected a range
       the live writer had overwritten mid-copy rather than exporting torn
       audio (the seqlock protection working as designed, not a bug).
+      Second follow-up (per user feedback): the scrub window's Export
+      button now pops a native Save-As dialog (`rfd`) so the user can
+      rename/relocate the file, instead of auto-naming into
+      `export_output_dir()` (still the dialog's default starting
+      directory). The main screen's whole-selection export (`E` key,
+      `UiCommand::TransportExport`/`start_export`/`export_plan`, multi-
+      channel auto-named) was removed outright at the user's request — it
+      had no visible button, only the undocumented `E` shortcut, so the
+      per-channel scrub-window Export is now the one export path. `L/R/P`
+      keyboard shortcuts are unaffected; a new `>>10s`/`TransportJumpForward10s`
+      (`TransportCommand::JumpForward`) button was added alongside them for
+      the scrub window's full transport bar (`|< << || > >> >|`).
 - [x] (2026-07-17) **M2.8** Low-memory guard: warn when window length × channel count exceeds
       available RAM; replay is transient, "pin" = export to WAV (02 §2.3)
       _(`mictrace-server::memory::available_bytes()` (new module, `sysinfo`,
