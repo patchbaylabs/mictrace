@@ -243,14 +243,32 @@ program material found it practically imperceptible for this product's actual us
       was never actually interpretable by Miri, so the crate's Miri run had
       silently never exercised anything past that failure before — deleting
       `mod map` made the crate genuinely Miri-clean for the first time, which
-      is what surfaced `replay.rs`'s `concurrent_reader_never_observes_torn_or_overwritten_samples`
-      test as impractically slow under Miri's per-access data-race-detection
-      interpreter (two real OS threads racing ~262 000 atomic stores/loads).
-      Fixed by `#[cfg(miri)]`-scaling that one test's ring/block/total sizes
-      down (~500x fewer total atomic ops) — same seqlock code path, same UB
-      class under test, far fewer iterations of it. Not re-verified locally
-      (no `rustup`/Miri toolchain available in this environment); relying on
-      CI to confirm the timeout is resolved.)_
+      surfaced two real, previously-invisible issues on the same CI run:
+      (1) `replay::tests::create_defaults_to_300s_capacity` allocates the full
+      300 s/48 kHz default ring (14.4M `AtomicI16` elements) — that allocation
+      alone ran 41+ minutes under Miri's interpreter before the job was
+      killed; `#[cfg_attr(miri, ignore)]`'d, since the arithmetic it checks
+      needs no allocation at that scale and every other test already
+      exercises the real read/write/seqlock paths at capacities from 16 to a
+      few thousand. (2) Three unrelated tests
+      (`meters::silence_reads_floor_and_no_clip`,
+      `meters::rms_window_forgets_old_loud_blocks`,
+      `decimate::silence_reads_floor_on_the_timeline`) failed outright under
+      Miri: `linear_to_db`'s floor case computed
+      `log10(x.max(floor_linear))` and relied on that round-tripping to
+      bit-exact `FLOOR_DB`, which happens to hold under native libm but not
+      under Miri's — a real, pre-existing (M1.2) numerical fragility that
+      Miri simply never got the chance to catch before. Fixed by making
+      `linear_to_db` short-circuit to the exact `FLOOR_DB` constant at/below
+      the floor's linear equivalent instead of trusting the round-trip.
+      (`replay.rs`'s own concurrent seqlock test was also `#[cfg(miri)]`-
+      scaled down first, on the reasonable but ultimately wrong guess that
+      it was the timeout's cause — it wasn't the dominant cost, but the
+      scaling is still a legitimate improvement, kept.) Verified locally with
+      `cargo test --workspace` (real Miri itself not re-run locally — no
+      network access to install the nightly+Miri toolchain in this
+      environment — confirmed instead via the actual CI run that reproduced
+      both issues).)_
 - [x] (2026-07-17) **M2.2** Replay RAM accounting: configurable window length, per-channel +
       total usage computed and surfaced to the UI (01 §memory)
       _(`--replay-seconds=N` (cli.rs) makes the window configurable, defaulting to

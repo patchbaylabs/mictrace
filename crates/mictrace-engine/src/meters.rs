@@ -18,7 +18,19 @@ pub const CLIP_CONSECUTIVE: u32 = 3;
 pub(crate) const FLOOR_DB: f32 = -120.0;
 
 pub(crate) fn linear_to_db(x: f32) -> f32 {
-    (20.0 * x.max(10f32.powf(FLOOR_DB / 20.0)).log10()).max(FLOOR_DB)
+    // Short-circuits to the exact `FLOOR_DB` constant at/below the floor's
+    // linear equivalent, rather than computing `log10(x.max(floor_linear))`
+    // and hoping it rounds back to bit-exact `FLOOR_DB` — `log10`/`powf` are
+    // libm calls, and that round-trip isn't guaranteed to land on the same
+    // bit pattern across implementations (it happens to on the usual native
+    // targets, but not under Miri's, which surfaced this as a spurious
+    // `assert_eq!` failure on silence — a real fragility, not a Miri quirk).
+    let floor_linear = db_to_linear(FLOOR_DB);
+    if x <= floor_linear {
+        FLOOR_DB
+    } else {
+        (20.0 * x.log10()).max(FLOOR_DB)
+    }
 }
 
 fn db_to_linear(db: f32) -> f32 {
