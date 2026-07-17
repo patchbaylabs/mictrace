@@ -31,10 +31,10 @@ The heart of the app and the launch view: a responsive grid of **channel cards**
 Full card contents:
 
 ```
-┌────────────────────────────┐
-│ ┌──┐ ANNA            ● 12 ▌│ ← headshot, actor name, channel index,
-│ │📷│ Lav 12               ▌│ ← channel name, group color edge
-│ └──┘                      ▌│
+┌────────────────────────────┐ ← Headshot/image fills entire card
+│ ANNA                 ● 12 ▌│ ← actor name, channel index,
+│ Lav 12                    ▌│ ← channel name, group color edge
+│                           ▌│
 │ ▐▐▐▐▐▐▐▍  -18.2   ▲ -6.1   │ ← live RMS bar, value, peak-hold
 │ ▁▂▄▆▄▂▁▁▁▃▅▂▁▁▁▂▄▂▁▁▄▆▄▂▁  │ ← half-waveform: last ~60 s, flat when silent
 │ RF A ▂▄▆  B ▂▃▁   Q ●●●●○  │ ← live receiver telemetry: antennas + quality
@@ -45,7 +45,8 @@ Full card contents:
 - **Headshot** comes from the channel's `ActorProfile` photo
   ([04-data-model.md](04-data-model.md) §4.1); a card context menu → "Edit actor…"
   sets name/role and uploads the headshot (copied into the project dir). Channels
-  without an actor show an initials placeholder.
+  without an actor show an initials placeholder. This is an overlay on the entire card
+  that has a global adjustable opacity
 - **Card photo style** (global appearance setting): **thumbnail** (default, as
   drawn above) or **full-bleed** — the headshot fills the whole card and every
   metric paints on top. Full-bleed rules: opacity/dim is one _global_ slider (never
