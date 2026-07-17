@@ -5,6 +5,7 @@ pub mod capture;
 pub mod device;
 pub mod engine_thread;
 pub mod latency;
+pub mod replay_flusher;
 
 pub fn crate_name() -> &'static str {
     env!("CARGO_PKG_NAME")

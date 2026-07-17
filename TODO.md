@@ -248,9 +248,52 @@ program material found it practically imperceptible for this product's actual us
       `atomic_u64_mut` taking `&mut` and using `as_mut_ptr()`) so stores go
       through write-capable provenance, keeping the shared-reference version
       for reader-side loads only.)_
-- [ ] **M2.2** Replay flusher thread (T2): lazy `msync`, low priority
+- [x] (2026-07-16) **M2.2** Replay flusher thread (T2): lazy `msync`, low priority
+      _(Two pieces. Engine: `replay::ReplayFlusher`, a flush-only handle that
+      opens its own read-write mapping of a channel's ring file — needed
+      because the live `ReplayWriter` is owned `&mut` by the tick thread, so
+      T2 can't call `ReplayWriter::flush`; both mappings share the same
+      page-cache pages, so `msync` through the second mapping writes back
+      exactly what the tick thread dirtied with zero RT-path involvement.
+      Header validation was factored into `validate_header`, shared by
+      `ReplayReader::open` and `ReplayFlusher::open`. Server:
+      `replay_flusher.rs` hosts T2 per the engine_thread.rs pattern —
+      `thread-priority` `Min` (inverse of T1's SCHED_FIFO elevation),
+      `FLUSH_INTERVAL` = 2 s (spawn takes an interval so tests run fast),
+      Condvar-based stop that interrupts a mid-interval wait and always runs
+      one final flush pass before joining, so a clean exit leaves every ring
+      synced. `FlushTargets` is the shared channel→flusher map (insert/
+      remove live while T2 runs; the lock is only held to snapshot Arc
+      clones, never across an msync, so registration can't stall behind a
+      slow disk and a removal mid-pass just lets the in-flight flush finish
+      on its Arc). `FlushStats` (passes/errors counters, TickLoad-style
+      atomics) feeds the future Diagnostics window and the tests; msync
+      errors are counted + traced, never fatal to the other channels.
+      `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings`,
+      and `cargo test --workspace` are all clean (15/15 suites ok,
+      including `tests/no_alloc.rs` — the tick/append paths were not
+      touched). Tests cannot observe msync durability directly (no
+      in-process power-loss simulation), so they verify behavioral
+      contracts instead: pass counting, non-corruption of written data,
+      churn tolerance, and shutdown semantics; real power-loss durability
+      is implicitly part of M2.10's human soak. Note
+      the M2.1 provenance finding on `map::atomic_u64` writer-side stores
+      remains unresolved — M2.2 adds no new atomics and doesn't touch it.
+      **T2 is mechanism-only as of this task**: nothing in the live app
+      calls `replay_flusher::spawn` or registers `FlushTargets` yet — same
+      status as M2.1's `ReplayWriter`, which is also not yet created by the
+      tick loop, so there is currently nothing to flush. Wiring the whole
+      replay write side into the live session (per-channel `ReplayWriter`
+      creation, `FlushTargets` registration, T2 spawn/stop alongside T1 in
+      `mictrace-desktop`) is owned by M2.3 — see that item.)_
 - [ ] **M2.3** Replay read path: per-listener replay cursor feeds mixbus instead of
-      live tap; seek + play (scrub); LIVE snap-back (02 §2.3, 05 §5.4)
+      live tap; seek + play (scrub); LIVE snap-back (02 §2.3, 05 §5.4).
+      Also owns wiring the M2.1/M2.2 mechanisms into the live session (the
+      read path needs populated rings, so this lands first): create a
+      `ReplayWriter` per patched channel and feed it from the tick loop,
+      register each ring's `ReplayFlusher` in `FlushTargets`, and spawn/stop
+      T2 (`replay_flusher::spawn`) alongside T1 in the desktop app
+      (`app.rs`) — until then [T2] from spec/01 §threads does not run.
 - [ ] **M2.4** `export_wav(range, path)` — sample-accurate WAV i16; test against a
       reference capture bit-for-bit
 - [ ] **M2.5** `engine/decimate.rs`: one pass → 60 col/s min/max waveform + 1 Hz

@@ -24,7 +24,8 @@
 //! RT contract: `ReplayWriter::append` is the only method on the tick path.
 //! It is infallible and allocation-free — pure stores into an already-sized
 //! mapping (asserted in `tests/no_alloc.rs`). Durability is someone else's
-//! job: the M2.2 flusher thread calls `flush()` lazily, and readers
+//! job: the T2 flusher thread (hosted in `mictrace-server`, M2.2) opens a
+//! [`ReplayFlusher`] over the same file and `msync`s it lazily, and readers
 //! (playback/scrub/export — M2.3/M2.4) open the same file read-only via
 //! `ReplayReader`.
 
@@ -194,6 +195,14 @@ pub struct ReplayWriter {
 impl ReplayWriter {
     /// Creates (or truncates) `path` sized for the standard 300 s window at
     /// `sample_rate` and maps it read-write.
+    ///
+    /// Must not be called for a path that any live mapping still covers —
+    /// a previous session's `ReplayWriter`, a `ReplayReader`, or a
+    /// `ReplayFlusher` (including one an in-flight T2 pass is still
+    /// holding). The truncate here is exactly the operation `mod map`'s
+    /// safety contract rules out while a mapping exists; re-creating a
+    /// channel's ring mid-session requires every mapping of the old file
+    /// to be dropped first.
     pub fn create(path: &Path, sample_rate: u32) -> io::Result<Self> {
         Self::create_with_capacity(path, sample_rate, u64::from(sample_rate) * REPLAY_SECONDS)
     }
@@ -316,8 +325,94 @@ impl ReplayWriter {
         read_ring(&self.map, self.capacity_samples, self.cursor, start, out)
     }
 
-    /// Synchronous `msync` of the whole mapping. Called lazily by the M2.2
-    /// flusher thread (T2) — never from the tick thread.
+    /// Synchronous `msync` of the whole mapping, for an owner that wants
+    /// durability at a known point (tests; clean-exit paths). The T2 flusher
+    /// thread cannot use this — the live writer is owned `&mut` by the tick
+    /// thread — so it `msync`s through its own [`ReplayFlusher`] mapping
+    /// instead. Never called from the tick thread either way.
+    pub fn flush(&self) -> io::Result<()> {
+        self.map.flush()
+    }
+}
+
+/// Validated header fields, shared by the non-writer openers
+/// ([`ReplayReader::open`], [`ReplayFlusher::open`]) so both reject garbage,
+/// version skew, and truncation identically.
+struct Header {
+    sample_rate: u32,
+    capacity_samples: u64,
+}
+
+fn validate_header(mapping: &[u8]) -> io::Result<Header> {
+    if mapping.len() < HEADER_PAGE_BYTES {
+        return Err(invalid_data(format!(
+            "replay ring shorter than its header page ({} bytes)",
+            mapping.len()
+        )));
+    }
+    if mapping[MAGIC_OFFSET..MAGIC_OFFSET + MAGIC.len()] != MAGIC {
+        return Err(invalid_data("bad replay ring magic".to_string()));
+    }
+    let version = get_u32(mapping, VERSION_OFFSET);
+    if version != FORMAT_VERSION {
+        return Err(invalid_data(format!(
+            "unsupported replay ring version {version} (expected {FORMAT_VERSION})"
+        )));
+    }
+    let sample_rate = get_u32(mapping, SAMPLE_RATE_OFFSET);
+    let capacity_samples = get_u64(mapping, CAPACITY_OFFSET);
+    if sample_rate == 0 || capacity_samples == 0 {
+        return Err(invalid_data(format!(
+            "replay ring header has zero sample rate ({sample_rate}) or capacity \
+             ({capacity_samples})"
+        )));
+    }
+    let claimed_len = file_len_for(capacity_samples).ok_or_else(|| {
+        invalid_data(format!(
+            "replay ring header claims a capacity ({capacity_samples} samples) that \
+             overflows the file size"
+        ))
+    })?;
+    if (mapping.len() as u64) < claimed_len {
+        return Err(invalid_data(format!(
+            "replay ring truncated: {} bytes on disk, header claims {claimed_len}",
+            mapping.len()
+        )));
+    }
+    Ok(Header {
+        sample_rate,
+        capacity_samples,
+    })
+}
+
+/// Flush-only handle to one channel's ring file, held by the T2 replay
+/// flusher thread (spec/01-architecture.md §threads: "[T2] replay flusher:
+/// mmap ring writes → msync (lazy)"). The live [`ReplayWriter`] is owned
+/// `&mut` by the tick thread, so T2 cannot call [`ReplayWriter::flush`];
+/// instead this opens its *own* read-write mapping of the same file — the OS
+/// backs both mappings with the same page-cache pages, so an `msync` here
+/// writes back exactly the pages the tick thread dirtied, with zero
+/// synchronization against (and zero work on) the RT path. This handle never
+/// reads or writes sample bytes.
+#[derive(Debug)]
+pub struct ReplayFlusher {
+    map: MmapMut,
+}
+
+impl ReplayFlusher {
+    /// Opens an existing ring file for flushing, with the same header
+    /// validation as [`ReplayReader::open`] — wiring the flusher to a file
+    /// that isn't a replay ring is a bug worth catching at registration.
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let file = OpenOptions::new().read(true).write(true).open(path)?;
+        let mapping = map::map_mut(&file)?;
+        validate_header(&mapping)?;
+        Ok(Self { map: mapping })
+    }
+
+    /// Synchronous `msync` of the whole mapping — the OS only writes back
+    /// dirty pages, so a mostly-clean ring costs little. Blocking is fine:
+    /// this runs on the low-priority T2 thread, never the tick thread.
     pub fn flush(&self) -> io::Result<()> {
         self.map.flush()
     }
@@ -343,45 +438,11 @@ impl ReplayReader {
     pub fn open(path: &Path) -> io::Result<Self> {
         let file = File::open(path)?;
         let mapping = map::map_ro(&file)?;
-        if mapping.len() < HEADER_PAGE_BYTES {
-            return Err(invalid_data(format!(
-                "replay ring shorter than its header page ({} bytes)",
-                mapping.len()
-            )));
-        }
-        if mapping[MAGIC_OFFSET..MAGIC_OFFSET + MAGIC.len()] != MAGIC {
-            return Err(invalid_data("bad replay ring magic".to_string()));
-        }
-        let version = get_u32(&mapping, VERSION_OFFSET);
-        if version != FORMAT_VERSION {
-            return Err(invalid_data(format!(
-                "unsupported replay ring version {version} (expected {FORMAT_VERSION})"
-            )));
-        }
-        let sample_rate = get_u32(&mapping, SAMPLE_RATE_OFFSET);
-        let capacity_samples = get_u64(&mapping, CAPACITY_OFFSET);
-        if sample_rate == 0 || capacity_samples == 0 {
-            return Err(invalid_data(format!(
-                "replay ring header has zero sample rate ({sample_rate}) or capacity \
-                 ({capacity_samples})"
-            )));
-        }
-        let claimed_len = file_len_for(capacity_samples).ok_or_else(|| {
-            invalid_data(format!(
-                "replay ring header claims a capacity ({capacity_samples} samples) that \
-                 overflows the file size"
-            ))
-        })?;
-        if (mapping.len() as u64) < claimed_len {
-            return Err(invalid_data(format!(
-                "replay ring truncated: {} bytes on disk, header claims {claimed_len}",
-                mapping.len()
-            )));
-        }
+        let header = validate_header(&mapping)?;
         Ok(Self {
             map: mapping,
-            capacity_samples,
-            sample_rate,
+            capacity_samples: header.capacity_samples,
+            sample_rate: header.sample_rate,
         })
     }
 
@@ -741,6 +802,42 @@ mod tests {
                 }
             });
         });
+    }
+
+    #[test]
+    fn flusher_msyncs_a_live_writers_file_without_disturbing_it() {
+        let tmp = TempRing::new("flusher-live");
+        let mut writer = ReplayWriter::create_with_capacity(tmp.path(), 48_000, 256).unwrap();
+        // Opened over the live writer's file, exactly as T2 does at channel
+        // registration — the writer keeps appending afterwards.
+        let flusher = ReplayFlusher::open(tmp.path()).unwrap();
+        let samples: Vec<f32> = (0..100).map(marker).collect();
+        writer.append(&samples[..60]);
+        flusher.flush().unwrap();
+        writer.append(&samples[60..]);
+        flusher.flush().unwrap();
+
+        // msync must not disturb the shared pages: everything reads back,
+        // both live and after a "crash" (writer dropped, no finalize).
+        drop(writer);
+        let reader = ReplayReader::open(tmp.path()).unwrap();
+        assert_eq!(reader.write_cursor(), 100);
+        let mut out = [0i16; 100];
+        assert_eq!(reader.read_at(0, &mut out), 100);
+        for (i, &v) in out.iter().enumerate() {
+            assert_eq!(v as u64, i as u64);
+        }
+        // The flusher outliving the writer is also fine (T2 may flush a
+        // channel the tick thread already tore down).
+        flusher.flush().unwrap();
+    }
+
+    #[test]
+    fn flusher_rejects_files_that_are_not_replay_rings() {
+        let tmp = TempRing::new("flusher-garbage");
+        std::fs::write(tmp.path(), vec![0u8; HEADER_PAGE_BYTES + 64]).unwrap();
+        let err = ReplayFlusher::open(tmp.path()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]
