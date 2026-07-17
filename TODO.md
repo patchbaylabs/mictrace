@@ -549,7 +549,38 @@ program material found it practically imperceptible for this product's actual us
       driving the GUI with live audio. The pre-existing M2.1
       `map::atomic_u64` write-provenance finding is untouched (RAM mode
       sidesteps mmap entirely).)_
-- [ ] **M2.9** Criterion bench: replay write throughput, 128 ch sustained
+- [x] (2026-07-17) **M2.9** Criterion bench: replay write throughput, 128 ch sustained
+      _(`crates/mictrace-engine/benches/replay_write.rs`: each iteration
+      appends one ~5 ms tick block (240 frames) to 128 full-size 300 s
+      disk-backed rings via the real `ReplayWriter::append` — the exact
+      per-tick replay work T1 does. Setup pre-fills every ring to
+      capacity (~3.7 GB, sparse-file pages faulted up front) so the
+      measured loop is pure steady-state: wraparound arithmetic plus
+      re-dirtying resident pages, no first-touch faults. CI's
+      `bench-compare` job gained a second step wired identically to the
+      M1.11 tick step (the tick step itself is untouched): hard-fail
+      past the same spec-grounded 1,250,000 ns ceiling — replay append
+      runs *inside* the 5 ms tick whose budget that is, so the whole
+      tick's ceiling bounds the component a fortiori (the spec defines
+      no finer per-component budget) — and a non-fatal >150% warning
+      against `benches/replay_write_baseline_ns.txt`. Baseline recorded
+      from a local Apple-silicon run: 32,819 ns/iter measured, 33000
+      stored — ~2.6% of the tick budget, i.e. ~61 KB of i16 stores per
+      tick across all 128 channels. `msync` cost is deliberately absent:
+      that's T2's job (M2.2), off the tick path; the sustained-SSD
+      question including writeback is M2.10's human soak. Because the
+      baseline is a local Apple-silicon figure, CI's shared Linux
+      runners may exceed the non-fatal 150% warning threshold on their
+      first run — the warning text tells reviewers to update the
+      baseline file if so — while the hard ceiling has ~38x headroom
+      over the measured figure. Bench setup writes ~3.7 GB of ring
+      files to the OS temp dir and removes them afterward; CI runner
+      disk (~14 GB free) covers this. The workflow YAML was validated
+      with ruby's parser and the new CI step's parse logic was checked
+      against the actual bencher output line format. `cargo fmt`,
+      `cargo clippy --workspace --all-targets -- -D warnings` (exit 0),
+      and `cargo test --workspace` (16 suites, exit 0) are all clean;
+      loom/miri not run per instructions.)_
 - [ ] **M2.10** ⛔ HUMAN SSD soak: 128 ch × 5 min sustained on a mid-range SSD;
       scrub-to-any-point < 100 ms
 

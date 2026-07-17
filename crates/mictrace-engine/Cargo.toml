@@ -22,6 +22,10 @@ criterion.workspace = true
 name = "tick"
 harness = false
 
+[[bench]]
+name = "replay_write"
+harness = false
+
 [lints.rust]
 # `--cfg loom` is how `RUSTFLAGS="--cfg loom" cargo test --release -p
 # mictrace-engine` opts into the loom-driven interleaving tests in ring.rs.
