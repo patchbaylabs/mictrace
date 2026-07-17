@@ -309,7 +309,7 @@ program material found it practically imperceptible for this product's actual us
       screen per user feedback — it crowded the channel grid it sat above,
       and a global strip covering "whatever's currently selected" doesn't
       match spec/05 §5.2's actual design (a per-card control opening a
-      dedicated per-channel window) or the microphone tracking tool reference this product
+      dedicated per-channel window) or the reference product this design
       follows. Replaced with: (1) a minimal main-screen status line — just
       the LIVE/REPLAY readout, no buttons, no scrub bar (L/R/P/E keyboard
       shortcuts untouched); (2) a new "Scrub" button on each card, next to
@@ -317,7 +317,7 @@ program material found it practically imperceptible for this product's actual us
       of spec/05 §5.3's Timeline Window (audio lane only; SCP/RF lanes stay
       M3.13's job), multiple may be open at once (§5.1). Scrubbing there
       solos that channel and seeks in one motion (`UiCommand::SoloChannel`)
-      — a microphone tracking tool's "click a moment, hear it" — since there is still only one
+      — the familiar "click a moment, hear it" — since there is still only one
       shared per-listener replay cursor (§5.4's architecture untouched, just
       relocated in the UI). The waveform plot now spans the *actual*
       configured replay window rather than a hardcoded 60 s/300 s slice:
