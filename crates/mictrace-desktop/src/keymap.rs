@@ -14,6 +14,10 @@ pub enum UiCommand {
     TransportLive,
     /// Transport: rewind 10 s and play (the strip's `<<10 s`).
     TransportJumpBack10s,
+    /// Transport: step the replay cursor forward 10 s (the scrub window's
+    /// `>>10 s`), clamped to the live edge. Not key-bound — only reachable
+    /// via that button, unlike `TransportJumpBack10s`'s `R` key.
+    TransportJumpForward10s,
     /// Transport: play/pause the replay cursor.
     TransportTogglePlay,
     /// Transport: seek the replay cursor to an absolute sample time and play
@@ -21,9 +25,6 @@ pub enum UiCommand {
     /// produced by clicks/drags on the strip's 5-min scrub bar, which go
     /// through this one command path like every other action (§5.10).
     TransportSeek(u64),
-    /// Transport: export the current listen selection's replay audio to WAV
-    /// (the strip's `[export]`, wired to M2.4's `export_wav`).
-    TransportExport,
     /// Exclusive-solos an explicit channel, regardless of keyboard focus
     /// (unlike `ToggleSoloFocused`, which always acts on the focused card).
     /// Not key-bound — produced by clicking/dragging in a channel's
@@ -31,11 +32,22 @@ pub enum UiCommand {
     /// "click a moment, hear it" WaveTool-style, so the click also solos
     /// that channel rather than requiring it be soloed first.
     SoloChannel(u32),
-    /// Exports one explicit channel's replay audio to WAV, regardless of
-    /// the current listen selection (unlike `TransportExport`, which
-    /// exports whatever's selected). Not key-bound — produced by a
-    /// waveform window's own `[Export]` button.
-    ExportChannel(u32),
+    /// Closes the Patch Editor viewport. Not key-bound — produced when its
+    /// deferred viewport closure observes `close_requested` (e.g. the
+    /// native macOS red close button), since the closure can't flip
+    /// `show_patch_editor` on `self` directly.
+    ClosePatchEditor,
+    /// Closes the Diagnostics viewport. Not key-bound — same
+    /// `close_requested` path as `ClosePatchEditor`.
+    CloseDiagnostics,
+    /// Closes one channel's waveform/scrub window. Not key-bound — same
+    /// `close_requested` path as `ClosePatchEditor`, scoped to the channel
+    /// whose viewport was closed.
+    CloseWaveformWindow(u32),
+    /// Zeroes Diagnostics' input-xrun/output-slip/output-underrun counters
+    /// (its own "Reset stats" button) — lets an operator clear a one-time
+    /// startup burst without restarting the session. Not key-bound.
+    ResetDiagnosticsCounters,
 }
 
 /// Maps a key press to a `UiCommand`, or `None` if this key isn't bound.
@@ -53,7 +65,6 @@ pub fn command_for_key(key: egui::Key, modifiers: egui::Modifiers) -> Option<UiC
         egui::Key::L => Some(UiCommand::TransportLive),
         egui::Key::R => Some(UiCommand::TransportJumpBack10s),
         egui::Key::P => Some(UiCommand::TransportTogglePlay),
-        egui::Key::E => Some(UiCommand::TransportExport),
         _ => None,
     }
 }
@@ -131,10 +142,6 @@ mod tests {
         assert_eq!(
             command_for_key(egui::Key::P, none),
             Some(UiCommand::TransportTogglePlay)
-        );
-        assert_eq!(
-            command_for_key(egui::Key::E, none),
-            Some(UiCommand::TransportExport)
         );
     }
 

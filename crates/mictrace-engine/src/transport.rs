@@ -44,6 +44,10 @@ pub enum TransportCommand {
     /// from the live edge when listening live (the `<<10 s` button). Enters
     /// replay playing when live; preserves the play/pause state otherwise.
     JumpBack(u64),
+    /// Step the cursor forward `n` samples (the `>>10 s` button), clamped to
+    /// the live edge. A no-op while already live — there's nothing ahead of
+    /// "now" to jump to.
+    JumpForward(u64),
     /// Toggle play/pause. When live, this enters replay *paused* at the live
     /// edge ("freeze now"); LIVE or a seek resumes motion.
     TogglePlay,
@@ -151,6 +155,13 @@ impl Transport {
                 },
                 TransportState::Replay { cursor, playing } => TransportState::Replay {
                     cursor: cursor.saturating_sub(n),
+                    playing,
+                },
+            },
+            TransportCommand::JumpForward(n) => match self.target() {
+                TransportState::Live => TransportState::Live,
+                TransportState::Replay { cursor, playing } => TransportState::Replay {
+                    cursor: cursor.saturating_add(n).min(live_edge),
                     playing,
                 },
             },
@@ -404,6 +415,40 @@ mod tests {
             t.target(),
             TransportState::Replay {
                 cursor: 0,
+                playing: true
+            }
+        );
+    }
+
+    #[test]
+    fn jump_forward_from_replay_clamps_to_the_live_edge_and_no_ops_while_live() {
+        let mut t = Transport::new();
+        // While live, forward has nothing ahead of "now" to reach.
+        t.command(TransportCommand::JumpForward(480_000), 1_000_000);
+        assert_eq!(t.target(), TransportState::Live);
+
+        // From replay: steps forward, preserving play state.
+        t.command(TransportCommand::Seek(100_000), 1_000_000);
+        t.tick(BLOCK, 1_000_000);
+        t.tick(BLOCK, 1_000_000);
+        let TransportState::Replay { cursor, .. } = t.target() else {
+            panic!("expected replay");
+        };
+        t.command(TransportCommand::JumpForward(1_000), 1_000_000);
+        assert_eq!(
+            t.target(),
+            TransportState::Replay {
+                cursor: cursor + 1_000,
+                playing: true
+            }
+        );
+
+        // Clamps at the live edge rather than overshooting into the future.
+        t.command(TransportCommand::JumpForward(u64::MAX), 1_000_000);
+        assert_eq!(
+            t.target(),
+            TransportState::Replay {
+                cursor: 1_000_000,
                 playing: true
             }
         );
