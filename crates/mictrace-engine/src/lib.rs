@@ -11,10 +11,11 @@ pub mod meters;
 pub mod mixbus;
 pub mod replay;
 pub mod ring;
+pub mod scp;
 pub mod tick;
 pub mod transport;
 
-/// Remaining DSP modules (scp, ltc) land in M3.
+/// Remaining DSP modules (ltc) land in M3.
 pub fn crate_name() -> &'static str {
     env!("CARGO_PKG_NAME")
 }
