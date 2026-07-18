@@ -184,6 +184,75 @@ pub const ENV_CEILING_SUSTAIN_S: f32 = 2.0;
 /// Guards divisions by a block's total energy when it's at/near zero.
 const ENERGY_EPS: f64 = 1.0e-12;
 
+/// The subset of the free constants above that spec/08 §8.8 actually calls
+/// "what remains" free after physics-derived and self-normalizing baselines
+/// are excluded: "`k`, the feature-fusion weights, the default score
+/// threshold (60), attack/release hysteresis". Bundled into one struct
+/// (rather than left as bare module `const`s) so `cargo xtask calibrate`
+/// (M3.7) can construct and evaluate many candidate parameterizations
+/// against the fixture corpus without editing source -- [`ScpConfig::default`]
+/// reproduces exactly the placeholder values the bare constants held before
+/// this struct existed, so every pre-M3.7 call site (`ScpChannel::new`,
+/// `ScpFusion::new`) and their tests are unaffected.
+///
+/// Everything *not* in this struct (envelope time constants, the HF/LF band
+/// splits, the dropout collapse/lookback pair, noise-floor leak rate,
+/// env_ceiling's crest/tolerance/sustain) is either physics-derived or a
+/// self-normalizing baseline per spec/08 §8.8's own taxonomy, and stays a
+/// plain module constant -- calibration has nothing to say about those.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScpConfig {
+    /// `k` in [`CLICK_MAD_K`]'s "2nd-order difference exceeds `k * MAD`".
+    pub click_mad_k: f32,
+    /// `k` in [`CLICK_LOW_ENVELOPE_K`]'s slow-envelope-relative threshold.
+    pub click_low_envelope_k: f32,
+    /// Fusion attack hysteresis time constant ([`FUSION_ATTACK_TAU_S`]).
+    pub fusion_attack_tau_s: f32,
+    /// Fusion release hysteresis time constant ([`FUSION_RELEASE_TAU_S`]).
+    pub fusion_release_tau_s: f32,
+    /// The default SCP alert score threshold ([`SCP_ALERT_THRESHOLD`]).
+    pub alert_threshold: f32,
+    /// Feature-fusion weight for `click_rate` ([`FUSION_WEIGHT_CLICK_RATE`]).
+    pub weight_click_rate: f32,
+    /// Feature-fusion weight for `hf_ratio` ([`FUSION_WEIGHT_HF_RATIO`]).
+    pub weight_hf_ratio: f32,
+    /// Feature-fusion weight for `dropout` ([`FUSION_WEIGHT_DROPOUT`]).
+    pub weight_dropout: f32,
+    /// Feature-fusion weight for `dc_offset` ([`FUSION_WEIGHT_DC_OFFSET`]).
+    pub weight_dc_offset: f32,
+    /// Feature-fusion weight for `mute_stuck` ([`FUSION_WEIGHT_MUTE_STUCK`]).
+    pub weight_mute_stuck: f32,
+    /// Feature-fusion weight for `lf_thump` ([`FUSION_WEIGHT_LF_THUMP`]).
+    pub weight_lf_thump: f32,
+    /// Feature-fusion weight for `click_low` ([`FUSION_WEIGHT_CLICK_LOW`]).
+    pub weight_click_low: f32,
+    /// Feature-fusion weight for `rattle` ([`FUSION_WEIGHT_RATTLE`]).
+    pub weight_rattle: f32,
+    /// Feature-fusion weight for `moisture` ([`FUSION_WEIGHT_MOISTURE`]).
+    pub weight_moisture: f32,
+}
+
+impl Default for ScpConfig {
+    fn default() -> Self {
+        Self {
+            click_mad_k: CLICK_MAD_K,
+            click_low_envelope_k: CLICK_LOW_ENVELOPE_K,
+            fusion_attack_tau_s: FUSION_ATTACK_TAU_S,
+            fusion_release_tau_s: FUSION_RELEASE_TAU_S,
+            alert_threshold: SCP_ALERT_THRESHOLD,
+            weight_click_rate: FUSION_WEIGHT_CLICK_RATE,
+            weight_hf_ratio: FUSION_WEIGHT_HF_RATIO,
+            weight_dropout: FUSION_WEIGHT_DROPOUT,
+            weight_dc_offset: FUSION_WEIGHT_DC_OFFSET,
+            weight_mute_stuck: FUSION_WEIGHT_MUTE_STUCK,
+            weight_lf_thump: FUSION_WEIGHT_LF_THUMP,
+            weight_click_low: FUSION_WEIGHT_CLICK_LOW,
+            weight_rattle: FUSION_WEIGHT_RATTLE,
+            weight_moisture: FUSION_WEIGHT_MOISTURE,
+        }
+    }
+}
+
 /// One channel's per-tick SCP feature vector (spec/02 §2.5's feature table,
 /// plus the five spec/08 §8.2 additions). `moisture` is deliberately absent:
 /// it's a 1 Hz joint detector over these features' histories, not a per-tick
@@ -293,6 +362,7 @@ fn rate_per_sec(count: usize, dt: f32) -> f32 {
 pub struct ScpChannel {
     channel: u32,
     sample_rate: u32,
+    config: ScpConfig,
 
     // --- shared 2nd-order-difference outlier scan (click_rate/click_low/rattle) ---
     click_prev1: f32,
@@ -339,10 +409,20 @@ pub struct ScpChannel {
 }
 
 impl ScpChannel {
+    /// Builds a channel with [`ScpConfig::default`] -- the placeholder
+    /// constants this module shipped with before M3.7, unchanged.
     pub fn new(channel: u32, sample_rate: u32) -> Self {
+        Self::with_config(channel, sample_rate, ScpConfig::default())
+    }
+
+    /// Builds a channel with an explicit [`ScpConfig`], the constructor
+    /// `cargo xtask calibrate` (M3.7) uses to evaluate candidate `k` values
+    /// against the fixture corpus without touching this module's source.
+    pub fn with_config(channel: u32, sample_rate: u32, config: ScpConfig) -> Self {
         Self {
             channel,
             sample_rate,
+            config,
             click_prev1: 0.0,
             click_prev2: 0.0,
             click_history_seeded: false,
@@ -416,7 +496,7 @@ impl ScpChannel {
         self.abs_scratch.clear();
         self.abs_scratch.extend_from_slice(&self.diff_scratch);
         let median = median_in_place(&mut self.abs_scratch);
-        (CLICK_MAD_K * median).max(MIN_CLICK_THRESHOLD)
+        (self.config.click_mad_k * median).max(MIN_CLICK_THRESHOLD)
     }
 
     /// Processes one tick's worth of samples for this channel and returns
@@ -464,7 +544,8 @@ impl ScpChannel {
             self.envelope_ewma = rms;
             self.envelope_seeded = true;
         }
-        let low_threshold = (CLICK_LOW_ENVELOPE_K * self.envelope_ewma).max(MIN_CLICK_THRESHOLD);
+        let low_threshold =
+            (self.config.click_low_envelope_k * self.envelope_ewma).max(MIN_CLICK_THRESHOLD);
         let low_count = self
             .diff_scratch
             .iter()
@@ -798,15 +879,24 @@ fn saturating_ratio(value: f32, base: f32, full: f32) -> f32 {
 /// exp(-dt/tau)` shape as the plain EWMAs elsewhere in this module
 /// ([`ScpChannel`]'s `dc_ewma`/`envelope_ewma`), just with the time
 /// constant chosen per-sample by whether the input is above or below the
-/// current state.
-fn hysteresis_step(state: f32, instant: f32, dt_s: f32) -> f32 {
+/// current state. `attack_tau_s`/`release_tau_s` come from the caller's
+/// [`ScpConfig`] rather than the bare [`FUSION_ATTACK_TAU_S`]/
+/// [`FUSION_RELEASE_TAU_S`] constants, so `cargo xtask calibrate` (M3.7) can
+/// sweep them.
+fn hysteresis_step(
+    state: f32,
+    instant: f32,
+    dt_s: f32,
+    attack_tau_s: f32,
+    release_tau_s: f32,
+) -> f32 {
     if dt_s <= 0.0 {
         return state;
     }
     let tau = if instant > state {
-        FUSION_ATTACK_TAU_S
+        attack_tau_s
     } else {
-        FUSION_RELEASE_TAU_S
+        release_tau_s
     };
     let alpha = 1.0 - (-dt_s / tau).exp();
     state + alpha * (instant - state)
@@ -833,6 +923,7 @@ pub struct ScpScore {
 /// itself, one layer up the stack.
 pub struct ScpFusion {
     channel: u32,
+    config: ScpConfig,
     moisture: MoistureDetector,
     click_rate_s: f32,
     hf_ratio_s: f32,
@@ -846,9 +937,21 @@ pub struct ScpFusion {
 }
 
 impl ScpFusion {
+    /// Builds fusion state with [`ScpConfig::default`] -- the placeholder
+    /// weights/threshold/hysteresis this module shipped with before M3.7,
+    /// unchanged.
     pub fn new(channel: u32) -> Self {
+        Self::with_config(channel, ScpConfig::default())
+    }
+
+    /// Builds fusion state with an explicit [`ScpConfig`], the constructor
+    /// `cargo xtask calibrate` (M3.7) uses to evaluate candidate
+    /// weights/threshold/hysteresis against the fixture corpus without
+    /// touching this module's source.
+    pub fn with_config(channel: u32, config: ScpConfig) -> Self {
         Self {
             channel,
+            config,
             moisture: MoistureDetector::new(),
             click_rate_s: 0.0,
             hf_ratio_s: 0.0,
@@ -871,11 +974,15 @@ impl ScpFusion {
         let moisture =
             self.moisture
                 .push_tick(features.hf_ratio, features.click_rate, rms_db, dt_s);
+        let attack = self.config.fusion_attack_tau_s;
+        let release = self.config.fusion_release_tau_s;
 
         self.click_rate_s = hysteresis_step(
             self.click_rate_s,
             saturating_ratio(features.click_rate, 0.0, FUSION_CLICK_RATE_FULL_SCORE_HZ),
             dt_s,
+            attack,
+            release,
         );
         self.hf_ratio_s = hysteresis_step(
             self.hf_ratio_s,
@@ -885,55 +992,75 @@ impl ScpFusion {
                 FUSION_HF_RATIO_FULL_SCORE,
             ),
             dt_s,
+            attack,
+            release,
         );
         self.dropout_s = hysteresis_step(
             self.dropout_s,
             if features.dropout { 1.0 } else { 0.0 },
             dt_s,
+            attack,
+            release,
         );
         self.dc_offset_s = hysteresis_step(
             self.dc_offset_s,
             saturating_ratio(features.dc_offset.abs(), 0.0, FUSION_DC_OFFSET_FULL_SCORE),
             dt_s,
+            attack,
+            release,
         );
         self.mute_stuck_s = hysteresis_step(
             self.mute_stuck_s,
             if features.mute_stuck { 1.0 } else { 0.0 },
             dt_s,
+            attack,
+            release,
         );
         self.lf_thump_s = hysteresis_step(
             self.lf_thump_s,
             saturating_ratio(features.lf_thump, 0.0, FUSION_LF_THUMP_FULL_SCORE),
             dt_s,
+            attack,
+            release,
         );
         self.click_low_s = hysteresis_step(
             self.click_low_s,
             saturating_ratio(features.click_low, 0.0, FUSION_CLICK_RATE_FULL_SCORE_HZ),
             dt_s,
+            attack,
+            release,
         );
         self.rattle_s = hysteresis_step(
             self.rattle_s,
             saturating_ratio(features.rattle, 0.0, FUSION_CLICK_RATE_FULL_SCORE_HZ),
             dt_s,
+            attack,
+            release,
         );
-        self.moisture_s = hysteresis_step(self.moisture_s, if moisture { 1.0 } else { 0.0 }, dt_s);
+        self.moisture_s = hysteresis_step(
+            self.moisture_s,
+            if moisture { 1.0 } else { 0.0 },
+            dt_s,
+            attack,
+            release,
+        );
 
-        let raw = FUSION_WEIGHT_CLICK_RATE * self.click_rate_s
-            + FUSION_WEIGHT_HF_RATIO * self.hf_ratio_s
-            + FUSION_WEIGHT_DROPOUT * self.dropout_s
-            + FUSION_WEIGHT_DC_OFFSET * self.dc_offset_s
-            + FUSION_WEIGHT_MUTE_STUCK * self.mute_stuck_s
-            + FUSION_WEIGHT_LF_THUMP * self.lf_thump_s
-            + FUSION_WEIGHT_CLICK_LOW * self.click_low_s
-            + FUSION_WEIGHT_RATTLE * self.rattle_s
-            + FUSION_WEIGHT_MOISTURE * self.moisture_s;
+        let raw = self.config.weight_click_rate * self.click_rate_s
+            + self.config.weight_hf_ratio * self.hf_ratio_s
+            + self.config.weight_dropout * self.dropout_s
+            + self.config.weight_dc_offset * self.dc_offset_s
+            + self.config.weight_mute_stuck * self.mute_stuck_s
+            + self.config.weight_lf_thump * self.lf_thump_s
+            + self.config.weight_click_low * self.click_low_s
+            + self.config.weight_rattle * self.rattle_s
+            + self.config.weight_moisture * self.moisture_s;
         let score = (raw * 100.0).clamp(0.0, 100.0);
 
         ScpScore {
             channel: self.channel,
             score,
             moisture,
-            alert: score > SCP_ALERT_THRESHOLD,
+            alert: score > self.config.alert_threshold,
         }
     }
 }

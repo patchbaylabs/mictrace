@@ -3,6 +3,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 #![forbid(unsafe_code)]
 
+pub mod calibrate;
 pub mod decimate;
 pub mod fixture;
 pub mod fixture_gate;
