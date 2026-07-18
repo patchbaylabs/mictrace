@@ -4,6 +4,7 @@ mod cli;
 mod keymap;
 mod patch_editor;
 mod settings;
+mod timeline_window;
 mod viewmodel;
 
 use app::MictraceApp;
