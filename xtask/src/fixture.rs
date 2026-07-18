@@ -93,7 +93,8 @@ fn hash_tree(dir: &Path) -> anyhow::Result<String> {
         hasher.update(rel.to_string_lossy().as_bytes());
         hasher.update(std::fs::read(dir.join(&rel))?);
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    let digest = hasher.finalize();
+    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 fn collect_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> anyhow::Result<()> {

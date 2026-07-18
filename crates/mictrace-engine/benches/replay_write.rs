@@ -57,7 +57,7 @@ fn bench_replay_write(c: &mut Criterion) {
     c.bench_function("replay_write_128ch_tick_block", |b| {
         b.iter(|| {
             for (writer, block) in writers.iter_mut().zip(&blocks) {
-                writer.append(criterion::black_box(block));
+                writer.append(std::hint::black_box(block));
             }
         });
     });
