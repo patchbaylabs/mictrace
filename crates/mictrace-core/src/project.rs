@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::marked_events::MarkedEvent;
 use crate::patch::Patch;
 
 /// Full `Channel` entity (actor, receiver/mic links, alert overrides, ...)
@@ -24,6 +25,10 @@ pub struct ChannelEntry {
 pub struct Project {
     pub patch: Patch,
     pub channels: Vec<ChannelEntry>,
+    /// Manual fault labels (spec/04 §4.8) — persisted like everything else
+    /// in the project file (M3.10).
+    #[serde(default)]
+    pub marked_events: Vec<MarkedEvent>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -141,6 +146,67 @@ mod tests {
         project.save(&path).expect("save");
         let loaded = Project::load(&path).expect("load");
         assert_eq!(project, loaded);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn marked_events_persist_in_project_file() {
+        use crate::marked_events::{FaultClass, FeatureSample, FeatureSlice};
+        use std::collections::HashMap;
+
+        let path = temp_path("marked-events-round-trip.mictrace");
+        let mut mic_links = HashMap::new();
+        mic_links.insert(1u16, 7u32);
+
+        let mut project = Project::default();
+        project.channels.push(ChannelEntry {
+            id: 1,
+            name: "Lav 12".into(),
+        });
+        project.marked_events.push(MarkedEvent::create(
+            1,
+            1,
+            48_000..96_000,
+            Some(FaultClass::Moisture),
+            FeatureSlice::new(vec![FeatureSample {
+                at: 48_000,
+                rms_db: -18.0,
+                peak_db: -9.0,
+                scp_score: 72.0,
+                moisture: true,
+                click_rate: 1.5,
+                hf_ratio: 0.2,
+                dropout: false,
+                dc_offset: 0.0,
+                mute_stuck: false,
+                lf_thump: 0.0,
+                click_low: 0.0,
+                rattle: 0.0,
+                env_ceiling: false,
+            }]),
+            "tech1".into(),
+            60_000,
+            &mic_links,
+        ));
+
+        project.save(&path).expect("save");
+        let loaded = Project::load(&path).expect("load");
+        assert_eq!(project, loaded);
+        assert_eq!(loaded.marked_events[0].mic, Some(7));
+        assert_eq!(loaded.marked_events[0].class, Some(FaultClass::Moisture));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(backup_path(&path));
+    }
+
+    /// A project file saved before M3.10 (no `marked_events` key) must
+    /// still load — new optional fields default rather than breaking old
+    /// saves.
+    #[test]
+    fn project_file_without_marked_events_field_loads_with_empty_vec() {
+        let path = temp_path("legacy-no-marked-events.mictrace");
+        fs::write(&path, r#"{"patch":{"entries":[]},"channels":[]}"#).expect("write legacy json");
+        let loaded = Project::load(&path).expect("load");
+        assert_eq!(loaded.marked_events, Vec::new());
         let _ = fs::remove_file(&path);
     }
 

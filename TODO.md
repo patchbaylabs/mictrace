@@ -567,8 +567,37 @@ program material found it practically imperceptible for this product's actual us
       (Active→Acked→Cleared and Active→Dismissed→Cleared) end to end,
       independent per-channel state, and `open_events` excluding `Cleared`
       while including `Acked`/`Dismissed`.)_
-- [ ] **M3.10** `core`: `MarkedEvent` — creation, mic resolution at mark time,
+- [x] (2026-07-18) **M3.10** `core`: `MarkedEvent` — creation, mic resolution at mark time,
       embedded `FeatureSlice` copy (04 §4.8); persists in project file
+      _(New `mictrace_core::marked_events` module. `MarkedEvent::create`
+      resolves `mic` from a caller-supplied `channel -> MicAssetId`
+      snapshot at call time and never re-reads it afterward, so a later
+      re-patch (the caller's map mutated) can't rewrite an already-created
+      event's `mic` — the spec's "AT MARK TIME" invariant. `FeatureSlice`/
+      `FeatureSample` are defined as their own persisted snapshot shape,
+      field-for-field matching `mictrace_engine::scp::ScpFeatures` +
+      `ScpScore` (02 §2.5, 08 §8.2), decoupled from the live engine types so
+      the persisted shape doesn't move if engine internals do; actually
+      sampling a replay ring into a `FeatureSlice` over a drag-selected
+      range is UI/host integration left to M3.13. `FaultClass` enumerates
+      08 §8.1's 14-row taxonomy as a closed enum (v1's fixed class-picker
+      set, matched exhaustively by M3.11's rule table) with a `slug()`
+      matching `mictrace_engine::fixture::Fixture::class`'s free-text
+      convention for the one spec-confirmed slug ("solder-intermittent")
+      — a deliberately different choice than `Fixture::class`'s own
+      unenumerated `String`, whose module doc explains why the corpus needs
+      that freedom and a UI picker doesn't. Three scope-cut placeholders,
+      each mirroring an existing precedent in this codebase (`crate::alerts`
+      M3.9's `GroupId`/`by: String`): `MicAssetId` (`u32`, real `MicAsset`
+      entity lands M5.7), `author: String` and `NotebookEntryId` (`u64`,
+      real `ClientName`/`Notebook` land M4/M5.11). `Project` grew a
+      `#[serde(default)] marked_events: Vec<MarkedEvent>` field so old
+      project files without the key still load. 7 unit tests in
+      `marked_events.rs` (mic resolution incl. the frozen-at-mark-time
+      re-patch scenario, unlinked-channel None, embedded feature-slice
+      equality, slug uniqueness, serde round-trip incl. `class: None`) plus
+      2 in `project.rs` (save/load round-trip through a real project file,
+      legacy-file-without-the-field backward compat).)_
 - [ ] **M3.11** Diagnosis rule table v0: (fault class / evidence pattern) → message +
       suggested action (08 §8.7); unit-tested as a pure function
 - [ ] **M3.12** UI: alerts panel (rows, badge, ack/dismiss, ▶ replay, per-kind sound,

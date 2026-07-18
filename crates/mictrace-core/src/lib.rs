@@ -3,6 +3,7 @@
 
 pub mod alerts;
 pub mod diagnostics;
+pub mod marked_events;
 pub mod patch;
 pub mod project;
 
