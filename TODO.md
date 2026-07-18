@@ -452,8 +452,32 @@ program material found it practically imperceptible for this product's actual us
       with hand-rolled synthetic signals (sine/impulse/noise/clipped/bursty)
       plus two reusing M3.3's `fixture_gen` generators (`gated_dropout`,
       `hf_rolloff_ramp`) for `dropout`/`hf_ratio`.)_
-- [ ] **M3.6** SCP 1 Hz layer: `moisture` joint detector; feature fusion → 0–100 score
+- [x] (2026-07-18) **M3.6** SCP 1 Hz layer: `moisture` joint detector; feature fusion → 0–100 score
       with 250 ms/5 s hysteresis (02 §2.5, 08 §8.2)
+      _(Both land in `scp.rs`, one layer above M3.5's per-tick features, per
+      that module's own doc pointer to M3.6. `MoistureDetector` decimates
+      hf_ratio/click_rate (from `ScpFeatures`) plus a host-supplied block
+      `rms_db` into 1 Hz buckets and tests the joint falling/rising/falling
+      trend across a 60-sample sliding window's own early vs. recent
+      halves -- a self-normalizing baseline scoped to the window itself
+      (08 §8.8's per-show baseline is a longer-lived, host-side concern,
+      out of scope here). `ScpFusion` reads "exponentially-weighted score
+      per feature -> combined 0-100 score with hysteresis" as one
+      attack/release EWMA (250 ms/5 s) per feature's normalized 0-1
+      contribution, then a fixed-weight linear combination (weights sum to
+      1.0) into the final score; `env_ceiling` is excluded per spec/02
+      §2.5's "feeds a gain advisory, not the fault score". `alert = score >
+      60` (`SCP_ALERT_THRESHOLD`). Normalization references and fusion
+      weights are placeholders pending `cargo xtask calibrate` (M3.7),
+      matching M3.5's own precedent for free constants. Wiring
+      `ScpFusion`/`MoistureDetector` into `tick.rs`'s live pipeline is left
+      to whichever later task actually consumes the score (alert engine,
+      M3.9) -- out of this task's scope, same cut M3.5 made for
+      `ScpChannel`. 14 unit tests: moisture's joint-vs-single-condition
+      cases, window-not-full, and sub-second-tick bucketing; fusion's
+      clean-audio near-zero score, env_ceiling exclusion, attack/release
+      ballistics (fast rise, slow decay), threshold crossing with multiple
+      vs. one feature, and moisture feeding the score.)_
 - [ ] **M3.7** `cargo xtask calibrate`: constant sweep → per-class ROC → generated
       `scp_defaults.rs` with corpus-hash provenance matching `fixtures.lock` (08 §8.8).
       CI check: defaults file is reproducible (hash matches).
