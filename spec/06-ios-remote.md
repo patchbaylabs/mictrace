@@ -47,7 +47,12 @@ interface RemoteSession {
 
 1. **Connect** — discovered servers list, pairing-code entry, connection status.
 2. **Channels** (home) — scrollable grid of compact strips: name, RMS/peak bar, RF/
-   battery badges, alert tint. Tap = listen (solo); long-press = channel sheet.
+   battery badges, alert tint. Tap = toggle solo, drawn with the same accent
+   **highlight ring** as desktop cards (05 §5.2) so the listen set reads
+   identically on both platforms; long-press = channel sheet (the touch analog of
+   desktop's double-click-for-Timeline). There is deliberately no armed/disarmed
+   solo mode on iOS — long-press already covers "inspect", so tap can always mean
+   "listen".
 3. **Channel sheet** — big meter, actor photo/notes, SCP sparkline, RF history
    (compact 5-min timeline), mic-check buttons, [Replay last 30 s].
 4. **Mic Check** — full-screen tap-to-check list with progress; optimized for walking
