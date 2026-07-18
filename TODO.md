@@ -391,10 +391,24 @@ program material found it practically imperceptible for this product's actual us
       `Fixture::save`/`validate` as the loader — one schema source of truth, not a
       hand-rolled duplicate. `xtask fixture import` remains a stub, out of scope here
       (M5.14).)_
-- [ ] **M3.2** Fixture gate harness in `engine`: walk synced corpus, stream WAVs
+- [x] (2026-07-18) **M3.2** Fixture gate harness in `engine`: walk synced corpus, stream WAVs
       through the real tick path, region-overlap scoring (±250 ms), per-class
       precision/recall assertion; skip-with-warning when unsynced; CI caches by lock
       hash (08 §8.9)
+      _(Built ahead of the real detector (`scp.rs` lands in M3.5): `fixture_gate.rs`
+      streams corpus WAVs through the real tick path via a hand-rolled RIFF/WAVE reader
+      (no new dependency, matching `replay.rs`'s existing hand-rolled writer) and scores
+      rising-edge detections against labeled regions with ±250 ms tolerance per spec/08
+      §8.9. Since v1 SCP is one fused score rather than a per-class classifier,
+      per-class precision/recall is defined structurally from the corpus — a fixture
+      with regions is a positive for its own `class`; a fixture with empty regions
+      (the clean/ gauntlet) is a shared negative whose FPs count against every class.
+      Verified against the real (currently absent) `.fixtures/` corpus, exercising the
+      skip-with-warning path. Scope cut: "CI caches by lock hash" is left undone and
+      the box only reflects the in-process harness — wiring `xtask fixture sync` + a
+      hash-keyed cache into `ci.yml` needs the private `mictrace-fixtures` deploy-key
+      secret, which isn't available/verifiable here; flagging for a follow-up task or
+      a human decision on folding it into this PR.)_
 - [ ] **M3.3** `cargo xtask fixture-gen`: synthetic fixtures at test time — impulse
       trains, gated dropouts, HF-rolloff ramps, envelope pumping (08 §8.9). Never
       counts toward the acceptance gate.
