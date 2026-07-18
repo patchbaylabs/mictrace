@@ -478,9 +478,44 @@ program material found it practically imperceptible for this product's actual us
       clean-audio near-zero score, env_ceiling exclusion, attack/release
       ballistics (fast rise, slow decay), threshold crossing with multiple
       vs. one feature, and moisture feeding the score.)_
-- [ ] **M3.7** `cargo xtask calibrate`: constant sweep → per-class ROC → generated
-      `scp_defaults.rs` with corpus-hash provenance matching `fixtures.lock` (08 §8.8).
-      CI check: defaults file is reproducible (hash matches).
+- [x] (2026-07-18) **M3.7** `cargo xtask calibrate`: constant sweep → per-class ROC →
+      generated `scp_defaults.rs` with corpus-hash provenance matching `fixtures.lock`
+      (08 §8.8). CI check: defaults file is reproducible (hash matches).
+      _(Two halves, split per AGENTS.md's dependency direction: the sweep itself --
+      "evaluate one `ScpConfig` against the whole corpus", "pick the highest-margin
+      candidate that clears the gate for every class" -- is pure and file-I/O-free in
+      `mictrace_engine::calibrate` (`ScpConfig` bundles the §8.8 free constants;
+      `ScpChannel`/`ScpFusion` grew `with_config` constructors alongside their
+      existing placeholder-default ones), unit-tested against in-memory fixtures.
+      `cargo xtask calibrate [--check]` is the repo-automation half: loads
+      `fixtures.lock` + the synced `.fixtures/` cache, runs that sweep over a 63-point
+      threshold×k grid, and (default mode) writes the provenance-headered
+      `scp_defaults.rs`, or (`--check`, CI mode) re-sweeps and diffs against what's
+      checked in without writing -- catching hand-edits per §8.8's "rejected in
+      review". The header's `generated:` date line is excluded from `--check`'s
+      comparison (a wall-clock stamp isn't part of what "reproducible" means for a
+      sweep over a pinned corpus); the corpus hash and every swept constant are.
+      **No `scp_defaults.rs` is checked in by this commit** -- M3.4 (recording the
+      real seed corpus) is the ⛔ HUMAN task that hasn't landed yet, `fixtures.lock`
+      pins a scaffold-only revision with no audio, and fabricating a file with fake
+      "generated from a real corpus" provenance would be worse than not having one;
+      both `calibrate` and `calibrate --check` skip with a warning (exit 0) on an
+      unconfigured/unsynced corpus, matching `fixture_gate.rs`'s (M3.2) own
+      skip-with-warning precedent and keeping tests/CI green without the corpus, per
+      AGENTS.md. The first real `cargo xtask calibrate` run once M3.4 lands both
+      creates the file and gives `--check` something to verify from then on -- a new
+      CI job runs `--check` unconditionally so that transition needs no further CI
+      change. 24 unit tests: 13 in `calibrate.rs` (per-candidate scoring incl. the
+      empty-corpus/unreachable-threshold edge cases; `choose_best` unit-tested
+      directly against hand-built `CandidateOutcome`s for margin-ranking, the
+      earlier-index tie-break, gate-failure exclusion, and the all-fail/empty-slice
+      `None` cases; plus two `sweep`-level tests against a real, gate-satisfiable
+      corpus confirming the same margin-ranking and tie-break end-to-end; the default
+      grid's shape), 11 in `xtask`'s `calibrate.rs` (arg parsing, the hand-rolled date
+      formatter against known calendar dates, the generated-line stripper, both skip
+      paths, gate-failure refusing to write, write-then-check round-trip, drift
+      detection on a simulated hand-edit, and check-with-no-file-yet's error
+      message).)_
 - [ ] **M3.8** `engine/ltc.rs`: biphase-mark decode, sync word, 24/25/29.97DF/30
       auto-detect, ±10 % speed, either polarity, −40..0 dBFS, lock + freewheel age
       (02 §2.6). Encode-then-decode round-trip tests + generated fps fixtures.

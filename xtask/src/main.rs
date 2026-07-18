@@ -40,6 +40,10 @@ fn print_usage() {
          \x20                            trains, gated dropouts, HF-rolloff ramps, envelope\n\
          \x20                            pumping); --preview writes audio.wav + fixture.json\n\
          \x20                            per class under <dir> for manual listening\n\
-         \x20 calibrate                    sweep + generate scp_defaults.rs (stub)"
+         \x20 calibrate [--check]         sweep the synced corpus, per-class ROC, write\n\
+         \x20                            crates/mictrace-engine/src/scp_defaults.rs with\n\
+         \x20                            corpus-hash provenance; --check verifies it's\n\
+         \x20                            reproducible (CI mode) without writing; skips\n\
+         \x20                            with a warning if the corpus isn't synced"
     );
 }

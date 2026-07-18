@@ -148,6 +148,36 @@ pub fn is_corpus_synced(root: &Path) -> bool {
     matches!(discover_corpus(root), Ok(entries) if !entries.is_empty())
 }
 
+/// One fully-decoded corpus fixture: the ground-truth annotation plus its
+/// PCM-decoded `audio.wav`, read off disk exactly once.
+#[derive(Debug, Clone)]
+pub struct LoadedFixture {
+    pub fixture: Fixture,
+    pub sample_rate: u32,
+    pub samples: Vec<f32>,
+}
+
+/// [`discover_corpus`] plus a WAV decode of every entry found -- the
+/// corpus-loading half of "programmatic consumption" (spec/08 §8.9) shared
+/// by [`run_fixture_gate`] and `cargo xtask calibrate`'s constant sweep
+/// (M3.7, [`crate::calibrate`]): both need the same decoded samples for
+/// every fixture, and a sweep evaluates many candidate constants against the
+/// *same* corpus, so decoding happens once here rather than once per
+/// (fixture, candidate) pair a naive sweep would otherwise repeat.
+pub fn load_corpus(root: &Path) -> Result<Vec<LoadedFixture>, FixtureGateError> {
+    discover_corpus(root)?
+        .into_iter()
+        .map(|entry| {
+            let (sample_rate, samples) = read_mono_wav(&entry.wav_path)?;
+            Ok(LoadedFixture {
+                fixture: entry.fixture,
+                sample_rate,
+                samples,
+            })
+        })
+        .collect()
+}
+
 /// Region-overlap score for one class (or one fixture, before merging):
 /// counts of detections classified true/false positive, and how many of the
 /// labeled regions had at least one overlapping detection.
@@ -181,7 +211,10 @@ impl RegionScore {
         }
     }
 
-    fn merge(&mut self, other: RegionScore) {
+    /// Widened to `pub(crate)` (rather than private) so [`crate::calibrate`]'s
+    /// per-candidate sweep (M3.7) can merge region scores the same way
+    /// [`score_corpus`] does, without duplicating the accumulation logic.
+    pub(crate) fn merge(&mut self, other: RegionScore) {
         self.true_positives += other.true_positives;
         self.false_positives += other.false_positives;
         self.regions_hit += other.regions_hit;
@@ -328,14 +361,14 @@ pub fn run_fixture_gate<F, D>(
     root: &Path,
     block_len: usize,
     tolerance_s: f64,
-    mut make_detector: F,
+    make_detector: F,
 ) -> Result<GateOutcome, FixtureGateError>
 where
     F: FnMut() -> D,
     D: FnMut(&[f32]) -> bool,
 {
-    let entries = discover_corpus(root)?;
-    if entries.is_empty() {
+    let fixtures = load_corpus(root)?;
+    if fixtures.is_empty() {
         return Ok(GateOutcome::Skipped {
             reason: format!(
                 "no fixtures found under {} -- run `cargo xtask fixture sync` \
@@ -346,13 +379,35 @@ where
         });
     }
 
+    Ok(GateOutcome::Complete {
+        reports: score_corpus(&fixtures, block_len, tolerance_s, make_detector),
+    })
+}
+
+/// Streams every already-decoded fixture through a fresh `detector` instance
+/// (`make_detector` is called once per fixture, matching [`run_fixture_gate`]'s
+/// "state like hysteresis timers doesn't leak between unrelated recordings")
+/// and merges the per-class [`RegionScore`]s, per the module doc's
+/// class-vs-clean-negative rule. Split out from [`run_fixture_gate`] so
+/// `cargo xtask calibrate`'s constant sweep (M3.7, [`crate::calibrate`]) can
+/// score many candidate detectors against one [`load_corpus`] call instead
+/// of re-walking and re-decoding the corpus per candidate.
+pub fn score_corpus<F, D>(
+    fixtures: &[LoadedFixture],
+    block_len: usize,
+    tolerance_s: f64,
+    mut make_detector: F,
+) -> Vec<ClassReport>
+where
+    F: FnMut() -> D,
+    D: FnMut(&[f32]) -> bool,
+{
     let mut by_class: BTreeMap<String, RegionScore> = BTreeMap::new();
     let mut clean_false_positives = 0u32;
 
-    for entry in &entries {
-        let (sample_rate, samples) = read_mono_wav(&entry.wav_path)?;
+    for entry in fixtures {
         let detector = make_detector();
-        let events = stream_events(&samples, sample_rate, block_len, detector);
+        let events = stream_events(&entry.samples, entry.sample_rate, block_len, detector);
 
         if entry.fixture.regions.is_empty() {
             clean_false_positives += events.len() as u32;
@@ -365,15 +420,13 @@ where
         }
     }
 
-    let reports = by_class
+    by_class
         .into_iter()
         .map(|(class, mut score)| {
             score.false_positives += clean_false_positives;
             ClassReport { class, score }
         })
-        .collect();
-
-    Ok(GateOutcome::Complete { reports })
+        .collect()
 }
 
 // --- Minimal WAV decode (spec/08-fault-detection.md §8.9: mono, unprocessed

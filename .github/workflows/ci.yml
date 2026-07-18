@@ -146,6 +146,35 @@ jobs:
             echo "::warning::replay write bench measured ${measured_ns} ns/iter, over 150% of the recorded baseline (${baseline_ns} ns in benches/replay_write_baseline_ns.txt). If this is an intentional perf tradeoff, update that file in this PR; otherwise investigate the regression."
           fi
 
+  calibrate-check:
+    name: scp_defaults.rs reproducibility (spec/08 §8.8)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust (per rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.97.0"
+
+      - uses: Swatinem/rust-cache@v2
+
+      # M3.7: `cargo xtask calibrate --check` re-sweeps the corpus
+      # `fixtures.lock` pins and verifies `crates/mictrace-engine/src/
+      # scp_defaults.rs` is reproducible from it -- the CI half of spec/08
+      # §8.8's "reproducible build artifact; hand-edited constants are
+      # rejected in review". No corpus sync step here (none of this repo's
+      # jobs sync `.fixtures/` yet -- that infra, keyed on
+      # `fixtures.lock`'s content hash per §8.9, lands with M3.4), so this
+      # skips with a warning (exit 0) rather than failing while the corpus
+      # stays unconfigured/unsynced -- true today, since M3.4's real bench
+      # recordings are a ⛔ HUMAN task not done yet (AGENTS.md: tests and CI
+      # must stay green without the corpus). Once a real corpus and a
+      # checked-in `scp_defaults.rs` both exist, this starts actually
+      # verifying them.
+      - name: cargo xtask calibrate --check
+        run: cargo run -p xtask -- calibrate --check
+
   miri:
     name: miri (mictrace-engine ring.rs)
     runs-on: ubuntu-latest
