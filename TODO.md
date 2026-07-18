@@ -526,9 +526,47 @@ program material found it practically imperceptible for this product's actual us
       `locked` dropping only after 2 consecutive missed frames to avoid UI flicker. Not
       yet wired into `tick.rs`'s per-channel pipeline — standalone module, same state as
       M3.5/M3.6's SCP modules until a later integration task.)_
-- [ ] **M3.9** `core` alert engine: peak/SCP/silence kinds, `AlertThresholds` +
+- [x] (2026-07-18) **M3.9** `core` alert engine: peak/SCP/silence kinds, `AlertThresholds` +
       per-group/channel overrides, hysteresis, auto-linked replay range
       `at−10s..at+5s`, `Active→Acked|Dismissed→Cleared` (04 §4.3)
+      _(New `mictrace_core::alerts` module, one layer above `mictrace-engine`'s
+      `meters`/`scp` (per spec's "alert engine on T3" placement): `AlertEngine`
+      takes one `ChannelReading` (a `MeterFrame` and/or an SCP score, whatever
+      the host has this cycle) per channel per call and runs each of
+      Peak/Scp/Silence through a shared Schmitt-trigger-with-dwell
+      (`Hysteresis`) -- trigger side uses `silence_hold_s` for Silence (the
+      only dwell spec names) and fires immediately for Peak/Scp, clear side
+      uses a documented-placeholder margin+dwell per kind (matching the
+      free-constant precedent M3.5/M3.6/M3.7 set), so a value hovering right
+      at threshold can't flap the alert list. `AlertConfig` resolves
+      channel-override → group-override → global exactly per 04 §4.1's
+      `alert_overrides: AlertThresholds? (else group/global)`, keyed by a
+      placeholder `GroupId` since the real `Group` entity doesn't land until
+      M5.9. `AlertEvent.replay_range` is `at−10s..at+5s` in samples
+      (saturating, so alerts in the first 10s of a session don't underflow).
+      Lifecycle is `Active → Acked{by}|Dismissed{by} → Cleared`: ack/dismiss
+      are only legal from `Active`; `Cleared` is reached automatically, from
+      any prior status, once the underlying condition's hysteresis confirms
+      resolved -- a tech doesn't have to touch an alert for it to stop being
+      true. Two deliberate scope cuts, both noted in the module doc: (1)
+      `AlertKind` includes `Battery`/`LowRf` per spec's enum but only
+      Peak/Scp/Silence are evaluated -- those two need `TelemetrySample`
+      (M5.1); (2) `likely_cause` is always `Unknown` -- RF-correlation fusion
+      (08 §8.3) is explicitly "the M3/M5 boundary" and needs telemetry types
+      that don't exist yet, and `Unknown` is spec's own documented v1 default
+      for "no telemetry bound". `Acked`/`Dismissed`'s `by` is a plain
+      `String` pending M4's `ClientName`. Not yet wired to `Project` or to a
+      live tick source -- that's server/UI integration (M3.12+, M4). 20 unit
+      tests: defaults match spec, override resolution (channel beats group
+      beats global, unbound group falls through), replay-range math + its
+      zero-underflow clamp, per-kind fire/no-flap/clear ballistics (peak,
+      silence's hold-then-fire and its reset-on-interruption, SCP), a cleared
+      alert being able to fire again as a distinct event, ack/dismiss state
+      transitions and their by-field, both illegal-transition errors
+      (unknown id, already-acked), both lifecycle chains
+      (Active→Acked→Cleared and Active→Dismissed→Cleared) end to end,
+      independent per-channel state, and `open_events` excluding `Cleared`
+      while including `Acked`/`Dismissed`.)_
 - [ ] **M3.10** `core`: `MarkedEvent` — creation, mic resolution at mark time,
       embedded `FeatureSlice` copy (04 §4.8); persists in project file
 - [ ] **M3.11** Diagnosis rule table v0: (fault class / evidence pattern) → message +
