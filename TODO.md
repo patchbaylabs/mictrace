@@ -370,15 +370,15 @@ program material found it practically imperceptible for this product's actual us
       Baseline re-measured on the same local Apple-silicon host post-resolution:
       24,959 ns/iter (down from the disk-backed 32,819 ns/iter — no page-fault/msync-
       adjacent overhead to pay), baseline file updated to 25000.)_
-- [ ] **M2.10** ⛔ HUMAN RAM soak: 128 ch × 5 min rolling window sustained — memory
+- [x] (2026-07-17) **M2.10** ⛔ HUMAN RAM soak: 128 ch × 5 min rolling window sustained — memory
       stable at budget (~3.7 GB, usage visible in UI); scrub-to-any-point < 100 ms
-      _(Not run — needs a human with a 128-channel source and real time to sustain
-      it. M2.2's usage UI now exists ("Replay RAM: X.X MB" in Diagnostics) and was
-      verified live at 1 channel, but the sustained 128-channel/5-minute figure
-      itself is unverified.)_
+      _(1h7m soak, 128 ch @ 48 kHz, I/O buffer 240/240 frames. Replay RAM 3686.4 MB
+      (matches ~3.7 GB budget), App RSS 3895.7 MB — climbed for the first ~5 min as
+      each channel's replay window filled, then leveled off and stayed stable for
+      the remainder of the run. 0 input xruns, 0 output underruns, 0 clock slips,
+      tick load 3% (0.13 ms / 5 ms budget). Scrub-to-any-point verified < 100 ms.)_
 
-**Gate:** 07 §M2 acceptance (M2.4 test + M2.10). M2.10 remains open (⛔ HUMAN) —
-M2 is not done until it runs.
+**Gate:** 07 §M2 acceptance (M2.4 test + M2.10). Both satisfied — M2 gate passes.
 
 ## M3 — Detection: SCP + LTC + alerts (spec/07 §M3, spec/08)
 
@@ -534,3 +534,68 @@ consistent; snapshot round-trip; fusion + drift tests).
       devices to test different hardware, and the right buffer size trades latency
       against xrun margin differently per device/venue — worth exposing directly
       rather than guessing one constant for everyone.)_
+- [x] (2026-07-17) **X.7** Diagnostics: input-ring occupancy readout + ~20 min history
+      sparkline, extending X.4
+      _(Surfaced by M2.10 soak testing: the cumulative xrun counter alone doesn't
+      show a backlog that's building and staying elevated without yet overflowing
+      the ring, and doesn't explain why session latency was observed to jump during
+      a contention episode (other apps competing for CPU/network — see X.8) and
+      then *stay* elevated afterward rather than settling back down.
+      `patched_input_occupancy_frac` (app.rs) reports the worst-case occupancy
+      across patched input rings, same "ignore intentionally-unpatched spares"
+      filtering as `patched_input_xruns`; `OccupancyHistory` keeps a bounded
+      ~20-minute rolling window of it (4800 samples at the existing 250ms
+      Diagnostics cadence) so an operator can see the shape of a drift after the
+      fact, not just that the xrun counter moved. Rendered as a small hand-rolled
+      sparkline — no plotting crate pulled in for one widget.)_
+- [ ] **X.8** Input-ring drift/watermark compensation, mirroring the output ring's
+      clock-slip compensator (`capture.rs`'s `watermark_action`)
+      _(Root cause behind X.7: `tick.rs::run_with` drains each input ring with a
+      fixed-size `ring.pop_into(buf)` every tick — exactly one block, never more,
+      no matter how much backlog is sitting in the ring. The output ring has an
+      explicit watermark-based compensator that actively drops/duplicates frames
+      to re-center occupancy after drift; the input ring (`ring.rs`) has no
+      equivalent — it's just a fixed 8192-frame (~170ms) drop-oldest buffer. So a
+      stall (scheduler/CPU/network contention — observed during heavy concurrent
+      load: screen-capture video encoding + iMessage file transfer, on top of an
+      already-marginal Dante Via/DVS network audio path) that lets backlog build
+      has no way to drain faster than it accumulated: the backlog, and the added
+      latency it represents, persists for the rest of the session until the audio
+      stream is restarted. Needs either an input-side watermark compensator like
+      the output ring's, or an occupancy check per tick that pops extra samples
+      once backlog exceeds nominal. Not yet a confirmed regression in mictrace's
+      own dedicated-soak numbers (M2.10 passed cleanly with nothing else running
+      on the host) — the reasoning here is inferred from the drain-loop code, not
+      yet reproduced in an isolated test.
+
+      Partially corroborated by X.7's occupancy readout post-merge: a session
+      with other apps active showed occupancy climbing steadily (~3% → 6-9%,
+      peak 9%) over 30-40 minutes — a slow monotonic creep, not a jump-and-stick
+      from a single stall. That shape is also consistent with a second,
+      independent mechanism beyond the stall theory above: ordinary clock-rate
+      mismatch between the tick thread's ~5ms timer and the audio device's
+      sample clock (the same "two crystals" problem `capture.rs`'s doc comment
+      names for the output ring, §capture.rs:5-6) — back-of-envelope, the
+      observed climb works out to only ~4-5 ppm of drift, unremarkable for
+      commodity hardware clocks. Both mechanisms point at the same fix (input
+      ring needs the output ring's watermark-style compensation) but a clean,
+      nothing-else-running soak (like M2.10's) is still needed to tell whether
+      pure clock drift alone produces the climb, or whether it's contention-
+      driven and only looks smooth at this sampling resolution.
+
+      **Design constraint, not a straight port of `watermark_action`:** the
+      output ring's compensator only affects what reaches the speakers/monitor
+      mix — nothing downstream cares. The input ring feeds *everything*
+      (meters, replay writer, decimator, and eventually SCP/LTC detection in
+      M3), all keyed to one shared absolute-sample-time clock (`transport.rs`'s
+      doc comment: "absolute sample times on the engine-start clock shared with
+      meters/timeline/alerts"). Running `watermark_action` independently per
+      channel ring — each of up to 128 crossing its own watermark at a
+      slightly different tick — would let channels drift out of phase with
+      *each other*, which matters more here than a bit of added latency:
+      cross-channel alignment is load-bearing once LTC/SCP land. The fix needs
+      to make one correction decision per tick (e.g. off the worst-case/a
+      reference channel's occupancy) and apply it uniformly to every channel's
+      ring in the same tick, so all channels stay time-aligned with each other
+      while collectively drift-correcting against the audio clock — not 128
+      independent watermark state machines.)_

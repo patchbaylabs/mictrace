@@ -27,10 +27,12 @@ pub enum UiCommand {
     TransportSeek(u64),
     /// Exclusive-solos an explicit channel, regardless of keyboard focus
     /// (unlike `ToggleSoloFocused`, which always acts on the focused card).
-    /// Not key-bound — produced by clicking/dragging in a channel's
-    /// waveform/scrub window (spec/05 §5.3): scrubbing there is meant to be
-    /// "click a moment, hear it" WaveTool-style, so the click also solos
-    /// that channel rather than requiring it be soloed first.
+    /// Never toggles back off, even if that channel is already soloed —
+    /// unlike a card click. Not key-bound — produced by clicking/dragging
+    /// in a channel's waveform/scrub window (spec/05 §5.3): scrubbing there
+    /// is meant to be "click a moment, hear it" WaveTool-style, so every
+    /// click in that channel's own window keeps it audible rather than
+    /// silencing it on alternating clicks.
     SoloChannel(u32),
     /// Closes the Patch Editor viewport. Not key-bound — produced when its
     /// deferred viewport closure observes `close_requested` (e.g. the
