@@ -6,16 +6,22 @@
 //! thresholds) -- the same "process one block, keep running state" shape as
 //! [`crate::meters::ChannelMeter`].
 //!
-//! This module stops at the feature vector. Turning these into a single fused
-//! 0-100 fault score with attack/release hysteresis, and the `moisture`
-//! 60 s-window joint detector, are M3.6's job (spec/02 §2.5's "Fusion:..."
-//! paragraph) -- `scp.rs` "only ever computes per-channel features ... from
-//! samples" (spec/02 §2.5's closing line). Likewise the free constants below
-//! (`k` multipliers, gates, time constants) are reasonable placeholders, not
-//! calibrated data: spec/08 §8.8 assigns their real values to
-//! `cargo xtask calibrate` sweeping the seed corpus (M3.4/M3.7) into a
-//! generated `scp_defaults.rs` -- "Hand-edited constants are rejected in
-//! review" applies to *that* file once it exists, not to a first cut here.
+//! [`ScpChannel`] stops at the per-tick feature vector. M3.6 adds the next
+//! layer on top, per spec/02 §2.5's "Fusion:..." paragraph and spec/08 §8.2:
+//! [`MoistureDetector`], the `moisture` 60 s-window joint detector that
+//! "consumes the other features' histories rather than raw samples, so it
+//! runs at 1 Hz on the decimated series, not in the per-tick hot path"; and
+//! [`ScpFusion`], which turns the per-tick feature vector (plus `moisture`)
+//! into a single 0-100 fault score with attack/release hysteresis. Neither
+//! reads raw samples, matching spec/02 §2.5's closing line that "this crate
+//! only ever computes per-channel features and scores **from samples**" --
+//! fusion computes a score from *features*, one level removed. Likewise the
+//! free constants below (`k` multipliers, gates, time constants, fusion
+//! weights) are reasonable placeholders, not calibrated data: spec/08 §8.8
+//! assigns their real values to `cargo xtask calibrate` sweeping the seed
+//! corpus (M3.4/M3.7) into a generated `scp_defaults.rs` -- "Hand-edited
+//! constants are rejected in review" applies to *that* file once it exists,
+//! not to a first cut here.
 //!
 //! ## Feature notes (deviations from a literal reading, documented per spec's
 //! own tie-breaker rule)
@@ -57,6 +63,35 @@
 //!   by the (telemetry-aware) host. `None` means "no telemetry bound" and
 //!   the feature never fires, matching §8.3's "No telemetry bound -> Unknown"
 //!   default.
+//!
+//! ## Fusion notes (M3.6)
+//!
+//! - `moisture`'s "slow RMS drop" is read off the *block RMS the host
+//!   already meters* (spec/02 §2.4's `ChannelMeter`), not a second RMS
+//!   computed here -- [`MoistureDetector::push_tick`] and
+//!   [`ScpFusion::process`] both take an `rms_db` parameter rather than raw
+//!   samples, keeping this layer feature-in/score-out as spec/02 §2.5's
+//!   closing line requires, and avoiding a duplicate RMS pass the host has
+//!   already paid for.
+//! - `moisture`'s baseline is the 60 s window's own early/recent halves,
+//!   not the "first minutes of qualified speech tonight" per-show baseline
+//!   spec/08 §8.8 describes for `hf_ratio` generally -- that longer-lived,
+//!   cross-tick baseline belongs to the (telemetry-aware, stateful-across-
+//!   the-show) host, not this crate's per-block state machines. Comparing
+//!   the window against itself is still a self-normalizing baseline (no
+//!   shipped absolute threshold), just scoped to the 60 s window `moisture`
+//!   already owns rather than reaching further back.
+//! - Fusion reads "exponentially-weighted score per feature -> combined
+//!   fault score" (spec/02 §2.5) as: normalize each feature's instantaneous
+//!   value to a `0.0..=1.0` contribution, run *that* through the
+//!   attack/release hysteresis EWMA per feature, then combine the smoothed
+//!   contributions with fixed weights into the final 0-100 score. This
+//!   keeps exactly one smoothing stage (matching the sentence's singular
+//!   "exponentially-weighted"), applied identically to every feature, with
+//!   the weighted sum itself needing no further smoothing since a linear
+//!   combination of already-smooth signals is smooth.
+//! - `env_ceiling` never joins the fusion sum: spec/02 §2.5's feature table
+//!   says it "feeds a gain advisory, not the fault score" explicitly.
 
 use std::collections::VecDeque;
 
@@ -550,6 +585,355 @@ impl ScpChannel {
             click_low,
             rattle,
             env_ceiling,
+        }
+    }
+}
+
+// --- moisture: 1 Hz joint detector (spec/02 §2.5, spec/08 §8.2) ---
+
+/// Decimation cadence `moisture` runs at ("1 Hz on the decimated series",
+/// spec/02 §2.5). [`MoistureDetector::push_tick`] is still called at full
+/// tick rate -- it buckets internally -- so no host-side decimation logic
+/// is needed to satisfy this.
+pub const MOISTURE_BUCKET_S: f32 = 1.0;
+/// Sliding window length, in 1 Hz buckets. At [`MOISTURE_BUCKET_S`] = 1.0 s
+/// this is the spec's "60 s-window" (spec/02 §2.5).
+pub const MOISTURE_WINDOW_SAMPLES: usize = 60;
+/// `hf_ratio` must fall this fraction (relative) from the window's early
+/// half to its recent half to count as "falling" (spec/02 §2.5).
+pub const MOISTURE_HF_RATIO_RELATIVE_DROP: f32 = 0.20;
+/// `click_rate` must rise by at least this many outliers/second, early half
+/// to recent half, to count as "rising" (spec/02 §2.5).
+pub const MOISTURE_CLICK_RATE_RISE_HZ: f32 = 2.0;
+/// The block-RMS mean must fall by at least this many dB, early half to
+/// recent half, to count as a "slow RMS drop" (spec/02 §2.5: "slow
+/// sensitivity drop").
+pub const MOISTURE_RMS_DROP_DB: f32 = 3.0;
+
+#[derive(Debug, Clone, Copy)]
+struct MoistureSample {
+    hf_ratio: f32,
+    click_rate: f32,
+    rms_db: f32,
+}
+
+/// The `moisture` joint detector (spec/02 §2.5, spec/08 §8.2): "`hf_ratio`
+/// falling **and** `click_rate` rising **and** slow RMS drop -- jointly".
+/// Consumes `hf_ratio`/`click_rate` (from [`ScpChannel::process_block`]'s
+/// per-tick [`ScpFeatures`]) and the channel's block RMS (from the host's
+/// meter, spec/02 §2.4) -- never raw samples, matching spec/02 §2.5's
+/// closing line. Internally decimates to [`MOISTURE_BUCKET_S`]-second
+/// buckets and keeps a [`MOISTURE_WINDOW_SAMPLES`]-long sliding window, so
+/// [`Self::push_tick`] is safe to call every engine tick without moisture
+/// itself running per-tick work at tick rate.
+pub struct MoistureDetector {
+    bucket_hf_sum: f32,
+    bucket_click_sum: f32,
+    bucket_rms_sum: f32,
+    bucket_elapsed_s: f32,
+    window: VecDeque<MoistureSample>,
+    moisture: bool,
+}
+
+impl Default for MoistureDetector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MoistureDetector {
+    pub fn new() -> Self {
+        Self {
+            bucket_hf_sum: 0.0,
+            bucket_click_sum: 0.0,
+            bucket_rms_sum: 0.0,
+            bucket_elapsed_s: 0.0,
+            window: VecDeque::with_capacity(MOISTURE_WINDOW_SAMPLES),
+            moisture: false,
+        }
+    }
+
+    /// Feeds one tick's already-computed `hf_ratio`/`click_rate` (from this
+    /// tick's [`ScpFeatures`]) and block `rms_db` (from the host's meter).
+    /// Returns the current (possibly unchanged) `moisture` condition --
+    /// re-evaluated only when a bucket completes, so most calls are a cheap
+    /// accumulate-and-return.
+    pub fn push_tick(&mut self, hf_ratio: f32, click_rate: f32, rms_db: f32, dt_s: f32) -> bool {
+        if dt_s <= 0.0 {
+            return self.moisture;
+        }
+        self.bucket_hf_sum += hf_ratio * dt_s;
+        self.bucket_click_sum += click_rate * dt_s;
+        self.bucket_rms_sum += rms_db * dt_s;
+        self.bucket_elapsed_s += dt_s;
+        if self.bucket_elapsed_s < MOISTURE_BUCKET_S {
+            return self.moisture;
+        }
+
+        let elapsed = self.bucket_elapsed_s;
+        // Pop before push so `window` never transiently exceeds its
+        // `with_capacity(MOISTURE_WINDOW_SAMPLES)` allocation -- the
+        // previous push-then-trim shape briefly reached
+        // `MOISTURE_WINDOW_SAMPLES + 1` elements, which can force a heap
+        // reallocation on this documented-safe-to-call-every-tick path
+        // (AGENTS.md forbids allocation on the engine tick path).
+        if self.window.len() == MOISTURE_WINDOW_SAMPLES {
+            self.window.pop_front();
+        }
+        self.window.push_back(MoistureSample {
+            hf_ratio: self.bucket_hf_sum / elapsed,
+            click_rate: self.bucket_click_sum / elapsed,
+            rms_db: self.bucket_rms_sum / elapsed,
+        });
+        self.bucket_hf_sum = 0.0;
+        self.bucket_click_sum = 0.0;
+        self.bucket_rms_sum = 0.0;
+        self.bucket_elapsed_s = 0.0;
+
+        self.moisture = self.evaluate();
+        self.moisture
+    }
+
+    /// Splits the (full) window into early/recent halves and checks all
+    /// three joint conditions -- the window's own early half is the
+    /// self-normalizing baseline the recent half is judged against (see the
+    /// module doc's "Fusion notes").
+    fn evaluate(&self) -> bool {
+        if self.window.len() < MOISTURE_WINDOW_SAMPLES {
+            return false;
+        }
+        let half = self.window.len() / 2;
+        if half == 0 {
+            return false;
+        }
+
+        let mut early_hf = 0.0f32;
+        let mut early_click = 0.0f32;
+        let mut early_rms = 0.0f32;
+        let mut recent_hf = 0.0f32;
+        let mut recent_click = 0.0f32;
+        let mut recent_rms = 0.0f32;
+        for (i, sample) in self.window.iter().enumerate() {
+            if i < half {
+                early_hf += sample.hf_ratio;
+                early_click += sample.click_rate;
+                early_rms += sample.rms_db;
+            } else {
+                recent_hf += sample.hf_ratio;
+                recent_click += sample.click_rate;
+                recent_rms += sample.rms_db;
+            }
+        }
+        let early_n = half as f32;
+        let recent_n = (self.window.len() - half) as f32;
+        let early_hf_mean = early_hf / early_n;
+        let early_click_mean = early_click / early_n;
+        let early_rms_mean = early_rms / early_n;
+        let recent_hf_mean = recent_hf / recent_n;
+        let recent_click_mean = recent_click / recent_n;
+        let recent_rms_mean = recent_rms / recent_n;
+
+        let hf_falling = recent_hf_mean <= early_hf_mean * (1.0 - MOISTURE_HF_RATIO_RELATIVE_DROP);
+        let click_rising = recent_click_mean >= early_click_mean + MOISTURE_CLICK_RATE_RISE_HZ;
+        let rms_falling = recent_rms_mean <= early_rms_mean - MOISTURE_RMS_DROP_DB;
+
+        hf_falling && click_rising && rms_falling
+    }
+}
+
+// --- fusion: combined 0-100 fault score with attack/release hysteresis
+// (spec/02 §2.5, spec/08 §8.2) ---
+
+/// "attack fast ~250 ms" (spec/02 §2.5).
+pub const FUSION_ATTACK_TAU_S: f32 = 0.25;
+/// "release slow ~5 s so momentary hits stay visible" (spec/02 §2.5).
+pub const FUSION_RELEASE_TAU_S: f32 = 5.0;
+/// "Score > threshold (default 60, adjustable) => SCP alert" (spec/02 §2.5).
+pub const SCP_ALERT_THRESHOLD: f32 = 60.0;
+
+/// `click_rate`/`click_low`/`rattle` share a normalization reference (all
+/// three are outlier rates from the same underlying scan, see the module
+/// doc's click-scan deviation note): a rate at/above this many outliers per
+/// second saturates that feature's fusion contribution at `1.0`.
+pub const FUSION_CLICK_RATE_FULL_SCORE_HZ: f32 = 15.0;
+/// `hf_ratio` at/below this reads as a fusion contribution of `0.0` --
+/// ordinary program material has *some* HF content, so only the excess
+/// above a normal-ish floor should count toward the fault score.
+pub const FUSION_HF_RATIO_BASE: f32 = 0.15;
+/// `hf_ratio` at/above this saturates its fusion contribution at `1.0`.
+pub const FUSION_HF_RATIO_FULL_SCORE: f32 = 0.45;
+/// `|dc_offset|` at/above this saturates its fusion contribution at `1.0`.
+pub const FUSION_DC_OFFSET_FULL_SCORE: f32 = 0.05;
+/// `lf_thump` at/above this (linear amplitude) saturates its fusion
+/// contribution at `1.0`.
+pub const FUSION_LF_THUMP_FULL_SCORE: f32 = 0.3;
+
+/// Fusion weights (spec/08 §8.8: "the feature-fusion weights" are a
+/// bench-calibrated free constant, `cargo xtask calibrate`'s job -- these
+/// are placeholders). Sum to `1.0` so a channel with every feature
+/// simultaneously pinned at its saturation point scores exactly 100.
+/// `env_ceiling` is deliberately absent (spec/02 §2.5: "feeds a gain
+/// advisory, not the fault score").
+pub const FUSION_WEIGHT_CLICK_RATE: f32 = 0.15;
+pub const FUSION_WEIGHT_HF_RATIO: f32 = 0.05;
+pub const FUSION_WEIGHT_DROPOUT: f32 = 0.20;
+pub const FUSION_WEIGHT_DC_OFFSET: f32 = 0.10;
+pub const FUSION_WEIGHT_MUTE_STUCK: f32 = 0.10;
+pub const FUSION_WEIGHT_LF_THUMP: f32 = 0.10;
+pub const FUSION_WEIGHT_CLICK_LOW: f32 = 0.10;
+pub const FUSION_WEIGHT_RATTLE: f32 = 0.10;
+pub const FUSION_WEIGHT_MOISTURE: f32 = 0.10;
+
+/// Maps `value` linearly onto `0.0..=1.0`, `0.0` at/below `base` and `1.0`
+/// at/above `full`.
+fn saturating_ratio(value: f32, base: f32, full: f32) -> f32 {
+    if full <= base {
+        return if value >= full { 1.0 } else { 0.0 };
+    }
+    ((value - base) / (full - base)).clamp(0.0, 1.0)
+}
+
+/// One attack/release hysteresis step (spec/02 §2.5: "attack fast ~250 ms,
+/// release slow ~5 s"): a fast-rising, slow-falling EWMA, same `1 -
+/// exp(-dt/tau)` shape as the plain EWMAs elsewhere in this module
+/// ([`ScpChannel`]'s `dc_ewma`/`envelope_ewma`), just with the time
+/// constant chosen per-sample by whether the input is above or below the
+/// current state.
+fn hysteresis_step(state: f32, instant: f32, dt_s: f32) -> f32 {
+    if dt_s <= 0.0 {
+        return state;
+    }
+    let tau = if instant > state {
+        FUSION_ATTACK_TAU_S
+    } else {
+        FUSION_RELEASE_TAU_S
+    };
+    let alpha = 1.0 - (-dt_s / tau).exp();
+    state + alpha * (instant - state)
+}
+
+/// One channel's fused SCP output: the combined `0.0..=100.0` fault score,
+/// the raw `moisture` condition, and the derived alert bool (spec/02 §2.5).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScpScore {
+    pub channel: u32,
+    /// Combined fault score, `0.0..=100.0` (spec/02 §2.5).
+    pub score: f32,
+    /// This tick's `moisture` condition (spec/08 §8.2), already folded into
+    /// `score` via [`FUSION_WEIGHT_MOISTURE`] but surfaced separately so a
+    /// host/UI can label a sweat-out event distinctly (spec/08 §8.7).
+    pub moisture: bool,
+    /// `score > `[`SCP_ALERT_THRESHOLD`] (spec/02 §2.5).
+    pub alert: bool,
+}
+
+/// Per-channel fusion state: [`MoistureDetector`] plus one attack/release
+/// hysteresis state per fused feature. Same "per-channel, fed one block's
+/// worth of already-computed features per call" shape as [`ScpChannel`]
+/// itself, one layer up the stack.
+pub struct ScpFusion {
+    channel: u32,
+    moisture: MoistureDetector,
+    click_rate_s: f32,
+    hf_ratio_s: f32,
+    dropout_s: f32,
+    dc_offset_s: f32,
+    mute_stuck_s: f32,
+    lf_thump_s: f32,
+    click_low_s: f32,
+    rattle_s: f32,
+    moisture_s: f32,
+}
+
+impl ScpFusion {
+    pub fn new(channel: u32) -> Self {
+        Self {
+            channel,
+            moisture: MoistureDetector::new(),
+            click_rate_s: 0.0,
+            hf_ratio_s: 0.0,
+            dropout_s: 0.0,
+            dc_offset_s: 0.0,
+            mute_stuck_s: 0.0,
+            lf_thump_s: 0.0,
+            click_low_s: 0.0,
+            rattle_s: 0.0,
+            moisture_s: 0.0,
+        }
+    }
+
+    /// Folds one tick's [`ScpFeatures`] (plus the host-metered `rms_db`
+    /// `moisture` needs) into the running fusion state and returns the
+    /// fresh [`ScpScore`]. `dt_s` is the same per-tick duration
+    /// [`ScpChannel::process_block`] derives internally -- the host already
+    /// has it (block length / sample rate) from driving that call.
+    pub fn process(&mut self, features: &ScpFeatures, rms_db: f32, dt_s: f32) -> ScpScore {
+        let moisture =
+            self.moisture
+                .push_tick(features.hf_ratio, features.click_rate, rms_db, dt_s);
+
+        self.click_rate_s = hysteresis_step(
+            self.click_rate_s,
+            saturating_ratio(features.click_rate, 0.0, FUSION_CLICK_RATE_FULL_SCORE_HZ),
+            dt_s,
+        );
+        self.hf_ratio_s = hysteresis_step(
+            self.hf_ratio_s,
+            saturating_ratio(
+                features.hf_ratio,
+                FUSION_HF_RATIO_BASE,
+                FUSION_HF_RATIO_FULL_SCORE,
+            ),
+            dt_s,
+        );
+        self.dropout_s = hysteresis_step(
+            self.dropout_s,
+            if features.dropout { 1.0 } else { 0.0 },
+            dt_s,
+        );
+        self.dc_offset_s = hysteresis_step(
+            self.dc_offset_s,
+            saturating_ratio(features.dc_offset.abs(), 0.0, FUSION_DC_OFFSET_FULL_SCORE),
+            dt_s,
+        );
+        self.mute_stuck_s = hysteresis_step(
+            self.mute_stuck_s,
+            if features.mute_stuck { 1.0 } else { 0.0 },
+            dt_s,
+        );
+        self.lf_thump_s = hysteresis_step(
+            self.lf_thump_s,
+            saturating_ratio(features.lf_thump, 0.0, FUSION_LF_THUMP_FULL_SCORE),
+            dt_s,
+        );
+        self.click_low_s = hysteresis_step(
+            self.click_low_s,
+            saturating_ratio(features.click_low, 0.0, FUSION_CLICK_RATE_FULL_SCORE_HZ),
+            dt_s,
+        );
+        self.rattle_s = hysteresis_step(
+            self.rattle_s,
+            saturating_ratio(features.rattle, 0.0, FUSION_CLICK_RATE_FULL_SCORE_HZ),
+            dt_s,
+        );
+        self.moisture_s = hysteresis_step(self.moisture_s, if moisture { 1.0 } else { 0.0 }, dt_s);
+
+        let raw = FUSION_WEIGHT_CLICK_RATE * self.click_rate_s
+            + FUSION_WEIGHT_HF_RATIO * self.hf_ratio_s
+            + FUSION_WEIGHT_DROPOUT * self.dropout_s
+            + FUSION_WEIGHT_DC_OFFSET * self.dc_offset_s
+            + FUSION_WEIGHT_MUTE_STUCK * self.mute_stuck_s
+            + FUSION_WEIGHT_LF_THUMP * self.lf_thump_s
+            + FUSION_WEIGHT_CLICK_LOW * self.click_low_s
+            + FUSION_WEIGHT_RATTLE * self.rattle_s
+            + FUSION_WEIGHT_MOISTURE * self.moisture_s;
+        let score = (raw * 100.0).clamp(0.0, 100.0);
+
+        ScpScore {
+            channel: self.channel,
+            score,
+            moisture,
+            alert: score > SCP_ALERT_THRESHOLD,
         }
     }
 }
@@ -1050,5 +1434,321 @@ mod tests {
         assert!(any_click, "expected at least one click across the run");
         assert!(any_hf, "expected nonzero hf_ratio across the run");
         assert!(any_dc, "expected nonzero dc_offset across the run");
+    }
+
+    // --- moisture ---
+
+    #[test]
+    fn moisture_fires_when_hf_falls_click_rises_and_rms_drops_jointly() {
+        let mut m = MoistureDetector::new();
+        // First 30 s "bucket-seconds": stable clean-ish channel.
+        let mut last = true;
+        for _ in 0..30 {
+            last = m.push_tick(0.40, 1.0, -20.0, 1.0);
+        }
+        assert!(
+            !last,
+            "must not fire on the early half alone, before any trend exists"
+        );
+        // Next 30 s: hf_ratio collapses, click_rate climbs, RMS sags --
+        // the classic sweat-out arc (spec/08 §8.2).
+        for i in 0..30 {
+            last = m.push_tick(0.10, 5.0, -30.0, 1.0);
+            if i < 29 {
+                assert!(!last, "window must not fire before it is full");
+            }
+        }
+        assert!(
+            last,
+            "expected moisture once the full 60 s window shows all three joint trends"
+        );
+    }
+
+    #[test]
+    fn moisture_does_not_fire_when_only_hf_ratio_falls() {
+        let mut m = MoistureDetector::new();
+        let mut last = true;
+        for _ in 0..30 {
+            last = m.push_tick(0.40, 2.0, -20.0, 1.0);
+        }
+        for _ in 0..30 {
+            // hf_ratio falls, but click_rate and RMS hold steady -- normal
+            // program material can do this alone (e.g. someone turning
+            // away from an omni capsule).
+            last = m.push_tick(0.10, 2.0, -20.0, 1.0);
+        }
+        assert!(
+            !last,
+            "hf_ratio falling alone must not read as moisture -- \"any one alone is normal \
+             program\" (spec/08 §8.2)"
+        );
+    }
+
+    #[test]
+    fn moisture_does_not_fire_when_only_click_rate_rises() {
+        let mut m = MoistureDetector::new();
+        let mut last = true;
+        for _ in 0..30 {
+            last = m.push_tick(0.30, 1.0, -20.0, 1.0);
+        }
+        for _ in 0..30 {
+            last = m.push_tick(0.30, 6.0, -20.0, 1.0);
+        }
+        assert!(
+            !last,
+            "click_rate rising alone (e.g. applause) must not read as moisture"
+        );
+    }
+
+    #[test]
+    fn moisture_does_not_fire_before_the_window_fills() {
+        let mut m = MoistureDetector::new();
+        let mut fired = false;
+        // Extreme joint values, but only 10 buckets -- nowhere near the
+        // 60 s window.
+        for _ in 0..10 {
+            if m.push_tick(0.05, 20.0, -60.0, 1.0) {
+                fired = true;
+            }
+        }
+        assert!(!fired, "a 10 s trend must not satisfy the 60 s window");
+    }
+
+    #[test]
+    fn moisture_decimates_sub_second_ticks_into_one_bucket_per_second() {
+        // Same joint arc as the main positive test, but fed as sub-second
+        // ticks instead of one call per second -- proves the internal
+        // bucketing, not just the API accepting dt = 1.0. dt = 0.25 (an
+        // exact power-of-two fraction) so four ticks sum to exactly 1.0
+        // bucket-second with no float-rounding risk at the bucket boundary.
+        let mut m = MoistureDetector::new();
+        let ticks_per_bucket = 4;
+        let mut last = true;
+        for _ in 0..30 {
+            for _ in 0..ticks_per_bucket {
+                last = m.push_tick(0.40, 1.0, -20.0, 0.25);
+            }
+        }
+        assert!(!last, "must not fire during the stable half");
+        for _ in 0..30 {
+            for _ in 0..ticks_per_bucket {
+                last = m.push_tick(0.10, 5.0, -30.0, 0.25);
+            }
+        }
+        assert!(
+            last,
+            "the joint arc must still be detected when fed at sub-second tick rate"
+        );
+    }
+
+    // --- fusion ---
+
+    fn quiet_features(channel: u32) -> ScpFeatures {
+        ScpFeatures {
+            channel,
+            click_rate: 0.0,
+            hf_ratio: 0.10,
+            dropout: false,
+            dc_offset: 0.0,
+            mute_stuck: false,
+            lf_thump: 0.0,
+            click_low: 0.0,
+            rattle: 0.0,
+            env_ceiling: false,
+        }
+    }
+
+    #[test]
+    fn fusion_score_is_near_zero_on_sustained_clean_features() {
+        let mut fusion = ScpFusion::new(0);
+        let features = quiet_features(0);
+        let mut last = ScpScore {
+            channel: 0,
+            score: 100.0,
+            moisture: false,
+            alert: true,
+        };
+        for _ in 0..200 {
+            last = fusion.process(&features, -20.0, 0.005);
+        }
+        assert!(
+            last.score < 1.0,
+            "clean sustained audio should fuse to ~0, got {}",
+            last.score
+        );
+        assert!(!last.alert);
+        assert!(!last.moisture);
+    }
+
+    #[test]
+    fn fusion_ignores_env_ceiling_entirely() {
+        // spec/02 §2.5: env_ceiling "feeds a gain advisory, not the fault
+        // score".
+        let mut fusion = ScpFusion::new(0);
+        let mut features = quiet_features(0);
+        features.env_ceiling = true;
+        let mut last_score = 100.0;
+        for _ in 0..400 {
+            last_score = fusion.process(&features, -20.0, 0.005).score;
+        }
+        assert!(
+            last_score < 1.0,
+            "env_ceiling must never contribute to the fault score, got {last_score}"
+        );
+    }
+
+    #[test]
+    fn fusion_attack_is_fast_and_release_is_slow() {
+        // Drive dropout (weight FUSION_WEIGHT_DROPOUT = 0.20, so a fully
+        // saturated contribution is a score of 20) on for long enough to
+        // fully saturate the attack, then off, and check the ballistics:
+        // fast rise, slow fall (spec/02 §2.5: "attack fast ~250 ms, release
+        // slow ~5 s so momentary hits stay visible").
+        let mut fusion = ScpFusion::new(0);
+        let mut on = quiet_features(0);
+        on.dropout = true;
+        let off = quiet_features(0);
+        let dt = 0.005;
+
+        // ~10 attack time-constants of dropout -- contribution saturates.
+        let mut peak_score = 0.0;
+        for _ in 0..500 {
+            peak_score = fusion.process(&on, -20.0, dt).score;
+        }
+        assert!(
+            peak_score > 19.0,
+            "expected the dropout contribution to saturate near 20, got {peak_score}"
+        );
+
+        // 100 ms after the fault stops: release tau is 5 s, so almost none
+        // of the score should have decayed yet.
+        for _ in 0..(0.1 / dt) as usize {
+            let _ = fusion.process(&off, -20.0, dt);
+        }
+        let score_after_100ms = fusion.process(&off, -20.0, dt).score;
+        assert!(
+            score_after_100ms > 0.9 * peak_score,
+            "release should barely have moved after 100 ms: peak={peak_score}, \
+             after_100ms={score_after_100ms}"
+        );
+
+        // A further ~3 release time-constants later (15 s): most of the
+        // score should be gone (e^-3 ~= 0.05 of the remainder).
+        for _ in 0..(15.0 / dt) as usize {
+            let _ = fusion.process(&off, -20.0, dt);
+        }
+        let score_after_15s = fusion.process(&off, -20.0, dt).score;
+        assert!(
+            score_after_15s < 0.1 * peak_score,
+            "release should be mostly complete after ~3 time constants: peak={peak_score}, \
+             after_15s={score_after_15s}"
+        );
+    }
+
+    #[test]
+    fn fusion_alert_crosses_the_default_threshold_when_multiple_features_fire() {
+        let mut fusion = ScpFusion::new(0);
+        let mut features = quiet_features(0);
+        features.dropout = true;
+        features.click_rate = FUSION_CLICK_RATE_FULL_SCORE_HZ;
+        features.click_low = FUSION_CLICK_RATE_FULL_SCORE_HZ;
+        features.rattle = FUSION_CLICK_RATE_FULL_SCORE_HZ;
+        features.mute_stuck = true;
+        // Weights: 0.20 + 0.15 + 0.10 + 0.10 + 0.10 = 0.65 -> saturates well
+        // past the default 60 threshold once the attack settles.
+        let mut last = ScpScore {
+            channel: 0,
+            score: 0.0,
+            moisture: false,
+            alert: false,
+        };
+        for _ in 0..500 {
+            last = fusion.process(&features, -20.0, 0.005);
+        }
+        assert!(last.score > SCP_ALERT_THRESHOLD, "got {}", last.score);
+        assert!(last.alert);
+    }
+
+    #[test]
+    fn fusion_alert_stays_false_for_a_single_weak_feature() {
+        let mut fusion = ScpFusion::new(0);
+        let mut features = quiet_features(0);
+        features.lf_thump = FUSION_LF_THUMP_FULL_SCORE; // saturates only lf_thump's 0.10 weight
+        let mut last = ScpScore {
+            channel: 0,
+            score: 100.0,
+            moisture: false,
+            alert: true,
+        };
+        for _ in 0..500 {
+            last = fusion.process(&features, -20.0, 0.005);
+        }
+        assert!(
+            last.score < SCP_ALERT_THRESHOLD,
+            "a single saturated weak feature must not cross the alert threshold, got {}",
+            last.score
+        );
+        assert!(!last.alert);
+    }
+
+    #[test]
+    fn fusion_moisture_condition_feeds_the_score_and_is_surfaced() {
+        // Two fusion instances driven by an identical click_rate/hf_ratio
+        // arc; only the `moisture_fusion` run also sags rms_db, so only it
+        // satisfies moisture's third joint condition ("slow RMS drop") and
+        // ever flips `moisture` true. Comparing the two isolates moisture's
+        // own contribution to the fused score. Asserting `score > 0.0`
+        // alone (the previous version of this test) does not: click_rate
+        // rising to 5.0 already pushes the score above zero via
+        // FUSION_WEIGHT_CLICK_RATE regardless of whether moisture's
+        // FUSION_WEIGHT_MOISTURE term is wired up at all, so that assertion
+        // passed even with the moisture term deleted from the fusion sum.
+        let mut moisture_fusion = ScpFusion::new(0);
+        let mut control_fusion = ScpFusion::new(0);
+        let mut hf = 0.40;
+        let mut click = 1.0;
+        let dt = 1.0; // one bucket per call, matching MoistureDetector's tests
+        let mut moisture_last = ScpScore {
+            channel: 0,
+            score: 100.0,
+            moisture: false,
+            alert: true,
+        };
+        let mut control_last = moisture_last;
+        for i in 0..60 {
+            if i == 30 {
+                hf = 0.10;
+                click = 5.0;
+            }
+            let features = ScpFeatures {
+                click_rate: click,
+                hf_ratio: hf,
+                ..quiet_features(0)
+            };
+            // moisture run: rms sags along with the rest of the arc,
+            // satisfying all three joint conditions.
+            let moisture_rms = if i < 30 { -20.0 } else { -30.0 };
+            moisture_last = moisture_fusion.process(&features, moisture_rms, dt);
+            // control run: identical click_rate/hf_ratio arc, but rms_db
+            // never drops, so moisture's "slow RMS drop" condition never
+            // holds and moisture never fires.
+            control_last = control_fusion.process(&features, -20.0, dt);
+        }
+        assert!(
+            moisture_last.moisture,
+            "expected the joint arc to trip moisture after the 60 s window fills"
+        );
+        assert!(
+            !control_last.moisture,
+            "control run (rms_db held steady) must never trip moisture"
+        );
+        assert!(
+            moisture_last.score > control_last.score + 5.0,
+            "moisture firing must add a FUSION_WEIGHT_MOISTURE-sized contribution to the \
+             fused score beyond whatever click_rate/hf_ratio alone contribute: \
+             moisture_score={}, control_score={}",
+            moisture_last.score,
+            control_last.score
+        );
     }
 }
