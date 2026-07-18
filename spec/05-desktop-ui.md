@@ -38,7 +38,7 @@ Full card contents:
 │ ▐▐▐▐▐▐▐▍  -18.2   ▲ -6.1   │ ← live RMS bar, value, peak-hold
 │ ▁▂▄▆▄▂▁▁▁▃▅▂▁▁▁▂▄▂▁▁▄▆▄▂▁  │ ← half-waveform: last ~60 s, flat when silent
 │ RF A ▂▄▆  B ▂▃▁   Q ●●●●○  │ ← live receiver telemetry: antennas + quality
-│ 🔋 74%   SCP ▁▁▂▁▆▁   [🎧] │ ← battery, SCP sparkline, solo
+│ 🔋 74%   SCP ▁▁▂▁▆▁        │ ← battery, SCP sparkline
 └────────────────────────────┘
 ```
 
@@ -64,15 +64,34 @@ Full card contents:
   card's pixel width.
 - Colors: group color on the edge + name chip; alert states tint the whole card
   (peak = red flash, SCP = amber, silence = blue-grey, battery/RF = badge icons).
-- **Click anywhere on the card = open that channel's Timeline Window** (5.3) —
-  rewind, playback, scrub, export live there. 🎧 solos without leaving the grid
-  (exclusive); ⌘-click 🎧 adds to multi-listen.
+- **Card clicks are moded by a global Solo toggle** (lives in the transport strip,
+  keyboard `S`) — there is no per-card solo button:
+  - **Solo mode armed**: a single click on a card toggles that channel in the
+    listen selection, drawn as a bright accent **highlight ring** around every
+    solo'd card so the current listen set is legible across the whole grid at a
+    glance. Clicking several cards builds a multi-listen sum (02 §monitor mix);
+    clicking a solo'd card drops it back out. First click after arming replaces
+    the selection (exclusive); subsequent clicks are additive toggles.
+  - **Solo mode off**: a single click on a card opens that channel's **Timeline
+    Window** (5.3) — the replay buffer; rewind, playback, scrub, export live
+    there. Clicks are "inspect", not "listen".
+  - **Double-click always opens the Timeline Window**, even while solo mode is
+    armed — an escape hatch so the operator never has to disarm just to inspect
+    a channel mid-listen.
+  - The listen selection **persists when solo mode is toggled off** — the mode
+    changes what clicks do, never what you hear. While solos are active the
+    Solo toggle shows a count badge; ⌥-click the toggle (or `⇧S`) clears all
+    solos.
+  - Armed state must be unmistakable (toggle lit amber, cursor/grid affordance):
+    in a live-show context, an armed mode changes what a stray click does to the
+    operator's ears.
 - Drag to reorder within a group; layout persists in the project.
 
 ## 5.3 Timeline Window (per channel)
 
-The channel detail view, opened by clicking a grid card. This is where rewind,
-playback, scrubbing, marking, and export happen.
+The channel detail view, opened by clicking a grid card (solo mode off) or
+double-clicking one (any mode) — see 5.2. This is where rewind, playback,
+scrubbing, marking, and export happen.
 
 Header: actor photo, name, role, mic-check state, latest note, [Add note] button, and
 a **mic-asset chip** (e.g. "H-14") when the channel has a `mic_link` — clicking it
@@ -96,8 +115,10 @@ markers alongside alert markers; both are clickable, jump the cursor, and offer
 
 ## 5.4 Instant Replay transport
 
-Always-visible strip: `[LIVE ●] [⏪10 s] [⏯] [cursor time -02:31.4] [scrub bar 5 min]
-[export]`. Replay applies to the current listen selection; hitting LIVE snaps back.
+Always-visible strip: `[SOLO ◉ 3] [LIVE ●] [⏪10 s] [⏯] [cursor time -02:31.4]
+[scrub bar 5 min] [export]`. The SOLO toggle arms grid solo mode (5.2) and shows
+the active-solo count. Replay applies to the current listen selection; hitting
+LIVE snaps back.
 While in replay, the grid keeps showing _live_ meters (you must never lose sight of
 now) — only the audio you hear is historical, and the strip is prominently amber.
 
