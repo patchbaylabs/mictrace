@@ -237,7 +237,7 @@ mod tests {
             .collect();
         let matching = outputs.iter().find(|d| d.name == "Headphones").unwrap();
         let mismatched = outputs.iter().find(|d| d.name == "Dante Out").unwrap();
-        assert!(!input_rate.is_some_and(|rate| rate != matching.sample_rate));
+        assert!(input_rate.is_none_or(|rate| rate == matching.sample_rate));
         assert!(input_rate.is_some_and(|rate| rate != mismatched.sample_rate));
     }
 }

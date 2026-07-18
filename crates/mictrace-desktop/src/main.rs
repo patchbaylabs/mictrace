@@ -7,6 +7,30 @@ mod viewmodel;
 
 use app::MictraceApp;
 
+/// `debug_assertions` is on for `cargo run`/`make dev` (no optimizations —
+/// among other things, this is why starting a large-channel-count session
+/// takes visibly longer: `mictrace_engine::replay`'s per-channel ring
+/// zero-init only collapses to a fast lazy-zeroed allocation when LLVM's
+/// optimizer actually runs) and off for `cargo run --release`/`make prod`.
+/// Surfaced in both the startup log and the window title so it's obvious
+/// after launch which one is running, not just from the command used to
+/// start it.
+const BUILD_KIND: &str = if cfg!(debug_assertions) {
+    "debug"
+} else {
+    "release"
+};
+
+/// Only the debug build's title gets the suffix — release stays the plain
+/// "mictrace" a show-facing window should have.
+fn window_title() -> String {
+    if cfg!(debug_assertions) {
+        "mictrace (debug build)".to_string()
+    } else {
+        "mictrace".to_string()
+    }
+}
+
 fn main() -> eframe::Result<()> {
     let cli_options = match cli::parse(std::env::args().skip(1)) {
         Ok(options) => options,
@@ -19,6 +43,7 @@ fn main() -> eframe::Result<()> {
     let log_ring = mictrace_core::diagnostics::init_tracing();
     tracing::info!(
         replay_window_secs = cli_options.replay_window_secs,
+        build = BUILD_KIND,
         "mictrace starting"
     );
 
@@ -27,7 +52,7 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("mictrace")
+            .with_title(window_title())
             .with_inner_size([640.0, 480.0])
             .with_icon(load_app_icon()),
         ..Default::default()

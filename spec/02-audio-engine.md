@@ -71,8 +71,9 @@ Per channel, per tick:
 
 - **RMS**: 300 ms sliding window (running sum of squares over ring of per-tick sums).
 - **Peak**: max |sample| per tick; **peak-hold** 1.5 s with 20 dB/s decay.
-- **True clip**: ≥ 3 consecutive samples at ≥ 0 dBFS-ε sets a clip flag (sticky until
-  cleared in UI).
+- **True clip**: ≥ 3 consecutive samples at ≥ 0 dBFS-ε sets a clip flag, held for 3 s
+  after the last clipped sample and then auto-cleared (also clearable early via
+  `ChannelMeter::clear_clip`).
 - Output: `MeterFrame { channel, rms_db, peak_db, clip }` at UI rate (30 Hz is enough;
   decouple from tick rate).
 
