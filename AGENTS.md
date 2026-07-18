@@ -62,7 +62,12 @@ telemetry ← server
 
 ## Development Workflow
 
-- Run the desktop app: `cargo run -p mictrace-desktop`
+- Run the desktop app: `make dev` (debug build — `cargo run -p mictrace-desktop`; window
+  title says "mictrace (debug build)") or `make prod` (release build — `cargo run
+  --release -p mictrace-desktop`). Debug builds start noticeably slower at high channel
+  counts (`mictrace_engine::replay`'s per-channel ring zero-init only collapses to a fast
+  lazy-zeroed allocation when LLVM's optimizer runs) — use `make prod` for anything
+  performance-sensitive, e.g. testing near the 128-channel ceiling.
 - Check without building: `cargo check --workspace`
 - `xtask` subcommands (see `xtask/src/main.rs`):
   - `cargo xtask fixture sync` — fetch `fixtures.lock`'s pinned revision into `.fixtures/`

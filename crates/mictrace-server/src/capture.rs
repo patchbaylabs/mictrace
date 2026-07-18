@@ -241,6 +241,16 @@ fn negotiated_buffer_frames(config: &cpal::StreamConfig) -> Option<u32> {
 /// `CaptureHost` alive: the underlying `Stream`s are stashed in a thread-local
 /// because they're `!Send` on macOS.
 ///
+/// Builds both streams but does **not** play them — call
+/// [`play_all_on_this_thread`] once the caller's engine tick thread is
+/// spawned and ready to drain `CaptureHost::input_rings()`. Playing here
+/// used to race that setup: at 128 channels, the input rings started filling
+/// the instant the RT callback went live while the caller was still doing
+/// per-channel replay-ring allocation (a multi-million-element allocation
+/// each) on its own thread before ever spawning the engine thread, so every
+/// input ring (a few hundred ms of headroom) overran continuously for the
+/// whole stall before anything existed to drain it.
+///
 /// `buffer_frames_override` is Settings→Audio's manual buffer-size control
 /// (spec/05 §5.9): `None` keeps the existing `target_buffer_frames` heuristic
 /// tied to the engine's own tick interval; `Some(frames)` is an explicit
@@ -303,7 +313,6 @@ pub fn start(
         |err| tracing::error!("input stream error: {err}"),
         None,
     )?;
-    input_stream.play()?;
 
     let mut output_stream_config = output_config.config();
     request_buffer_size(
@@ -338,7 +347,6 @@ pub fn start(
         |err| tracing::error!("output stream error: {err}"),
         None,
     )?;
-    output_stream.play()?;
 
     OWNED_STREAMS.with(|streams| {
         let mut streams = streams.borrow_mut();
@@ -352,6 +360,19 @@ pub fn start(
         sample_rate,
         input_buffer_frames,
         output_buffer_frames,
+    })
+}
+
+/// Starts every stream `start` built on this thread but left unplayed —
+/// call once the caller has finished whatever setup (replay rings, the
+/// engine tick thread) needs to happen before the RT callbacks start
+/// delivering real audio, per `start`'s doc comment.
+pub fn play_all_on_this_thread() -> Result<(), CaptureError> {
+    OWNED_STREAMS.with(|streams| {
+        for stream in streams.borrow().iter() {
+            stream.play()?;
+        }
+        Ok(())
     })
 }
 

@@ -1,4 +1,4 @@
-.PHONY: help build check run test test-engine bench bench-tick bench-replay bench-compare \
+.PHONY: help build check run dev prod test test-engine bench bench-tick bench-replay bench-compare \
         fmt fmt-check clippy lint miri loom dep-direction \
         fixtures-sync fixtures-new fixtures-import fixtures-gen calibrate ci clean
 
@@ -6,7 +6,12 @@ help:
 	@echo "mictrace make targets:"
 	@echo "  build           cargo build --workspace"
 	@echo "  check           cargo check --workspace"
-	@echo "  run             run the desktop app (mictrace-desktop)"
+	@echo "  dev             run the desktop app, debug build (fast to build, slow at runtime —"
+	@echo "                  e.g. large-channel-count session start is visibly slower; window"
+	@echo "                  title says '(debug build)' so it's never ambiguous which is running)"
+	@echo "  prod            run the desktop app, release build (optimized; what a real show"
+	@echo "                  should run — slower to build, no debug-build runtime cost)"
+	@echo "  run             alias for dev"
 	@echo "  test            cargo test --workspace"
 	@echo "  test-engine     cargo test -p mictrace-engine"
 	@echo "  bench           alias for bench-tick"
@@ -34,8 +39,13 @@ build:
 check:
 	cargo check --workspace
 
-run:
+dev:
 	cargo run -p mictrace-desktop
+
+prod:
+	cargo run --release -p mictrace-desktop
+
+run: dev
 
 test:
 	cargo test --workspace

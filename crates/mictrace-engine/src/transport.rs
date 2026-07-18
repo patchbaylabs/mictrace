@@ -35,10 +35,14 @@
 pub enum TransportCommand {
     /// Snap back to the live tap.
     Live,
-    /// Jump to an absolute sample time and play from there (scrub = seek +
-    /// play). Clamped to the live edge; times that have already aged out of
-    /// the 300 s ring simply play silence until the cursor reaches surviving
-    /// audio.
+    /// Jump to an absolute sample time (scrub = seek). Clamped to the live
+    /// edge; times that have already aged out of the 300 s ring simply play
+    /// silence until the cursor reaches surviving audio. Entering replay
+    /// from live starts playing, same as a fresh scrub always has; but a
+    /// seek while already in replay preserves the current play/pause state
+    /// rather than forcing playback, so repositioning the cursor after an
+    /// explicit pause (`TogglePlay`) doesn't quietly resume it — only
+    /// `TogglePlay` (the `>` button) does that.
     Seek(u64),
     /// Step the cursor back `n` samples — from the current replay cursor, or
     /// from the live edge when listening live (the `<<10 s` button). Enters
@@ -146,7 +150,10 @@ impl Transport {
             TransportCommand::Live => TransportState::Live,
             TransportCommand::Seek(t) => TransportState::Replay {
                 cursor: t.min(live_edge),
-                playing: true,
+                playing: match self.target() {
+                    TransportState::Live => true,
+                    TransportState::Replay { playing, .. } => playing,
+                },
             },
             TransportCommand::JumpBack(n) => match self.target() {
                 TransportState::Live => TransportState::Replay {
@@ -345,6 +352,47 @@ mod tests {
             TapSource::Replay { start: paused_at },
             "resume must pick up exactly where pause froze the cursor"
         );
+    }
+
+    /// A scrub click while explicitly paused (e.g. a waveform window's
+    /// scrub area, clicked after `||`) must reposition the cursor without
+    /// resuming playback — only an explicit `TogglePlay` (`>`) should make
+    /// sound again. A seek that instead *enters* replay from live still
+    /// starts playing immediately, same as ever.
+    #[test]
+    fn seek_while_paused_repositions_without_resuming_playback() {
+        let mut t = Transport::new();
+        t.command(TransportCommand::Seek(1_000), 48_000);
+        t.tick(BLOCK, 48_000); // ramp-down (live)
+        t.tick(BLOCK, 48_000); // ramp-up   (replay @1000)
+
+        t.command(TransportCommand::TogglePlay, 48_000); // explicit pause
+        assert!(matches!(
+            t.target(),
+            TransportState::Replay { playing: false, .. }
+        ));
+        t.tick(BLOCK, 48_000); // ramp-down (still playing tap)
+        t.tick(BLOCK, 48_000); // ramp-up into silence
+
+        // Scrub to a new position while paused: cursor moves, stays paused.
+        t.command(TransportCommand::Seek(5_000), 48_000);
+        assert_eq!(
+            t.target(),
+            TransportState::Replay {
+                cursor: 5_000,
+                playing: false
+            },
+            "seeking while paused must not silently resume playback"
+        );
+        t.tick(BLOCK, 48_000); // ramp-down (silence)
+        let plan = t.tick(BLOCK, 48_000); // ramp-up — still silence, not the new cursor
+        assert_eq!(plan.source, TapSource::Silence);
+
+        // Only an explicit TogglePlay resumes, from the repositioned cursor.
+        t.command(TransportCommand::TogglePlay, 48_000);
+        t.tick(BLOCK, 48_000); // ramp-down (silence)
+        let plan = t.tick(BLOCK, 48_000); // ramp-up into replay
+        assert_eq!(plan.source, TapSource::Replay { start: 5_000 });
     }
 
     #[test]
