@@ -516,9 +516,16 @@ program material found it practically imperceptible for this product's actual us
       paths, gate-failure refusing to write, write-then-check round-trip, drift
       detection on a simulated hand-edit, and check-with-no-file-yet's error
       message).)_
-- [ ] **M3.8** `engine/ltc.rs`: biphase-mark decode, sync word, 24/25/29.97DF/30
+- [x] (2026-07-18) **M3.8** `engine/ltc.rs`: biphase-mark decode, sync word, 24/25/29.97DF/30
       auto-detect, ±10 % speed, either polarity, −40..0 dBFS, lock + freewheel age
       (02 §2.6). Encode-then-decode round-trip tests + generated fps fixtures.
+      _(Two deliberate deviations from a literal reading: fps auto-detect combines a
+      coarse bit-rate guess with exact confirmation via the frame-count rollover, since
+      raw bit rate alone can't separate 24/25/29.97/30 under ±10 % speed; freewheel is
+      live extrapolation of the last-good timecode rather than a frozen value, with
+      `locked` dropping only after 2 consecutive missed frames to avoid UI flicker. Not
+      yet wired into `tick.rs`'s per-channel pipeline — standalone module, same state as
+      M3.5/M3.6's SCP modules until a later integration task.)_
 - [ ] **M3.9** `core` alert engine: peak/SCP/silence kinds, `AlertThresholds` +
       per-group/channel overrides, hysteresis, auto-linked replay range
       `at−10s..at+5s`, `Active→Acked|Dismissed→Cleared` (04 §4.3)

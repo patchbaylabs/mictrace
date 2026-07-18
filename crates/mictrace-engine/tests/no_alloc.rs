@@ -59,6 +59,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
 static GLOBAL: CountingAllocator = CountingAllocator;
 
 use mictrace_engine::decimate::{ChannelDecimator, WAVEFORM_WINDOW_SECS};
+use mictrace_engine::ltc::{encode_frames, Fps, LtcDecoder, LtcTimecode};
 use mictrace_engine::mixbus::ListenSelection;
 use mictrace_engine::replay::{i16_to_f32, ReplayWriter};
 use mictrace_engine::ring::SampleRing;
@@ -166,6 +167,47 @@ fn replay_append_and_read_allocate_nothing_after_init() {
         allocs, 0,
         "ReplayWriter::append/read_at must not allocate once the ring exists"
     );
+}
+
+/// M3.8's RT contract: LTC decode runs on the tick path per spec/02 §2.1
+/// ("LTC decode (only on the designated LTC channel)"), so `process_block`
+/// must be pure edge-timing arithmetic into the decoder's own scalar state
+/// -- unlike `ChannelMeter`'s sliding-window `VecDeque` above, there is no
+/// heap-backed state at all here, so (as with `ChannelDecimator`) there's no
+/// warm-up phase to skip.
+#[test]
+fn ltc_decoder_process_block_allocates_nothing_after_init() {
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let sample_rate = 48_000;
+    let block_len = 240;
+    let fps = Fps::Fps30;
+    let mut tc = LtcTimecode {
+        hours: 0,
+        minutes: 0,
+        seconds: 0,
+        frames: 0,
+    };
+    let mut frames = Vec::new();
+    for _ in 0..20 {
+        frames.push((tc, 0u32));
+        tc = tc.increment(fps, false);
+    }
+    let samples_per_bit = sample_rate as f32 / (fps.nominal() * 80.0);
+    let signal = encode_frames(&frames, false, samples_per_bit, 1.0, false);
+
+    let mut decoder = LtcDecoder::new(sample_rate);
+    let (allocs, decoded_any) = allocations_during(|| {
+        let mut decoded_any = false;
+        for chunk in signal.chunks(block_len) {
+            if decoder.process_block(chunk).is_some() {
+                decoded_any = true;
+            }
+        }
+        decoded_any
+    });
+
+    assert!(decoded_any, "expected at least one decoded LTC frame");
+    assert_eq!(allocs, 0, "LtcDecoder::process_block must never allocate");
 }
 
 /// M2.3's RT contract: the whole replay *read* path — transport plan, ring

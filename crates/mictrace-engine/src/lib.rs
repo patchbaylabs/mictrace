@@ -8,6 +8,7 @@ pub mod decimate;
 pub mod fixture;
 pub mod fixture_gate;
 pub mod fixture_gen;
+pub mod ltc;
 pub mod meters;
 pub mod mixbus;
 pub mod replay;
@@ -16,7 +17,6 @@ pub mod scp;
 pub mod tick;
 pub mod transport;
 
-/// Remaining DSP modules (ltc) land in M3.
 pub fn crate_name() -> &'static str {
     env!("CARGO_PKG_NAME")
 }
