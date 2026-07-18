@@ -11,6 +11,7 @@ use mictrace_core::marked_events::{FeatureSlice, MarkedEvent};
 use mictrace_core::patch::Patch;
 use mictrace_core::project::ChannelEntry;
 use mictrace_engine::decimate::WaveformColumn;
+use mictrace_engine::ltc::LtcFrame;
 use mictrace_engine::mixbus::ListenSelection;
 use mictrace_engine::replay::{ReplayHandle, ReplayReader, ReplayWriter};
 use mictrace_engine::ring::SampleRing;
@@ -26,6 +27,7 @@ use mictrace_server::latency::{self, LatencyResult};
 use crate::alerts_panel::{self, AlertSoundSettings};
 use crate::cli::CliOptions;
 use crate::keymap::{command_for_key, UiCommand};
+use crate::ltc_window::{build_ltc_readout, digit_segments, LtcReadoutState, SEGMENT_ENDPOINTS};
 use crate::patch_editor;
 use crate::settings::{self, AudioSettings};
 use crate::timeline_window::{
@@ -593,6 +595,10 @@ struct WindowSizes {
     patch_editor: egui::Vec2,
     settings: egui::Vec2,
     diagnostics: egui::Vec2,
+    /// Big LTC Window (spec/05 §5.5, M3.14) — "resizable to projector-size"
+    /// means this one gets resized far more than the others; the default is
+    /// just a sane starting point, same as every other entry here.
+    big_ltc: egui::Vec2,
 }
 
 impl Default for WindowSizes {
@@ -606,6 +612,7 @@ impl Default for WindowSizes {
             patch_editor: egui::vec2(420.0, 480.0),
             settings: egui::vec2(460.0, 420.0),
             diagnostics: egui::vec2(520.0, 460.0),
+            big_ltc: egui::vec2(560.0, 220.0),
         }
     }
 }
@@ -745,6 +752,27 @@ pub struct MictraceApp {
     /// Whether the panel's "Ack all" confirm ("Ack all open alerts?") is
     /// currently showing.
     alert_ack_all_confirm: bool,
+    /// Big LTC Window toggle (spec/05 §5.5, M3.14) — one instance, so a
+    /// plain bool like `show_diagnostics`/`show_settings` rather than the
+    /// waveform windows' per-channel `BTreeSet`.
+    show_big_ltc: bool,
+    /// The Big LTC Window's "Always on top" checkbox state — read by that
+    /// deferred viewport's own closure every frame it's open and sent on as
+    /// a `ViewportCommand::WindowLevel` (cheap/idempotent to resend, so a
+    /// freshly (re)created viewport picks up the current preference
+    /// immediately rather than only on the frame it's toggled). `Arc<Atomic
+    /// Bool>` rather than a plain field for the same reason every other
+    /// deferred-viewport-owned bit of state here is: the closure can't call
+    /// `&mut self` methods.
+    big_ltc_always_on_top: Arc<AtomicBool>,
+    /// Live LTC reading for the Big LTC Window + transport-strip mini
+    /// readout (spec/05 §5.5). Always `None` today — see
+    /// `crate::ltc_window`'s module doc comment for why: nothing in this
+    /// codebase wires `mictrace_engine::ltc::LtcDecoder` (M3.8) to a live
+    /// per-channel source yet. Kept as a real field (rather than a literal
+    /// `None` inlined at each read site) so the one place that eventually
+    /// feeds it a decoded reading only has to change here.
+    ltc_frame: Option<LtcFrame>,
 }
 
 /// Ids are 0-indexed to match `Patch`/`EngineTick`/`MeterFrame`, which all
@@ -830,6 +858,9 @@ impl MictraceApp {
             show_alerts_panel: false,
             alert_sound_settings: AlertSoundSettings::default(),
             alert_ack_all_confirm: false,
+            show_big_ltc: false,
+            big_ltc_always_on_top: Arc::new(AtomicBool::new(false)),
+            ltc_frame: None,
         }
     }
 
@@ -1414,6 +1445,10 @@ impl MictraceApp {
                 self.show_settings = false;
                 return;
             }
+            UiCommand::CloseBigLtcWindow => {
+                self.show_big_ltc = false;
+                return;
+            }
             // Closing a scrub window leaves the shared transport wherever it
             // was mid-scrub (spec/05 §5.4: one replay cursor for every
             // listener) — without snapping back to LIVE here, audio would
@@ -1466,6 +1501,7 @@ impl MictraceApp {
             | UiCommand::ClosePatchEditor
             | UiCommand::CloseDiagnostics
             | UiCommand::CloseSettings
+            | UiCommand::CloseBigLtcWindow
             | UiCommand::CloseWaveformWindow(_)
             | UiCommand::ResetDiagnosticsCounters => {}
         }
@@ -2517,6 +2553,146 @@ impl Drop for MictraceApp {
     }
 }
 
+/// Paints the Big LTC Window's contents (spec/05 §5.5): a thin control row
+/// (close, always-on-top, fps/DF badge, lock/freewheel readout) over a
+/// giant seven-segment `HH:MM:SS:FF` that fills whatever's left of the
+/// viewport. Free function (not a `MictraceApp` method) since the deferred
+/// viewport's closure only has owned clones to work with, same reason
+/// `show_waveform_windows`'s own per-window painting stays inline in its
+/// closure rather than calling back into `&mut self`.
+fn paint_big_ltc(
+    ui: &mut egui::Ui,
+    vm: crate::ltc_window::LtcReadoutVm,
+    pending: &Arc<Mutex<Vec<UiCommand>>>,
+    always_on_top: &Arc<AtomicBool>,
+) {
+    ui.horizontal(|ui| {
+        if ui.small_button("✕").on_hover_text("Close").clicked() {
+            pending
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(UiCommand::CloseBigLtcWindow);
+            ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+        }
+        let mut on_top = always_on_top.load(Ordering::Relaxed);
+        if ui.checkbox(&mut on_top, "Always on top").changed() {
+            always_on_top.store(on_top, Ordering::Relaxed);
+        }
+        ui.add_space(12.0);
+        ui.colored_label(
+            egui::Color32::GRAY,
+            format!(
+                "{} fps{}",
+                vm.fps_label,
+                if vm.drop_frame { " DF" } else { "" }
+            ),
+        );
+        match &vm.state {
+            LtcReadoutState::NoSignal => {
+                ui.colored_label(egui::Color32::from_rgb(120, 120, 120), "NO LTC SIGNAL");
+            }
+            LtcReadoutState::Locked => {
+                ui.colored_label(egui::Color32::from_rgb(46, 200, 87), "LOCK");
+            }
+            LtcReadoutState::Freewheel { age_label } => {
+                ui.colored_label(
+                    egui::Color32::from_rgb(255, 179, 0),
+                    format!("FREE {age_label}"),
+                );
+            }
+        }
+    });
+
+    // spec/05 §5.5: "freewheel shows dimmed digits" — same digit glyphs,
+    // just a dimmer on-color (and a dimmer off-color, so unlit segments
+    // don't suddenly read brighter than the lit ones).
+    let (on_color, off_color) = match &vm.state {
+        LtcReadoutState::NoSignal => (
+            egui::Color32::from_rgb(60, 60, 60),
+            egui::Color32::from_rgb(18, 18, 18),
+        ),
+        LtcReadoutState::Locked => (
+            egui::Color32::from_rgb(255, 140, 0),
+            egui::Color32::from_rgb(40, 26, 10),
+        ),
+        LtcReadoutState::Freewheel { .. } => (
+            egui::Color32::from_rgb(140, 90, 20),
+            egui::Color32::from_rgb(30, 22, 10),
+        ),
+    };
+
+    let rect = ui.available_rect_before_wrap();
+    ui.allocate_rect(rect, egui::Sense::hover());
+    paint_seven_segment_clock(ui.painter(), rect, &vm.digits, on_color, off_color);
+}
+
+/// Draws `text` (digits, `:` separators, `-` placeholders — anything
+/// `crate::ltc_window::digit_segments` recognizes) as scaling seven-segment
+/// glyphs centered in `rect`, sized to fill whichever of `rect`'s width or
+/// height is the tighter constraint (spec/05 §5.5: "font scales to
+/// window"). Unlit segments still paint in `off_color` rather than being
+/// skipped, so digits read as a real seven-segment display (all-segments
+/// visible, only some lit) instead of bare line strokes.
+fn paint_seven_segment_clock(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    text: &str,
+    on_color: egui::Color32,
+    off_color: egui::Color32,
+) {
+    const DIGIT_W_FRAC: f32 = 0.62;
+    const COLON_W_FRAC: f32 = 0.34;
+    const GAP_FRAC: f32 = 0.22;
+    // Leaves a little top/bottom margin instead of touching the rect edges.
+    const HEIGHT_MARGIN_FRAC: f32 = 0.86;
+
+    let n_chars = text.chars().count();
+    if n_chars == 0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
+    let content_units: f32 = text
+        .chars()
+        .map(|c| if c == ':' { COLON_W_FRAC } else { DIGIT_W_FRAC })
+        .sum::<f32>()
+        + GAP_FRAC * (n_chars.saturating_sub(1)) as f32;
+
+    let h_by_height = rect.height() * HEIGHT_MARGIN_FRAC;
+    let h_by_width = if content_units > 0.0 {
+        rect.width() / content_units
+    } else {
+        h_by_height
+    };
+    let h = h_by_height.min(h_by_width).max(1.0);
+    let total_w = content_units * h;
+
+    let mut x = rect.center().x - total_w / 2.0;
+    let top = rect.center().y - h / 2.0;
+
+    for c in text.chars() {
+        if c == ':' {
+            let w = COLON_W_FRAC * h;
+            let cx = x + w / 2.0;
+            let r = h * 0.05;
+            painter.circle_filled(egui::pos2(cx, top + h * 0.30), r, on_color);
+            painter.circle_filled(egui::pos2(cx, top + h * 0.70), r, on_color);
+            x += w + GAP_FRAC * h;
+            continue;
+        }
+        let w = DIGIT_W_FRAC * h;
+        if let Some(active) = digit_segments(c) {
+            let stroke_w = h * 0.09;
+            let origin = egui::pos2(x, top);
+            for (i, &(x1, y1, x2, y2)) in SEGMENT_ENDPOINTS.iter().enumerate() {
+                let color = if active[i] { on_color } else { off_color };
+                let p1 = origin + egui::vec2(x1 * w, y1 * h);
+                let p2 = origin + egui::vec2(x2 * w, y2 * h);
+                painter.line_segment([p1, p2], egui::Stroke::new(stroke_w, color));
+            }
+        }
+        x += w + GAP_FRAC * h;
+    }
+}
+
 impl eframe::App for MictraceApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
@@ -2643,6 +2819,38 @@ impl eframe::App for MictraceApp {
                 });
                 if ui.add(alerts_button).clicked() {
                     self.show_alerts_panel = !self.show_alerts_panel;
+                }
+                // Transport-strip mini LTC (spec/05 §5.5) — the always-
+                // visible strip itself was moved off the main screen by
+                // M2.7's own follow-up revision (see that TODO entry's
+                // note: "the always-visible strip ... crowded the channel
+                // grid"), replaced by this same toolbar row's plain button
+                // group. That row is what survives as this codebase's
+                // "transport strip" in practice, so the mini LTC readout +
+                // its Big LTC toggle live here rather than inventing a new
+                // always-visible bar the M2.7 revision deliberately removed.
+                ui.separator();
+                let ltc_vm = build_ltc_readout(self.ltc_frame);
+                let (ltc_color, ltc_text) = match &ltc_vm.state {
+                    LtcReadoutState::NoSignal => (
+                        ui.visuals().weak_text_color(),
+                        format!("LTC {}", ltc_vm.digits),
+                    ),
+                    LtcReadoutState::Locked => {
+                        let df = if ltc_vm.drop_frame { " DF" } else { "" };
+                        (
+                            egui::Color32::from_rgb(255, 140, 0),
+                            format!("LTC {} {}fps{df}", ltc_vm.digits, ltc_vm.fps_label),
+                        )
+                    }
+                    LtcReadoutState::Freewheel { age_label } => (
+                        egui::Color32::from_rgb(255, 179, 0),
+                        format!("LTC {} FREE {age_label}", ltc_vm.digits),
+                    ),
+                };
+                ui.colored_label(ltc_color, egui::RichText::new(ltc_text).monospace());
+                if ui.button("Big LTC").clicked() {
+                    self.show_big_ltc = !self.show_big_ltc;
                 }
             });
             if let Some(err) = &self.audio_error {
@@ -2783,6 +2991,78 @@ impl eframe::App for MictraceApp {
                         let mut guard = audio_settings.lock().unwrap_or_else(|p| p.into_inner());
                         settings::show(ui, &devices, &mut guard, audio_running);
                     });
+                },
+            );
+        }
+
+        if self.show_big_ltc {
+            let pending = self.pending_ui_commands.clone();
+            let window_sizes = self.window_sizes.clone();
+            let initial_size = window_sizes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .big_ltc;
+            let always_on_top = self.big_ltc_always_on_top.clone();
+            let ltc_frame = self.ltc_frame;
+            ctx.show_viewport_deferred(
+                egui::ViewportId::from_hash_of("big-ltc"),
+                egui::ViewportBuilder::default()
+                    .with_title("Big LTC")
+                    // spec/05 §5.5: "borderless" — no OS titlebar/frame, so
+                    // it can be blown up projector-size with no chrome
+                    // eating into the digits. That also means there's no OS
+                    // close button to rely on: `paint_big_ltc` draws its own
+                    // tiny "✕" overlay, and `close_requested()` is still
+                    // honored below for whatever a given platform can still
+                    // signal without decorations (e.g. Alt+F4 on Windows).
+                    .with_decorations(false)
+                    .with_resizable(true)
+                    .with_inner_size(initial_size),
+                move |ui, _class| {
+                    let ctx = ui.ctx().clone();
+                    if let Some(rect) = ctx.input(|i| i.viewport().inner_rect) {
+                        window_sizes
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .big_ltc = rect.size();
+                    }
+                    if ctx.input(|i| i.viewport().close_requested()) {
+                        pending
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push(UiCommand::CloseBigLtcWindow);
+                        ctx.request_repaint_of(egui::ViewportId::ROOT);
+                    }
+                    // "Optional always-on-top" (spec/05 §5.5): resent every
+                    // frame this window is open rather than only when the
+                    // checkbox is toggled — cheap/idempotent, and it means a
+                    // freshly (re)created viewport (e.g. after being closed
+                    // and reopened) honors whatever the operator last set
+                    // without needing the checkbox re-clicked.
+                    let on_top = always_on_top.load(Ordering::Relaxed);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(if on_top {
+                        egui::WindowLevel::AlwaysOnTop
+                    } else {
+                        egui::WindowLevel::Normal
+                    }));
+                    // The freewheel age readout advances even when nothing
+                    // else in this window changes, so it needs its own
+                    // repaint timer rather than only reacting to input —
+                    // a leisurely ~15 Hz, well under the main grid's 30 Hz
+                    // (spec/05 §5.10), since a giant clock face has nothing
+                    // that benefits from a tighter cadence.
+                    ctx.request_repaint_after(Duration::from_millis(66));
+
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE.fill(egui::Color32::BLACK))
+                        .show(ui, |ui| {
+                            paint_big_ltc(
+                                ui,
+                                build_ltc_readout(ltc_frame),
+                                &pending,
+                                &always_on_top,
+                            );
+                        });
                 },
             );
         }

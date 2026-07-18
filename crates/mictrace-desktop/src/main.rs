@@ -2,6 +2,7 @@ mod alerts_panel;
 mod app;
 mod cli;
 mod keymap;
+mod ltc_window;
 mod patch_editor;
 mod settings;
 mod timeline_window;
