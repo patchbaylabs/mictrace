@@ -6,6 +6,7 @@
 pub mod decimate;
 pub mod fixture;
 pub mod fixture_gate;
+pub mod fixture_gen;
 pub mod meters;
 pub mod mixbus;
 pub mod replay;

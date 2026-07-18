@@ -35,7 +35,11 @@ fn print_usage() {
          \x20                            scaffold a new fixture, converting an external\n\
          \x20                            label-track export into fixture.json regions\n\
          \x20 fixture import <file>        import a *.mtfixture bundle (stub)\n\
-         \x20 fixture-gen                  synthesize fixtures at test time (stub)\n\
+         \x20 fixture-gen [--preview <dir>]\n\
+         \x20                            synthesize labeled fixtures in memory (impulse\n\
+         \x20                            trains, gated dropouts, HF-rolloff ramps, envelope\n\
+         \x20                            pumping); --preview writes audio.wav + fixture.json\n\
+         \x20                            per class under <dir> for manual listening\n\
          \x20 calibrate                    sweep + generate scp_defaults.rs (stub)"
     );
 }

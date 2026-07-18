@@ -409,9 +409,21 @@ program material found it practically imperceptible for this product's actual us
       hash-keyed cache into `ci.yml` needs the private `mictrace-fixtures` deploy-key
       secret, which isn't available/verifiable here; flagging for a follow-up task or
       a human decision on folding it into this PR.)_
-- [ ] **M3.3** `cargo xtask fixture-gen`: synthetic fixtures at test time — impulse
+- [x] (2026-07-18) **M3.3** `cargo xtask fixture-gen`: synthetic fixtures at test time — impulse
       trains, gated dropouts, HF-rolloff ramps, envelope pumping (08 §8.9). Never
       counts toward the acceptance gate.
+      _(Generators live in `mictrace_engine::fixture_gen` -- pure, deterministic
+      (seeded), file-I/O-free functions returning a `GeneratedFixture`
+      (`Fixture` + in-memory samples) that M3.5's detector unit tests can hand
+      straight to `fixture_gate::stream_events`/`score_events`, matching §8.9's
+      "nothing synthetic is stored in the repo" and §8.5's "nothing synthetic
+      counts toward acceptance" -- no fixture-gen output ever reaches
+      `run_fixture_gate`'s corpus walk. `cargo xtask fixture-gen` is a thin CLI
+      over the same four generators: prints each synthesized class's exact
+      ground truth by default (no file I/O at all), and an opt-in
+      `--preview <dir>` materializes `audio.wav` + `fixture.json` outside the
+      repo for a human to listen to, reusing `replay.rs`'s existing WAV export
+      rather than a second hand-rolled writer.)_
 - [ ] **M3.4** ⛔ HUMAN Seed corpus phase 1: bench-record the reproduction table
       (08 §8.8) + negative gauntlet (applause, walla, combat, whispering); annotate;
       PR to `mictrace-fixtures`; bump `fixtures.lock`. (M3.5–M3.7 can develop against
