@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub mod decimate;
+pub mod fixture;
 pub mod meters;
 pub mod mixbus;
 pub mod replay;

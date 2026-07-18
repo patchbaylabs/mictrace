@@ -10,6 +10,13 @@ publish.workspace = true
 # DSP + buffers. No I/O, no UI, no network. Keep dependency-light (01-architecture.md).
 [dependencies]
 crossbeam-utils.workspace = true
+# fixture.rs (spec/08-fault-detection.md §8.9) parses the mictrace-fixtures
+# corpus's fixture.json off the real-time path (test/tool startup, not the
+# tick). serde/serde_json/thiserror are already workspace deps used by
+# mictrace-core and are not on the forbidden-heavy-dep list (AGENTS.md).
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
 
 [dev-dependencies]
 loom.workspace = true

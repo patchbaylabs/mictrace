@@ -2208,6 +2208,9 @@ dependencies = [
  "criterion",
  "crossbeam-utils",
  "loom",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -4937,6 +4940,7 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "mictrace-engine",
  "sha2",
 ]
 

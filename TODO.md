@@ -382,9 +382,15 @@ program material found it practically imperceptible for this product's actual us
 
 ## M3 — Detection: SCP + LTC + alerts (spec/07 §M3, spec/08)
 
-- [ ] **M3.1** Fixture infrastructure: `fixture.json` schema + loader (region
+- [x] (2026-07-18) **M3.1** Fixture infrastructure: `fixture.json` schema + loader (region
       annotations, telemetry track, 08 §8.9); `cargo xtask fixture new <class> <slug>`
       scaffolding incl. external label-track conversion
+      _(Loader lives in `mictrace-engine` since fixture gate harness (M3.2) runs inside
+      the engine crate; unknown JSON fields ignored on load so the corpus schema can grow
+      without a lockstep loader bump. `xtask fixture new` writes through the same
+      `Fixture::save`/`validate` as the loader — one schema source of truth, not a
+      hand-rolled duplicate. `xtask fixture import` remains a stub, out of scope here
+      (M5.14).)_
 - [ ] **M3.2** Fixture gate harness in `engine`: walk synced corpus, stream WAVs
       through the real tick path, region-overlap scoring (±250 ms), per-class
       precision/recall assertion; skip-with-warning when unsynced; CI caches by lock
