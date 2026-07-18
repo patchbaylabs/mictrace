@@ -683,8 +683,54 @@ program material found it practically imperceptible for this product's actual us
       M5.11) so the Mark-as-fault form omits a text box; RF lane and header actor/mic-asset
       chip stay out (no telemetry/`ActorProfile`/`MicAsset` entities exist yet). No
       `mictrace-engine`/hot-tick-path code touched, so no bench run needed.)_
-- [ ] **M3.14** UI: Big LTC window (borderless viewport, scaling seven-segment,
+- [x] (2026-07-18) **M3.14** UI: Big LTC window (borderless viewport, scaling seven-segment,
       freewheel state) + transport-strip mini LTC (05 §5.5)
+      _(New `mictrace_desktop::ltc_window` module: a pure, egui-independent
+      `LtcReadoutVm`/`LtcReadoutState` (NoSignal/Locked/Freewheel{age_label})
+      built from `mictrace_engine::ltc::LtcFrame` — matches `viewmodel.rs`'s
+      "core logic testable without a UI context" convention — plus a
+      standard seven-segment glyph table (`digit_segments`, `SEGMENT_
+      ENDPOINTS`) as plain data so `app.rs` is the only place touching
+      `egui::Painter`. `app.rs` gained: a borderless (`with_decorations
+      (false)`), resizable deferred viewport ("Big LTC") with its own in-
+      frame "✕"/"Always on top" controls (no OS titlebar to rely on;
+      `close_requested()` still honored too) painting a giant seven-segment
+      `HH:MM:SS:FF` that scales to fill the window, dimmed on/off colors +
+      a "FREE <age>" badge while freewheeling past the decoder's own grace
+      period (`LtcFrame::locked == false`), and dashes for "never decoded
+      anything"; plus a monospace mini `LTC HH:MM:SS:FF ...` readout + "Big
+      LTC" toggle button in the main window's toolbar row. 12 unit tests in
+      `ltc_window.rs` (no-signal dashes, locked digit/fps formatting, every
+      fps label, freewheel age-from-fps, drop-frame carry-through, the full
+      0-9 digit-segment table pinned against the standard seven-segment
+      encoding incl. rejection of non-digit/non-dash chars, and a
+      unit-square sanity check on the segment geometry table).
+      Two deliberate scope cuts (spec is normative; both mirror this
+      branch's own established precedent for "the decoder/detector module
+      exists but nothing feeds it a live reading yet" — M3.9-M3.13's
+      identical `scp_score`/SCP-lane cut): (1) no live LTC source — `engine/
+      ltc.rs`'s `LtcDecoder` (M3.8) is still a standalone module, not wired
+      into `tick.rs`'s per-channel pipeline, and `ltc_source: bool` (spec/04
+      §4.1) lives on the full `Channel` entity `mictrace_core::project::
+      ChannelEntry`'s own doc comment defers to "M3-M5" — there is nowhere
+      yet to designate *which* channel is the LTC source. That's real-time
+      engine/core integration work this task's own TODO line doesn't list
+      ("UI: Big LTC window ... + transport-strip mini LTC"); `build_ltc_
+      readout` takes an `Option<LtcFrame>` so it renders correctly the
+      moment a later task feeds it one — `app.rs` always passes `None`
+      today (`MictraceApp::ltc_frame`), which is the spec-correct "no
+      signal" state, not a stub. (2) the spec/05 §5.5 clause "also rendered
+      mini ... on the LTC source channel's card" is out for the identical
+      reason — no `ltc_source` designation to hang a per-card badge off;
+      TODO's own M3.14 line only lists the big window + transport-strip
+      mini. Also folded in: the "transport-strip mini LTC" lands in the
+      main window's toolbar row (Start/Stop/Patch editor/Diagnostics/
+      Settings/Alerts), because that row is what actually survived M2.7's
+      own follow-up revision as this codebase's persistent "transport
+      strip" — the always-visible scrub-bar strip that revision describes
+      was deliberately removed for crowding the grid, and no replacement
+      always-visible bar exists to add an LTC readout to instead. No
+      `mictrace-engine`/hot-tick-path code touched, so no bench run needed.)_
 - [ ] **M3.15** SCP score joins the 1 Hz timeline series + card SCP sparkline
 - [ ] **M3.16** Grid interaction rework to moded solo (05 §5.2 rev. 2026-07-17):
       global Solo toggle in the transport strip (`S`, amber when armed, active-solo

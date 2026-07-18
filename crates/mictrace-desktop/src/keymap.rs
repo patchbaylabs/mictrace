@@ -53,6 +53,11 @@ pub enum UiCommand {
     /// Closes the Settings viewport. Not key-bound — same `close_requested`
     /// path as `ClosePatchEditor`.
     CloseSettings,
+    /// Closes the Big LTC Window (spec/05 §5.5, M3.14). Not key-bound —
+    /// same `close_requested` path as `ClosePatchEditor`, plus the window's
+    /// own in-frame "✕" button (it's borderless, so there's no OS close
+    /// control to rely on alone).
+    CloseBigLtcWindow,
 }
 
 /// Maps a key press to a `UiCommand`, or `None` if this key isn't bound.
