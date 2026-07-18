@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use mictrace_core::alerts::{AlertConfig, AlertEngine, AlertEvent, ChannelReading};
 use mictrace_core::diagnostics::LogRing;
+use mictrace_core::marked_events::{FeatureSlice, MarkedEvent};
 use mictrace_core::patch::Patch;
 use mictrace_core::project::ChannelEntry;
 use mictrace_engine::decimate::WaveformColumn;
@@ -27,10 +28,21 @@ use crate::cli::CliOptions;
 use crate::keymap::{command_for_key, UiCommand};
 use crate::patch_editor;
 use crate::settings::{self, AudioSettings};
+use crate::timeline_window::{
+    fault_class_label, fault_class_options, feature_samples_from_pcm, TimelineDragState,
+};
 use crate::viewmodel::{
     apply_card_click, build_channel_cards, build_transport_strip, card_waveform_amplitudes,
-    export_range, scrub_seek_sample, scrub_window_amplitudes, ChannelCardVm, ListenState,
+    crosshair_at, drag_select_range, export_range, marker_fraction, scp_score_fraction,
+    scrub_seek_sample, scrub_window_amplitudes, ChannelCardVm, ListenState,
 };
+
+/// A Timeline window's drag-select "Export selection" Save-As dialog result
+/// (channel, absolute sample range, destination path) — named so
+/// `Arc<Mutex<Option<RangeExportRequest>>>` reads as one thing rather than
+/// clippy's `type_complexity` lint tripping on the raw tuple type spelled out
+/// inline (see `pending_range_export`'s doc comment for the field it backs).
+type RangeExportRequest = (u32, Range<u64>, PathBuf);
 
 /// M1 has no persisted project yet (M2+ wires load/save into the UI), so the
 /// grid starts sized to the default input device's channel count (falling
@@ -93,6 +105,22 @@ struct AudioSession {
     /// (the UI's evaluation cadence isn't fixed — see that field's doc
     /// comment).
     alert_last_eval: Instant,
+    /// Manual fault labels (spec/04 §4.8, M3.10's data model; this session's
+    /// in-memory store — M3.13 is the "creation, UI/host integration" half
+    /// M3.10's own doc comment deferred to it). Session-scoped like
+    /// `alert_engine`: a `MarkedEvent::range` is an absolute sample time on
+    /// *this* session's replay clock (spec/02 §2.3), so it's meaningless
+    /// (and would misplace its marker pin) once a session stops and a new
+    /// one's clock restarts at 0 — there's no project-file persistence wired
+    /// into `MictraceApp` yet for these to survive a Stop/Start into anyway
+    /// (`mictrace_core::project::Project` exists, but nothing here loads or
+    /// saves one).
+    marked_events: Vec<mictrace_core::marked_events::MarkedEvent>,
+    /// Next id to assign a newly created `MarkedEvent` (mirrors
+    /// `AlertEvent::id`'s plain incrementing `u64` — see
+    /// `mictrace_core::alerts::AlertEngine`'s identical counter). Starts at 1
+    /// each session, alongside `marked_events` itself.
+    next_marked_event_id: u64,
 }
 
 /// This session's per-channel replay ring handles (spec/01 §memory budget:
@@ -270,6 +298,79 @@ fn run_export_to(store: &ReplayStore, channel: u32, range: &Range<u64>, path: &P
         Ok(()) => format!("Exported to {}", path.display()),
         Err(err) => format!("Export failed: {err}"),
     }
+}
+
+/// Whether `range` still has *any* overlap with `channel`'s replay ring
+/// (spec/04 §4.8) — the guard `feature_samples_from_pcm`'s own doc comment
+/// calls out as "the caller's job to reject before offering 'Create mark'":
+/// a mark built from a range with zero overlap would embed an empty
+/// `FeatureSlice`, defeating the embedded copy's whole stated purpose ("the
+/// replay ring holding the audio is gone hours later, but the mark must
+/// still be reviewable"). `false` both when the channel has no ring at all
+/// and when the range has genuinely aged out — either way there is nothing
+/// left to sample. Used by the Timeline window's mark-as-fault form to
+/// disable "Create mark" and warn instead of silently creating a featureless
+/// mark (M3.13 review major finding).
+fn selection_still_replayable(store: &ReplayStore, channel: u32, range: &Range<u64>) -> bool {
+    let Ok(reader) = store.open_reader(channel) else {
+        return false;
+    };
+    let valid = reader.valid_range();
+    range.start.max(valid.start) < range.end.min(valid.end)
+}
+
+/// Builds a marked event's embedded `FeatureSlice` (spec/04 §4.8) by reading
+/// `channel`'s replay ring over `range` and handing the raw PCM to
+/// `crate::timeline_window::feature_samples_from_pcm` — the IO-boundary
+/// wrapper around that pure function, same split `run_export_to` draws
+/// between "read from the ring" and "do the actual work". Clamps to what the
+/// ring still holds (same rule every other range-taking read in this file
+/// follows) rather than padding a range that's partly aged out.
+///
+/// Returns `Err` instead of silently building an empty slice when there is
+/// nothing left to sample — the caller (the Timeline window's "Create mark"
+/// button) should already have gated on [`selection_still_replayable`], but
+/// this re-checks rather than trusting a value computed on an earlier frame
+/// (the ring keeps aging between renders). Also retries `ReplayReader::
+/// read_at` a bounded number of times when it returns 0 samples for a range
+/// `valid_range()` still reports as covered: per `read_at`'s own doc
+/// comment, that can be a torn read racing the live writer rather than a
+/// genuine miss, and a retry against the (possibly shifted) *current* valid
+/// range often succeeds where the first attempt raced (M3.13 review major
+/// finding — this path previously swallowed both cases into a silently
+/// empty `FeatureSlice`).
+fn sample_feature_slice(
+    store: &ReplayStore,
+    channel: u32,
+    range: &Range<u64>,
+) -> Result<FeatureSlice, String> {
+    let reader = store
+        .open_reader(channel)
+        .map_err(|err| format!("no replay ring for this channel: {err}"))?;
+    const MAX_ATTEMPTS: u32 = 3;
+    for _ in 0..MAX_ATTEMPTS {
+        let valid = reader.valid_range();
+        let clamped = range.start.max(valid.start)..range.end.min(valid.end);
+        if clamped.start >= clamped.end {
+            return Err("selection has aged out of the replay window".to_string());
+        }
+        let n = (clamped.end - clamped.start) as usize;
+        let mut buf = vec![0i16; n];
+        let read = reader.read_at(clamped.start, &mut buf);
+        if read > 0 {
+            buf.truncate(read);
+            return Ok(FeatureSlice::new(feature_samples_from_pcm(
+                &buf,
+                clamped.start,
+                reader.sample_rate(),
+            )));
+        }
+        // `read_at` returned 0 even though `clamped` was non-empty a moment
+        // ago — a torn read racing the live writer. Retry against whatever
+        // `valid_range()` reports next rather than reporting failure on the
+        // first race.
+    }
+    Err("replay read raced the live writer repeatedly; try marking again".to_string())
 }
 
 /// The latency loopback test blocks its thread for ~300ms and must not race
@@ -497,7 +598,11 @@ struct WindowSizes {
 impl Default for WindowSizes {
     fn default() -> Self {
         Self {
-            waveform: egui::vec2(640.0, 240.0),
+            // Taller than M2's 240 px default: M3.13 stacks an SCP lane and
+            // a drag-select toolbar/mark-form under the level lane (spec/05
+            // §5.3), which a 240 px window cramped badly. Still just a
+            // starting point — the operator's own resize wins from then on.
+            waveform: egui::vec2(680.0, 420.0),
             patch_editor: egui::vec2(420.0, 480.0),
             settings: egui::vec2(460.0, 420.0),
             diagnostics: egui::vec2(520.0, 460.0),
@@ -578,14 +683,15 @@ pub struct MictraceApp {
     /// allocates nothing for waveforms (§5.10's "keep painting O(columns)").
     waveform_columns: Vec<WaveformColumn>,
     waveform_amps: Vec<f32>,
-    /// Channels with an open per-channel waveform/scrub window (spec/05
-    /// §5.3's Timeline Window, scoped for M2 to just the audio lane — SCP/RF
-    /// lanes land in M3.13). Toggled by each card's "Scrub" button; multiple
-    /// may be open at once (spec/05 §5.1). Unlike `show_diagnostics`'s
-    /// checkbox, there's no per-window close-request handling — closing via
-    /// the OS window chrome doesn't clear the entry here, matching how
-    /// Diagnostics already doesn't react to its own close button either;
-    /// the card's toggle button is the one source of truth either way.
+    /// Channels with an open per-channel Timeline window (spec/05 §5.3),
+    /// scoped for M2 to just the audio lane; the SCP lane, crosshair, and
+    /// drag-select (export/mark) land in M3.13. Toggled by each card's
+    /// "Scrub" button; multiple may be open at once (spec/05 §5.1). Unlike
+    /// `show_diagnostics`'s checkbox, there's no per-window close-request
+    /// handling — closing via the OS window chrome doesn't clear the entry
+    /// here, matching how Diagnostics already doesn't react to its own close
+    /// button either; the card's toggle button is the one source of truth
+    /// either way.
     open_waveform_windows: std::collections::BTreeSet<u32>,
     /// The one-line export result ("Exporting…", "Exported to …", or an
     /// error), written by the export worker thread (see
@@ -600,6 +706,27 @@ pub struct MictraceApp {
     /// (same constraint `pending_ui_commands` works around), so the chosen
     /// `(channel, path)` lands here for `update()` to pick up and clear.
     pending_channel_export: Arc<Mutex<Option<(u32, PathBuf)>>>,
+    /// Per-channel Timeline window drag-select/mark-as-fault form state
+    /// (spec/05 §5.3, M3.13) — same `Arc<Mutex<>>`-behind-a-`HashMap`
+    /// cross-closure pattern `pending_channel_export` uses, keyed by channel
+    /// since multiple Timeline windows may be open at once. See
+    /// `crate::timeline_window::TimelineDragState`'s doc comment.
+    timeline_drag: Arc<Mutex<HashMap<u32, TimelineDragState>>>,
+    /// A Timeline window's drag-select "Export selection" button's Save-As
+    /// dialog result: `(channel, absolute sample range, path)` — the same
+    /// cross-closure relay `pending_channel_export` uses for the whole-
+    /// channel Export button, just carrying an explicit range instead of
+    /// `export_range()`'s cursor-derived one.
+    pending_range_export: Arc<Mutex<Option<RangeExportRequest>>>,
+    /// Marked events a Timeline window's "Create mark" button finished
+    /// building (spec/04 §4.8, M3.10's data model + this task's replay-
+    /// sampling integration) — `id` is a placeholder `0` here;
+    /// `apply_pending_marks` assigns the session's real next id and appends
+    /// to `AudioSession::marked_events` on the next `update()`. A queue
+    /// (unlike `pending_channel_export`'s single slot) since two different
+    /// channels' Timeline windows could each finish a mark in the same
+    /// frame.
+    pending_marked_events: Arc<Mutex<Vec<MarkedEvent>>>,
     /// See [`WindowSizes`]. `Arc<Mutex<>>` for the same reason `patch`/
     /// `audio_settings` are: each deferred viewport's closure can't call
     /// `&mut self` methods, so it writes its current size back through this
@@ -696,6 +823,9 @@ impl MictraceApp {
             open_waveform_windows: std::collections::BTreeSet::new(),
             export_status: Arc::new(Mutex::new(None)),
             pending_channel_export: Arc::new(Mutex::new(None)),
+            timeline_drag: Arc::new(Mutex::new(HashMap::new())),
+            pending_range_export: Arc::new(Mutex::new(None)),
+            pending_marked_events: Arc::new(Mutex::new(Vec::new())),
             window_sizes: Arc::new(Mutex::new(WindowSizes::default())),
             show_alerts_panel: false,
             alert_sound_settings: AlertSoundSettings::default(),
@@ -906,6 +1036,8 @@ impl MictraceApp {
             replay_low_memory,
             alert_engine: AlertEngine::new(sample_rate, AlertConfig::default()),
             alert_last_eval: Instant::now(),
+            marked_events: Vec::new(),
+            next_marked_event_id: 1,
         });
     }
 
@@ -929,6 +1061,14 @@ impl MictraceApp {
         // per-channel scrub windows were open rather than leaving them
         // showing a frozen last frame.
         self.open_waveform_windows.clear();
+        // Any in-progress drag-select/mark-form state referenced absolute
+        // sample times on the now-gone session's replay clock (spec/02
+        // §2.3) — carrying it into a fresh session (whose clock restarts at
+        // 0) would misplace a selection band or resurrect a stale mark form.
+        self.timeline_drag
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
         self.last_latency = None;
         self.latency_error = None;
         *self.latency_test.lock().unwrap_or_else(|p| p.into_inner()) = LatencyTestState::Idle;
@@ -1360,6 +1500,55 @@ impl MictraceApp {
         });
     }
 
+    /// The Timeline window's drag-select "Export selection" Save-As dialog
+    /// result (spec/05 §5.3: "drag-select = export range to WAV"): unlike
+    /// `export_channel_to`, the range is exactly what the user dragged
+    /// (`crate::viewmodel::drag_select_range`), not the cursor/whole-window
+    /// rule `export_range` applies to the plain per-channel Export button.
+    fn export_channel_range_to(&mut self, channel: u32, range: Range<u64>, path: PathBuf) {
+        let Some(session) = &self.audio else {
+            return;
+        };
+        if range.start >= range.end {
+            self.set_export_status("Nothing to export — empty selection");
+            return;
+        }
+        let store = session.replay.clone();
+        self.set_export_status("Exporting selection…");
+        let status = self.export_status.clone();
+        std::thread::spawn(move || {
+            let message = run_export_to(&store, channel, &range, &path);
+            *status.lock().unwrap_or_else(|p| p.into_inner()) = Some(message);
+        });
+    }
+
+    /// Drains `pending_marked_events` (spec/04 §4.8, M3.13's "Mark as fault"
+    /// button — see that field's doc comment), assigning each a real
+    /// sequential id off the live session's counter and appending it to
+    /// `AudioSession::marked_events`. Silently drops queued marks if the
+    /// session ended before this ran (the id counter/store they'd land in no
+    /// longer exists) — the same "no session, nothing to do" shape every
+    /// other session-scoped apply in this file already has.
+    fn apply_pending_marks(&mut self) {
+        let new_marks: Vec<MarkedEvent> = std::mem::take(
+            &mut *self
+                .pending_marked_events
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()),
+        );
+        if new_marks.is_empty() {
+            return;
+        }
+        let Some(session) = &mut self.audio else {
+            return;
+        };
+        for mut event in new_marks {
+            event.id = session.next_marked_event_id;
+            session.next_marked_event_id += 1;
+            session.marked_events.push(event);
+        }
+    }
+
     fn show_card(&mut self, ui: &mut egui::Ui, card: &ChannelCardVm) {
         // `egui::Frame::show` positions itself via `available_rect_before_wrap`
         // and allocates its own already-fixed rect afterward — it never goes
@@ -1526,24 +1715,49 @@ impl MictraceApp {
         });
     }
 
-    /// Per-channel waveform/scrub windows (spec/05 §5.3's Timeline Window,
-    /// scoped for M2 to just the audio lane): one deferred viewport per
-    /// channel in `open_waveform_windows`, each plotting that channel's
+    /// Per-channel Timeline windows (spec/05 §5.3): one deferred viewport
+    /// per channel in `open_waveform_windows`, each plotting that channel's
     /// full replay buffer (spec/01 §memory budget's configurable window,
     /// M2.2 — `self.replay_window_secs`, not a hardcoded 60 s/5 min slice)
-    /// as a mirrored min/max waveform, click/drag-to-scrub. A scrub click
-    /// solos that channel and seeks there in one motion (microphone-tracking-tool-style —
-    /// see `UiCommand::SoloChannel`'s doc comment); Play/Pause and LIVE act
-    /// on the one shared per-listener transport (spec/05 §5.4's design —
-    /// there is only one replay cursor, whichever channel(s) are
-    /// currently selected), and Export is scoped to just this channel via
-    /// a Save-As dialog (`pending_channel_export`).
+    /// as two stacked lanes:
+    /// - **Level** (M2): mirrored min/max waveform, click/drag-to-scrub. A
+    ///   plain click solos that channel and seeks there in one motion
+    ///   (microphone-tracking-tool-style — see `UiCommand::SoloChannel`'s doc comment);
+    ///   hovering (not dragging) shows a crosshair with the time/level at
+    ///   that instant (M3.13, `crate::viewmodel::crosshair_at`). Alert and
+    ///   marked-event markers pin along its top/bottom edge (spec/05 §5.3:
+    ///   "alert markers pinned" / "Marked events render as their own
+    ///   markers alongside alert markers") — visual only; clicking near one
+    ///   scrubs to that instant via the same click-anywhere path rather than
+    ///   a dedicated marker hit-test (out of scope, see this fn's module).
+    /// - **SCP** (M3.13): a 0-100 lane with the channel's configured SCP
+    ///   alert threshold drawn as a line. No live per-channel score series
+    ///   exists to plot yet (`crate::timeline_window`'s doc comment) — the
+    ///   lane's geometry is real, the area itself is empty pending M3.15.
+    ///
+    /// A drag-select on the level lane (M3.13, `crate::viewmodel::
+    /// drag_select_range`) opens a small toolbar: **Export selection**
+    /// (Save-As dialog, `pending_range_export`) or **Mark as fault**
+    /// (class picker, `pending_marked_events` — spec/04 §4.8's `MarkedEvent`,
+    /// `crate::timeline_window::feature_samples_from_pcm` for the embedded
+    /// `FeatureSlice`).
+    ///
+    /// Play/Pause and LIVE act on the one shared per-listener transport
+    /// (spec/05 §5.4's design — there is only one replay cursor, whichever
+    /// channel(s) are currently selected), and the plain per-channel Export
+    /// button is scoped to just this channel via a Save-As dialog
+    /// (`pending_channel_export`).
     ///
     /// Each deferred viewport closure can't call `&mut self` methods (the
     /// same constraint the existing Diagnostics/Patch-editor viewports
     /// work around), so clicks here go through `pending_ui_commands`
     /// instead of `handle_command` directly — drained at the top of the
-    /// next `update()`.
+    /// next `update()`. `timeline_drag`'s per-channel state follows the same
+    /// "lock briefly, work on an owned clone, lock briefly again to write
+    /// back" discipline `window_sizes` already uses, rather than holding the
+    /// mutex across the whole closure — a deferred viewport may repaint
+    /// independently of the main window (spec/05 §5.10), so a long-held lock
+    /// here could stall a different channel's Timeline window.
     fn show_waveform_windows(&mut self, ctx: &egui::Context) {
         let Some(session) = &self.audio else {
             return;
@@ -1554,6 +1768,7 @@ impl MictraceApp {
         let waveforms = session.waveforms.clone();
         let window_secs = self.replay_window_secs;
         let export_status = self.export_status.clone();
+        let replay_store = session.replay.clone();
 
         // LIVE/REPLAY readout (spec/05 §5.4): one shared transport, so this
         // is computed once and shown identically in every open per-channel
@@ -1599,17 +1814,21 @@ impl MictraceApp {
         // anyway so a future close-request handler can safely shrink the
         // real set mid-loop without this needing to change.
         for channel in self.open_waveform_windows.clone() {
-            let Some(name) = self
+            let Some((channel_id, name)) = self
                 .channels
                 .iter()
                 .find(|ch| u32::from(ch.id) == channel)
-                .map(|ch| ch.name.clone())
+                .map(|ch| (ch.id, ch.name.clone()))
             else {
                 continue;
             };
             let waveforms = waveforms.clone();
             let pending = self.pending_ui_commands.clone();
             let pending_channel_export = self.pending_channel_export.clone();
+            let pending_range_export = self.pending_range_export.clone();
+            let pending_marked_events = self.pending_marked_events.clone();
+            let timeline_drag = self.timeline_drag.clone();
+            let replay_store = replay_store.clone();
             let export_status = export_status.clone();
             let title = name.clone();
             let readout = readout.clone();
@@ -1618,6 +1837,31 @@ impl MictraceApp {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .waveform;
+            // Precomputed here (not inside the closure): the closure can't
+            // hold `session`/`self` across frames, only owned clones — same
+            // reason `waveforms`/`readout` above are cloned rather than
+            // referenced. `AlertEvent::channel`/`MarkedEvent::channel` are
+            // `ChannelId` (`u16`); comparing via `u32::from(...)` matches
+            // this codebase's established convention (e.g.
+            // `viewmodel::build_channel_cards`'s meter join) rather than a
+            // narrowing cast the other way.
+            let scp_threshold = session
+                .alert_engine
+                .config()
+                .thresholds_for(channel_id, None)
+                .scp_score;
+            let alert_marks: Vec<u64> = session
+                .alert_engine
+                .open_events()
+                .filter(|e| u32::from(e.channel) == channel)
+                .map(|e| e.replay_range.start)
+                .collect();
+            let fault_marks: Vec<u64> = session
+                .marked_events
+                .iter()
+                .filter(|e| u32::from(e.channel) == channel)
+                .map(|e| e.range.start)
+                .collect();
             ctx.show_viewport_deferred(
                 egui::ViewportId::from_hash_of(("waveform-window", channel)),
                 egui::ViewportBuilder::default()
@@ -1742,18 +1986,198 @@ impl MictraceApp {
                             }
                         });
 
-                        // Bipolar waveform, mirrored above/below a center
-                        // baseline (microphone-tracking-tool-style — unlike the card's
-                        // collapsed-to-unipolar half-waveform, M2.6). Local
-                        // scratch buffers rather than reusing `self`'s card
-                        // scratch: this closure has no access to `self`, and
-                        // a per-repaint allocation here is fine — this is
-                        // UI paint work at ~15 Hz, not the audio tick path
-                        // the crate's no-alloc guarantees actually cover.
+                        // Timeline drag-select/mark-form state (M3.13): read
+                        // once as an owned clone, released immediately —
+                        // see this fn's doc comment on why the mutex isn't
+                        // held across the rest of this closure.
+                        let mut state: TimelineDragState = {
+                            let mut map = timeline_drag.lock().unwrap_or_else(|p| p.into_inner());
+                            map.entry(channel).or_default().clone()
+                        };
+
+                        // Drag-select toolbar (spec/05 §5.3: "export range
+                        // to WAV or Mark as fault"), shown only once a
+                        // drag-select has committed — rendered *before* the
+                        // lanes below so it can reserve its own space ahead
+                        // of them. `egui::Panel::bottom(..).show(..)`
+                        // (nested inside this window's own `ui`, not shown
+                        // at the top-level context) carves a strip off the
+                        // bottom of `ui`'s remaining rect sized to its own
+                        // content and shrinks what `ui.available_size()`
+                        // reports for everything added to `ui` afterwards —
+                        // previously the lanes were sized from
+                        // `ui.available_size()` *before* this toolbar/the
+                        // mark-as-fault form were placed, so the lanes
+                        // always consumed the CentralPanel's entire
+                        // remaining height and this toolbar/form landed
+                        // below the viewport's visible/clickable area,
+                        // completely unreachable (M3.13 review blocker).
+                        // Self-sizing (persisted across frames) rather than
+                        // a guessed pixel constant, so it stays correct as
+                        // the form's contents change (e.g. the aged-out
+                        // warning below appearing/disappearing).
+                        if let Some(selection) = state.selection.clone() {
+                            egui::Panel::bottom(egui::Id::new(("timeline-toolbar", channel)))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        let secs = (selection.end - selection.start) as f64
+                                            / f64::from(sample_rate.max(1));
+                                        ui.small(format!("Selection: {secs:.1}s"));
+                                        if ui.button("Export selection…").clicked() {
+                                            if let Some(path) = rfd::FileDialog::new()
+                                                .set_title("Export selection audio")
+                                                .set_directory(export_output_dir())
+                                                .set_file_name(format!(
+                                                    "mictrace-ch{:03}-selection.wav",
+                                                    channel + 1
+                                                ))
+                                                .add_filter("WAV audio", &["wav"])
+                                                .save_file()
+                                            {
+                                                *pending_range_export
+                                                    .lock()
+                                                    .unwrap_or_else(|p| p.into_inner()) =
+                                                    Some((channel, selection.clone(), path));
+                                                state.selection = None;
+                                            }
+                                        }
+                                        if ui.button("Mark as fault…").clicked() {
+                                            state.mark_form.open = true;
+                                        }
+                                        if ui.button("Clear selection").clicked() {
+                                            state.selection = None;
+                                            state.mark_form.reset();
+                                        }
+                                    });
+
+                                    if state.mark_form.open {
+                                        egui::Frame::group(ui.style()).show(ui, |ui| {
+                                            ui.label(
+                                                "Mark as fault (08 §8.1 taxonomy, or Unclassified):",
+                                            );
+                                            egui::ComboBox::from_id_salt((
+                                                "mark-fault-class",
+                                                channel,
+                                            ))
+                                            .selected_text(fault_class_label(state.mark_form.class))
+                                            .show_ui(ui, |ui| {
+                                                for option in fault_class_options() {
+                                                    ui.selectable_value(
+                                                        &mut state.mark_form.class,
+                                                        option,
+                                                        fault_class_label(option),
+                                                    );
+                                                }
+                                            });
+                                            // Whether the replay ring still
+                                            // has any audio left to embed for
+                                            // this exact selection (spec/04
+                                            // §4.8: the mark's embedded
+                                            // `FeatureSlice` is what keeps it
+                                            // reviewable once the replay ring
+                                            // itself is gone) — re-checked
+                                            // every frame the form stays open
+                                            // since the ring keeps aging
+                                            // while the operator is still
+                                            // picking a class, and the
+                                            // oldest end of a just-dragged
+                                            // selection (near the left edge)
+                                            // is exactly the part that ages
+                                            // out first (M3.13 review major
+                                            // finding).
+                                            let replayable = selection_still_replayable(
+                                                &replay_store,
+                                                channel,
+                                                &selection,
+                                            );
+                                            if !replayable {
+                                                ui.colored_label(
+                                                    egui::Color32::from_rgb(220, 80, 80),
+                                                    "Selection has aged out of the replay \
+                                                     window — creating a mark now would embed \
+                                                     no audio.",
+                                                );
+                                            }
+                                            ui.horizontal(|ui| {
+                                                if ui
+                                                    .add_enabled(
+                                                        replayable,
+                                                        egui::Button::new("Create mark"),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    match sample_feature_slice(
+                                                        &replay_store,
+                                                        channel,
+                                                        &selection,
+                                                    ) {
+                                                        Ok(features) => {
+                                                            let event = MarkedEvent::create(
+                                                                0,
+                                                                channel_id,
+                                                                selection.clone(),
+                                                                state.mark_form.class,
+                                                                features,
+                                                                alerts_panel::LOCAL_OPERATOR
+                                                                    .to_string(),
+                                                                live_edge,
+                                                                &HashMap::new(),
+                                                            );
+                                                            pending_marked_events
+                                                                .lock()
+                                                                .unwrap_or_else(|p| p.into_inner())
+                                                                .push(event);
+                                                            state.selection = None;
+                                                            state.mark_form.reset();
+                                                        }
+                                                        Err(err) => {
+                                                            // Leaves the
+                                                            // selection/form
+                                                            // in place so the
+                                                            // operator can
+                                                            // retry, instead
+                                                            // of silently
+                                                            // embedding an
+                                                            // empty
+                                                            // `FeatureSlice`
+                                                            // (M3.13 review
+                                                            // major finding).
+                                                            *export_status
+                                                                .lock()
+                                                                .unwrap_or_else(|p| {
+                                                                    p.into_inner()
+                                                                }) = Some(format!(
+                                                                "Mark not created: {err}"
+                                                            ));
+                                                        }
+                                                    }
+                                                }
+                                                if ui.button("Cancel").clicked() {
+                                                    state.mark_form.reset();
+                                                }
+                                            });
+                                        });
+                                    }
+                                });
+                        }
+
+                        // Level lane (spec/05 §5.3 item 1): bipolar
+                        // waveform, mirrored above/below a center baseline
+                        // (microphone-tracking-tool-style — unlike the card's collapsed-to-
+                        // unipolar half-waveform, M2.6). Local scratch
+                        // buffers rather than reusing `self`'s card scratch:
+                        // this closure has no access to `self`, and a
+                        // per-repaint allocation here is fine — this is UI
+                        // paint work at ~15 Hz, not the audio tick path the
+                        // crate's no-alloc guarantees actually cover.
                         let mut columns = Vec::new();
                         waveforms.snapshot_channel(channel, &mut columns);
+                        let total_size = ui.available_size().max(egui::vec2(200.0, 160.0));
+                        let scp_lane_height: f32 = 60.0;
+                        let lane_gap: f32 = 4.0;
+                        let level_height = (total_size.y - scp_lane_height - lane_gap).max(60.0);
                         let (rect, response) = ui.allocate_exact_size(
-                            ui.available_size().max(egui::vec2(200.0, 80.0)),
+                            egui::vec2(total_size.x, level_height),
                             egui::Sense::click_and_drag(),
                         );
                         let painter = ui.painter();
@@ -1794,12 +2218,60 @@ impl MictraceApp {
                             egui::Stroke::new(2.0_f32, egui::Color32::WHITE),
                         );
 
-                        // Click or drag anywhere on the plot = seek there
-                        // and solo this channel in one motion (spec/02
-                        // §2.3: "scrubbing = seek + play"; the solo half is
-                        // this window's own addition — see
-                        // `UiCommand::SoloChannel`).
-                        if response.clicked() || response.dragged() {
+                        // Alert/marked-event marker pins (spec/05 §5.3:
+                        // "alert markers pinned" / "Marked events render as
+                        // their own markers alongside alert markers") — a
+                        // tick at the lane's top edge for this channel's
+                        // open alerts (`AlertEvent::replay_range.start`, the
+                        // same instant the alerts panel's own ▶ replay
+                        // jumps to), a tick at the bottom edge for this
+                        // session's marks (`MarkedEvent::range.start`).
+                        // Visual only — see this fn's doc comment for why a
+                        // dedicated marker hit-test is out of scope; the
+                        // level lane is already click-to-seek anywhere,
+                        // including right at a marker's own position.
+                        let marker_len = 8.0_f32;
+                        let alert_marker_stroke =
+                            egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(220, 80, 80));
+                        for &at in &alert_marks {
+                            let x = rect.left()
+                                + marker_fraction(at, live_edge, sample_rate, window_secs)
+                                    * rect.width();
+                            painter.line_segment(
+                                [
+                                    egui::pos2(x, rect.top()),
+                                    egui::pos2(x, rect.top() + marker_len),
+                                ],
+                                alert_marker_stroke,
+                            );
+                        }
+                        let fault_marker_stroke =
+                            egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(90, 180, 255));
+                        for &at in &fault_marks {
+                            let x = rect.left()
+                                + marker_fraction(at, live_edge, sample_rate, window_secs)
+                                    * rect.width();
+                            painter.line_segment(
+                                [
+                                    egui::pos2(x, rect.bottom() - marker_len),
+                                    egui::pos2(x, rect.bottom()),
+                                ],
+                                fault_marker_stroke,
+                            );
+                        }
+
+                        // A plain click = seek there and solo this channel
+                        // in one motion (spec/02 §2.3: "scrubbing = seek +
+                        // play"; the solo half is this window's own
+                        // addition — see `UiCommand::SoloChannel`), exactly
+                        // as before M3.13. A drag instead builds a
+                        // drag-select range (spec/05 §5.3: "drag-select =
+                        // export range to WAV or Mark as fault") — egui's
+                        // `click_and_drag` sense makes these mutually
+                        // exclusive on release (a gesture that never
+                        // exceeded the drag threshold resolves as
+                        // `clicked()`, never both).
+                        if response.clicked() {
                             if let Some(pos) = response.interact_pointer_pos() {
                                 let fraction =
                                     ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
@@ -1814,6 +2286,218 @@ impl MictraceApp {
                                 queue.push(UiCommand::TransportSeek(sample));
                             }
                         }
+                        if response.drag_started() {
+                            if let Some(pos) = response.interact_pointer_pos() {
+                                let fraction =
+                                    ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+                                state.drag_start_frac = Some(fraction);
+                                state.drag_current_frac = Some(fraction);
+                            }
+                        } else if response.dragged() {
+                            if let Some(pos) = response.interact_pointer_pos() {
+                                state.drag_current_frac =
+                                    Some(((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0));
+                            }
+                        } else if response.drag_stopped() {
+                            if let (Some(start), Some(end)) =
+                                (state.drag_start_frac, state.drag_current_frac)
+                            {
+                                let select_range = drag_select_range(
+                                    start,
+                                    end,
+                                    live_edge,
+                                    sample_rate,
+                                    window_secs,
+                                );
+                                if select_range.start < select_range.end {
+                                    state.selection = Some(select_range);
+                                }
+                            }
+                            state.drag_start_frac = None;
+                            state.drag_current_frac = None;
+                        }
+
+                        // Live in-progress drag band, and the committed
+                        // selection band once a drag has finished — painted
+                        // over both lanes (the SCP lane's own copy below)
+                        // so it's visually clear the export/mark it feeds
+                        // isn't a level-lane-only concept.
+                        if let (Some(start), Some(current)) =
+                            (state.drag_start_frac, state.drag_current_frac)
+                        {
+                            let x0 = rect.left() + start.min(current) * rect.width();
+                            let x1 = rect.left() + start.max(current) * rect.width();
+                            painter.rect_filled(
+                                egui::Rect::from_min_max(
+                                    egui::pos2(x0, rect.top()),
+                                    egui::pos2(x1, rect.bottom()),
+                                ),
+                                0.0,
+                                egui::Color32::from_rgba_unmultiplied(120, 170, 255, 60),
+                            );
+                        }
+                        if let Some(selection) = &state.selection {
+                            let f0 = marker_fraction(
+                                selection.start,
+                                live_edge,
+                                sample_rate,
+                                window_secs,
+                            );
+                            let f1 =
+                                marker_fraction(selection.end, live_edge, sample_rate, window_secs);
+                            painter.rect_filled(
+                                egui::Rect::from_min_max(
+                                    egui::pos2(rect.left() + f0 * rect.width(), rect.top()),
+                                    egui::pos2(rect.left() + f1 * rect.width(), rect.bottom()),
+                                ),
+                                0.0,
+                                egui::Color32::from_rgba_unmultiplied(120, 170, 255, 35),
+                            );
+                        }
+
+                        // Crosshair (spec/05 §5.3: "hover = crosshair with
+                        // values at that instant"), suppressed while a drag
+                        // is in progress so it doesn't fight the selection
+                        // band for the same pixels.
+                        if state.drag_start_frac.is_none() {
+                            if let Some(pos) = response.hover_pos() {
+                                let fraction =
+                                    ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+                                let cross_x = rect.left() + fraction * rect.width();
+                                painter.line_segment(
+                                    [
+                                        egui::pos2(cross_x, rect.top()),
+                                        egui::pos2(cross_x, rect.bottom()),
+                                    ],
+                                    egui::Stroke::new(1.0_f32, egui::Color32::from_gray(160)),
+                                );
+                                let readout = crosshair_at(
+                                    fraction,
+                                    &columns,
+                                    live_edge,
+                                    sample_rate,
+                                    window_secs,
+                                );
+                                let label = match readout.level_db {
+                                    Some(db) => format!("{}  {db:.1} dBFS", readout.time_label),
+                                    None => readout.time_label,
+                                };
+                                let label_x =
+                                    (cross_x + 6.0).min(rect.right() - 100.0).max(rect.left());
+                                let label_pos = egui::pos2(label_x, rect.top() + 4.0);
+                                painter.rect_filled(
+                                    egui::Rect::from_min_size(label_pos, egui::vec2(98.0, 14.0)),
+                                    2.0,
+                                    egui::Color32::from_black_alpha(200),
+                                );
+                                painter.text(
+                                    label_pos + egui::vec2(3.0, 1.0),
+                                    egui::Align2::LEFT_TOP,
+                                    label,
+                                    egui::FontId::monospace(10.0),
+                                    egui::Color32::WHITE,
+                                );
+                            }
+                        }
+
+                        ui.add_space(lane_gap);
+
+                        // SCP lane (spec/05 §5.3 item 2): 0-100 scale with
+                        // this channel's configured SCP alert threshold
+                        // drawn as a line. No live per-channel score series
+                        // exists to plot yet (see this fn's doc comment /
+                        // `crate::timeline_window`'s) — the geometry is
+                        // real and ready, the area itself stays empty
+                        // rather than fabricated data.
+                        let (scp_rect, _scp_response) = ui.allocate_exact_size(
+                            egui::vec2(total_size.x, scp_lane_height),
+                            egui::Sense::hover(),
+                        );
+                        let painter = ui.painter();
+                        painter.rect_filled(scp_rect, 2.0, egui::Color32::from_gray(18));
+                        let threshold_y = scp_rect.bottom()
+                            - scp_score_fraction(scp_threshold) * scp_rect.height();
+                        painter.line_segment(
+                            [
+                                egui::pos2(scp_rect.left(), threshold_y),
+                                egui::pos2(scp_rect.right(), threshold_y),
+                            ],
+                            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(255, 179, 0)),
+                        );
+                        painter.text(
+                            egui::pos2(scp_rect.left() + 3.0, scp_rect.top() + 2.0),
+                            egui::Align2::LEFT_TOP,
+                            "100",
+                            egui::FontId::monospace(9.0),
+                            egui::Color32::from_gray(150),
+                        );
+                        painter.text(
+                            egui::pos2(scp_rect.left() + 3.0, scp_rect.bottom() - 2.0),
+                            egui::Align2::LEFT_BOTTOM,
+                            "0",
+                            egui::FontId::monospace(9.0),
+                            egui::Color32::from_gray(150),
+                        );
+                        painter.text(
+                            egui::pos2(scp_rect.right() - 3.0, threshold_y),
+                            egui::Align2::RIGHT_BOTTOM,
+                            format!("SCP threshold {scp_threshold}"),
+                            egui::FontId::monospace(9.0),
+                            egui::Color32::from_rgb(255, 179, 0),
+                        );
+                        painter.text(
+                            scp_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "no live SCP score source yet (M3.15)",
+                            egui::FontId::proportional(10.0),
+                            egui::Color32::from_gray(110),
+                        );
+                        if let (Some(start), Some(current)) =
+                            (state.drag_start_frac, state.drag_current_frac)
+                        {
+                            let x0 = scp_rect.left() + start.min(current) * scp_rect.width();
+                            let x1 = scp_rect.left() + start.max(current) * scp_rect.width();
+                            painter.rect_filled(
+                                egui::Rect::from_min_max(
+                                    egui::pos2(x0, scp_rect.top()),
+                                    egui::pos2(x1, scp_rect.bottom()),
+                                ),
+                                0.0,
+                                egui::Color32::from_rgba_unmultiplied(120, 170, 255, 60),
+                            );
+                        }
+                        if let Some(selection) = &state.selection {
+                            let f0 = marker_fraction(
+                                selection.start,
+                                live_edge,
+                                sample_rate,
+                                window_secs,
+                            );
+                            let f1 =
+                                marker_fraction(selection.end, live_edge, sample_rate, window_secs);
+                            painter.rect_filled(
+                                egui::Rect::from_min_max(
+                                    egui::pos2(
+                                        scp_rect.left() + f0 * scp_rect.width(),
+                                        scp_rect.top(),
+                                    ),
+                                    egui::pos2(
+                                        scp_rect.left() + f1 * scp_rect.width(),
+                                        scp_rect.bottom(),
+                                    ),
+                                ),
+                                0.0,
+                                egui::Color32::from_rgba_unmultiplied(120, 170, 255, 35),
+                            );
+                        }
+
+                        // Write this frame's state back — a brief re-lock,
+                        // not held across everything above (see this fn's
+                        // doc comment).
+                        timeline_drag
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .insert(channel, state);
                     });
                 },
             );
@@ -1880,6 +2564,21 @@ impl eframe::App for MictraceApp {
         if let Some((channel, path)) = channel_export {
             self.export_channel_to(channel, path);
         }
+        // The Timeline window's drag-select "Export selection" Save-As
+        // dialog result (see `pending_range_export`'s doc comment) — same
+        // single-slot shape as `pending_channel_export`, just carrying an
+        // explicit range.
+        let range_export = self
+            .pending_range_export
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some((channel, range, path)) = range_export {
+            self.export_channel_range_to(channel, range, path);
+        }
+        // Marks a Timeline window's "Create mark" button finished building
+        // this frame (see `pending_marked_events`'s doc comment).
+        self.apply_pending_marks();
         self.poll_latency_test();
         if self.latency_test_requested.swap(false, Ordering::Relaxed) {
             self.run_latency_test();
@@ -2688,5 +3387,155 @@ mod tests {
         let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
         app.export_channel_to(7, PathBuf::from("/tmp/should-not-be-written.wav"));
         assert!(app.audio.is_none(), "sanity: still no session");
+    }
+
+    #[test]
+    fn export_channel_range_to_rejects_an_empty_range_without_a_running_session() {
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        app.export_channel_range_to(
+            3,
+            50..50, // empty
+            PathBuf::from("/tmp/should-not-be-written-range.wav"),
+        );
+        assert!(app.audio.is_none(), "sanity: still no session");
+    }
+
+    #[test]
+    fn sample_feature_slice_reads_the_ring_and_reports_one_second_per_sample() {
+        let (mut writer, handle) = ReplayWriter::create_with_capacity(48_000, 96_000)
+            .unwrap_or_else(|e| panic!("create ring: {e}"));
+        writer.append(&[0.5_f32; 96_000]);
+        let store = ReplayStore(vec![Some(handle)]);
+
+        let slice = sample_feature_slice(&store, 0, &(0..48_000))
+            .unwrap_or_else(|e| panic!("sample_feature_slice: {e}"));
+
+        assert_eq!(slice.samples.len(), 1);
+        assert_eq!(slice.samples[0].at, 0);
+        // 0.5 amplitude constant tone reads near -6 dBFS, both RMS and peak.
+        assert!(
+            (slice.samples[0].rms_db - (-6.0)).abs() < 1.0,
+            "got {}",
+            slice.samples[0].rms_db
+        );
+        assert!(
+            (slice.samples[0].peak_db - (-6.0)).abs() < 1.0,
+            "got {}",
+            slice.samples[0].peak_db
+        );
+        // SCP-derived fields are neutral placeholders (see
+        // `crate::timeline_window`'s doc comment) — not fabricated data.
+        assert_eq!(slice.samples[0].scp_score, 0.0);
+        assert!(!slice.samples[0].moisture);
+    }
+
+    #[test]
+    fn sample_feature_slice_reports_an_error_when_the_channel_has_no_ring() {
+        let store = ReplayStore(vec![None]);
+        let result = sample_feature_slice(&store, 0, &(0..1_000));
+        assert!(
+            result.is_err(),
+            "a channel with no ring at all has nothing to embed and must not fabricate a slice"
+        );
+    }
+
+    #[test]
+    fn sample_feature_slice_clamps_to_what_the_ring_still_holds() {
+        let (mut writer, handle) = ReplayWriter::create_with_capacity(48_000, 1_000)
+            .unwrap_or_else(|e| panic!("create ring: {e}"));
+        // 2500 samples through a 1000-sample ring: only 1500..2500 survive.
+        writer.append(&[0.5_f32; 2_500]);
+        let store = ReplayStore(vec![Some(handle)]);
+
+        let slice = sample_feature_slice(&store, 0, &(0..2_500))
+            .unwrap_or_else(|e| panic!("sample_feature_slice: {e}"));
+
+        // Only the 1000 surviving samples are read, starting at the clamped
+        // range's own start rather than the caller's stale `0`.
+        assert_eq!(slice.samples.len(), 1);
+        assert_eq!(slice.samples[0].at, 1_500);
+    }
+
+    #[test]
+    fn sample_feature_slice_rejects_a_fully_aged_out_range() {
+        let (mut writer, handle) = ReplayWriter::create_with_capacity(48_000, 1_000)
+            .unwrap_or_else(|e| panic!("create ring: {e}"));
+        writer.append(&[0.5_f32; 5_000]); // valid range is now 4000..5000
+        let store = ReplayStore(vec![Some(handle)]);
+
+        let result = sample_feature_slice(&store, 0, &(0..500));
+
+        assert!(
+            result.is_err(),
+            "a range with no overlap left must be rejected, not silently emptied \
+             (M3.13 review major finding)"
+        );
+    }
+
+    #[test]
+    fn selection_still_replayable_rejects_a_fully_aged_out_range() {
+        let (mut writer, handle) = ReplayWriter::create_with_capacity(48_000, 1_000)
+            .unwrap_or_else(|e| panic!("create ring: {e}"));
+        writer.append(&[0.5_f32; 5_000]); // valid range is now 4000..5000
+        let store = ReplayStore(vec![Some(handle)]);
+
+        assert!(!selection_still_replayable(&store, 0, &(0..500)));
+    }
+
+    #[test]
+    fn selection_still_replayable_accepts_a_range_still_partially_covered() {
+        let (mut writer, handle) = ReplayWriter::create_with_capacity(48_000, 1_000)
+            .unwrap_or_else(|e| panic!("create ring: {e}"));
+        writer.append(&[0.5_f32; 2_500]); // valid range is now 1500..2500
+        let store = ReplayStore(vec![Some(handle)]);
+
+        // The caller's range (0..2500) only partly survives (1500..2500),
+        // but that's still real audio to embed — not a rejection case.
+        assert!(selection_still_replayable(&store, 0, &(0..2_500)));
+    }
+
+    #[test]
+    fn selection_still_replayable_is_false_without_a_ring() {
+        let store = ReplayStore(vec![None]);
+        assert!(!selection_still_replayable(&store, 0, &(0..1_000)));
+    }
+
+    /// `apply_pending_marks` must drain the queue (so it never grows
+    /// unbounded) even when there's no session for the marks to land in —
+    /// mirrors the "no session, nothing to do" guard every other
+    /// session-scoped apply in this file already has, and must not panic.
+    #[test]
+    fn apply_pending_marks_drains_the_queue_without_a_running_session() {
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        app.pending_marked_events
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(MarkedEvent::create(
+                0,
+                0,
+                0..1,
+                None,
+                FeatureSlice::default(),
+                "tech1".into(),
+                0,
+                &HashMap::new(),
+            ));
+
+        app.apply_pending_marks();
+
+        assert!(app
+            .pending_marked_events
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_empty());
+    }
+
+    #[test]
+    fn apply_pending_marks_is_a_no_op_with_an_empty_queue() {
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        // Must not panic reaching for `self.audio` when there's nothing
+        // queued either.
+        app.apply_pending_marks();
+        assert!(app.audio.is_none());
     }
 }

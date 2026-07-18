@@ -668,9 +668,21 @@ program material found it practically imperceptible for this product's actual us
       its channel's tint through `build_channel_cards`) alongside the 3 existing tests
       there updated for the new parameter. No `mictrace-engine`/hot-tick-path code
       touched, so no bench run needed.)_
-- [ ] **M3.13** UI: Timeline Window as deferred viewport — level lane (min/max) + SCP
+- [x] (2026-07-18) **M3.13** UI: Timeline Window as deferred viewport — level lane (min/max) + SCP
       lane with threshold line; crosshair hover; click = replay from that instant;
       drag-select = export WAV **or Mark as fault** with class picker (05 §5.3)
+      _(Built on the M2 per-channel waveform deferred viewport (`app.rs::show_waveform_windows`)
+      rather than a new window type, extending it with a new `timeline_window` module for
+      drag-select/crosshair/mark-form state and pure geometry helpers in `viewmodel.rs`.
+      Deliberate scope cuts, documented in `timeline_window.rs`'s module doc: the SCP lane's
+      threshold line and geometry are real but has no live per-channel score series to plot
+      yet (SCP fusion isn't wired into `tick.rs`'s per-channel pipeline — closed out by
+      M3.15); a mark's `FeatureSlice` samples real RMS/peak from the replay ring but neutral
+      placeholders for SCP-derived fields, same reason; the spec's "optional note" has no
+      persistence target yet (`MarkedEvent::note` is a `NotebookEntryId` FK, Notebook lands
+      M5.11) so the Mark-as-fault form omits a text box; RF lane and header actor/mic-asset
+      chip stay out (no telemetry/`ActorProfile`/`MicAsset` entities exist yet). No
+      `mictrace-engine`/hot-tick-path code touched, so no bench run needed.)_
 - [ ] **M3.14** UI: Big LTC window (borderless viewport, scaling seven-segment,
       freewheel state) + transport-strip mini LTC (05 §5.5)
 - [ ] **M3.15** SCP score joins the 1 Hz timeline series + card SCP sparkline

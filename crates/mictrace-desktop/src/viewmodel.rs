@@ -175,14 +175,30 @@ fn scrub_window_samples(sample_rate: u32, window_secs: u64) -> u64 {
     (window_secs * u64::from(sample_rate)).max(1)
 }
 
-/// Formats "how far behind now" for the strip: `-MM:SS.T` (§5.4).
-fn behind_label(behind_samples: u64, sample_rate: u32) -> String {
+/// Formats "how far behind now" for the strip: `-MM:SS.T` (§5.4). `pub`
+/// (rather than the module-private helper it started as) so the Timeline
+/// window's crosshair readout (spec/05 §5.3, M3.13) can format an arbitrary
+/// hovered instant with the exact same convention the transport strip
+/// already uses for the replay cursor.
+pub fn behind_label(behind_samples: u64, sample_rate: u32) -> String {
     let behind_secs = behind_samples as f64 / f64::from(sample_rate.max(1));
     format!(
         "-{:02}:{:04.1}",
         (behind_secs / 60.0) as u64,
         behind_secs % 60.0
     )
+}
+
+/// Linear amplitude (nominal `0.0..=1.0`) to dBFS, floored like every other
+/// meter in this codebase (`mictrace_engine::meters`'s convention — that
+/// crate's own `linear_to_db` is `pub(crate)`, so the Timeline window's
+/// crosshair/feature-sampling paths (spec/05 §5.3, M3.13) mirror the same
+/// floor-and-log10 shape here rather than reaching into engine internals).
+pub(crate) fn amplitude_to_db(x: f32) -> f32 {
+    if x <= 0.0 {
+        return FLOOR_DB;
+    }
+    (20.0 * x.log10()).max(FLOOR_DB)
 }
 
 /// Derives a transport readout's view model from the tick thread's latest
@@ -243,6 +259,95 @@ pub fn export_range(snapshot: TransportSnapshot, sample_rate: u32, window_secs: 
                 .saturating_sub(scrub_window_samples(sample_rate, window_secs))
                 ..snapshot.live_edge
         }
+    }
+}
+
+/// Maps a Timeline window's drag-select gesture (spec/05 §5.3: "drag-select =
+/// export range to WAV or Mark as fault") to an absolute sample range, using
+/// the exact same fraction→sample mapping [`scrub_seek_sample`] uses for a
+/// plain click — the two edges are just two independent calls to it, sorted
+/// so the caller never has to care which direction the drag ran. A drag that
+/// collapses to (or crosses) a single point yields an empty range (`start ==
+/// end`), which every downstream consumer (export, mark-creation) already
+/// rejects rather than silently producing a zero-length WAV/mark.
+pub fn drag_select_range(
+    start_frac: f32,
+    end_frac: f32,
+    live_edge: u64,
+    sample_rate: u32,
+    window_secs: u64,
+) -> Range<u64> {
+    let a = scrub_seek_sample(start_frac, live_edge, sample_rate, window_secs);
+    let b = scrub_seek_sample(end_frac, live_edge, sample_rate, window_secs);
+    a.min(b)..a.max(b)
+}
+
+/// Where an arbitrary absolute sample time `at` falls across a
+/// `window_secs`-long scrub window ending at `live_edge` — the same 0=left/
+/// 1=right convention as [`TransportStripVm::cursor_fraction`], generalized
+/// to any instant rather than just the current replay cursor. Used to place
+/// alert/marked-event marker pins (spec/05 §5.3: "alert markers pinned" on
+/// the level lane, marked events "render as their own markers alongside
+/// alert markers") at the correct x-position in an open Timeline window.
+/// Clamped to `0.0..=1.0`: an event older than the window pins to the left
+/// edge rather than going negative.
+pub fn marker_fraction(at: u64, live_edge: u64, sample_rate: u32, window_secs: u64) -> f32 {
+    let window = scrub_window_samples(sample_rate, window_secs);
+    let behind = live_edge.saturating_sub(at);
+    (1.0 - behind as f64 / window as f64).clamp(0.0, 1.0) as f32
+}
+
+/// Where the SCP alert threshold (spec/04 §4.3's `AlertThresholds::scp_score`,
+/// `0..=100`) sits on the SCP lane's 0-100 area chart (spec/05 §5.3): 0.0 =
+/// the lane's bottom (score 0), 1.0 = the top (score 100). Its own tiny
+/// function (rather than inlined at each call site) so the one arithmetic
+/// fact — the SCP lane is a fixed 0-100 scale, unlike the level lane's dBFS
+/// scale — is asserted once and is unit-testable without an egui context.
+pub fn scp_score_fraction(threshold: u8) -> f32 {
+    (f32::from(threshold) / 100.0).clamp(0.0, 1.0)
+}
+
+/// spec/05 §5.3: "hover = crosshair with values at that instant". Pure
+/// readout derived from the level lane's waveform columns (min/max pairs, M2)
+/// at whatever fraction the pointer is hovering — `level_db` is `None` only
+/// when there's no waveform data at all (e.g. a brand-new session with zero
+/// columns yet), never as a result of an out-of-range fraction (which clamps
+/// like every other fraction in this module).
+///
+/// The SCP lane has no live per-channel score series to read yet (SCP fusion
+/// isn't wired into `tick.rs`'s per-channel pipeline — the same M3.5/M3.6/
+/// M3.7 scope cut `mictrace_core::alerts`/`alerts_panel` already carry, closed
+/// out by TODO M3.15's "SCP score joins the 1 Hz timeline series"), so this
+/// intentionally has no `scp_score` field yet — the Timeline window's own
+/// crosshair label just shows "—" for that lane until M3.15 lands a real
+/// source.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CrosshairReadout {
+    /// `-MM:SS.T` behind now, same convention as [`TransportStripVm::cursor_label`].
+    pub time_label: String,
+    pub level_db: Option<f32>,
+}
+
+pub fn crosshair_at(
+    fraction: f32,
+    columns: &[WaveformColumn],
+    live_edge: u64,
+    sample_rate: u32,
+    window_secs: u64,
+) -> CrosshairReadout {
+    let fraction = fraction.clamp(0.0, 1.0);
+    let sample = scrub_seek_sample(fraction, live_edge, sample_rate, window_secs);
+    let behind = live_edge.saturating_sub(sample);
+    let level_db = if columns.is_empty() {
+        None
+    } else {
+        let idx = ((fraction * columns.len() as f32) as usize).min(columns.len() - 1);
+        let column = columns[idx];
+        Some(amplitude_to_db(column.min.abs().max(column.max.abs())))
+    };
+    CrosshairReadout {
+        time_label: behind_label(behind, sample_rate),
+        level_db,
     }
 }
 
@@ -581,6 +686,95 @@ mod tests {
             export_range(snap(TransportState::Live, live_edge), RATE, WINDOW_SECS),
             live_edge - WINDOW..live_edge
         );
+    }
+
+    #[test]
+    fn drag_select_range_sorts_regardless_of_drag_direction() {
+        let live_edge = 2 * WINDOW;
+        let forward = drag_select_range(0.25, 0.75, live_edge, RATE, WINDOW_SECS);
+        let backward = drag_select_range(0.75, 0.25, live_edge, RATE, WINDOW_SECS);
+        assert_eq!(forward, backward);
+        assert!(forward.start < forward.end);
+    }
+
+    #[test]
+    fn drag_select_range_collapses_to_empty_when_both_edges_match() {
+        let live_edge = 2 * WINDOW;
+        let range = drag_select_range(0.5, 0.5, live_edge, RATE, WINDOW_SECS);
+        assert_eq!(range.start, range.end);
+    }
+
+    #[test]
+    fn marker_fraction_matches_cursor_fraction_for_the_same_instant() {
+        // marker_fraction generalizes cursor_fraction to an arbitrary `at` —
+        // feeding it the replay cursor's own sample time must reproduce the
+        // exact fraction `build_transport_strip` already computed for it.
+        let live_edge = 2 * WINDOW;
+        let behind = (151.4 * f64::from(RATE)) as u64;
+        let cursor = live_edge - behind;
+        let state = TransportState::Replay {
+            cursor,
+            playing: true,
+        };
+        let vm = build_transport_strip(snap(state, live_edge), RATE, WINDOW_SECS);
+        let marker = marker_fraction(cursor, live_edge, RATE, WINDOW_SECS);
+        assert!((marker - vm.cursor_fraction).abs() < 1e-4);
+    }
+
+    #[test]
+    fn marker_fraction_clamps_older_than_window_events_to_the_left_edge() {
+        assert_eq!(marker_fraction(0, 3 * WINDOW, RATE, WINDOW_SECS), 0.0);
+    }
+
+    #[test]
+    fn marker_fraction_pins_a_just_now_event_to_the_right_edge() {
+        let live_edge = 2 * WINDOW;
+        assert_eq!(
+            marker_fraction(live_edge, live_edge, RATE, WINDOW_SECS),
+            1.0
+        );
+    }
+
+    #[test]
+    fn scp_score_fraction_spans_the_0_to_100_scale() {
+        assert_eq!(scp_score_fraction(0), 0.0);
+        assert_eq!(scp_score_fraction(100), 1.0);
+        assert_eq!(scp_score_fraction(60), 0.6);
+    }
+
+    #[test]
+    fn scp_score_fraction_clamps_past_100() {
+        assert_eq!(scp_score_fraction(200), 1.0);
+    }
+
+    #[test]
+    fn amplitude_to_db_floors_silence_and_matches_known_values() {
+        assert_eq!(amplitude_to_db(0.0), FLOOR_DB);
+        // 0 dBFS at full scale.
+        assert!((amplitude_to_db(1.0) - 0.0).abs() < 1e-4);
+        // -6 dBFS at half scale.
+        assert!((amplitude_to_db(0.5) - (-6.0206)).abs() < 1e-2);
+    }
+
+    #[test]
+    fn crosshair_at_reports_time_and_level_from_the_hovered_column() {
+        let columns = [column(-0.9, 0.2), column(-0.1, 0.1), column(-0.1, 0.5)];
+        let live_edge = 2 * WINDOW;
+        let readout = crosshair_at(0.0, &columns, live_edge, RATE, WINDOW_SECS);
+        assert_eq!(readout.time_label, "-05:00.0"); // left edge = WINDOW_SECS ago
+        assert_eq!(readout.level_db, Some(amplitude_to_db(0.9)));
+
+        // Right edge (fraction 1.0) must clamp into the last column, not
+        // read one past the end.
+        let readout = crosshair_at(1.0, &columns, live_edge, RATE, WINDOW_SECS);
+        assert_eq!(readout.time_label, "-00:00.0");
+        assert_eq!(readout.level_db, Some(amplitude_to_db(0.5)));
+    }
+
+    #[test]
+    fn crosshair_at_reports_no_level_with_an_empty_waveform() {
+        let readout = crosshair_at(0.5, &[], 2 * WINDOW, RATE, WINDOW_SECS);
+        assert_eq!(readout.level_db, None);
     }
 
     #[test]
