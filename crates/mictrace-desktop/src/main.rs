@@ -2,6 +2,7 @@ mod app;
 mod cli;
 mod keymap;
 mod patch_editor;
+mod settings;
 mod viewmodel;
 
 use app::MictraceApp;

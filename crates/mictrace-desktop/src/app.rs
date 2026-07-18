@@ -24,6 +24,7 @@ use mictrace_server::latency::{self, LatencyResult};
 use crate::cli::CliOptions;
 use crate::keymap::{command_for_key, UiCommand};
 use crate::patch_editor;
+use crate::settings::{self, AudioSettings};
 use crate::viewmodel::{
     apply_card_click, build_channel_cards, build_transport_strip, card_waveform_amplitudes,
     export_range, scrub_seek_sample, scrub_window_amplitudes, ChannelCardVm, ListenState,
@@ -197,6 +198,12 @@ struct DiagnosticsStats {
     input_xruns: u64,
     output_slips: u64,
     output_underruns: u64,
+    /// The I/O buffer size cpal actually negotiated for each stream, in
+    /// frames (spec/05 §5.9's "Buffer size" readout — `None` when the
+    /// device didn't report a supported range) — lets an operator confirm
+    /// what Settings→Audio's Auto/manual choice actually landed on.
+    input_buffer_frames: Option<u32>,
+    output_buffer_frames: Option<u32>,
     tick_load_fraction: f32,
     tick_load_last_duration: Duration,
     /// Total replay RAM occupied by this session's rings (spec/01 §memory
@@ -208,6 +215,16 @@ struct DiagnosticsStats {
     /// Lowest-numbered unpatched device input, if any — the one the latency
     /// test will use for its loopback cable.
     spare_input: Option<u16>,
+}
+
+/// Diagnostics' "I/O buffer size" readout (spec/05 §5.9): what cpal actually
+/// negotiated, distinct from device's own unreported default when
+/// `request_buffer_size` had to leave `BufferSize::Default` in place.
+fn buffer_frames_label(frames: Option<u32>) -> String {
+    match frames {
+        Some(f) => format!("{f} frames"),
+        None => "device default".to_string(),
+    }
 }
 
 /// Sums `overruns()` only across device inputs `patch` currently has a
@@ -237,6 +254,13 @@ pub struct MictraceApp {
     replay_window_secs: u64,
     show_diagnostics: bool,
     show_patch_editor: bool,
+    show_settings: bool,
+    /// Settings→Audio's device pickers/buffer-size choice (spec/05 §5.9,
+    /// TODO X.6). `Arc<Mutex<>>` for the same reason `patch` is: the
+    /// Settings deferred viewport's closure can't call `&mut self` methods,
+    /// so it mutates through this lock instead — see `patch_editor`'s
+    /// viewport block for the established pattern.
+    audio_settings: Arc<Mutex<AudioSettings>>,
     diagnostics_stats: Option<DiagnosticsStats>,
     diagnostics_last_refresh: Instant,
     /// This process's own RSS (`mictrace_server::memory::process_ram_bytes`),
@@ -332,6 +356,8 @@ impl MictraceApp {
             replay_window_secs: options.replay_window_secs,
             show_diagnostics: false,
             show_patch_editor: false,
+            show_settings: false,
+            audio_settings: Arc::new(Mutex::new(AudioSettings::default())),
             diagnostics_stats: None,
             diagnostics_last_refresh: Instant::now(),
             process_ram_bytes: None,
@@ -359,15 +385,36 @@ impl MictraceApp {
 
     fn start_audio(&mut self) {
         self.audio_error = None;
-        let Some(input) = device::default_input_device() else {
-            self.audio_error = Some("No default input device".into());
+        let settings = self
+            .audio_settings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+
+        // A device chosen in Settings that's since vanished (unplugged,
+        // renamed) falls back to the OS default rather than failing outright
+        // — the same "just use whatever's there" behavior this had before
+        // Settings existed, now scoped to just the one missing device
+        // instead of resetting both.
+        let Some(input) = settings
+            .input_device
+            .as_deref()
+            .and_then(|name| device::device_by_name(DeviceKind::Input, name))
+            .or_else(device::default_input_device)
+        else {
+            self.audio_error = Some("No input device available".into());
             return;
         };
-        let Some(output) = device::default_output_device() else {
-            self.audio_error = Some("No default output device".into());
+        let Some(output) = settings
+            .output_device
+            .as_deref()
+            .and_then(|name| device::device_by_name(DeviceKind::Output, name))
+            .or_else(device::default_output_device)
+        else {
+            self.audio_error = Some("No output device available".into());
             return;
         };
-        match capture::start(&input, &output) {
+        match capture::start(&input, &output, settings.buffer_frames) {
             Ok(host) => {
                 let sample_rate = host.sample_rate();
                 let block_len = (sample_rate as usize * TICK_BLOCK_MS / 1000).max(1);
@@ -506,6 +553,8 @@ impl MictraceApp {
             input_xruns,
             output_slips: session.capture.output().slips(),
             output_underruns: session.capture.output().underruns(),
+            input_buffer_frames: session.capture.input_buffer_frames(),
+            output_buffer_frames: session.capture.output_buffer_frames(),
             tick_load_fraction: session.tick_load.load_fraction(),
             tick_load_last_duration: session.tick_load.last_duration(),
             replay_ram_bytes: session.replay_ram_bytes,
@@ -642,6 +691,10 @@ impl MictraceApp {
                 self.show_diagnostics = false;
                 return;
             }
+            UiCommand::CloseSettings => {
+                self.show_settings = false;
+                return;
+            }
             UiCommand::CloseWaveformWindow(channel) => {
                 self.open_waveform_windows.remove(&channel);
                 return;
@@ -686,6 +739,7 @@ impl MictraceApp {
             | UiCommand::TransportSeek(_)
             | UiCommand::ClosePatchEditor
             | UiCommand::CloseDiagnostics
+            | UiCommand::CloseSettings
             | UiCommand::CloseWaveformWindow(_)
             | UiCommand::ResetDiagnosticsCounters => {}
         }
@@ -1204,6 +1258,9 @@ impl eframe::App for MictraceApp {
                 if ui.button("Diagnostics").clicked() {
                     self.show_diagnostics = !self.show_diagnostics;
                 }
+                if ui.button("Settings").clicked() {
+                    self.show_settings = !self.show_settings;
+                }
             });
             if let Some(err) = &self.audio_error {
                 ui.colored_label(egui::Color32::RED, err);
@@ -1271,6 +1328,38 @@ impl eframe::App for MictraceApp {
                     egui::CentralPanel::default().show(ui, |ui| {
                         let mut guard = patch.lock().unwrap_or_else(|p| p.into_inner());
                         patch_editor::show(ui, &mut guard, &channels, device_input_count);
+                    });
+                },
+            );
+        }
+
+        if self.show_settings {
+            let devices = self.devices.clone();
+            let audio_settings = self.audio_settings.clone();
+            let audio_running = self.audio.is_some();
+            let pending = self.pending_ui_commands.clone();
+            ctx.show_viewport_deferred(
+                egui::ViewportId::from_hash_of("settings"),
+                egui::ViewportBuilder::default()
+                    .with_title("Settings")
+                    .with_inner_size([460.0, 420.0]),
+                move |ui, _class| {
+                    let ctx = ui.ctx().clone();
+                    // The OS close button only requests this viewport
+                    // close; it doesn't touch `show_settings`, so without
+                    // this the viewport would just get recreated next
+                    // frame. Queued like every other click here since the
+                    // closure can't call `&mut self` methods directly.
+                    if ctx.input(|i| i.viewport().close_requested()) {
+                        pending
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push(UiCommand::CloseSettings);
+                        ctx.request_repaint_of(egui::ViewportId::ROOT);
+                    }
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let mut guard = audio_settings.lock().unwrap_or_else(|p| p.into_inner());
+                        settings::show(ui, &devices, &mut guard, audio_running);
                     });
                 },
             );
@@ -1353,6 +1442,12 @@ impl eframe::App for MictraceApp {
                         match audio_stats {
                             Some(stats) => {
                                 ui.label(format!("Input xruns: {}", stats.input_xruns));
+                                ui.label(format!(
+                                    "I/O buffer size: in {} / out {} (Settings→Audio controls \
+                                     what's requested)",
+                                    buffer_frames_label(stats.input_buffer_frames),
+                                    buffer_frames_label(stats.output_buffer_frames),
+                                ));
                                 ui.horizontal(|ui| {
                                     ui.label(format!(
                                         "Output clock slips: {}   underruns: {}",
@@ -1493,6 +1588,12 @@ impl eframe::App for MictraceApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn buffer_frames_label_distinguishes_known_from_device_default() {
+        assert_eq!(buffer_frames_label(Some(240)), "240 frames");
+        assert_eq!(buffer_frames_label(None), "device default");
+    }
 
     fn ring_with_overruns(capacity: usize, overruns: usize) -> Arc<SampleRing> {
         let ring = Arc::new(SampleRing::new(capacity));
