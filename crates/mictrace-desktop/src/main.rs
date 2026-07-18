@@ -1,3 +1,4 @@
+mod alerts_panel;
 mod app;
 mod cli;
 mod keymap;

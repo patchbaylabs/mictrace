@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use mictrace_core::alerts::{AlertConfig, AlertEngine, AlertEvent, ChannelReading};
 use mictrace_core::diagnostics::LogRing;
 use mictrace_core::patch::Patch;
 use mictrace_core::project::ChannelEntry;
@@ -21,6 +22,7 @@ use mictrace_server::engine_thread::{
 };
 use mictrace_server::latency::{self, LatencyResult};
 
+use crate::alerts_panel::{self, AlertSoundSettings};
 use crate::cli::CliOptions;
 use crate::keymap::{command_for_key, UiCommand};
 use crate::patch_editor;
@@ -80,6 +82,17 @@ struct AudioSession {
     /// session still starts; per-channel allocation failures (logged
     /// separately) are what actually costs a channel its replay.
     replay_low_memory: bool,
+    /// Peak/SCP/Silence threshold evaluation (spec/04 §4.3, M3.9), fed one
+    /// `ChannelReading` per channel per UI frame from the latest meters
+    /// snapshot (`evaluate_alerts`) — session-scoped like `meters`/
+    /// `waveforms`: a fresh session starts with a clean alert history rather
+    /// than carrying stale events across a Stop/Start.
+    alert_engine: AlertEngine,
+    /// Wall-clock time of the last `evaluate_alerts` call, driving the
+    /// `ChannelReading::dt_s` the hysteresis dwell timers integrate against
+    /// (the UI's evaluation cadence isn't fixed — see that field's doc
+    /// comment).
+    alert_last_eval: Instant,
 }
 
 /// This session's per-channel replay ring handles (spec/01 §memory budget:
@@ -592,6 +605,19 @@ pub struct MictraceApp {
     /// `&mut self` methods, so it writes its current size back through this
     /// lock every frame instead.
     window_sizes: Arc<Mutex<WindowSizes>>,
+    /// Alerts panel (spec/05 §5.8, M3.12) — part of the Main Window's own
+    /// sidebar (spec/05 §5.1), not a separate viewport like Patch
+    /// Editor/Settings/Diagnostics, so it's rendered inline from `ui()`
+    /// (plain `&mut self` access, no `Arc<Mutex<>>` cross-closure relay
+    /// needed) and toggled the same way those are.
+    show_alerts_panel: bool,
+    /// Per-kind sound preference (spec/05 §5.8). Process-scoped only, same
+    /// caveat as `audio_settings` — no project/settings file to persist it
+    /// in yet.
+    alert_sound_settings: AlertSoundSettings,
+    /// Whether the panel's "Ack all" confirm ("Ack all open alerts?") is
+    /// currently showing.
+    alert_ack_all_confirm: bool,
 }
 
 /// Ids are 0-indexed to match `Patch`/`EngineTick`/`MeterFrame`, which all
@@ -671,6 +697,9 @@ impl MictraceApp {
             export_status: Arc::new(Mutex::new(None)),
             pending_channel_export: Arc::new(Mutex::new(None)),
             window_sizes: Arc::new(Mutex::new(WindowSizes::default())),
+            show_alerts_panel: false,
+            alert_sound_settings: AlertSoundSettings::default(),
+            alert_ack_all_confirm: false,
         }
     }
 
@@ -875,6 +904,8 @@ impl MictraceApp {
             replay,
             replay_ram_bytes,
             replay_low_memory,
+            alert_engine: AlertEngine::new(sample_rate, AlertConfig::default()),
+            alert_last_eval: Instant::now(),
         });
     }
 
@@ -902,6 +933,11 @@ impl MictraceApp {
         self.latency_error = None;
         *self.latency_test.lock().unwrap_or_else(|p| p.into_inner()) = LatencyTestState::Idle;
         self.diagnostics_stats = None;
+        // The alert engine itself is session-scoped (dropped with `session`
+        // above); this just clears the panel's own leftover UI state so a
+        // stale "Ack all open alerts?" confirm doesn't survive into the next
+        // session.
+        self.alert_ack_all_confirm = false;
     }
 
     /// Recomputes Diagnostics' counters/tick-load at most once every
@@ -1054,6 +1090,149 @@ impl MictraceApp {
         self.shared_selection.set(self.selection.clone());
     }
 
+    /// Feeds one `ChannelReading` per channel per frame through the running
+    /// session's `AlertEngine` (spec/04 §4.3, M3.9's core engine — M3.12
+    /// wires it to a live source) and queues a local chime for any kind that
+    /// newly fired this call and has a non-`Off` sound level configured.
+    /// No-op when no session is running — there's nothing to evaluate and,
+    /// per §5.8, sounds only play "locally" while this instance actually has
+    /// an output device open.
+    ///
+    /// `scp_score` is always `None`: SCP fusion isn't wired into `tick.rs`'s
+    /// per-channel pipeline yet (the same M3.5/M3.6/M3.7 scope cut noted in
+    /// TODO.md), so there's no live score to feed it. `group` is always
+    /// `None` — the real `Group` entity lands in M5.9, matching
+    /// `mictrace_core::alerts`' own documented placeholder.
+    fn evaluate_alerts(&mut self) {
+        let Some(session) = &mut self.audio else {
+            return;
+        };
+        let now = Instant::now();
+        let dt_s = now.duration_since(session.alert_last_eval).as_secs_f32();
+        session.alert_last_eval = now;
+
+        let meters = session.meters.snapshot();
+        let live_edge = session.transport_view.snapshot().live_edge;
+        let sample_rate = session.capture.sample_rate();
+
+        let mut fired: Vec<AlertEvent> = Vec::new();
+        for ch in &self.channels {
+            let meter = meters
+                .iter()
+                .find(|m| m.channel == u32::from(ch.id))
+                .copied();
+            let reading = ChannelReading {
+                channel: ch.id,
+                group: None,
+                at: live_edge,
+                dt_s,
+                meter,
+                scp_score: None,
+            };
+            fired.extend(session.alert_engine.evaluate(&reading));
+        }
+        if fired.is_empty() {
+            return;
+        }
+
+        // `PendingImpulse` (originally the M1 latency-test impulse queue,
+        // see its doc comment) holds exactly one in-flight signal — a fresh
+        // `queue()` call replaces whatever's still playing. If several kinds
+        // fired in the same frame, only the last one's chime is actually
+        // heard; a rare simultaneous-multi-alert frame losing a chime to a
+        // louder/later one is an acceptable simplification (every alert
+        // still shows up in the panel and tints its card regardless of
+        // whether its sound won the race).
+        let sounds = alerts_panel::sounds_for_newly_fired(fired.iter(), self.alert_sound_settings);
+        if let Some(&(kind, level)) = sounds.last() {
+            let samples = alerts_panel::chime_samples(kind, level, sample_rate);
+            if !samples.is_empty() {
+                session.pending_impulse.queue(&samples);
+            }
+        }
+    }
+
+    /// Renders the alerts sidebar (spec/05 §5.1's "Sidebar: Groups / Alerts
+    /// / Notebook", spec/05 §5.8) when open, and always returns this frame's
+    /// open (non-`Cleared`) alert events regardless of whether the panel is
+    /// showing — the grid's card tinting (spec/05 §5.2) needs them whether
+    /// or not the sidebar is open. Called before the central grid panel so
+    /// the docked panel claims its slice of `ui` first.
+    fn render_alerts_panel(&mut self, ui: &mut egui::Ui) -> Vec<AlertEvent> {
+        let events: Vec<AlertEvent> = self
+            .audio
+            .as_ref()
+            .map(|session| session.alert_engine.open_events().cloned().collect())
+            .unwrap_or_default();
+        if !self.show_alerts_panel {
+            return events;
+        }
+
+        let rows = self.audio.as_ref().map_or_else(Vec::new, |session| {
+            alerts_panel::build_alert_rows(
+                events.iter(),
+                &self.channels,
+                session.transport_view.snapshot().live_edge,
+                session.capture.sample_rate(),
+            )
+        });
+
+        let mut actions = Vec::new();
+        egui::Panel::right("alerts-panel")
+            .resizable(true)
+            .default_size(340.0)
+            .show(ui, |ui| {
+                actions = alerts_panel::show(
+                    ui,
+                    &rows,
+                    &mut self.alert_sound_settings,
+                    &mut self.alert_ack_all_confirm,
+                );
+            });
+        for action in actions {
+            self.apply_alert_action(action);
+        }
+        events
+    }
+
+    /// Applies one panel click (spec/05 §5.8: ack/dismiss, "Ack all", "▶
+    /// replay") against the live `AlertEngine`/transport. Ack/dismiss
+    /// failures (e.g. a double-click racing an already-Acked row) are
+    /// silently ignored — the panel already only shows those buttons on
+    /// `Active` rows, so a failure here means a stale click from a row that
+    /// changed status between frames, not something worth surfacing.
+    fn apply_alert_action(&mut self, action: alerts_panel::AlertAction) {
+        match action {
+            alerts_panel::AlertAction::Ack(id) => {
+                if let Some(session) = &mut self.audio {
+                    let _ = session.alert_engine.ack(id, alerts_panel::LOCAL_OPERATOR);
+                }
+            }
+            alerts_panel::AlertAction::Dismiss(id) => {
+                if let Some(session) = &mut self.audio {
+                    let _ = session
+                        .alert_engine
+                        .dismiss(id, alerts_panel::LOCAL_OPERATOR);
+                }
+            }
+            alerts_panel::AlertAction::AckAll(ids) => {
+                if let Some(session) = &mut self.audio {
+                    for id in ids {
+                        let _ = session.alert_engine.ack(id, alerts_panel::LOCAL_OPERATOR);
+                    }
+                }
+            }
+            // Alert→replay jump (M3.12): solo the alert's channel and seek
+            // to its auto-linked replay range's start, same
+            // solo-then-seek pairing a waveform-window scrub click uses
+            // (`UiCommand::SoloChannel`'s doc comment).
+            alerts_panel::AlertAction::ReplayJump { channel, at } => {
+                self.handle_command(UiCommand::SoloChannel(channel));
+                self.handle_command(UiCommand::TransportSeek(at));
+            }
+        }
+    }
+
     fn handle_command(&mut self, cmd: UiCommand) {
         // Transport commands go straight to the tick thread's queue (M2.3);
         // they need a running session but not any channels/focus state.
@@ -1191,144 +1370,159 @@ impl MictraceApp {
         // *does* check "does this fit in what's left of the row" — that's
         // what makes wrapping actually happen.
         ui.allocate_ui(egui::vec2(CARD_SIZE, CARD_SIZE), |ui| {
-            egui::Frame::group(ui.style())
-                .inner_margin(CARD_MARGIN)
-                .show(ui, |ui| {
-                    let content_size = CARD_SIZE - 2.0 * CARD_MARGIN;
-                    ui.set_width(content_size);
-                    ui.set_height(content_size);
-                    ui.spacing_mut().item_spacing.y = CARD_SPACING;
-                    ui.vertical(|ui| {
-                        ui.add(
-                            egui::Label::new(format!("{} — {}", card.channel, card.name))
-                                .truncate(),
-                        );
+            let mut frame = egui::Frame::group(ui.style()).inner_margin(CARD_MARGIN);
+            // Card alert tinting (spec/05 §5.2: "alert states tint the
+            // whole card — peak = red flash, SCP = amber, silence =
+            // blue-grey"). Peak additionally pulses (the spec's "flash") via
+            // a sine of wall-clock time; the 30 Hz repaint already running
+            // whenever audio is live (§5.10) is what actually animates it —
+            // no extra repaint request needed here.
+            if let Some(tint) = card.alert_tint {
+                let (r, g, b) = tint.rgb();
+                let pulse = if tint == alerts_panel::AlertTint::Peak {
+                    let t = ui.input(|i| i.time) as f32;
+                    0.35 + 0.55 * (0.5 + 0.5 * (t * 5.0).sin())
+                } else {
+                    0.30
+                };
+                let fill_alpha = (pulse.clamp(0.0, 1.0) * 90.0) as u8;
+                frame = frame
+                    .fill(egui::Color32::from_rgba_unmultiplied(r, g, b, fill_alpha))
+                    .stroke(egui::Stroke::new(2.0, egui::Color32::from_rgb(r, g, b)));
+            }
+            frame.show(ui, |ui| {
+                let content_size = CARD_SIZE - 2.0 * CARD_MARGIN;
+                ui.set_width(content_size);
+                ui.set_height(content_size);
+                ui.spacing_mut().item_spacing.y = CARD_SPACING;
+                ui.vertical(|ui| {
+                    ui.add(
+                        egui::Label::new(format!("{} — {}", card.channel, card.name)).truncate(),
+                    );
 
-                        let level = ((card.rms_db + 60.0) / 60.0).clamp(0.0, 1.0);
-                        let (rect, _resp) = ui.allocate_exact_size(
-                            egui::vec2(content_size, 14.0),
-                            egui::Sense::hover(),
-                        );
-                        ui.painter()
-                            .rect_filled(rect, 2.0, egui::Color32::DARK_GRAY);
-                        let mut filled = rect;
-                        filled.set_width(rect.width() * level);
-                        ui.painter().rect_filled(filled, 2.0, egui::Color32::GREEN);
+                    let level = ((card.rms_db + 60.0) / 60.0).clamp(0.0, 1.0);
+                    let (rect, _resp) = ui
+                        .allocate_exact_size(egui::vec2(content_size, 14.0), egui::Sense::hover());
+                    ui.painter()
+                        .rect_filled(rect, 2.0, egui::Color32::DARK_GRAY);
+                    let mut filled = rect;
+                    filled.set_width(rect.width() * level);
+                    ui.painter().rect_filled(filled, 2.0, egui::Color32::GREEN);
 
-                        // "pk" rather than a Unicode triangle glyph: egui's bundled
-                        // font subset doesn't include every dingbat (▲, ● and
-                        // similar geometric-shape glyphs render as a tofu box on it,
-                        // even though common emoji like 🎧 are covered) — plain
-                        // ASCII renders correctly on every platform regardless of
-                        // font coverage.
-                        ui.label(format!("{:.1} dB  pk {:.1}", card.rms_db, card.peak_db));
-                        if card.clip {
-                            ui.colored_label(egui::Color32::RED, "CLIP");
-                        }
+                    // "pk" rather than a Unicode triangle glyph: egui's bundled
+                    // font subset doesn't include every dingbat (▲, ● and
+                    // similar geometric-shape glyphs render as a tofu box on it,
+                    // even though common emoji like 🎧 are covered) — plain
+                    // ASCII renders correctly on every platform regardless of
+                    // font coverage.
+                    ui.label(format!("{:.1} dB  pk {:.1}", card.rms_db, card.peak_db));
+                    if card.clip {
+                        ui.colored_label(egui::Color32::RED, "CLIP");
+                    }
 
-                        // Half-waveform (spec/05 §5.2): the last ~60 s as a unipolar
-                        // envelope — baseline at the bottom, flat when silent,
-                        // spikes on program — re-decimated UI-side to this strip's
-                        // pixel width from the latest-wins window snapshot. Painted
-                        // directly with `Painter`, O(pixel columns) per §5.10; both
-                        // scratch buffers live on `self`, so steady-state frames
-                        // allocate nothing here. Fills the remaining space in the
-                        // card down to the button row, rather than a fixed height,
-                        // so the square footprint above holds regardless of how
-                        // much text the label/meter/CLIP rows above end up using.
-                        let waveform_height = (ui.available_height() - 28.0).max(16.0);
-                        let (rect, _resp) = ui.allocate_exact_size(
-                            egui::vec2(content_size, waveform_height),
-                            egui::Sense::hover(),
+                    // Half-waveform (spec/05 §5.2): the last ~60 s as a unipolar
+                    // envelope — baseline at the bottom, flat when silent,
+                    // spikes on program — re-decimated UI-side to this strip's
+                    // pixel width from the latest-wins window snapshot. Painted
+                    // directly with `Painter`, O(pixel columns) per §5.10; both
+                    // scratch buffers live on `self`, so steady-state frames
+                    // allocate nothing here. Fills the remaining space in the
+                    // card down to the button row, rather than a fixed height,
+                    // so the square footprint above holds regardless of how
+                    // much text the label/meter/CLIP rows above end up using.
+                    let waveform_height = (ui.available_height() - 28.0).max(16.0);
+                    let (rect, _resp) = ui.allocate_exact_size(
+                        egui::vec2(content_size, waveform_height),
+                        egui::Sense::hover(),
+                    );
+                    ui.painter()
+                        .rect_filled(rect, 2.0, egui::Color32::from_gray(28));
+                    if let Some(session) = &self.audio {
+                        session
+                            .waveforms
+                            .snapshot_channel(card.channel, &mut self.waveform_columns);
+                        let width_px = rect.width().round().max(1.0) as usize;
+                        card_waveform_amplitudes(
+                            &self.waveform_columns,
+                            width_px,
+                            &mut self.waveform_amps,
                         );
-                        ui.painter()
-                            .rect_filled(rect, 2.0, egui::Color32::from_gray(28));
-                        if let Some(session) = &self.audio {
-                            session
-                                .waveforms
-                                .snapshot_channel(card.channel, &mut self.waveform_columns);
-                            let width_px = rect.width().round().max(1.0) as usize;
-                            card_waveform_amplitudes(
-                                &self.waveform_columns,
-                                width_px,
-                                &mut self.waveform_amps,
+                        let count = self.waveform_amps.len().max(1) as f32;
+                        let stroke =
+                            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(120, 200, 140));
+                        for (i, &amp) in self.waveform_amps.iter().enumerate() {
+                            let height = amp.clamp(0.0, 1.0) * (rect.height() - 1.0);
+                            if height <= 0.0 {
+                                continue;
+                            }
+                            let x = rect.left() + (i as f32 + 0.5) * rect.width() / count;
+                            ui.painter().line_segment(
+                                [
+                                    egui::pos2(x, rect.bottom()),
+                                    egui::pos2(x, rect.bottom() - height),
+                                ],
+                                stroke,
                             );
-                            let count = self.waveform_amps.len().max(1) as f32;
-                            let stroke =
-                                egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(120, 200, 140));
-                            for (i, &amp) in self.waveform_amps.iter().enumerate() {
-                                let height = amp.clamp(0.0, 1.0) * (rect.height() - 1.0);
-                                if height <= 0.0 {
-                                    continue;
-                                }
-                                let x = rect.left() + (i as f32 + 0.5) * rect.width() / count;
-                                ui.painter().line_segment(
-                                    [
-                                        egui::pos2(x, rect.bottom()),
-                                        egui::pos2(x, rect.bottom() - height),
-                                    ],
-                                    stroke,
-                                );
-                            }
+                        }
+                    }
+
+                    ui.horizontal(|ui| {
+                        // Listening state is shown via the button's fill color
+                        // rather than an appended glyph (e.g. "🎧●"), for the
+                        // same font-coverage reason — a color fill can't fail
+                        // to render.
+                        let audio_running = self.audio.is_some();
+                        let button = egui::Button::new("🎧").fill(match card.listen {
+                            ListenState::None => ui.visuals().widgets.inactive.bg_fill,
+                            ListenState::Soloed => egui::Color32::from_rgb(255, 179, 0),
+                            ListenState::Multi => egui::Color32::from_rgb(46, 139, 87),
+                        });
+                        let listen_response = ui.add_enabled(audio_running, button);
+                        let listen_response = if audio_running {
+                            listen_response
+                        } else {
+                            listen_response.on_disabled_hover_text("Start audio to listen")
+                        };
+                        if listen_response.clicked() {
+                            let multi = ui.input(|i| i.modifiers.command);
+                            let next = apply_card_click(&self.selection, card.channel, multi);
+                            self.set_selection(next);
                         }
 
-                        ui.horizontal(|ui| {
-                            // Listening state is shown via the button's fill color
-                            // rather than an appended glyph (e.g. "🎧●"), for the
-                            // same font-coverage reason — a color fill can't fail
-                            // to render.
-                            let audio_running = self.audio.is_some();
-                            let button = egui::Button::new("🎧").fill(match card.listen {
-                                ListenState::None => ui.visuals().widgets.inactive.bg_fill,
-                                ListenState::Soloed => egui::Color32::from_rgb(255, 179, 0),
-                                ListenState::Multi => egui::Color32::from_rgb(46, 139, 87),
-                            });
-                            let listen_response = ui.add_enabled(audio_running, button);
-                            let listen_response = if audio_running {
-                                listen_response
-                            } else {
-                                listen_response.on_disabled_hover_text("Start audio to listen")
-                            };
-                            if listen_response.clicked() {
-                                let multi = ui.input(|i| i.modifiers.command);
-                                let next = apply_card_click(&self.selection, card.channel, multi);
-                                self.set_selection(next);
-                            }
-
-                            // Waveform/scrub window (spec/05 §5.3's per-channel
-                            // Timeline Window, scoped for M2 to just the audio lane
-                            // — SCP/RF lanes land in M3.13): opens or closes a
-                            // separate viewport plotting this channel's full replay
-                            // buffer, scrubbable WaveTool-style. Moved here (M2's UX
-                            // resolution) instead of living in the old always-
-                            // visible main-screen strip, so it doesn't compete with
-                            // the grid for space and multiple channels can be open
-                            // at once (spec/05 §5.1: "Timeline Window ... multiple
-                            // may be open"). ASCII label rather than an icon, to
-                            // sidestep the font-coverage gap noted above for
-                            // anything past common emoji like 🎧.
-                            let scrub_open = self.open_waveform_windows.contains(&card.channel);
-                            let scrub_button = egui::Button::new("Scrub").fill(if scrub_open {
-                                egui::Color32::from_rgb(70, 130, 180)
-                            } else {
-                                ui.visuals().widgets.inactive.bg_fill
-                            });
-                            let scrub_response = ui.add_enabled(audio_running, scrub_button);
-                            let scrub_response = if audio_running {
-                                scrub_response
-                            } else {
-                                scrub_response.on_disabled_hover_text("Start audio to scrub")
-                            };
-                            if scrub_response.clicked() {
-                                if scrub_open {
-                                    self.open_waveform_windows.remove(&card.channel);
-                                } else {
-                                    self.open_waveform_windows.insert(card.channel);
-                                }
-                            }
+                        // Waveform/scrub window (spec/05 §5.3's per-channel
+                        // Timeline Window, scoped for M2 to just the audio lane
+                        // — SCP/RF lanes land in M3.13): opens or closes a
+                        // separate viewport plotting this channel's full replay
+                        // buffer, scrubbable WaveTool-style. Moved here (M2's UX
+                        // resolution) instead of living in the old always-
+                        // visible main-screen strip, so it doesn't compete with
+                        // the grid for space and multiple channels can be open
+                        // at once (spec/05 §5.1: "Timeline Window ... multiple
+                        // may be open"). ASCII label rather than an icon, to
+                        // sidestep the font-coverage gap noted above for
+                        // anything past common emoji like 🎧.
+                        let scrub_open = self.open_waveform_windows.contains(&card.channel);
+                        let scrub_button = egui::Button::new("Scrub").fill(if scrub_open {
+                            egui::Color32::from_rgb(70, 130, 180)
+                        } else {
+                            ui.visuals().widgets.inactive.bg_fill
                         });
+                        let scrub_response = ui.add_enabled(audio_running, scrub_button);
+                        let scrub_response = if audio_running {
+                            scrub_response
+                        } else {
+                            scrub_response.on_disabled_hover_text("Start audio to scrub")
+                        };
+                        if scrub_response.clicked() {
+                            if scrub_open {
+                                self.open_waveform_windows.remove(&card.channel);
+                            } else {
+                                self.open_waveform_windows.insert(card.channel);
+                            }
+                        }
                     });
                 });
+            });
         });
     }
 
@@ -1691,13 +1885,24 @@ impl eframe::App for MictraceApp {
             self.run_latency_test();
         }
         self.poll_audio_start();
+        // Alert evaluation (spec/04 §4.3, M3.9's engine wired to a live
+        // source by M3.12): must run every frame regardless of whether the
+        // alerts sidebar is even open — card tinting (§5.2) and the local
+        // sound cue both depend on it.
+        self.evaluate_alerts();
 
         let meters = self
             .audio
             .as_ref()
             .map(|a| a.meters.snapshot())
             .unwrap_or_default();
-        let cards = build_channel_cards(&self.channels, &meters, &self.selection);
+        // Docked before the central panel so it claims its slice of `ui`
+        // first (spec/05 §5.1's sidebar is part of the Main Window, not a
+        // separate viewport — see `render_alerts_panel`'s doc comment).
+        let open_alerts = self.render_alerts_panel(ui);
+        let alert_badge = alerts_panel::badge_count(open_alerts.iter());
+        let alert_tints = alerts_panel::card_tints(open_alerts.iter());
+        let cards = build_channel_cards(&self.channels, &meters, &self.selection, &alert_tints);
 
         egui::CentralPanel::default().show(ui, |ui| {
             ui.heading("mictrace");
@@ -1722,6 +1927,23 @@ impl eframe::App for MictraceApp {
                 }
                 if ui.button("Settings").clicked() {
                     self.show_settings = !self.show_settings;
+                }
+                // Sidebar tab toggle + badge count (spec/05 §5.8). Fill
+                // color carries the "has active alerts" state rather than an
+                // appended glyph — same font-coverage-safe convention the
+                // 🎧 listen button's fill already uses.
+                let alerts_label = if alert_badge > 0 {
+                    format!("Alerts ({alert_badge})")
+                } else {
+                    "Alerts".to_string()
+                };
+                let alerts_button = egui::Button::new(alerts_label).fill(if alert_badge > 0 {
+                    egui::Color32::from_rgb(178, 58, 58)
+                } else {
+                    ui.visuals().widgets.inactive.bg_fill
+                });
+                if ui.add(alerts_button).clicked() {
+                    self.show_alerts_panel = !self.show_alerts_panel;
                 }
             });
             if let Some(err) = &self.audio_error {

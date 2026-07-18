@@ -614,8 +614,60 @@ program material found it practically imperceptible for this product's actual us
       of scope — `class` is a caller-supplied parameter (from `MarkedEvent::class` in v1);
       an automatic classifier is a later integration task. 13 unit tests. No
       engine/hot-path code touched, so no bench run needed.)_
-- [ ] **M3.12** UI: alerts panel (rows, badge, ack/dismiss, ▶ replay, per-kind sound,
-      05 §5.8); alert→replay jump; card alert tinting (05 §5.2)
+- [x] (2026-07-18) **M3.12** UI: alerts panel (rows, badge, ack/dismiss, ▶ replay, per-kind
+      sound, 05 §5.8); alert→replay jump; card alert tinting (05 §5.2)
+      _(New `mictrace_desktop::alerts_panel` module (pure view-model + chime-synthesis +
+      tint logic, `viewmodel.rs`'s split) plus wiring in `app.rs`: this is the
+      "server/UI integration (M3.12+...)" M3.9's module doc explicitly deferred —
+      `MictraceApp::evaluate_alerts` feeds one `ChannelReading` per channel per UI frame
+      (not a fixed tick) from the session's latest `MeterFrame` snapshot through a
+      session-scoped `AlertEngine`, `dt_s` measured from wall-clock elapsed time between
+      frames (the engine's own contract: "the host's evaluation cadence need not be
+      fixed"). `scp_score` stays `None` (SCP fusion still isn't wired into `tick.rs`'s
+      per-channel pipeline — same M3.5/M3.6/M3.7 scope cut) and `group` stays `None`
+      (M5.9's `Group` doesn't exist yet) — both match `AlertEngine`'s own documented
+      placeholders, so `AlertKind::Scp` never actually fires yet but is fully wired
+      end-to-end (labels, colors, sound, tint) for the moment something feeds it a score.
+      The panel itself is a plain `egui::Panel::right` toggled from a toolbar button
+      (badge count in the button label/fill, spec/05 §5.8) rendered inline in the Main
+      Window rather than a deferred viewport — spec/05 §5.1 places the sidebar inside the
+      Main Window, unlike Patch Editor/Settings/Diagnostics' separate OS windows, so no
+      `Arc<Mutex<>>` cross-closure relay is needed; ack/dismiss/"Ack all"/▶-replay clicks
+      collect into an `AlertAction` list `show()` returns and `app.rs` applies against the
+      live engine afterward (same ViewModel-renders-a-snapshot split as everywhere else in
+      this crate). "▶ replay" reuses the exact solo-then-seek `UiCommand` pairing a
+      waveform-window scrub click already uses, jumping to the alert's own auto-linked
+      `replay_range.start` (`at-10s`). Per-kind sound is a real local audio cue, not just a
+      setting: `chime_samples` synthesizes a short sine tone (distinct pitch per kind,
+      Peak double-beeped) queued through the *existing* `PendingImpulse` single-producer
+      queue the M1 latency test already established as the tick thread's one safe path for
+      an ad-hoc local-output signal — reused rather than duplicated, at the cost of a
+      simultaneous multi-kind fire only ever sounding its last kind (every alert still
+      shows up in the panel and tints its card regardless of which chime won). Card
+      tinting extends `ChannelCardVm`/`build_channel_cards` (viewmodel.rs) with a
+      `card_tints`-derived `Option<AlertTint>`, painted as a fill+border on the card's
+      `Frame` in `show_card`, one tint per card picked by severity (Peak > Scp > Silence)
+      when several kinds are open at once; Peak additionally pulses ("red flash") via a
+      sine of wall-clock time riding the existing 30 Hz repaint-while-live cadence — no
+      extra repaint request needed. Three scope cuts, all noted in the module doc: (1) the
+      alert *detail* view (rule-table diagnosis text + [Contribute…], spec/05 §5.8's
+      second paragraph) is out — nothing classifies a live alert's `FaultClass`
+      automatically (only a human-supplied `MarkedEvent`, M3.10, carries one) and the
+      export dialog it offers is M5.14; TODO's own task line doesn't list it either. (2)
+      The sidebar is a single toggleable Alerts panel, not a Groups/Alerts/Notebook tab
+      strip — those two sibling tabs are separate un-landed milestones (M5.9, M5.11) and
+      stubbing them was judged more confusing than a plain single panel. (3) "alert tints
+      composite above the photo" (spec/05 §5.2) doesn't apply yet — the grid has no
+      headshot/photo layer at all until M5.7/M5.12. 15 unit tests in `alerts_panel.rs`
+      (sound-level cycling and per-kind routing incl. Battery/LowRf's always-Off, chime
+      synthesis empty-on-Off/zero-rate + Loud-louder-than-Soft + Peak's longer double-beep,
+      newly-fired sound filtering, tint severity-picking incl. Battery/LowRf's no-tint,
+      badge counting Active only, row-building's channel-name join + fallback + age
+      (incl. its zero-underflow clamp) + ackable flag + newest-first sort, age
+      formatting across seconds/minutes/hours), 1 new in `viewmodel.rs` (a card carries
+      its channel's tint through `build_channel_cards`) alongside the 3 existing tests
+      there updated for the new parameter. No `mictrace-engine`/hot-tick-path code
+      touched, so no bench run needed.)_
 - [ ] **M3.13** UI: Timeline Window as deferred viewport — level lane (min/max) + SCP
       lane with threshold line; crosshair hover; click = replay from that instant;
       drag-select = export WAV **or Mark as fault** with class picker (05 §5.3)
