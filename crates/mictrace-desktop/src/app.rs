@@ -37,7 +37,13 @@ const FALLBACK_CHANNEL_COUNT: u16 = 16;
 /// Spec ceiling (00-overview.md: "up to 128 channels").
 const MAX_CHANNEL_COUNT: u16 = 128;
 const TICK_BLOCK_MS: usize = 5;
-const CARD_COLUMNS: usize = 4;
+/// Fixed square footprint for each channel card in the grid (`show_card`) —
+/// a flex-wrap-style layout (`horizontal_wrapped`) rather than a fixed
+/// column count, so cards flow to as many per row as fit the panel width
+/// and overflow wraps to the next row instead of running off-screen.
+const CARD_SIZE: f32 = 160.0;
+const CARD_MARGIN: f32 = 8.0;
+const CARD_SPACING: f32 = 6.0;
 /// Diagnostics counters/tick-load refresh on their own fixed cadence,
 /// decoupled from how often the Diagnostics *window* actually repaints.
 /// egui repaints reactively on every input event a viewport receives (hover,
@@ -128,11 +134,13 @@ fn create_replay_rings(
     sample_rate: u32,
     window_secs: u64,
 ) -> (Vec<Option<ReplayWriter>>, ReplayStore) {
+    let capacity_samples = u64::from(sample_rate) * window_secs;
+    let results = build_replay_rings_parallel(channel_count, sample_rate, capacity_samples);
+
     let mut writers = Vec::with_capacity(channel_count);
     let mut handles = Vec::with_capacity(channel_count);
-    for channel in 0..channel_count as u32 {
-        match ReplayWriter::create_with_capacity(sample_rate, u64::from(sample_rate) * window_secs)
-        {
+    for (channel, result) in results.into_iter().enumerate() {
+        match result {
             Ok((writer, handle)) => {
                 writers.push(Some(writer));
                 handles.push(Some(handle));
@@ -145,6 +153,78 @@ fn create_replay_rings(
         }
     }
     (writers, ReplayStore(handles))
+}
+
+/// Builds `channel_count` independent replay rings across a pool of worker
+/// threads sized to the machine's parallelism (spec/01 §memory budget). Each
+/// ring is a multi-million-element allocation
+/// (`ReplayWriter::create_with_capacity` — 28.8 MB at the standard 300 s/
+/// 48 kHz window) with zero shared state between channels, so building them
+/// one at a time on the caller (`start_audio`'s UI thread) turned into a
+/// multi-second freeze at 128 channels — with nothing draining the input
+/// rings meanwhile, since the engine tick thread doesn't spawn until this
+/// finishes (see `capture::start`'s doc comment for the xrun fallout).
+/// Splitting the work round-robin across threads bounds the wall-clock cost
+/// by the slowest worker's share instead of the sum of every channel.
+fn build_replay_rings_parallel(
+    channel_count: usize,
+    sample_rate: u32,
+    capacity_samples: u64,
+) -> Vec<std::io::Result<(ReplayWriter, ReplayHandle)>> {
+    let worker_count = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .min(channel_count.max(1));
+    if worker_count <= 1 {
+        return (0..channel_count)
+            .map(|_| ReplayWriter::create_with_capacity(sample_rate, capacity_samples))
+            .collect();
+    }
+
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..worker_count)
+            .map(|worker| {
+                let channels: Vec<usize> = (worker..channel_count).step_by(worker_count).collect();
+                scope.spawn(move || {
+                    channels
+                        .into_iter()
+                        .map(|ch| {
+                            (
+                                ch,
+                                ReplayWriter::create_with_capacity(sample_rate, capacity_samples),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+
+        // Each channel index appears in exactly one worker's round-robin
+        // share, so every `ordered` slot is filled unless that worker
+        // panicked — `unwrap_or_else` below turns an unfilled slot into a
+        // reported (rather than silently dropped) per-channel failure.
+        let mut ordered: Vec<Option<std::io::Result<(ReplayWriter, ReplayHandle)>>> =
+            (0..channel_count).map(|_| None).collect();
+        for worker in workers {
+            let Ok(built) = worker.join() else {
+                continue;
+            };
+            for (ch, result) in built {
+                ordered[ch] = Some(result);
+            }
+        }
+        ordered
+            .into_iter()
+            .enumerate()
+            .map(|(ch, slot)| {
+                slot.unwrap_or_else(|| {
+                    Err(std::io::Error::other(format!(
+                        "replay ring worker for channel {ch} panicked"
+                    )))
+                })
+            })
+            .collect()
+    })
 }
 
 /// Where the scrub window's Export Save-As dialog defaults to (spec/02
@@ -191,6 +271,41 @@ enum LatencyTestState {
     Done(Option<LatencyResult>),
 }
 
+/// Same "background thread + polled state" pattern as [`LatencyTestState`],
+/// for the same reason: building this session's replay rings
+/// (`create_replay_rings`, one multi-million-element allocation per channel)
+/// is the one part of starting audio that can't be made instant, even
+/// parallelized across cores (see `build_replay_rings_parallel`'s doc
+/// comment). Running it inline in the "Start audio" click handler would
+/// still freeze `update()` for however long that takes; this way the button
+/// can flip to a disabled "Starting…" label on the very next frame instead.
+enum AudioStartState {
+    Idle,
+    Starting,
+    Done {
+        replay_writers: Vec<Option<ReplayWriter>>,
+        replay: ReplayStore,
+        replay_ram_bytes: u64,
+    },
+}
+
+/// Held between `start_audio` kicking off the background replay-ring build
+/// and `poll_audio_start` picking up its result: everything needed to finish
+/// the session once the rings are ready, computed up front on the UI thread
+/// since it's all cheap. `host` in particular *must* stay put — `capture`'s
+/// underlying cpal `Stream`s are thread-affine (see `capture::start`'s doc
+/// comment) and this struct only ever lives on the UI thread, so that's
+/// satisfied by construction; only the (`Send`) replay-ring build result
+/// crosses into the background thread.
+struct PendingAudioStart {
+    host: CaptureHost,
+    channel_count: usize,
+    sample_rate: u32,
+    block_len: usize,
+    replay_window_secs_u32: u32,
+    replay_low_memory: bool,
+}
+
 /// Diagnostics' counters/tick-load, refreshed at most every
 /// `DIAGNOSTICS_REFRESH_INTERVAL` — see that const's doc comment for why.
 #[derive(Clone, Copy)]
@@ -215,6 +330,15 @@ struct DiagnosticsStats {
     /// Lowest-numbered unpatched device input, if any — the one the latency
     /// test will use for its loopback cable.
     spare_input: Option<u16>,
+    /// Current worst-case patched-input-ring occupancy (0.0 = empty, 1.0 =
+    /// full/dropping) — see `patched_input_occupancy_frac`'s doc comment for
+    /// why this matters beyond the cumulative xrun counter.
+    input_occupancy_frac: f32,
+    /// Peak occupancy seen since the last "Reset stats" click (or session
+    /// start). Persists even after the value that caused it has since
+    /// drained back down, so a transient spike that self-corrects still
+    /// shows up here.
+    input_occupancy_peak_frac: f32,
 }
 
 /// Diagnostics' "I/O buffer size" readout (spec/05 §5.9): what cpal actually
@@ -225,6 +349,36 @@ fn buffer_frames_label(frames: Option<u32>) -> String {
         Some(f) => format!("{f} frames"),
         None => "device default".to_string(),
     }
+}
+
+/// Renders `history` (oldest → newest, values in `0.0..=1.0`) as a small
+/// filled sparkline — a coarse but immediate "is a backlog building and
+/// staying elevated" view that a bare cumulative xrun counter can't give
+/// (see `patched_input_occupancy_frac`'s doc comment). No plotting crate in
+/// this dependency-light desktop app; a hand-rolled polyline is simpler than
+/// pulling one in for a single sparkline.
+fn draw_occupancy_sparkline(ui: &mut egui::Ui, history: &[f32]) {
+    let height = 28.0;
+    let width = ui.available_width().max(1.0);
+    let (rect, _response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 2.0, ui.visuals().extreme_bg_color);
+    if history.len() < 2 {
+        return;
+    }
+    let points: Vec<egui::Pos2> = history
+        .iter()
+        .enumerate()
+        .map(|(i, &frac)| {
+            let x = rect.left() + (i as f32 / (history.len() - 1) as f32) * rect.width();
+            let y = rect.bottom() - frac.clamp(0.0, 1.0) * rect.height();
+            egui::pos2(x, y)
+        })
+        .collect();
+    painter.add(egui::Shape::line(
+        points,
+        egui::Stroke::new(1.5, egui::Color32::from_rgb(90, 170, 250)),
+    ));
 }
 
 /// Sums `overruns()` only across device inputs `patch` currently has a
@@ -246,6 +400,98 @@ fn patched_input_xruns(rings: &[Arc<SampleRing>], patch: &Patch) -> u64 {
         .sum()
 }
 
+/// Worst-case (highest) occupancy fraction across patched input rings —
+/// same "only count what's actually monitored" filtering as
+/// `patched_input_xruns`, for the same reason (an intentionally unpatched
+/// spare input has no consumer and sits permanently full by design). `0.0`
+/// with nothing patched.
+///
+/// This exists because the tick loop only ever pops one fixed-size block per
+/// tick (`tick.rs::run_with`'s `ring.pop_into(buf)`), unlike the *output*
+/// ring's watermark-based clock-slip compensator (`capture.rs`) which
+/// actively re-centers occupancy. A stall (scheduler contention, a busy
+/// system) that lets input backlog build has no mechanism to drain faster
+/// than it accumulated — the backlog, and the added latency it represents,
+/// simply persists at whatever level the stall left it until the stream is
+/// restarted. Surfacing occupancy (current + history, see
+/// `OccupancyHistory`) is what makes that visible; the cumulative xrun
+/// counter alone only tells you a backlog *once it overflows the ring*, not
+/// that a smaller, still-elevated backlog is quietly sitting there.
+fn patched_input_occupancy_frac(rings: &[Arc<SampleRing>], patch: &Patch) -> f32 {
+    let patched_inputs: HashSet<u16> = patch.entries().iter().map(|e| e.device_input).collect();
+    rings
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| patched_inputs.contains(&(*i as u16)))
+        .map(|(_, r)| r.len() as f32 / r.capacity() as f32)
+        .fold(0.0_f32, f32::max)
+}
+
+/// ~20 minutes of history at `DIAGNOSTICS_REFRESH_INTERVAL` (250ms) — enough
+/// to still show a contention-induced backlog after the operator notices the
+/// xrun counter moved and switches over to look, without growing unbounded
+/// over an hours-long session.
+const OCCUPANCY_HISTORY_CAPACITY: usize = 4800;
+
+/// Bounded history of `patched_input_occupancy_frac` samples, oldest first.
+/// Cheap to clone (shares the same underlying ring, same pattern as
+/// `LogRing`) so the Diagnostics deferred-viewport closure can hold its own
+/// handle.
+#[derive(Clone, Default)]
+struct OccupancyHistory(Arc<Mutex<std::collections::VecDeque<f32>>>);
+
+impl OccupancyHistory {
+    fn push(&self, frac: f32) {
+        let mut buf = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if buf.len() == OCCUPANCY_HISTORY_CAPACITY {
+            buf.pop_front();
+        }
+        buf.push_back(frac);
+    }
+
+    /// Oldest first, at most `OCCUPANCY_HISTORY_CAPACITY` samples.
+    fn recent(&self) -> Vec<f32> {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .copied()
+            .collect()
+    }
+
+    fn clear(&self) {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    }
+}
+
+/// Last size the operator resized each deferred-viewport *window type* to.
+/// Session-scoped only (resets to these defaults on next launch — M1 has no
+/// project/settings file yet, see `AudioSettings`'s doc comment for the same
+/// caveat) and shared across every instance of a window type rather than
+/// tracked per-window: all per-channel waveform windows read/write the same
+/// `waveform` field, so resizing channel 3's scrub window and then opening
+/// channel 7's reuses that size instead of the hardcoded default, and
+/// closing/reopening Diagnostics keeps whatever size it was last resized to
+/// instead of snapping back every time.
+#[derive(Debug, Clone, Copy)]
+struct WindowSizes {
+    waveform: egui::Vec2,
+    patch_editor: egui::Vec2,
+    settings: egui::Vec2,
+    diagnostics: egui::Vec2,
+}
+
+impl Default for WindowSizes {
+    fn default() -> Self {
+        Self {
+            waveform: egui::vec2(640.0, 240.0),
+            patch_editor: egui::vec2(420.0, 480.0),
+            settings: egui::vec2(460.0, 420.0),
+            diagnostics: egui::vec2(520.0, 460.0),
+        }
+    }
+}
+
 pub struct MictraceApp {
     devices: Vec<DeviceInfo>,
     log_ring: LogRing,
@@ -263,6 +509,13 @@ pub struct MictraceApp {
     audio_settings: Arc<Mutex<AudioSettings>>,
     diagnostics_stats: Option<DiagnosticsStats>,
     diagnostics_last_refresh: Instant,
+    /// See [`OccupancyHistory`]. Sampled on the same cadence as
+    /// `diagnostics_stats`; cleared alongside the other counters by "Reset
+    /// stats".
+    occupancy_history: OccupancyHistory,
+    /// Peak of `patched_input_occupancy_frac` since the last reset — see
+    /// `DiagnosticsStats::input_occupancy_peak_frac`.
+    occupancy_peak_frac: f32,
     /// This process's own RSS (`mictrace_server::memory::process_ram_bytes`),
     /// refreshed on the same `DIAGNOSTICS_REFRESH_INTERVAL` cadence as
     /// `diagnostics_stats` but independent of it — the app itself occupies
@@ -279,6 +532,13 @@ pub struct MictraceApp {
 
     audio: Option<AudioSession>,
     audio_error: Option<String>,
+    /// Background replay-ring build in flight (see [`AudioStartState`]),
+    /// polled every frame by `poll_audio_start`.
+    audio_start: Arc<Mutex<AudioStartState>>,
+    /// Set by `start_audio` once `capture::start` succeeds, cleared by
+    /// `poll_audio_start` once the background build lands — `Some` is what
+    /// the UI checks to show the disabled "Starting…" button state.
+    pending_audio_start: Option<PendingAudioStart>,
     last_latency: Option<LatencyResult>,
     /// Latency-test-specific errors ("no spare input", "no signal
     /// detected"), kept separate from `audio_error` so they display in
@@ -327,6 +587,42 @@ pub struct MictraceApp {
     /// (same constraint `pending_ui_commands` works around), so the chosen
     /// `(channel, path)` lands here for `update()` to pick up and clear.
     pending_channel_export: Arc<Mutex<Option<(u32, PathBuf)>>>,
+    /// See [`WindowSizes`]. `Arc<Mutex<>>` for the same reason `patch`/
+    /// `audio_settings` are: each deferred viewport's closure can't call
+    /// `&mut self` methods, so it writes its current size back through this
+    /// lock every frame instead.
+    window_sizes: Arc<Mutex<WindowSizes>>,
+}
+
+/// Ids are 0-indexed to match `Patch`/`EngineTick`/`MeterFrame`, which all
+/// address channels as device input `0..count` — the display name is
+/// 1-indexed for humans, but `id` itself must never be shifted from that
+/// internal indexing or the patch/meter join in `viewmodel.rs` silently
+/// mismatches (a channel always reads as unpatched/silent).
+fn build_channel_entries(count: u16) -> Vec<ChannelEntry> {
+    (0..count)
+        .map(|i| ChannelEntry {
+            id: i,
+            name: format!("Ch {}", i + 1),
+        })
+        .collect()
+}
+
+/// Resizes `channels` to match a newly opened device's channel count —
+/// `start_audio`'s doc comment covers why this can't just stay at whatever
+/// `channels` already held. A no-op when the count hasn't changed, so a
+/// same-device restart leaves any manual patch edits alone. `focused_index`
+/// is clamped along with it so a shrink can't leave it pointing past the end
+/// of the new grid.
+fn resize_channels_for_device(
+    channels: &mut Vec<ChannelEntry>,
+    focused_index: &mut usize,
+    device_channel_count: u16,
+) {
+    if device_channel_count as usize != channels.len() {
+        *channels = build_channel_entries(device_channel_count);
+        *focused_index = (*focused_index).min(channels.len() - 1);
+    }
 }
 
 impl MictraceApp {
@@ -336,17 +632,7 @@ impl MictraceApp {
             .find(|d| d.kind == DeviceKind::Input && d.is_default)
             .map_or(FALLBACK_CHANNEL_COUNT, |d| d.channels)
             .clamp(1, MAX_CHANNEL_COUNT);
-        // Ids are 0-indexed to match `Patch`/`EngineTick`/`MeterFrame`, which
-        // all address channels as device input `0..count` — the display name
-        // is 1-indexed for humans, but `id` itself must never be shifted from
-        // that internal indexing or the patch/meter join in `viewmodel.rs`
-        // silently mismatches (a channel always reads as unpatched/silent).
-        let channels: Vec<ChannelEntry> = (0..channel_count)
-            .map(|i| ChannelEntry {
-                id: i,
-                name: format!("Ch {}", i + 1),
-            })
-            .collect();
+        let channels: Vec<ChannelEntry> = build_channel_entries(channel_count);
         let mut patch = Patch::new();
         patch.map_one_to_one(channel_count);
 
@@ -360,6 +646,8 @@ impl MictraceApp {
             audio_settings: Arc::new(Mutex::new(AudioSettings::default())),
             diagnostics_stats: None,
             diagnostics_last_refresh: Instant::now(),
+            occupancy_history: OccupancyHistory::default(),
+            occupancy_peak_frac: 0.0,
             process_ram_bytes: None,
             process_ram_last_refresh: Instant::now(),
             channels,
@@ -369,6 +657,8 @@ impl MictraceApp {
             focused_index: 0,
             audio: None,
             audio_error: None,
+            audio_start: Arc::new(Mutex::new(AudioStartState::Idle)),
+            pending_audio_start: None,
             last_latency: None,
             latency_error: None,
             latency_test: Arc::new(Mutex::new(LatencyTestState::Idle)),
@@ -380,11 +670,22 @@ impl MictraceApp {
             open_waveform_windows: std::collections::BTreeSet::new(),
             export_status: Arc::new(Mutex::new(None)),
             pending_channel_export: Arc::new(Mutex::new(None)),
+            window_sizes: Arc::new(Mutex::new(WindowSizes::default())),
         }
     }
 
+    /// Opens the devices and kicks off the background replay-ring build;
+    /// does *not* itself finish starting the session — `poll_audio_start`
+    /// does that once the build lands. Building `pending_audio_start`'s
+    /// pieces here (device negotiation, the low-memory check) is cheap and
+    /// stays synchronous; only `create_replay_rings` — the part that can't
+    /// be made instant — moves to a thread, same pattern as
+    /// `run_latency_test`/`LatencyTestState`.
     fn start_audio(&mut self) {
         self.audio_error = None;
+        if self.audio.is_some() || self.pending_audio_start.is_some() {
+            return;
+        }
         let settings = self
             .audio_settings
             .lock()
@@ -418,6 +719,20 @@ impl MictraceApp {
             Ok(host) => {
                 let sample_rate = host.sample_rate();
                 let block_len = (sample_rate as usize * TICK_BLOCK_MS / 1000).max(1);
+
+                // The grid was sized from whichever device was active last
+                // (or the fallback, at startup) — a device switched in
+                // Settings can have a different channel count, so the grid
+                // has to catch up to what actually got opened here rather
+                // than staying stuck at the old size (`self.channels` was
+                // otherwise never touched again after `new()`).
+                let device_channel_count =
+                    (host.input_rings().len() as u16).clamp(1, MAX_CHANNEL_COUNT);
+                resize_channels_for_device(
+                    &mut self.channels,
+                    &mut self.focused_index,
+                    device_channel_count,
+                );
                 let channel_count = self.channels.len();
 
                 // Low-memory guard (spec/01 §memory budget, M2.8): warn —
@@ -441,12 +756,6 @@ impl MictraceApp {
                     );
                 }
 
-                // Replay write side (M2.1/M2.3): in-RAM rings come up with
-                // the session.
-                let (replay_writers, replay) =
-                    create_replay_rings(channel_count, sample_rate, self.replay_window_secs);
-                let replay_ram_bytes = replay.total_ram_bytes();
-
                 // engine_thread::spawn's window param is u32 (matching the
                 // decimator's/LatestWaveforms' column-count math), while
                 // replay_window_secs is u64 (matching the replay ring's own
@@ -458,36 +767,115 @@ impl MictraceApp {
                 // (just degrades to matching u32::MAX instead of panicking).
                 let replay_window_secs_u32 =
                     u32::try_from(self.replay_window_secs).unwrap_or(u32::MAX);
-                let transport = TransportControl::default();
-                let (engine, meters, tick_load, pending_impulse, transport_view, waveforms) =
-                    engine_thread::spawn(
-                        host.input_rings().to_vec(),
-                        self.patch.clone(),
-                        channel_count,
-                        host.output().clone(),
-                        sample_rate,
-                        block_len,
-                        replay_window_secs_u32,
-                        self.shared_selection.clone(),
-                        replay_writers,
-                        transport.clone(),
-                    );
-                self.audio = Some(AudioSession {
-                    capture: host,
-                    engine,
-                    meters,
-                    tick_load,
-                    pending_impulse,
-                    transport,
-                    transport_view,
-                    waveforms,
-                    replay,
-                    replay_ram_bytes,
+
+                self.pending_audio_start = Some(PendingAudioStart {
+                    host,
+                    channel_count,
+                    sample_rate,
+                    block_len,
+                    replay_window_secs_u32,
                     replay_low_memory,
+                });
+
+                let replay_window_secs = self.replay_window_secs;
+                let slot = self.audio_start.clone();
+                *slot.lock().unwrap_or_else(|p| p.into_inner()) = AudioStartState::Starting;
+                std::thread::spawn(move || {
+                    // Replay write side (M2.1/M2.3): in-RAM rings come up
+                    // with the session. One multi-million-element
+                    // allocation per channel
+                    // (`build_replay_rings_parallel`'s doc comment) — off
+                    // the UI thread so the "Starting…" button stays
+                    // paintable while this runs.
+                    let (replay_writers, replay) =
+                        create_replay_rings(channel_count, sample_rate, replay_window_secs);
+                    let replay_ram_bytes = replay.total_ram_bytes();
+                    *slot.lock().unwrap_or_else(|p| p.into_inner()) = AudioStartState::Done {
+                        replay_writers,
+                        replay,
+                        replay_ram_bytes,
+                    };
                 });
             }
             Err(err) => self.audio_error = Some(err.to_string()),
         }
+    }
+
+    /// Polled every frame: once the background replay-ring build from
+    /// `start_audio` lands, finishes the session — spawns the engine tick
+    /// thread and only then plays the (already-open, still-silent) capture
+    /// streams (see `capture::start`'s doc comment for why that ordering
+    /// matters). Never blocks `update()` waiting for the build itself.
+    fn poll_audio_start(&mut self) {
+        let mut state = self.audio_start.lock().unwrap_or_else(|p| p.into_inner());
+        if !matches!(*state, AudioStartState::Done { .. }) {
+            return;
+        }
+        let AudioStartState::Done {
+            replay_writers,
+            replay,
+            replay_ram_bytes,
+        } = std::mem::replace(&mut *state, AudioStartState::Idle)
+        else {
+            unreachable!("checked Done above");
+        };
+        drop(state);
+
+        let Some(PendingAudioStart {
+            host,
+            channel_count,
+            sample_rate,
+            block_len,
+            replay_window_secs_u32,
+            replay_low_memory,
+        }) = self.pending_audio_start.take()
+        else {
+            return;
+        };
+
+        let transport = TransportControl::default();
+        let (engine, meters, tick_load, pending_impulse, transport_view, waveforms) =
+            engine_thread::spawn(
+                host.input_rings().to_vec(),
+                self.patch.clone(),
+                channel_count,
+                host.output().clone(),
+                sample_rate,
+                block_len,
+                replay_window_secs_u32,
+                self.shared_selection.clone(),
+                replay_writers,
+                transport.clone(),
+            );
+
+        // Only now — replay rings built, engine tick thread spawned and
+        // already draining `host.input_rings()` — do the RT callbacks
+        // actually start delivering audio (see `capture::start`'s doc
+        // comment). Starting any earlier let the input rings overrun
+        // continuously for however long setup took, which is what produced
+        // the startup xrun burst this ordering exists to prevent.
+        if let Err(err) = capture::play_all_on_this_thread() {
+            engine.stop();
+            capture::stop_all_on_this_thread();
+            drop(host);
+            drop(replay);
+            self.audio_error = Some(err.to_string());
+            return;
+        }
+
+        self.audio = Some(AudioSession {
+            capture: host,
+            engine,
+            meters,
+            tick_load,
+            pending_impulse,
+            transport,
+            transport_view,
+            waveforms,
+            replay,
+            replay_ram_bytes,
+            replay_low_memory,
+        });
     }
 
     fn stop_audio(&mut self) {
@@ -548,7 +936,11 @@ impl MictraceApp {
         let patch_guard = self.patch.lock().unwrap_or_else(|p| p.into_inner());
         let spare_input = patch_guard.first_unpatched_input(device_input_count);
         let input_xruns = patched_input_xruns(session.capture.input_rings(), &patch_guard);
+        let input_occupancy_frac =
+            patched_input_occupancy_frac(session.capture.input_rings(), &patch_guard);
         drop(patch_guard);
+        self.occupancy_history.push(input_occupancy_frac);
+        self.occupancy_peak_frac = self.occupancy_peak_frac.max(input_occupancy_frac);
         self.diagnostics_stats = Some(DiagnosticsStats {
             input_xruns,
             output_slips: session.capture.output().slips(),
@@ -560,17 +952,23 @@ impl MictraceApp {
             replay_ram_bytes: session.replay_ram_bytes,
             replay_low_memory: session.replay_low_memory,
             spare_input,
+            input_occupancy_frac,
+            input_occupancy_peak_frac: self.occupancy_peak_frac,
         });
         self.diagnostics_last_refresh = now;
     }
 
     /// Diagnostics' "Reset stats" button: zeroes the input-ring overrun
-    /// counters and the output slip/underrun counters so a one-time startup
-    /// burst (common while cpal negotiates buffer sizes) doesn't have to be
-    /// explained away for the rest of the session — restarting audio isn't
-    /// required. Forces an immediate recompute rather than waiting out
-    /// `DIAGNOSTICS_REFRESH_INTERVAL`, so the zeroed counters show up the
-    /// moment the button is clicked, not up to 250ms later.
+    /// counters, the output slip/underrun counters, and the occupancy
+    /// history/peak, so a one-time startup burst (common while cpal
+    /// negotiates buffer sizes) doesn't have to be explained away for the
+    /// rest of the session — restarting audio isn't required. Note this
+    /// only clears the *counters*; it can't drain an actual backlog sitting
+    /// in an input ring (see `patched_input_occupancy_frac`'s doc comment) —
+    /// only a stream restart does that. Forces an immediate recompute rather
+    /// than waiting out `DIAGNOSTICS_REFRESH_INTERVAL`, so the zeroed
+    /// counters show up the moment the button is clicked, not up to 250ms
+    /// later.
     fn reset_diagnostics_counters(&mut self) {
         let Some(session) = &self.audio else {
             return;
@@ -579,6 +977,8 @@ impl MictraceApp {
             ring.reset_overruns();
         }
         session.capture.output().reset_counters();
+        self.occupancy_history.clear();
+        self.occupancy_peak_frac = 0.0;
         self.diagnostics_stats = None;
         self.refresh_diagnostics_stats();
     }
@@ -695,8 +1095,14 @@ impl MictraceApp {
                 self.show_settings = false;
                 return;
             }
+            // Closing a scrub window leaves the shared transport wherever it
+            // was mid-scrub (spec/05 §5.4: one replay cursor for every
+            // listener) — without snapping back to LIVE here, audio would
+            // keep playing from that stale replay point after the window
+            // that was navigating it is gone.
             UiCommand::CloseWaveformWindow(channel) => {
                 self.open_waveform_windows.remove(&channel);
+                self.handle_command(UiCommand::TransportLive);
                 return;
             }
             UiCommand::ResetDiagnosticsCounters => {
@@ -724,12 +1130,13 @@ impl MictraceApp {
             }
             UiCommand::ClearSelection => self.set_selection(ListenSelection::None),
             // A waveform window's scrub click (spec/05 §5.3): exclusive-
-            // solos the channel that window belongs to, the same semantics
-            // as a plain (non-⌘) card click, so "click a moment, hear it"
-            // microphone-tracking-tool-style works regardless of keyboard focus.
+            // solos the channel that window belongs to. Unlike a card click
+            // this never toggles off — every click in a channel's own scrub
+            // window means "hear this channel", including a second click on
+            // an already-soloed channel (a card click's toggle-to-None
+            // would otherwise silence the very channel being scrubbed).
             UiCommand::SoloChannel(channel) => {
-                let next = apply_card_click(&self.selection, channel, false);
-                self.set_selection(next);
+                self.set_selection(ListenSelection::solo(channel));
             }
             // Already dispatched (and returned) above.
             UiCommand::TransportLive
@@ -775,120 +1182,153 @@ impl MictraceApp {
     }
 
     fn show_card(&mut self, ui: &mut egui::Ui, card: &ChannelCardVm) {
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.set_min_width(150.0);
-            ui.label(format!("{} — {}", card.channel, card.name));
+        // `egui::Frame::show` positions itself via `available_rect_before_wrap`
+        // and allocates its own already-fixed rect afterward — it never goes
+        // through the wrap-checking codepath `horizontal_wrapped` relies on,
+        // so on its own a row of cards just runs off the right edge instead
+        // of wrapping. Pre-reserving a fixed CARD_SIZE square via
+        // `allocate_ui` first routes through `Placer::next_space`, which
+        // *does* check "does this fit in what's left of the row" — that's
+        // what makes wrapping actually happen.
+        ui.allocate_ui(egui::vec2(CARD_SIZE, CARD_SIZE), |ui| {
+            egui::Frame::group(ui.style())
+                .inner_margin(CARD_MARGIN)
+                .show(ui, |ui| {
+                    let content_size = CARD_SIZE - 2.0 * CARD_MARGIN;
+                    ui.set_width(content_size);
+                    ui.set_height(content_size);
+                    ui.spacing_mut().item_spacing.y = CARD_SPACING;
+                    ui.vertical(|ui| {
+                        ui.add(
+                            egui::Label::new(format!("{} — {}", card.channel, card.name))
+                                .truncate(),
+                        );
 
-            let level = ((card.rms_db + 60.0) / 60.0).clamp(0.0, 1.0);
-            let (rect, _resp) =
-                ui.allocate_exact_size(egui::vec2(130.0, 12.0), egui::Sense::hover());
-            ui.painter()
-                .rect_filled(rect, 2.0, egui::Color32::DARK_GRAY);
-            let mut filled = rect;
-            filled.set_width(rect.width() * level);
-            ui.painter().rect_filled(filled, 2.0, egui::Color32::GREEN);
+                        let level = ((card.rms_db + 60.0) / 60.0).clamp(0.0, 1.0);
+                        let (rect, _resp) = ui.allocate_exact_size(
+                            egui::vec2(content_size, 14.0),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter()
+                            .rect_filled(rect, 2.0, egui::Color32::DARK_GRAY);
+                        let mut filled = rect;
+                        filled.set_width(rect.width() * level);
+                        ui.painter().rect_filled(filled, 2.0, egui::Color32::GREEN);
 
-            // "pk" rather than a Unicode triangle glyph: egui's bundled
-            // font subset doesn't include every dingbat (▲, ● and
-            // similar geometric-shape glyphs render as a tofu box on it,
-            // even though common emoji like 🎧 are covered) — plain
-            // ASCII renders correctly on every platform regardless of
-            // font coverage.
-            ui.label(format!("{:.1} dB  pk {:.1}", card.rms_db, card.peak_db));
-            if card.clip {
-                ui.colored_label(egui::Color32::RED, "CLIP");
-            }
+                        // "pk" rather than a Unicode triangle glyph: egui's bundled
+                        // font subset doesn't include every dingbat (▲, ● and
+                        // similar geometric-shape glyphs render as a tofu box on it,
+                        // even though common emoji like 🎧 are covered) — plain
+                        // ASCII renders correctly on every platform regardless of
+                        // font coverage.
+                        ui.label(format!("{:.1} dB  pk {:.1}", card.rms_db, card.peak_db));
+                        if card.clip {
+                            ui.colored_label(egui::Color32::RED, "CLIP");
+                        }
 
-            // Half-waveform (spec/05 §5.2): the last ~60 s as a unipolar
-            // envelope — baseline at the bottom, flat when silent,
-            // spikes on program — re-decimated UI-side to this strip's
-            // pixel width from the latest-wins window snapshot. Painted
-            // directly with `Painter`, O(pixel columns) per §5.10; both
-            // scratch buffers live on `self`, so steady-state frames
-            // allocate nothing here.
-            let (rect, _resp) =
-                ui.allocate_exact_size(egui::vec2(130.0, 22.0), egui::Sense::hover());
-            ui.painter()
-                .rect_filled(rect, 2.0, egui::Color32::from_gray(28));
-            if let Some(session) = &self.audio {
-                session
-                    .waveforms
-                    .snapshot_channel(card.channel, &mut self.waveform_columns);
-                let width_px = rect.width().round().max(1.0) as usize;
-                card_waveform_amplitudes(&self.waveform_columns, width_px, &mut self.waveform_amps);
-                let count = self.waveform_amps.len().max(1) as f32;
-                let stroke = egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(120, 200, 140));
-                for (i, &amp) in self.waveform_amps.iter().enumerate() {
-                    let height = amp.clamp(0.0, 1.0) * (rect.height() - 1.0);
-                    if height <= 0.0 {
-                        continue;
-                    }
-                    let x = rect.left() + (i as f32 + 0.5) * rect.width() / count;
-                    ui.painter().line_segment(
-                        [
-                            egui::pos2(x, rect.bottom()),
-                            egui::pos2(x, rect.bottom() - height),
-                        ],
-                        stroke,
-                    );
-                }
-            }
+                        // Half-waveform (spec/05 §5.2): the last ~60 s as a unipolar
+                        // envelope — baseline at the bottom, flat when silent,
+                        // spikes on program — re-decimated UI-side to this strip's
+                        // pixel width from the latest-wins window snapshot. Painted
+                        // directly with `Painter`, O(pixel columns) per §5.10; both
+                        // scratch buffers live on `self`, so steady-state frames
+                        // allocate nothing here. Fills the remaining space in the
+                        // card down to the button row, rather than a fixed height,
+                        // so the square footprint above holds regardless of how
+                        // much text the label/meter/CLIP rows above end up using.
+                        let waveform_height = (ui.available_height() - 28.0).max(16.0);
+                        let (rect, _resp) = ui.allocate_exact_size(
+                            egui::vec2(content_size, waveform_height),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter()
+                            .rect_filled(rect, 2.0, egui::Color32::from_gray(28));
+                        if let Some(session) = &self.audio {
+                            session
+                                .waveforms
+                                .snapshot_channel(card.channel, &mut self.waveform_columns);
+                            let width_px = rect.width().round().max(1.0) as usize;
+                            card_waveform_amplitudes(
+                                &self.waveform_columns,
+                                width_px,
+                                &mut self.waveform_amps,
+                            );
+                            let count = self.waveform_amps.len().max(1) as f32;
+                            let stroke =
+                                egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(120, 200, 140));
+                            for (i, &amp) in self.waveform_amps.iter().enumerate() {
+                                let height = amp.clamp(0.0, 1.0) * (rect.height() - 1.0);
+                                if height <= 0.0 {
+                                    continue;
+                                }
+                                let x = rect.left() + (i as f32 + 0.5) * rect.width() / count;
+                                ui.painter().line_segment(
+                                    [
+                                        egui::pos2(x, rect.bottom()),
+                                        egui::pos2(x, rect.bottom() - height),
+                                    ],
+                                    stroke,
+                                );
+                            }
+                        }
 
-            ui.horizontal(|ui| {
-                // Listening state is shown via the button's fill color
-                // rather than an appended glyph (e.g. "🎧●"), for the
-                // same font-coverage reason — a color fill can't fail
-                // to render.
-                let audio_running = self.audio.is_some();
-                let button = egui::Button::new("🎧").fill(match card.listen {
-                    ListenState::None => ui.visuals().widgets.inactive.bg_fill,
-                    ListenState::Soloed => egui::Color32::from_rgb(255, 179, 0),
-                    ListenState::Multi => egui::Color32::from_rgb(46, 139, 87),
+                        ui.horizontal(|ui| {
+                            // Listening state is shown via the button's fill color
+                            // rather than an appended glyph (e.g. "🎧●"), for the
+                            // same font-coverage reason — a color fill can't fail
+                            // to render.
+                            let audio_running = self.audio.is_some();
+                            let button = egui::Button::new("🎧").fill(match card.listen {
+                                ListenState::None => ui.visuals().widgets.inactive.bg_fill,
+                                ListenState::Soloed => egui::Color32::from_rgb(255, 179, 0),
+                                ListenState::Multi => egui::Color32::from_rgb(46, 139, 87),
+                            });
+                            let listen_response = ui.add_enabled(audio_running, button);
+                            let listen_response = if audio_running {
+                                listen_response
+                            } else {
+                                listen_response.on_disabled_hover_text("Start audio to listen")
+                            };
+                            if listen_response.clicked() {
+                                let multi = ui.input(|i| i.modifiers.command);
+                                let next = apply_card_click(&self.selection, card.channel, multi);
+                                self.set_selection(next);
+                            }
+
+                            // Waveform/scrub window (spec/05 §5.3's per-channel
+                            // Timeline Window, scoped for M2 to just the audio lane
+                            // — SCP/RF lanes land in M3.13): opens or closes a
+                            // separate viewport plotting this channel's full replay
+                            // buffer, scrubbable microphone-tracking-tool-style. Moved here (M2's UX
+                            // resolution) instead of living in the old always-
+                            // visible main-screen strip, so it doesn't compete with
+                            // the grid for space and multiple channels can be open
+                            // at once (spec/05 §5.1: "Timeline Window ... multiple
+                            // may be open"). ASCII label rather than an icon, to
+                            // sidestep the font-coverage gap noted above for
+                            // anything past common emoji like 🎧.
+                            let scrub_open = self.open_waveform_windows.contains(&card.channel);
+                            let scrub_button = egui::Button::new("Scrub").fill(if scrub_open {
+                                egui::Color32::from_rgb(70, 130, 180)
+                            } else {
+                                ui.visuals().widgets.inactive.bg_fill
+                            });
+                            let scrub_response = ui.add_enabled(audio_running, scrub_button);
+                            let scrub_response = if audio_running {
+                                scrub_response
+                            } else {
+                                scrub_response.on_disabled_hover_text("Start audio to scrub")
+                            };
+                            if scrub_response.clicked() {
+                                if scrub_open {
+                                    self.open_waveform_windows.remove(&card.channel);
+                                } else {
+                                    self.open_waveform_windows.insert(card.channel);
+                                }
+                            }
+                        });
+                    });
                 });
-                let listen_response = ui.add_enabled(audio_running, button);
-                let listen_response = if audio_running {
-                    listen_response
-                } else {
-                    listen_response.on_disabled_hover_text("Start audio to listen")
-                };
-                if listen_response.clicked() {
-                    let multi = ui.input(|i| i.modifiers.command);
-                    let next = apply_card_click(&self.selection, card.channel, multi);
-                    self.set_selection(next);
-                }
-
-                // Waveform/scrub window (spec/05 §5.3's per-channel
-                // Timeline Window, scoped for M2 to just the audio lane
-                // — SCP/RF lanes land in M3.13): opens or closes a
-                // separate viewport plotting this channel's full replay
-                // buffer, scrubbable microphone-tracking-tool-style. Moved here (M2's UX
-                // resolution) instead of living in the old always-
-                // visible main-screen strip, so it doesn't compete with
-                // the grid for space and multiple channels can be open
-                // at once (spec/05 §5.1: "Timeline Window ... multiple
-                // may be open"). ASCII label rather than an icon, to
-                // sidestep the font-coverage gap noted above for
-                // anything past common emoji like 🎧.
-                let scrub_open = self.open_waveform_windows.contains(&card.channel);
-                let scrub_button = egui::Button::new("Scrub").fill(if scrub_open {
-                    egui::Color32::from_rgb(70, 130, 180)
-                } else {
-                    ui.visuals().widgets.inactive.bg_fill
-                });
-                let scrub_response = ui.add_enabled(audio_running, scrub_button);
-                let scrub_response = if audio_running {
-                    scrub_response
-                } else {
-                    scrub_response.on_disabled_hover_text("Start audio to scrub")
-                };
-                if scrub_response.clicked() {
-                    if scrub_open {
-                        self.open_waveform_windows.remove(&card.channel);
-                    } else {
-                        self.open_waveform_windows.insert(card.channel);
-                    }
-                }
-            });
         });
     }
 
@@ -979,13 +1419,29 @@ impl MictraceApp {
             let export_status = export_status.clone();
             let title = name.clone();
             let readout = readout.clone();
+            let window_sizes = self.window_sizes.clone();
+            let initial_size = window_sizes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .waveform;
             ctx.show_viewport_deferred(
                 egui::ViewportId::from_hash_of(("waveform-window", channel)),
                 egui::ViewportBuilder::default()
                     .with_title(format!("{title} — waveform"))
-                    .with_inner_size([640.0, 240.0]),
+                    .with_inner_size(initial_size),
                 move |ui, _class| {
                     let ctx = ui.ctx().clone();
+                    // Remember this window type's size (shared across every
+                    // channel's waveform window, see `WindowSizes`) so the
+                    // next one opened — same channel or a different one —
+                    // starts at the last size the operator resized to
+                    // instead of the hardcoded default.
+                    if let Some(rect) = ctx.input(|i| i.viewport().inner_rect) {
+                        window_sizes
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .waveform = rect.size();
+                    }
                     // The OS close button only requests this viewport
                     // close; it doesn't touch `open_waveform_windows`, so
                     // without this the viewport would just get recreated
@@ -1234,6 +1690,7 @@ impl eframe::App for MictraceApp {
         if self.latency_test_requested.swap(false, Ordering::Relaxed) {
             self.run_latency_test();
         }
+        self.poll_audio_start();
 
         let meters = self
             .audio
@@ -1249,6 +1706,11 @@ impl eframe::App for MictraceApp {
                     if ui.button("Stop audio").clicked() {
                         self.stop_audio();
                     }
+                } else if self.pending_audio_start.is_some() {
+                    // Replay-ring build in flight (`AudioStartState`) — a
+                    // disabled label rather than a live button, so a
+                    // double-click can't race `start_audio`'s own guard.
+                    ui.add_enabled(false, egui::Button::new("Starting…"));
                 } else if ui.button("Start audio").clicked() {
                     self.start_audio();
                 }
@@ -1282,17 +1744,26 @@ impl eframe::App for MictraceApp {
             ui.label("Channel grid");
             egui::ScrollArea::vertical()
                 .id_salt("channel-grid")
+                .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    egui::Grid::new("channel-grid-cells")
-                        .num_columns(CARD_COLUMNS)
-                        .show(ui, |ui| {
-                            for (i, card) in cards.iter().enumerate() {
-                                self.show_card(ui, card);
-                                if (i + 1) % CARD_COLUMNS == 0 {
-                                    ui.end_row();
-                                }
-                            }
-                        });
+                    // Flex-wrap layout (CSS-grid-style "auto-fill"): as many
+                    // square cards as fit the panel's width per row, with
+                    // overflow spilling to the next row — instead of a
+                    // fixed column count that ran cards off the right edge
+                    // of the panel with no horizontal scroll to recover them.
+                    // `ScrollArea` defaults to shrinking its width to fit
+                    // its content on the non-scrolling axis, which left
+                    // `horizontal_wrapped` with no bounded width to wrap
+                    // against (it just grew to fit however wide the
+                    // unwrapped row of cards wanted to be) — pinning the
+                    // width to the panel's available width here is what
+                    // actually makes wrapping kick in.
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        for card in cards.iter() {
+                            self.show_card(ui, card);
+                        }
+                    });
                 });
         });
 
@@ -1305,13 +1776,28 @@ impl eframe::App for MictraceApp {
                 .map(|a| a.capture.input_rings().len() as u16)
                 .unwrap_or(self.channels.len() as u16);
             let pending = self.pending_ui_commands.clone();
+            let window_sizes = self.window_sizes.clone();
+            let initial_size = window_sizes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .patch_editor;
             ctx.show_viewport_deferred(
                 egui::ViewportId::from_hash_of("patch-editor"),
                 egui::ViewportBuilder::default()
                     .with_title("Patch Editor")
-                    .with_inner_size([420.0, 480.0]),
+                    .with_inner_size(initial_size),
                 move |ui, _class| {
                     let ctx = ui.ctx().clone();
+                    // Remember this window type's size (see `WindowSizes`)
+                    // so the next time it's opened it starts at the last
+                    // size the operator resized to, not the hardcoded
+                    // default.
+                    if let Some(rect) = ctx.input(|i| i.viewport().inner_rect) {
+                        window_sizes
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .patch_editor = rect.size();
+                    }
                     // The OS close button (e.g. macOS's red traffic light)
                     // only requests this viewport close; it doesn't touch
                     // `show_patch_editor`, so without this the viewport
@@ -1338,13 +1824,28 @@ impl eframe::App for MictraceApp {
             let audio_settings = self.audio_settings.clone();
             let audio_running = self.audio.is_some();
             let pending = self.pending_ui_commands.clone();
+            let window_sizes = self.window_sizes.clone();
+            let initial_size = window_sizes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .settings;
             ctx.show_viewport_deferred(
                 egui::ViewportId::from_hash_of("settings"),
                 egui::ViewportBuilder::default()
                     .with_title("Settings")
-                    .with_inner_size([460.0, 420.0]),
+                    .with_inner_size(initial_size),
                 move |ui, _class| {
                     let ctx = ui.ctx().clone();
+                    // Remember this window type's size (see `WindowSizes`)
+                    // so the next time it's opened it starts at the last
+                    // size the operator resized to, not the hardcoded
+                    // default.
+                    if let Some(rect) = ctx.input(|i| i.viewport().inner_rect) {
+                        window_sizes
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .settings = rect.size();
+                    }
                     // The OS close button only requests this viewport
                     // close; it doesn't touch `show_settings`, so without
                     // this the viewport would just get recreated next
@@ -1375,6 +1876,12 @@ impl eframe::App for MictraceApp {
             let log_ring = self.log_ring.clone();
             let process_ram_bytes = self.process_ram_bytes;
             let audio_stats = self.diagnostics_stats;
+            // Snapshot rather than hand over the live `OccupancyHistory`
+            // handle: this closure may repaint on its own timer independent
+            // of `update()`'s next `refresh_diagnostics_stats()` call, and a
+            // `Vec` clone of ~4800 f32s (the whole ring) is cheap enough to
+            // take unconditionally rather than throttle separately.
+            let occupancy_history = self.occupancy_history.recent();
             let last_latency = self.last_latency;
             let latency_error = self.latency_error.clone();
             let test_running = matches!(
@@ -1390,13 +1897,28 @@ impl eframe::App for MictraceApp {
             let latency_test_requested = self.latency_test_requested.clone();
             let pending = self.pending_ui_commands.clone();
             let devices = self.devices.clone();
+            let window_sizes = self.window_sizes.clone();
+            let initial_size = window_sizes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .diagnostics;
             ctx.show_viewport_deferred(
                 egui::ViewportId::from_hash_of("diagnostics"),
                 egui::ViewportBuilder::default()
                     .with_title("Diagnostics")
-                    .with_inner_size([520.0, 460.0]),
+                    .with_inner_size(initial_size),
                 move |ui, _class| {
                     let ctx = ui.ctx().clone();
+                    // Remember this window type's size (see `WindowSizes`)
+                    // so the next time it's opened it starts at the last
+                    // size the operator resized to, not the hardcoded
+                    // default.
+                    if let Some(rect) = ctx.input(|i| i.viewport().inner_rect) {
+                        window_sizes
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .diagnostics = rect.size();
+                    }
                     // The OS close button only requests this viewport
                     // close; it doesn't touch `show_diagnostics`, so
                     // without this the viewport would just get recreated
@@ -1439,9 +1961,31 @@ impl eframe::App for MictraceApp {
                                 ui.label("App RAM (RSS): unavailable");
                             }
                         }
+                        // Growth is expected, not a leak: each channel's replay
+                        // ring lazily fills its 5-minute window from silence, so
+                        // RSS climbs for roughly the first 5 minutes of a session
+                        // (longer at high channel counts) until every channel's
+                        // ring is full, then levels off.
+                        ui.small(
+                            "RSS climbs for the first ~5 minutes of a session as each \
+                             channel's replay window fills, then levels off.",
+                        );
                         match audio_stats {
                             Some(stats) => {
                                 ui.label(format!("Input xruns: {}", stats.input_xruns));
+                                ui.label(format!(
+                                    "Input ring occupancy: {:.0}% (peak {:.0}%)",
+                                    stats.input_occupancy_frac * 100.0,
+                                    stats.input_occupancy_peak_frac * 100.0,
+                                ));
+                                ui.small(
+                                    "Rises when a stall (CPU/network contention from other apps, \
+                                     e.g. video capture) outpaces the tick loop's fixed per-tick \
+                                     drain. Unlike the output ring, nothing here re-centers it \
+                                     automatically — a backlog that builds stays until the audio \
+                                     stream is restarted, even after the stall itself passes.",
+                                );
+                                draw_occupancy_sparkline(ui, &occupancy_history);
                                 ui.label(format!(
                                     "I/O buffer size: in {} / out {} (Settings→Audio controls \
                                      what's requested)",
@@ -1577,9 +2121,12 @@ impl eframe::App for MictraceApp {
             );
         }
 
-        // 30 Hz repaint while audio is running (05 §5.10); fully event-driven
-        // (no repaint request) once stopped.
-        if self.audio.is_some() {
+        // 30 Hz repaint while audio is running (05 §5.10) or a start is in
+        // flight — the latter so `poll_audio_start` actually gets called
+        // again promptly once the background replay-ring build lands,
+        // rather than waiting on the next unrelated input event to redraw.
+        // Fully event-driven (no repaint request) once stopped/idle.
+        if self.audio.is_some() || self.pending_audio_start.is_some() {
             ctx.request_repaint_after(Duration::from_millis(33));
         }
     }
@@ -1598,6 +2145,18 @@ mod tests {
     fn ring_with_overruns(capacity: usize, overruns: usize) -> Arc<SampleRing> {
         let ring = Arc::new(SampleRing::new(capacity));
         for i in 0..(capacity + overruns) {
+            ring.push(i as f32);
+        }
+        ring
+    }
+
+    /// A ring holding exactly `len` unread samples (no pop), so
+    /// `len() as f32 / capacity() as f32` lands at a known occupancy
+    /// fraction. `capacity` is rounded up to a power of two by `SampleRing`
+    /// itself, same as production.
+    fn ring_with_len(capacity: usize, len: usize) -> Arc<SampleRing> {
+        let ring = Arc::new(SampleRing::new(capacity));
+        for i in 0..len {
             ring.push(i as f32);
         }
         ring
@@ -1628,6 +2187,62 @@ mod tests {
             patched_input_xruns(&rings, &patch),
             rings[0].overruns() + rings[1].overruns()
         );
+    }
+
+    #[test]
+    fn patched_input_occupancy_frac_ignores_unpatched_inputs() {
+        // Unpatched input 1 is deliberately left full (no consumer drains
+        // it, by design — same premise as
+        // `patched_input_xruns_ignores_unpatched_inputs`); it must not drag
+        // the reported occupancy up to 100%.
+        let rings = vec![
+            ring_with_len(8, 2), // device input 0: patched below, 25% full
+            ring_with_len(8, 8), // device input 1: left unpatched, 100% full
+        ];
+        let mut patch = Patch::new();
+        patch.set(0, 0);
+        assert_eq!(patched_input_occupancy_frac(&rings, &patch), 0.25);
+    }
+
+    #[test]
+    fn patched_input_occupancy_frac_takes_the_worst_case_across_patched_inputs() {
+        let rings = vec![ring_with_len(8, 2), ring_with_len(8, 6)];
+        let mut patch = Patch::new();
+        patch.set(0, 0);
+        patch.set(1, 1);
+        assert_eq!(patched_input_occupancy_frac(&rings, &patch), 0.75);
+    }
+
+    #[test]
+    fn patched_input_occupancy_frac_is_zero_with_nothing_patched() {
+        let rings = vec![ring_with_len(8, 8)];
+        let patch = Patch::new();
+        assert_eq!(patched_input_occupancy_frac(&rings, &patch), 0.0);
+    }
+
+    #[test]
+    fn occupancy_history_drops_oldest_past_capacity() {
+        let history = OccupancyHistory::default();
+        for i in 0..(OCCUPANCY_HISTORY_CAPACITY + 10) {
+            history.push(i as f32);
+        }
+        let recent = history.recent();
+        assert_eq!(recent.len(), OCCUPANCY_HISTORY_CAPACITY);
+        // Oldest-first: the first 10 pushed (0..10) should have fallen off.
+        assert_eq!(recent.first(), Some(&10.0));
+        assert_eq!(
+            recent.last(),
+            Some(&(OCCUPANCY_HISTORY_CAPACITY as f32 + 9.0))
+        );
+    }
+
+    #[test]
+    fn occupancy_history_clear_empties_it() {
+        let history = OccupancyHistory::default();
+        history.push(0.5);
+        history.push(0.9);
+        history.clear();
+        assert!(history.recent().is_empty());
     }
 
     #[test]
@@ -1752,6 +2367,38 @@ mod tests {
     }
 
     #[test]
+    fn resize_channels_for_device_grows_the_grid_to_match_a_bigger_device() {
+        let mut channels = build_channel_entries(1);
+        let mut focused_index = 0;
+        resize_channels_for_device(&mut channels, &mut focused_index, 16);
+        assert_eq!(channels.len(), 16);
+        assert_eq!(channels.last().unwrap().id, 15);
+        assert_eq!(focused_index, 0);
+    }
+
+    #[test]
+    fn resize_channels_for_device_shrinks_the_grid_and_clamps_focus() {
+        let mut channels = build_channel_entries(16);
+        let mut focused_index = 10;
+        resize_channels_for_device(&mut channels, &mut focused_index, 2);
+        assert_eq!(channels.len(), 2);
+        assert_eq!(focused_index, 1, "focus must land inside the shrunk grid");
+    }
+
+    #[test]
+    fn resize_channels_for_device_is_a_no_op_when_the_count_is_unchanged() {
+        let mut channels = build_channel_entries(4);
+        channels[2].name = "Renamed".to_string();
+        let mut focused_index = 2;
+        resize_channels_for_device(&mut channels, &mut focused_index, 4);
+        assert_eq!(
+            channels[2].name, "Renamed",
+            "a same-count restart must not blow away the existing grid"
+        );
+        assert_eq!(focused_index, 2);
+    }
+
+    #[test]
     fn default_channels_and_patch_share_the_same_indexing() {
         let app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
         let patch = app.patch.lock().unwrap_or_else(|p| p.into_inner());
@@ -1767,10 +2414,11 @@ mod tests {
     }
 
     /// A waveform window's scrub click (`UiCommand::SoloChannel`) must solo
-    /// that exact channel through the same exclusive-solo/toggle-off
-    /// semantics as a plain card click — regardless of keyboard focus,
-    /// which is the whole point of routing scrub clicks through this
-    /// command instead of `ToggleSoloFocused`.
+    /// that exact channel regardless of keyboard focus, and — unlike a
+    /// plain card click — never toggle it back off: repeated clicks inside
+    /// a channel's own scrub window (the normal scrub-to-a-new-position
+    /// gesture) must keep that channel audible rather than silencing it on
+    /// every other click.
     #[test]
     fn solo_channel_command_exclusively_solos_regardless_of_focus() {
         let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
@@ -1786,10 +2434,29 @@ mod tests {
         app.handle_command(UiCommand::SoloChannel(5));
         assert_eq!(app.selection, ListenSelection::Solo(5));
 
-        // Scrubbing the already-soloed channel's window releases it, same
-        // as clicking the same card twice.
+        // Scrubbing the already-soloed channel's window again (repeated
+        // clicks while repositioning playback) must keep it soloed, not
+        // release it.
         app.handle_command(UiCommand::SoloChannel(5));
-        assert_eq!(app.selection, ListenSelection::None);
+        assert_eq!(app.selection, ListenSelection::Solo(5));
+    }
+
+    /// Closing a scrub window must both drop it from the open set and snap
+    /// the shared transport back to LIVE — without a running session there's
+    /// no transport queue to send to, so this only exercises the former, but
+    /// it must not panic reaching for `session.transport` when `self.audio`
+    /// is `None` (mirrors the other transport-command arms' `if let Some`
+    /// guard).
+    #[test]
+    fn close_waveform_window_clears_the_open_set_and_does_not_panic_without_a_session() {
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        app.open_waveform_windows.insert(3);
+        app.open_waveform_windows.insert(5);
+
+        app.handle_command(UiCommand::CloseWaveformWindow(3));
+
+        assert!(!app.open_waveform_windows.contains(&3));
+        assert!(app.open_waveform_windows.contains(&5));
     }
 
     #[test]

@@ -1,8 +1,9 @@
 //! Per-channel level meters (spec/02-audio-engine.md §2.4): a 300 ms sliding-window
-//! RMS, per-tick peak with a 1.5 s hold and 20 dB/s decay, and a sticky true-clip
-//! flag (≥3 consecutive samples at/above 0 dBFS − ε). Emits `MeterFrame` per
-//! channel; the tick loop (`tick.rs`) decouples the 30 Hz UI emission rate from
-//! the ~5 ms tick cadence.
+//! RMS, per-tick peak with a 1.5 s hold and 20 dB/s decay, and a true-clip flag
+//! (≥3 consecutive samples at/above 0 dBFS − ε) that stays lit for 3 s after the
+//! last clipped sample before auto-clearing. Emits `MeterFrame` per channel; the
+//! tick loop (`tick.rs`) decouples the 30 Hz UI emission rate from the ~5 ms tick
+//! cadence.
 
 use std::collections::VecDeque;
 
@@ -13,6 +14,9 @@ pub const PEAK_DECAY_DB_PER_SEC: f32 = 20.0;
 pub const CLIP_THRESHOLD_DB: f32 = -0.1;
 /// Consecutive samples at/above `CLIP_THRESHOLD_DB` needed to set the sticky flag.
 pub const CLIP_CONSECUTIVE: u32 = 3;
+/// Seconds the clip flag stays set after the last clipped sample before it
+/// auto-clears.
+pub const CLIP_HOLD_SECS: f32 = 3.0;
 /// Silence floor so `20 * log10(0)` doesn't produce `-inf`. Shared with
 /// `decimate.rs` so meters and the timeline series use one dB convention.
 pub(crate) const FLOOR_DB: f32 = -120.0;
@@ -56,6 +60,7 @@ pub struct ChannelMeter {
     time_since_peak_s: f32,
     clip_run: u32,
     clip_sticky: bool,
+    time_since_clip_s: f32,
 }
 
 impl ChannelMeter {
@@ -70,6 +75,7 @@ impl ChannelMeter {
             time_since_peak_s: 0.0,
             clip_run: 0,
             clip_sticky: false,
+            time_since_clip_s: 0.0,
         }
     }
 
@@ -77,10 +83,12 @@ impl ChannelMeter {
         ((RMS_WINDOW_MS / 1000.0) * self.sample_rate as f32) as usize
     }
 
-    /// UI-side acknowledgment that clears the sticky clip indicator.
+    /// UI-side acknowledgment that clears the sticky clip indicator early,
+    /// ahead of the `CLIP_HOLD_SECS` auto-clear.
     pub fn clear_clip(&mut self) {
         self.clip_sticky = false;
         self.clip_run = 0;
+        self.time_since_clip_s = 0.0;
     }
 
     /// Processes one tick's worth of samples for this channel and returns the
@@ -131,16 +139,27 @@ impl ChannelMeter {
             }
         }
 
-        // --- True clip: sticky once 3+ consecutive near-full-scale samples seen ---
+        // --- True clip: set once 3+ consecutive near-full-scale samples seen,
+        // held for CLIP_HOLD_SECS after the last clipped sample then auto-cleared ---
         let clip_threshold = db_to_linear(CLIP_THRESHOLD_DB);
+        let mut clipped_this_block = false;
         for &s in samples {
             if s.abs() >= clip_threshold {
                 self.clip_run += 1;
                 if self.clip_run >= CLIP_CONSECUTIVE {
                     self.clip_sticky = true;
+                    clipped_this_block = true;
                 }
             } else {
                 self.clip_run = 0;
+            }
+        }
+        if clipped_this_block {
+            self.time_since_clip_s = 0.0;
+        } else if self.clip_sticky {
+            self.time_since_clip_s += dt;
+            if self.time_since_clip_s > CLIP_HOLD_SECS {
+                self.clip_sticky = false;
             }
         }
 
@@ -263,6 +282,42 @@ mod tests {
         meter.clear_clip();
         let frame = meter.process_block(&[0.0f32; 100]);
         assert!(!frame.clip);
+    }
+
+    #[test]
+    fn clip_auto_clears_after_hold_secs() {
+        let sample_rate = 48_000;
+        let mut meter = ChannelMeter::new(0, sample_rate);
+        let mut block = vec![0.0f32; 10];
+        block[3] = 1.0;
+        block[4] = 1.0;
+        block[5] = 1.0;
+        let frame = meter.process_block(&block);
+        assert!(frame.clip);
+
+        // Just under the hold window: still lit. Leave a healthy margin below
+        // CLIP_HOLD_SECS so accumulated f32 rounding across many ticks can't
+        // flip this into the "past the hold" case.
+        let silence = vec![0.0f32; 240];
+        let ticks_per_sec = sample_rate as f32 / silence.len() as f32;
+        let just_under_hold = ((CLIP_HOLD_SECS - 0.5) * ticks_per_sec) as usize;
+        let mut frame = frame;
+        for _ in 0..just_under_hold {
+            frame = meter.process_block(&silence);
+        }
+        assert!(
+            frame.clip,
+            "clip should still be held just under CLIP_HOLD_SECS"
+        );
+
+        // Push well past the hold window: should auto-clear without calling clear_clip().
+        for _ in 0..ticks_per_sec as usize {
+            frame = meter.process_block(&silence);
+        }
+        assert!(
+            !frame.clip,
+            "clip should have auto-cleared after CLIP_HOLD_SECS"
+        );
     }
 
     #[test]
