@@ -305,13 +305,19 @@ mod tests {
         for _ in 0..just_under_hold {
             frame = meter.process_block(&silence);
         }
-        assert!(frame.clip, "clip should still be held just under CLIP_HOLD_SECS");
+        assert!(
+            frame.clip,
+            "clip should still be held just under CLIP_HOLD_SECS"
+        );
 
         // Push well past the hold window: should auto-clear without calling clear_clip().
         for _ in 0..ticks_per_sec as usize {
             frame = meter.process_block(&silence);
         }
-        assert!(!frame.clip, "clip should have auto-cleared after CLIP_HOLD_SECS");
+        assert!(
+            !frame.clip,
+            "clip should have auto-cleared after CLIP_HOLD_SECS"
+        );
     }
 
     #[test]
