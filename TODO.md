@@ -115,6 +115,9 @@ second viewport animates on all three.
       scope per 05 §5.2 — this is the micro-card subset the TODO line asks for.)_
 - [x] (2026-07-14) **M1.8** Solo path: 🎧 click = exclusive solo, ⌘-click = multi-listen; keyboard
       via `keymap.rs` `UiCommand` from day one (05 §5.10)
+      _(Superseded by a 2026-07-17 spec revision: 05 §5.2 now specs a global
+      solo-mode toggle instead of a per-card 🎧 button — migration tracked as
+      M3.16.)_
 - [x] (2026-07-14) **M1.9** Minimal patch editor (two-column mapping, "map 1:1" bulk tool, 05 §5.9)
 - [x] (2026-07-14) **M1.10** Latency measurement harness: loopback test (output → cable/virtual →
       input), reports added latency; display in Settings→Audio (05 §5.9)
@@ -419,6 +422,13 @@ M2 is not done until it runs.
 - [ ] **M3.14** UI: Big LTC window (borderless viewport, scaling seven-segment,
       freewheel state) + transport-strip mini LTC (05 §5.5)
 - [ ] **M3.15** SCP score joins the 1 Hz timeline series + card SCP sparkline
+- [ ] **M3.16** Grid interaction rework to moded solo (05 §5.2 rev. 2026-07-17):
+      global Solo toggle in the transport strip (`S`, amber when armed, active-solo
+      count badge, ⌥-click/`⇧S` clears); armed = click toggles solo with accent
+      highlight ring (first click exclusive, then additive), off = click opens the
+      channel's Timeline/scrub window; double-click opens it in any mode; listen
+      selection persists across mode changes. Removes the per-card 🎧 and "Scrub"
+      buttons (M1.8 + M2.7 follow-up). Mixbus/`ListenSelection` unchanged — UI-only.
 
 **Gate:** 07 §M3 — fixture precision ≥ 0.9 / recall ≥ 0.8 per class (real corpus);
 LTC locks within 2 frames on all fps fixtures; every fired alert replayable in one
