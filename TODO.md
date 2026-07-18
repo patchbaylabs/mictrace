@@ -598,8 +598,22 @@ program material found it practically imperceptible for this product's actual us
       equality, slug uniqueness, serde round-trip incl. `class: None`) plus
       2 in `project.rs` (save/load round-trip through a real project file,
       legacy-file-without-the-field backward compat).)_
-- [ ] **M3.11** Diagnosis rule table v0: (fault class / evidence pattern) → message +
-      suggested action (08 §8.7); unit-tested as a pure function
+- [x] (2026-07-18) **M3.11** Diagnosis rule table v0: (fault class / evidence pattern) →
+      message + suggested action (08 §8.7); unit-tested as a pure function
+      _(New `mictrace_core::diagnosis` module — named to avoid colliding with the
+      existing unrelated `diagnostics` tracing-ring-buffer module. `diagnose(FaultClass,
+      &DiagnosisEvidence) -> Diagnosis` is pure; `DiagnosisEvidence` reuses
+      `crate::alerts::LikelyCause` rather than a new type. A private per-`FaultClass`
+      `Template` table is matched exhaustively over all 14 08 §8.1 taxonomy rows (spec's
+      own "~9 classes" undercounts it), honoring `marked_events.rs`'s doc-comment promise
+      that this table would cover `FaultClass` totally. Only trend-described classes
+      (moisture, condensation, oxidation, the three T2 fingerprint-drift classes) get a
+      duration clause; the RF clause is omitted for `LikelyCause::Unknown` per spec's "no
+      telemetry bound -> Unknown" default. Moisture's template reproduces 08 §8.7's
+      worked example verbatim. Classifying raw features into a `FaultClass` guess is out
+      of scope — `class` is a caller-supplied parameter (from `MarkedEvent::class` in v1);
+      an automatic classifier is a later integration task. 13 unit tests. No
+      engine/hot-path code touched, so no bench run needed.)_
 - [ ] **M3.12** UI: alerts panel (rows, badge, ack/dismiss, ▶ replay, per-kind sound,
       05 §5.8); alert→replay jump; card alert tinting (05 §5.2)
 - [ ] **M3.13** UI: Timeline Window as deferred viewport — level lane (min/max) + SCP
