@@ -26,7 +26,7 @@ cpal = "0.18"
 eframe = "0.35"
 egui = "0.35"
 image = { version = "0.25", default-features = false, features = ["png"] }
-rfd = "0.15"
+rfd = "0.17"
 crossbeam-utils = "0.8"
 criterion = "0.8"
 loom = "0.7"
