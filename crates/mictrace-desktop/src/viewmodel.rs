@@ -14,6 +14,8 @@ use mictrace_engine::mixbus::ListenSelection;
 use mictrace_engine::transport::TransportState;
 use mictrace_server::engine_thread::TransportSnapshot;
 
+use crate::alerts_panel::AlertTint;
+
 const FLOOR_DB: f32 = -120.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,15 +33,23 @@ pub struct ChannelCardVm {
     pub peak_db: f32,
     pub clip: bool,
     pub listen: ListenState,
+    /// spec/05 §5.2: "alert states tint the whole card" — `None` when this
+    /// channel has no open (non-`Cleared`) alert. See
+    /// `crate::alerts_panel::card_tints` for how this is derived (one open
+    /// alert per channel wins by severity when several kinds are open at
+    /// once).
+    pub alert_tint: Option<AlertTint>,
 }
 
 /// Snapshots the channel grid: one card per configured channel, joined
 /// against the latest meter frame for that channel (missing meters — e.g. an
-/// unpatched channel — read as silence, never panic).
+/// unpatched channel — read as silence, never panic) and this frame's
+/// per-channel alert tint (M3.12, spec/05 §5.2).
 pub fn build_channel_cards(
     channels: &[ChannelEntry],
     meters: &[MeterFrame],
     selection: &ListenSelection,
+    alert_tints: &HashMap<u32, AlertTint>,
 ) -> Vec<ChannelCardVm> {
     channels
         .iter()
@@ -59,6 +69,7 @@ pub fn build_channel_cards(
                 peak_db: meter.map_or(FLOOR_DB, |m| m.peak_db),
                 clip: meter.is_some_and(|m| m.clip),
                 listen,
+                alert_tint: alert_tints.get(&u32::from(ch.id)).copied(),
             }
         })
         .collect()
@@ -282,12 +293,17 @@ mod tests {
         ]
     }
 
+    fn no_tints() -> HashMap<u32, AlertTint> {
+        HashMap::new()
+    }
+
     #[test]
     fn card_reads_silence_when_no_meter_frame_present() {
-        let cards = build_channel_cards(&channels(), &[], &ListenSelection::None);
+        let cards = build_channel_cards(&channels(), &[], &ListenSelection::None, &no_tints());
         assert_eq!(cards.len(), 2);
         assert_eq!(cards[0].rms_db, FLOOR_DB);
         assert_eq!(cards[0].listen, ListenState::None);
+        assert_eq!(cards[0].alert_tint, None);
     }
 
     #[test]
@@ -298,7 +314,7 @@ mod tests {
             peak_db: -6.1,
             clip: true,
         }];
-        let cards = build_channel_cards(&channels(), &meters, &ListenSelection::None);
+        let cards = build_channel_cards(&channels(), &meters, &ListenSelection::None, &no_tints());
         assert_eq!(cards[1].rms_db, -18.2);
         assert_eq!(cards[1].peak_db, -6.1);
         assert!(cards[1].clip);
@@ -308,14 +324,23 @@ mod tests {
 
     #[test]
     fn card_listen_state_reflects_selection() {
-        let cards = build_channel_cards(&channels(), &[], &ListenSelection::solo(2));
+        let cards = build_channel_cards(&channels(), &[], &ListenSelection::solo(2), &no_tints());
         assert_eq!(cards[0].listen, ListenState::None);
         assert_eq!(cards[1].listen, ListenState::Soloed);
 
         let multi = ListenSelection::multi([(1, 1.0)]);
-        let cards = build_channel_cards(&channels(), &[], &multi);
+        let cards = build_channel_cards(&channels(), &[], &multi, &no_tints());
         assert_eq!(cards[0].listen, ListenState::Multi);
         assert_eq!(cards[1].listen, ListenState::None);
+    }
+
+    #[test]
+    fn card_carries_its_channels_alert_tint() {
+        let mut tints = HashMap::new();
+        tints.insert(2, AlertTint::Scp);
+        let cards = build_channel_cards(&channels(), &[], &ListenSelection::None, &tints);
+        assert_eq!(cards[0].alert_tint, None);
+        assert_eq!(cards[1].alert_tint, Some(AlertTint::Scp));
     }
 
     #[test]
