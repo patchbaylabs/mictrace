@@ -428,9 +428,30 @@ program material found it practically imperceptible for this product's actual us
       (08 §8.8) + negative gauntlet (applause, walla, combat, whispering); annotate;
       PR to `mictrace-fixtures`; bump `fixtures.lock`. (M3.5–M3.7 can develop against
       fixture-gen synthetics meanwhile, but the Gate needs real fixtures.)
-- [ ] **M3.5** `engine/scp.rs` per-tick features: `click_rate`, `hf_ratio`, `dropout`,
+- [x] (2026-07-18) **M3.5** `engine/scp.rs` per-tick features: `click_rate`, `hf_ratio`, `dropout`,
       `dc_offset`, `mute_stuck`, `lf_thump`, `click_low`, `rattle`, `env_ceiling`
       (02 §2.5). Unit tests per feature with synthetic signals.
+      _(`ScpChannel::process_block`, same per-channel/per-tick shape as
+      `meters.rs`'s `ChannelMeter`. `click_rate`/`click_low`/`rattle` share one
+      2nd-order-difference outlier scan, thresholded three different ways
+      (block MAD, slow envelope, block MAD gated to loud passages) per 02 §2.5
+      + 08 §8.2. `hf_ratio`/`lf_thump`'s band splits use a bilinear-
+      transformed (prewarped) one-pole, not a plain exponential-smoothing
+      leaky integrator -- the latter badly under-separates once the cutoff is
+      a sizable fraction of the sample rate (8 kHz at 48 kHz), which the
+      module doc's deviation notes derive numerically. `dropout` and
+      `dc_offset`/`env_ceiling`/`mute_stuck` follow 08 §8.8's physics-derived
+      and self-normalizing/minimum-statistics guidance directly. `moisture`
+      and the fused 0-100 score are explicitly out of scope (M3.6), as is
+      wiring `ScpChannel` into `tick.rs`'s live pipeline -- this task is the
+      feature vector only, matching TODO's own scoping and 02 §2.5's closing
+      line ("This crate only ever computes per-channel features and scores
+      from samples"). Free constants (`k` multipliers, gates, time constants)
+      are documented placeholders, not calibrated data -- that's `cargo xtask
+      calibrate` (M3.7) once the seed corpus (M3.4) exists. 22 unit tests
+      with hand-rolled synthetic signals (sine/impulse/noise/clipped/bursty)
+      plus two reusing M3.3's `fixture_gen` generators (`gated_dropout`,
+      `hf_rolloff_ramp`) for `dropout`/`hf_ratio`.)_
 - [ ] **M3.6** SCP 1 Hz layer: `moisture` joint detector; feature fusion → 0–100 score
       with 250 ms/5 s hysteresis (02 §2.5, 08 §8.2)
 - [ ] **M3.7** `cargo xtask calibrate`: constant sweep → per-class ROC → generated
