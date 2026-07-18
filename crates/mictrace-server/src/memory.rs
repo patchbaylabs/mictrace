@@ -33,7 +33,7 @@ pub fn process_ram_bytes() -> Option<u64> {
     system.refresh_processes_specifics(
         ProcessesToUpdate::Some(&[pid]),
         true,
-        ProcessRefreshKind::new().with_memory(),
+        ProcessRefreshKind::nothing().with_memory(),
     );
     system.process(pid).map(|process| process.memory())
 }

@@ -930,7 +930,8 @@ impl MictraceApp {
                 egui::ViewportBuilder::default()
                     .with_title(format!("{title} — waveform"))
                     .with_inner_size([640.0, 240.0]),
-                move |ctx, _class| {
+                move |ui, _class| {
+                    let ctx = ui.ctx().clone();
                     // The OS close button only requests this viewport
                     // close; it doesn't touch `open_waveform_windows`, so
                     // without this the viewport would just get recreated
@@ -948,7 +949,7 @@ impl MictraceApp {
                     // than matching the 30 Hz meter cadence the main window
                     // uses.
                     ctx.request_repaint_after(Duration::from_millis(66));
-                    egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
                         ui.heading(&title);
                         ui.horizontal(|ui| {
                             ui.colored_label(readout_color, &readout);
@@ -1129,7 +1130,8 @@ impl Drop for MictraceApp {
 }
 
 impl eframe::App for MictraceApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
         ctx.input(|i| {
             for event in &i.events {
                 if let egui::Event::Key {
@@ -1186,7 +1188,7 @@ impl eframe::App for MictraceApp {
             .unwrap_or_default();
         let cards = build_channel_cards(&self.channels, &meters, &self.selection);
 
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
             ui.heading("mictrace");
             ui.horizontal(|ui| {
                 if self.audio.is_some() {
@@ -1251,7 +1253,8 @@ impl eframe::App for MictraceApp {
                 egui::ViewportBuilder::default()
                     .with_title("Patch Editor")
                     .with_inner_size([420.0, 480.0]),
-                move |ctx, _class| {
+                move |ui, _class| {
+                    let ctx = ui.ctx().clone();
                     // The OS close button (e.g. macOS's red traffic light)
                     // only requests this viewport close; it doesn't touch
                     // `show_patch_editor`, so without this the viewport
@@ -1265,7 +1268,7 @@ impl eframe::App for MictraceApp {
                             .push(UiCommand::ClosePatchEditor);
                         ctx.request_repaint_of(egui::ViewportId::ROOT);
                     }
-                    egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
                         let mut guard = patch.lock().unwrap_or_else(|p| p.into_inner());
                         patch_editor::show(ui, &mut guard, &channels, device_input_count);
                     });
@@ -1276,7 +1279,7 @@ impl eframe::App for MictraceApp {
         // Per-channel waveform/scrub windows (spec/05 §5.3, M2's UX
         // resolution) — one deferred viewport per entry in
         // `open_waveform_windows`, toggled from each card's "Scrub" button.
-        self.show_waveform_windows(ctx);
+        self.show_waveform_windows(&ctx);
 
         if self.show_diagnostics {
             self.refresh_diagnostics_stats();
@@ -1303,7 +1306,8 @@ impl eframe::App for MictraceApp {
                 egui::ViewportBuilder::default()
                     .with_title("Diagnostics")
                     .with_inner_size([520.0, 460.0]),
-                move |ctx, _class| {
+                move |ui, _class| {
+                    let ctx = ui.ctx().clone();
                     // The OS close button only requests this viewport
                     // close; it doesn't touch `show_diagnostics`, so
                     // without this the viewport would just get recreated
@@ -1333,7 +1337,7 @@ impl eframe::App for MictraceApp {
                     } else {
                         DIAGNOSTICS_REFRESH_INTERVAL
                     });
-                    egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
                         ui.heading("Diagnostics");
                         // The app's own footprint — meaningful whether or
                         // not an audio session is running, unlike the

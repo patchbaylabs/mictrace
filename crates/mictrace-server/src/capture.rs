@@ -26,18 +26,14 @@ thread_local! {
 
 #[derive(Debug, thiserror::Error)]
 pub enum CaptureError {
-    #[error("failed to query default stream config: {0}")]
-    DefaultConfig(#[from] cpal::DefaultStreamConfigError),
+    #[error("cpal error: {0}")]
+    Cpal(#[from] cpal::Error),
     #[error(
         "input and output devices must share a sample rate (input {input} Hz vs output {output} Hz)"
     )]
     SampleRateMismatch { input: u32, output: u32 },
     #[error("unsupported sample format {0:?} (v1 requires f32)")]
     UnsupportedSampleFormat(cpal::SampleFormat),
-    #[error("failed to build stream: {0}")]
-    BuildStream(#[from] cpal::BuildStreamError),
-    #[error("failed to start stream: {0}")]
-    PlayStream(#[from] cpal::PlayStreamError),
 }
 
 /// −3 dBFS-style watermarks on ring occupancy, not level: above `HIGH` the
@@ -222,10 +218,10 @@ pub fn start(
     let input_config = input_device.default_input_config()?;
     let output_config = output_device.default_output_config()?;
 
-    if input_config.sample_rate().0 != output_config.sample_rate().0 {
+    if input_config.sample_rate() != output_config.sample_rate() {
         return Err(CaptureError::SampleRateMismatch {
-            input: input_config.sample_rate().0,
-            output: output_config.sample_rate().0,
+            input: input_config.sample_rate(),
+            output: output_config.sample_rate(),
         });
     }
     if input_config.sample_format() != cpal::SampleFormat::F32 {
@@ -239,7 +235,7 @@ pub fn start(
         ));
     }
 
-    let sample_rate = input_config.sample_rate().0;
+    let sample_rate = input_config.sample_rate();
     let input_channels = input_config.channels() as usize;
     let output_channels = output_config.channels() as usize;
 
@@ -263,7 +259,7 @@ pub fn start(
     );
     let rings_for_callback = input_rings.clone();
     let input_stream = input_device.build_input_stream(
-        &input_stream_config,
+        input_stream_config,
         move |data: &[f32], _: &cpal::InputCallbackInfo| {
             deinterleave_into(data, input_channels, &rings_for_callback);
         },
@@ -286,7 +282,7 @@ pub fn start(
     );
     let output_for_callback = output.clone();
     let output_stream = output_device.build_output_stream(
-        &output_stream_config,
+        output_stream_config,
         move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
             for frame in data.chunks_mut(output_channels.max(1)) {
                 let [l, r] = output_for_callback.pop_frame();
@@ -355,7 +351,7 @@ mod tests {
     fn request_buffer_size_clamps_to_device_supported_range() {
         let mut config = cpal::StreamConfig {
             channels: 2,
-            sample_rate: cpal::SampleRate(48_000),
+            sample_rate: 48_000,
             buffer_size: BufferSize::Default,
         };
         // Target (240) inside the supported range: used as-is.
@@ -397,7 +393,7 @@ mod tests {
         // might not be supported and fail stream creation.
         let mut config = cpal::StreamConfig {
             channels: 2,
-            sample_rate: cpal::SampleRate(48_000),
+            sample_rate: 48_000,
             buffer_size: BufferSize::Default,
         };
         request_buffer_size(&mut config, &SupportedBufferSize::Unknown, 240);

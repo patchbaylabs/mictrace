@@ -23,14 +23,23 @@ pub struct DeviceInfo {
 /// stale/disconnected device shouldn't blank the whole list.
 pub fn enumerate_devices() -> Vec<DeviceInfo> {
     let host = cpal::default_host();
-    let default_input_name = host.default_input_device().and_then(|d| d.name().ok());
-    let default_output_name = host.default_output_device().and_then(|d| d.name().ok());
+    let default_input_name = host
+        .default_input_device()
+        .and_then(|d| d.description().ok())
+        .map(|desc| desc.name().to_string());
+    let default_output_name = host
+        .default_output_device()
+        .and_then(|d| d.description().ok())
+        .map(|desc| desc.name().to_string());
 
     let mut devices = Vec::new();
 
     if let Ok(inputs) = host.input_devices() {
         for device in inputs {
-            let Ok(name) = device.name() else { continue };
+            let Ok(desc) = device.description() else {
+                continue;
+            };
+            let name = desc.name().to_string();
             let Ok(config) = device.default_input_config() else {
                 continue;
             };
@@ -39,7 +48,7 @@ pub fn enumerate_devices() -> Vec<DeviceInfo> {
                 name,
                 kind: DeviceKind::Input,
                 channels: config.channels(),
-                sample_rate: config.sample_rate().0,
+                sample_rate: config.sample_rate(),
                 is_default,
             });
         }
@@ -47,7 +56,10 @@ pub fn enumerate_devices() -> Vec<DeviceInfo> {
 
     if let Ok(outputs) = host.output_devices() {
         for device in outputs {
-            let Ok(name) = device.name() else { continue };
+            let Ok(desc) = device.description() else {
+                continue;
+            };
+            let name = desc.name().to_string();
             let Ok(config) = device.default_output_config() else {
                 continue;
             };
@@ -56,7 +68,7 @@ pub fn enumerate_devices() -> Vec<DeviceInfo> {
                 name,
                 kind: DeviceKind::Output,
                 channels: config.channels(),
-                sample_rate: config.sample_rate().0,
+                sample_rate: config.sample_rate(),
                 is_default,
             });
         }
