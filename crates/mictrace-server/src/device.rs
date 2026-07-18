@@ -88,6 +88,33 @@ pub fn default_output_device() -> Option<cpal::Device> {
     cpal::default_host().default_output_device()
 }
 
+/// Looks up a specific input or output device by its [`DeviceInfo::name`]
+/// (Settings→Audio's device pickers, spec/05-desktop-ui.md §5.9) — unlike
+/// `default_input_device`/`default_output_device`, which only ever return
+/// the OS default. Uses the same by-name comparison `enumerate_devices`
+/// already relies on to mark `is_default`; if two connected devices happen
+/// to share a name, the first one this host enumerates wins.
+pub fn device_by_name(kind: DeviceKind, name: &str) -> Option<cpal::Device> {
+    let host = cpal::default_host();
+    match kind {
+        DeviceKind::Input => {
+            let mut devices = host.input_devices().ok()?;
+            devices.find(|d| device_name_matches(d, name))
+        }
+        DeviceKind::Output => {
+            let mut devices = host.output_devices().ok()?;
+            devices.find(|d| device_name_matches(d, name))
+        }
+    }
+}
+
+fn device_name_matches(device: &cpal::Device, name: &str) -> bool {
+    device
+        .description()
+        .map(|desc| desc.name() == name)
+        .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -96,5 +123,19 @@ mod tests {
     fn enumerate_does_not_panic() {
         // CI runners may have zero audio devices; this must still return cleanly.
         let _ = enumerate_devices();
+    }
+
+    #[test]
+    fn device_by_name_finds_an_enumerated_device_and_rejects_a_bogus_name() {
+        // CI runners may have zero audio devices, so this can't assert a
+        // hit — only that a real name (when one exists) round-trips, and a
+        // name nothing reports never spuriously matches.
+        let devices = enumerate_devices();
+        if let Some(info) = devices.iter().find(|d| d.kind == DeviceKind::Input) {
+            assert!(device_by_name(DeviceKind::Input, &info.name).is_some());
+        }
+        assert!(
+            device_by_name(DeviceKind::Input, "definitely-not-a-real-device-name-xyz").is_none()
+        );
     }
 }

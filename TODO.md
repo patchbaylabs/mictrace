@@ -523,7 +523,7 @@ consistent; snapshot round-trip; fusion + drift tests).
       a fake placeholder; the display slot is there so M4 just needs to feed it.)_
 - [ ] **X.5** Protocol changes bump `proto_ver` + update spec/03 in the same PR
       (07 §working agreements)
-- [ ] **X.6** Settings→Audio screen: input/output device pickers + adjustable I/O
+- [x] (2026-07-17) **X.6** Settings→Audio screen: input/output device pickers + adjustable I/O
       buffer size, per 05 §5.9 (already normative spec, not yet built)
       _(Surfaced by M1.12 hardware testing: `start_audio()` currently always uses
       whichever devices are the macOS system default — there's no in-app picker —
