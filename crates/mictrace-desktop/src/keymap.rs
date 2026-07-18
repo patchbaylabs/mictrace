@@ -48,6 +48,9 @@ pub enum UiCommand {
     /// (its own "Reset stats" button) — lets an operator clear a one-time
     /// startup burst without restarting the session. Not key-bound.
     ResetDiagnosticsCounters,
+    /// Closes the Settings viewport. Not key-bound — same `close_requested`
+    /// path as `ClosePatchEditor`.
+    CloseSettings,
 }
 
 /// Maps a key press to a `UiCommand`, or `None` if this key isn't bound.
