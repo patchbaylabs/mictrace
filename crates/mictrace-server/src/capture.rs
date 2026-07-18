@@ -79,6 +79,13 @@ fn target_buffer_frames(sample_rate: u32) -> u32 {
     ((sample_rate as f32 * TICK_INTERVAL.as_secs_f32()).round() as u32).max(1)
 }
 
+/// Resolves Settings→Audio's buffer-size choice (spec/05 §5.9) against the
+/// tick-matched heuristic above: an explicit operator override always wins,
+/// `None` ("Auto" in the UI) falls back to `target_buffer_frames`.
+fn resolve_buffer_frames(buffer_frames_override: Option<u32>, sample_rate: u32) -> u32 {
+    buffer_frames_override.unwrap_or_else(|| target_buffer_frames(sample_rate))
+}
+
 /// Requests `frames` as the stream's fixed buffer size, clamped to what the
 /// device actually reports supporting. Left at `BufferSize::Default`
 /// (unchanged) if the device doesn't report a supported range at all —
@@ -189,6 +196,13 @@ pub struct CaptureHost {
     input_rings: Vec<Arc<SampleRing>>,
     output: Arc<OutputRings>,
     sample_rate: u32,
+    /// The buffer size cpal actually negotiated for each stream, in frames —
+    /// `None` when the device didn't report a supported range and
+    /// `request_buffer_size` left it at `BufferSize::Default` (spec/05 §5.9's
+    /// Settings→Audio "measured" buffer-size readout: what's actually
+    /// running, not just what was requested).
+    input_buffer_frames: Option<u32>,
+    output_buffer_frames: Option<u32>,
 }
 
 impl CaptureHost {
@@ -203,6 +217,21 @@ impl CaptureHost {
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate
     }
+
+    pub fn input_buffer_frames(&self) -> Option<u32> {
+        self.input_buffer_frames
+    }
+
+    pub fn output_buffer_frames(&self) -> Option<u32> {
+        self.output_buffer_frames
+    }
+}
+
+fn negotiated_buffer_frames(config: &cpal::StreamConfig) -> Option<u32> {
+    match config.buffer_size {
+        BufferSize::Fixed(frames) => Some(frames),
+        BufferSize::Default => None,
+    }
 }
 
 /// Opens independent input and output cpal streams at the input device's
@@ -211,9 +240,16 @@ impl CaptureHost {
 /// spec/05-desktop-ui.md §5.9). Must be called on the thread that will keep
 /// `CaptureHost` alive: the underlying `Stream`s are stashed in a thread-local
 /// because they're `!Send` on macOS.
+///
+/// `buffer_frames_override` is Settings→Audio's manual buffer-size control
+/// (spec/05 §5.9): `None` keeps the existing `target_buffer_frames` heuristic
+/// tied to the engine's own tick interval; `Some(frames)` is an explicit
+/// operator choice, still clamped to what each device actually supports by
+/// `request_buffer_size` below.
 pub fn start(
     input_device: &cpal::Device,
     output_device: &cpal::Device,
+    buffer_frames_override: Option<u32>,
 ) -> Result<CaptureHost, CaptureError> {
     let input_config = input_device.default_input_config()?;
     let output_config = output_device.default_output_config()?;
@@ -244,7 +280,7 @@ pub fn start(
         .collect();
     let output = Arc::new(OutputRings::new(DEFAULT_CAPACITY_FRAMES));
 
-    let target_buffer_frames = target_buffer_frames(sample_rate);
+    let target_buffer_frames = resolve_buffer_frames(buffer_frames_override, sample_rate);
     let mut input_stream_config = input_config.config();
     request_buffer_size(
         &mut input_stream_config,
@@ -257,6 +293,7 @@ pub fn start(
         input_config.buffer_size(),
         input_stream_config.buffer_size
     );
+    let input_buffer_frames = negotiated_buffer_frames(&input_stream_config);
     let rings_for_callback = input_rings.clone();
     let input_stream = input_device.build_input_stream(
         input_stream_config,
@@ -280,6 +317,7 @@ pub fn start(
         output_config.buffer_size(),
         output_stream_config.buffer_size
     );
+    let output_buffer_frames = negotiated_buffer_frames(&output_stream_config);
     let output_for_callback = output.clone();
     let output_stream = output_device.build_output_stream(
         output_stream_config,
@@ -312,6 +350,8 @@ pub fn start(
         input_rings,
         output,
         sample_rate,
+        input_buffer_frames,
+        output_buffer_frames,
     })
 }
 
@@ -323,6 +363,18 @@ pub fn stop_all_on_this_thread() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn negotiated_buffer_frames_reads_back_a_fixed_size_and_none_for_default() {
+        let mut config = cpal::StreamConfig {
+            channels: 2,
+            sample_rate: 48_000,
+            buffer_size: BufferSize::Default,
+        };
+        assert_eq!(negotiated_buffer_frames(&config), None);
+        config.buffer_size = BufferSize::Fixed(256);
+        assert_eq!(negotiated_buffer_frames(&config), Some(256));
+    }
 
     #[test]
     fn watermark_action_boundaries() {
@@ -345,6 +397,19 @@ mod tests {
         // Must scale with sample rate, not be a fixed frame count regardless
         // of it — half the rate should be roughly half the frames.
         assert_eq!(target_buffer_frames(24_000), 120);
+    }
+
+    #[test]
+    fn resolve_buffer_frames_prefers_an_explicit_override() {
+        assert_eq!(resolve_buffer_frames(Some(512), 48_000), 512);
+    }
+
+    #[test]
+    fn resolve_buffer_frames_falls_back_to_the_tick_heuristic_when_auto() {
+        assert_eq!(
+            resolve_buffer_frames(None, 48_000),
+            target_buffer_frames(48_000)
+        );
     }
 
     #[test]
