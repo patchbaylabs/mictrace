@@ -385,9 +385,16 @@ pub fn crosshair_at(
     }
 }
 
-/// Applies a 🎧 click to the current selection (spec/05-desktop-ui.md §5.2):
-/// plain click = exclusive solo (click the soloed channel again to release
-/// it); ⌘-click = toggle that channel's membership in a multi-listen mix.
+/// Applies a listen-toggle click to the current selection
+/// (spec/05-desktop-ui.md §5.2): plain (`multi_modifier = false`) = exclusive
+/// solo (click the soloed channel again to release it); multi
+/// (`multi_modifier = true`) = toggle that channel's membership in a
+/// multi-listen mix. Originally the per-card 🎧 button's click handler
+/// (M1.8); that button is gone as of M3.16's moded-solo rework, but this
+/// stays the shared toggle primitive for `ToggleSoloFocused`/
+/// `ToggleMultiFocused`'s keyboard path and — via its `multi_modifier = true`
+/// arm — [`apply_solo_mode_click`]'s "subsequent clicks are additive
+/// toggles" behavior while grid Solo mode is armed.
 pub fn apply_card_click(
     current: &ListenSelection,
     channel: u32,
@@ -413,6 +420,75 @@ pub fn apply_card_click(
             _ => ListenSelection::solo(channel),
         }
     }
+}
+
+/// Applies one grid-card click while Solo mode is armed (spec/05 §5.2 rev.
+/// 2026-07-17, M3.16): the *first* click after arming replaces the whole
+/// listen selection with just that channel — exclusive, discarding whatever
+/// the selection held before arming (e.g. left over from a previous solo
+/// session, since the selection persists across mode changes) — rather than
+/// folding into it. Every click after that first one is an additive toggle:
+/// [`apply_card_click`]'s `multi_modifier = true` path, which adds a
+/// not-yet-listened channel to a multi-listen mix or drops an already-
+/// listened one back out. Callers track `is_first_click_since_armed`
+/// themselves (set on the armed transition, cleared after the first card
+/// click), since that's UI-session state this pure function has no business
+/// owning.
+pub fn apply_solo_mode_click(
+    current: &ListenSelection,
+    channel: u32,
+    is_first_click_since_armed: bool,
+) -> ListenSelection {
+    if is_first_click_since_armed {
+        ListenSelection::solo(channel)
+    } else {
+        apply_card_click(current, channel, true)
+    }
+}
+
+/// Undoes an armed [`apply_solo_mode_click`] toggle when the click that ran
+/// it turns out to be the first half of a double-click (spec/05 §5.2's
+/// double-click "escape hatch", M3.16 review fix): egui has no click delay,
+/// so the plain-click toggle above already ran and mutated the selection one
+/// frame before `double_clicked()` fires and opens the Timeline Window —
+/// without this, that mutation (up to and including an exclusive replace of
+/// a whole leftover multi-listen selection) would survive the double-click
+/// irrecoverably.
+///
+/// `pending` is `(channel, prior_selection, prior_awaiting_first_click,
+/// clicked_at)` — what the plain-click toggle overwrote, plus the
+/// (`ui.input(|i| i.time)`) timestamp it was captured at, right before the
+/// toggle ran (`app.rs`'s `PendingSoloClick`) — and `double_clicked_channel`
+/// is the card `double_clicked()` just fired on. Returns `Some((selection,
+/// awaiting_first_click))` to restore when `pending` belongs to that same
+/// card *and* is still fresh enough to plausibly be this double-click's first
+/// half, `None` otherwise (no pending click, pending click on a different
+/// card, or a pending click too old to be it).
+///
+/// A channel match alone is **not** sufficient (round-1 review finding,
+/// M3.16 review round 2): `pending_solo_click` is cleared on every mode
+/// disarm and on every disarmed-branch click (see `app.rs`), but it can still
+/// survive across an intervening disarmed click on a *different* card or
+/// simply go stale if the operator never double-clicks at all — and egui's
+/// `double_clicked()` is a pointer-global time+distance check (300 ms /
+/// ~6 pt by default; see `egui::input_state::InputOptions`), not a
+/// per-widget one, so it can fire for a card whose own most recent click
+/// wasn't the one that wrote `pending`. `now - clicked_at <=
+/// max_double_click_delay` bounds the record to (approximately) the same
+/// window egui itself uses to decide a double-click occurred at all, closing
+/// both the "stale armed click, much later disarm, much later still
+/// double-click" case and the "stale pending on X, later click near X,
+/// fresh click on X" pointer-global case in one check.
+pub fn resolve_double_click_revert(
+    pending: Option<(u32, ListenSelection, bool, f64)>,
+    double_clicked_channel: u32,
+    now: f64,
+    max_double_click_delay: f64,
+) -> Option<(ListenSelection, bool)> {
+    let (pending_channel, prior_selection, prior_awaiting_first_click, clicked_at) = pending?;
+    let fresh = (now - clicked_at) <= max_double_click_delay;
+    (fresh && pending_channel == double_clicked_channel)
+        .then_some((prior_selection, prior_awaiting_first_click))
 }
 
 #[cfg(test)]
@@ -857,6 +933,93 @@ mod tests {
         let readout = crosshair_at(0.5, &[], &[], 2 * WINDOW, RATE, WINDOW_SECS);
         assert_eq!(readout.level_db, None);
         assert_eq!(readout.scp_score, None);
+    }
+
+    #[test]
+    fn solo_mode_first_click_exclusively_replaces_any_leftover_selection() {
+        // Arming Solo mode with an existing multi-listen selection left over
+        // from a previous session must not fold the new click into it — the
+        // first click after arming is exclusive (spec/05 §5.2).
+        let leftover = ListenSelection::multi([(1, 1.0), (2, 1.0)]);
+        let selection = apply_solo_mode_click(&leftover, 5, true);
+        assert_eq!(selection, ListenSelection::Solo(5));
+    }
+
+    #[test]
+    fn solo_mode_subsequent_clicks_are_additive_toggles() {
+        // First click (armed) is exclusive; every click after that builds a
+        // multi-listen sum, and clicking an already-listened channel drops
+        // it back out — same additive-toggle behavior a ⌘-click already had.
+        let selection = apply_solo_mode_click(&ListenSelection::None, 3, true);
+        assert_eq!(selection, ListenSelection::Solo(3));
+
+        let selection = apply_solo_mode_click(&selection, 7, false);
+        let ListenSelection::Multi(trims) = &selection else {
+            panic!("expected Multi, got {selection:?}");
+        };
+        assert_eq!(trims.len(), 2);
+        assert!(trims.contains_key(&3));
+        assert!(trims.contains_key(&7));
+
+        // Clicking a solo'd/listened card again (still not the first click)
+        // drops it back out, per spec/05 §5.2's "clicking a solo'd card
+        // drops it back out." (Stays a single-entry `Multi`, not collapsed
+        // back to `Solo` — `apply_card_click`'s own multi-toggle path never
+        // does that collapse either, see `cmd_click_builds_and_toggles_
+        // multi_listen`.)
+        let selection = apply_solo_mode_click(&selection, 3, false);
+        let ListenSelection::Multi(trims) = &selection else {
+            panic!("expected Multi, got {selection:?}");
+        };
+        assert_eq!(trims.len(), 1);
+        assert!(trims.contains_key(&7));
+    }
+
+    #[test]
+    fn double_click_revert_restores_the_matching_channels_pending_click() {
+        // The exact live-show scenario from the M3.16 review finding: armed,
+        // listening to {3, 7}, double-clicking card 9 to inspect it must not
+        // leave card 9 exclusively soloed once the Timeline Window opens.
+        let leftover = ListenSelection::multi([(3, 1.0), (7, 1.0)]);
+        let restore =
+            resolve_double_click_revert(Some((9, leftover.clone(), false, 10.0)), 9, 10.2, 0.3);
+        assert_eq!(restore, Some((leftover, false)));
+    }
+
+    #[test]
+    fn double_click_revert_is_a_noop_with_no_pending_click() {
+        assert_eq!(resolve_double_click_revert(None, 9, 10.0, 0.3), None);
+    }
+
+    #[test]
+    fn double_click_revert_ignores_a_pending_click_on_a_different_channel() {
+        // Guards against a `double_clicked()` on card 9 incorrectly
+        // reverting a plain click that actually landed on a different card.
+        let selection = ListenSelection::solo(3);
+        let restore = resolve_double_click_revert(Some((3, selection, false, 10.0)), 9, 10.1, 0.3);
+        assert_eq!(restore, None);
+    }
+
+    #[test]
+    fn double_click_revert_ignores_a_stale_pending_click_even_on_the_same_channel() {
+        // Round-2 review finding: a `pending_solo_click` that survived from
+        // minutes ago (e.g. armed click, then disarm, then an unrelated much
+        // later double-click on the same card) must not be resurrected just
+        // because the channel happens to match.
+        let leftover = ListenSelection::multi([(3, 1.0), (7, 1.0)]);
+        let restore = resolve_double_click_revert(Some((9, leftover, false, 10.0)), 9, 400.0, 0.3);
+        assert_eq!(restore, None);
+    }
+
+    #[test]
+    fn double_click_revert_accepts_a_pending_click_comfortably_within_the_delay() {
+        // Well inside the window egui itself would recognize as a
+        // double-click — not right at the boundary, since f64 subtraction
+        // there is one ULP shy of exact and not what this test cares about.
+        let leftover = ListenSelection::solo(9);
+        let restore =
+            resolve_double_click_revert(Some((9, leftover.clone(), false, 10.0)), 9, 10.2, 0.3);
+        assert_eq!(restore, Some((leftover, false)));
     }
 
     #[test]
