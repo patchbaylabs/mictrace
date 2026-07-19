@@ -447,7 +447,11 @@ fn le_u32(b: &[u8]) -> u32 {
 /// assuming a fixed 44-byte header, since real-world recorders/editors
 /// (Audition, Reaper, field recorders) routinely add `LIST`/`bext`/`JUNK`
 /// chunks before `data`.
-fn read_mono_wav(path: &Path) -> Result<(u32, Vec<f32>), FixtureGateError> {
+///
+/// `pub` (rather than crate-private) so `cargo xtask mine` (TODO.md X.9) can
+/// decode a show's per-track WAVs with the same decoder [`load_corpus`] uses
+/// for the fixture corpus, instead of a second hand-rolled reader.
+pub fn read_mono_wav(path: &Path) -> Result<(u32, Vec<f32>), FixtureGateError> {
     let bytes = fs::read(path).map_err(|source| FixtureGateError::Io {
         path: path.to_path_buf(),
         source,

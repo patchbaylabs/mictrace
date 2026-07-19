@@ -96,6 +96,7 @@
 use std::collections::VecDeque;
 
 use crate::meters::{linear_to_db, FLOOR_DB};
+use crate::mine::DominantFeature;
 
 // --- free constants -- reasonable placeholders pending `cargo xtask
 // calibrate` (M3.7) over the seed corpus (M3.4), per spec/08 §8.8. ---
@@ -1063,6 +1064,63 @@ impl ScpFusion {
             alert: score > self.config.alert_threshold,
         }
     }
+
+    /// Which feature's *weighted* contribution (`weight * hysteresis state`,
+    /// not the raw smoothed state alone) is currently largest -- what
+    /// actually drove [`Self::process`]'s last fused score, including
+    /// hysteresis, unlike an argmax over a tick's raw [`ScpFeatures`] alone
+    /// (which a fast-attack/slow-release feature could dominate transiently
+    /// without dominating the smoothed score fusion actually sums). Used by
+    /// [`crate::mine::mine_channel`] to label a mined candidate with a
+    /// friendlier tag than its bare score.
+    pub fn dominant_feature(&self) -> DominantFeature {
+        let contributions = [
+            (
+                DominantFeature::ClickRate,
+                self.config.weight_click_rate * self.click_rate_s,
+            ),
+            (
+                DominantFeature::HfRatio,
+                self.config.weight_hf_ratio * self.hf_ratio_s,
+            ),
+            (
+                DominantFeature::Dropout,
+                self.config.weight_dropout * self.dropout_s,
+            ),
+            (
+                DominantFeature::DcOffset,
+                self.config.weight_dc_offset * self.dc_offset_s,
+            ),
+            (
+                DominantFeature::MuteStuck,
+                self.config.weight_mute_stuck * self.mute_stuck_s,
+            ),
+            (
+                DominantFeature::LfThump,
+                self.config.weight_lf_thump * self.lf_thump_s,
+            ),
+            (
+                DominantFeature::ClickLow,
+                self.config.weight_click_low * self.click_low_s,
+            ),
+            (
+                DominantFeature::Rattle,
+                self.config.weight_rattle * self.rattle_s,
+            ),
+            (
+                DominantFeature::Moisture,
+                self.config.weight_moisture * self.moisture_s,
+            ),
+        ];
+        // `contributions` is a fixed nonempty array, so `max_by` always
+        // returns `Some` -- the fallback only guards against a future
+        // refactor accidentally emptying it, not a reachable runtime case
+        // (`unwrap`/`expect` are denied crate-wide, per AGENTS.md).
+        contributions
+            .into_iter()
+            .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .map_or(DominantFeature::ClickRate, |(feature, _)| feature)
+    }
 }
 
 #[cfg(test)]
@@ -1816,6 +1874,32 @@ mod tests {
             last.score
         );
         assert!(!last.alert);
+    }
+
+    #[test]
+    fn dominant_feature_picks_the_only_fired_feature() {
+        let mut fusion = ScpFusion::new(0);
+        let mut features = quiet_features(0);
+        features.dropout = true;
+        for _ in 0..50 {
+            fusion.process(&features, -20.0, 0.005);
+        }
+        assert_eq!(fusion.dominant_feature(), DominantFeature::Dropout);
+    }
+
+    #[test]
+    fn dominant_feature_weighs_contributions_not_raw_state() {
+        // click_rate (weight 0.15) saturated vs. lf_thump (weight 0.10)
+        // saturated: click_rate's larger weight must win even though both
+        // raw hysteresis states settle to the same ~1.0.
+        let mut fusion = ScpFusion::new(0);
+        let mut features = quiet_features(0);
+        features.click_rate = FUSION_CLICK_RATE_FULL_SCORE_HZ;
+        features.lf_thump = FUSION_LF_THUMP_FULL_SCORE;
+        for _ in 0..500 {
+            fusion.process(&features, -20.0, 0.005);
+        }
+        assert_eq!(fusion.dominant_feature(), DominantFeature::ClickRate);
     }
 
     #[test]

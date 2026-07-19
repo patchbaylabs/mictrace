@@ -992,3 +992,116 @@ consistent; snapshot round-trip; fusion + drift tests).
       ring in the same tick, so all channels stay time-aligned with each other
       while collectively drift-correcting against the audio clock — not 128
       independent watermark state machines.)_
+- [x] (2026-07-18) **X.9** `cargo xtask mine <dir>` — offline SCP candidate-mining over existing
+      multitrack show recordings, to bootstrap the seed corpus from real audio
+      (spec/08 §8.8, §8.9) without hours of manual listening. Walks `<dir>` for
+      **per-track mono WAVs** (one file per actor/track — the confirmed input
+      shape; multichannel poly-WAV de-interleaving is explicitly out of scope, so
+      no `read_mono_wav` change is needed and per-track monos hit the existing mono
+      path), streams each through the **real** SCP detector, and emits one
+      Audacity-style **label track per track** (`start⇥end⇥label`, label = peak
+      score + dominant feature), candidates ranked by score. The label track is a
+      review aid only — a sidecar the human loads next to the show in a DAW to jump
+      marker-to-marker, audition, and keep only the real faults. The whole show WAV
+      is input to the finder and **never** enters the corpus.
+      Reuse — don't duplicate:
+      - `fixture_gate::stream_events` already streams one mono channel through the
+        real `EngineTick` path (same block size as live audio) and returns fired
+        runs as `(start_s, end_s)` intervals — the mining sweep *is* this sweep,
+        emitting intervals as candidates instead of scoring them against known
+        regions.
+      - `ScpFusion`/`ScpChannel` are the real detector (per-tick `ScpFeatures` from
+        `ScpChannel::process_block`, fused to a per-tick `ScpScore` by
+        `ScpFusion::process`). Note: there is **no** real SCP-wired detector closure
+        anywhere yet — `tests/fixture_gate.rs` uses a `|_| false` placeholder — so
+        the score-capturing sweep (gap 1) must do this wiring itself; it is not a
+        closure you can lift from existing code.
+      - The label-track format is exactly what `xtask/label_track.rs` parses and
+        `fixture new --labels` consumes — the loop closes with existing tooling.
+
+      **Gap 1 — score-capturing sweep (lives in `mictrace-engine`, pure, no I/O).**
+      `stream_events` returns *boolean* `(start_s, end_s)` intervals — no score, so
+      candidates can't be ranked or labeled. Add a sibling that wires SCP and keeps
+      the peak score + dominant feature per run. Put it in a new module
+      `crates/mictrace-engine/src/mine.rs` (register `pub mod mine;` in `lib.rs`) —
+      it belongs in the engine, not xtask, both to match the `calibrate` engine-pure
+      / xtask-I/O split and because it needs `meters::linear_to_db` (which is
+      `pub(crate)`, reachable only from inside the engine) to compute the `rms_db`
+      that `ScpFusion::process` requires. Target API:
+      ```rust
+      // crates/mictrace-engine/src/mine.rs
+      #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+      pub enum DominantFeature {
+          ClickRate, HfRatio, Dropout, DcOffset, MuteStuck,
+          LfThump, ClickLow, Rattle, Moisture,
+      }
+      #[derive(Debug, Clone, PartialEq)]
+      pub struct Candidate {
+          pub start_s: f64,
+          pub end_s: f64,
+          pub peak_score: f32,        // max ScpScore.score over the run
+          pub dominant: DominantFeature,
+      }
+      /// Chunks `samples` into `block_len` blocks — same per-channel path as live
+      /// audio — running each through `ScpChannel::process_block` then
+      /// `ScpFusion::process` (`dt_s = block_len / sample_rate`,
+      /// `rms_db = linear_to_db(rms(block))`, `carrier_present = None`). Emits one
+      /// `Candidate` per contiguous run of `ScpScore.alert` ticks (rising/falling
+      /// edge detection, exactly like `stream_events`), carrying that run's peak
+      /// score and dominant feature. Fresh detector state per call.
+      pub fn mine_channel(
+          samples: &[f32], sample_rate: u32, block_len: usize, config: ScpConfig,
+      ) -> Vec<Candidate>;
+      ```
+      For `dominant`: `ScpFusion`'s per-feature contributions (`click_rate_s`,
+      `hf_ratio_s`, …, `moisture_s`) are private. Add a small
+      `pub fn ScpFusion::dominant_feature(&self) -> DominantFeature` that argmaxes
+      them (this reflects what actually drove the fused score *including* hysteresis,
+      which a raw-`ScpFeatures` argmax would not) and sample it at the run's
+      peak-score tick. Unit-test `mine_channel` with `fixture_gen` signals
+      (`impulse_train` → `ClickRate`, `gated_dropout` → `Dropout`,
+      `hf_rolloff_ramp` → `HfRatio`) asserting run count, `peak_score` ordering, and
+      dominant feature.
+
+      **Gap 2 — `--extract <start_s> <end_s>` clip-cutter (xtask I/O side).** Slices
+      a **short excerpt** (add generous clean lead-in/lead-out per §8.9) out of a
+      show track *and* writes a `fixture.json` region **rebased to the clip's
+      timebase**: `region_in_clip = region_in_show − extract_start` (unit-test this
+      arithmetic — the one correctness-critical bit). Result is a ready
+      `faults/<class>/NNN-slug/{audio.wav,fixture.json}` folder in one command, with
+      no manual math and the whole show never touched. Reuse
+      `mictrace_engine::replay::ReplayWriter` for `audio.wav` (as `fixture-gen
+      --preview` does) and the same `mictrace_engine::fixture::Fixture` schema
+      `fixture new` writes — do not hand-roll either. Any `--labels` fed to `fixture
+      new` must likewise be **clip-relative**, not show-relative — the rebasing is
+      what makes that correct.
+
+      **xtask wiring (`cargo xtask mine`).** New module `xtask/src/mine.rs` with
+      `pub fn run(args: &[String]) -> anyhow::Result<()>`, mirroring
+      `xtask/src/fixture_gen.rs`'s shape. In `xtask/src/main.rs`: add `mod mine;` and
+      a `Some("mine") => mine::run(&args[1..]),` dispatch arm, and a usage line in
+      `print_usage()`. `run` walks `<dir>` for `*.wav` (per-track monos), decodes
+      each via the engine's mono WAV reader — **promote `fixture_gate::read_mono_wav`
+      to `pub`** (or add a thin public `fn` alongside it) and reuse it rather than
+      writing a second decoder — calls `mine_channel`, and writes one Audacity-format
+      label track per track (`start\tend\tlabel`, e.g. `12.40\t12.95\tscp=87
+      moisture`), candidates sorted by `peak_score` descending. `xtask/Cargo.toml`
+      already depends on `mictrace-engine`; no new dep needed for the core path.
+      (Optional nicety: map `DominantFeature` → likely `FaultClass` via
+      `mictrace-core`'s M3.11 diagnosis rule table for friendlier labels — this is
+      the *only* part that would add a `mictrace-core` dep to xtask, so keep it
+      behind that clearly-optional line.)
+      **Rights caveat (load-bearing):** live-show recordings are rights-encumbered
+      (§8.6 — copyrighted performance, actors' voices, possibly Equity/SAG). This
+      tool is local/offline (no network — consistent with the no-WAN story), but
+      *what actually gets PR'd to the public corpus stays a per-show human
+      rights-clearance decision*, never automated. Many candidates will be
+      non-fault look-alikes (applause, plosives, kisses near lavs) — still valuable
+      as `clean/` gauntlet negatives, not waste. Runs on placeholder
+      `ScpConfig::default()` until M3.4 + `calibrate` land a real `scp_defaults.rs`
+      — fine for mining (it over-fires, the human filters); nice flywheel: mine →
+      curate first real fixtures → `calibrate` → sharper detector → re-mine.
+      If this lands as a normative capability, add it to spec/08 §8.9 as a fourth
+      "programmatic consumption" consumer / a third seed-corpus acquisition path
+      (alongside §8.9's Phase 1 bench-record and Phase 2 app-is-the-rig) in the
+      same PR — spec wins over this file, so update it there too.
