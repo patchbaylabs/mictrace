@@ -35,9 +35,10 @@ use crate::timeline_window::{
     fault_class_label, fault_class_options, feature_samples_from_pcm, TimelineDragState,
 };
 use crate::viewmodel::{
-    apply_card_click, build_channel_cards, build_transport_strip, card_waveform_amplitudes,
-    crosshair_at, drag_select_range, export_range, marker_fraction, scp_amplitudes,
-    scp_score_fraction, scrub_seek_sample, scrub_window_amplitudes, ChannelCardVm, ListenState,
+    apply_card_click, apply_solo_mode_click, build_channel_cards, build_transport_strip,
+    card_waveform_amplitudes, crosshair_at, drag_select_range, export_range, marker_fraction,
+    resolve_double_click_revert, scp_amplitudes, scp_score_fraction, scrub_seek_sample,
+    scrub_window_amplitudes, ChannelCardVm, ListenState,
 };
 
 /// A Timeline window's drag-select "Export selection" Save-As dialog result
@@ -628,6 +629,22 @@ impl Default for WindowSizes {
     }
 }
 
+/// The pre-toggle state an armed plain card click saves, so a following
+/// `double_clicked()` on the same card can undo it — see
+/// `MictraceApp::pending_solo_click`'s doc comment for why this is needed
+/// and why matching on `channel` alone is **not** sound (a `clicked_at`
+/// timestamp is also required — see `resolve_double_click_revert`).
+struct PendingSoloClick {
+    channel: u32,
+    prior_selection: ListenSelection,
+    prior_awaiting_first_click: bool,
+    /// `ui.input(|i| i.time)` at the moment this record was written, so a
+    /// stale record (surviving a mode disarm, or an intervening click on a
+    /// different card) can be told apart from the actual first half of the
+    /// double-click currently firing — see `resolve_double_click_revert`.
+    clicked_at: f64,
+}
+
 pub struct MictraceApp {
     devices: Vec<DeviceInfo>,
     log_ring: LogRing,
@@ -665,6 +682,49 @@ pub struct MictraceApp {
     selection: ListenSelection,
     shared_selection: SharedSelection,
     focused_index: usize,
+    /// Grid Solo mode's global arm state (spec/05 §5.2 rev. 2026-07-17,
+    /// M3.16): lives in the transport strip as the `[SOLO]` toggle (`S`).
+    /// While armed, a plain card click toggles that channel in the listen
+    /// selection instead of opening its Timeline Window — see `show_card`.
+    /// Toggling this off never touches `selection` itself (spec: "the mode
+    /// changes what clicks do, never what you hear").
+    solo_mode_armed: bool,
+    /// Set on every armed transition (off→on) and cleared by the next card
+    /// click; drives [`apply_solo_mode_click`]'s "first click after arming
+    /// is exclusive, every click after that is additive" rule (spec/05
+    /// §5.2). Meaningless while `solo_mode_armed` is false.
+    solo_awaiting_first_click: bool,
+    /// Undo record for the plain-click half of a double-click landing on an
+    /// armed card (spec/05 §5.2, M3.16 review fix): egui 0.35 has no click
+    /// delay, so `clicked()` fires on the *first* click's own frame — a
+    /// double-click meant purely as the "inspect mid-listen" escape hatch
+    /// still runs the armed single-click toggle first, one frame before
+    /// `double_clicked()` fires and opens the Timeline Window. Every armed
+    /// plain click stashes the channel it touched, the selection/
+    /// `solo_awaiting_first_click` state from *before* that toggle, and the
+    /// click's own timestamp here; if `double_clicked()` then fires for that
+    /// same card, `show_card` restores the selection/awaiting state from this
+    /// record before opening the window, so the escape hatch never leaves a
+    /// stray listen-selection mutation behind.
+    ///
+    /// A channel match alone is **not** sound (round-2 review finding): this
+    /// field is only overwritten by the next armed plain click, never
+    /// invalidated by one — so without more, a click on card 12 while armed,
+    /// a later disarm (which by itself never touched the field), and a much
+    /// later unrelated double-click back on card 12 would still match and
+    /// resurrect a minutes-old selection. Nor is egui's `double_clicked()`
+    /// itself a per-widget guarantee that the *immediately preceding* click
+    /// on this same field was the one that wrote it: it's a pointer-global
+    /// time+distance check (see `egui::input_state::InputOptions`), so a
+    /// stale record on card X plus an unrelated later click merely *near* X
+    /// can also satisfy it. Both are closed the same way, in
+    /// `resolve_double_click_revert`: the record also carries the
+    /// `ui.input(|i| i.time)` timestamp it was written at, and is only
+    /// honored when that's within egui's own `max_double_click_delay` of
+    /// now. `set_solo_mode_armed` and the disarmed-click branch below also
+    /// clear this field outright whenever it can no longer be the pending
+    /// half of anything, as defense in depth on top of the timestamp check.
+    pending_solo_click: Option<PendingSoloClick>,
 
     audio: Option<AudioSession>,
     audio_error: Option<String>,
@@ -708,13 +768,12 @@ pub struct MictraceApp {
     scp_amps: Vec<f32>,
     /// Channels with an open per-channel Timeline window (spec/05 §5.3),
     /// scoped for M2 to just the audio lane; the SCP lane, crosshair, and
-    /// drag-select (export/mark) land in M3.13. Toggled by each card's
-    /// "Scrub" button; multiple may be open at once (spec/05 §5.1). Unlike
-    /// `show_diagnostics`'s checkbox, there's no per-window close-request
-    /// handling — closing via the OS window chrome doesn't clear the entry
-    /// here, matching how Diagnostics already doesn't react to its own close
-    /// button either; the card's toggle button is the one source of truth
-    /// either way.
+    /// drag-select (export/mark) land in M3.13. Opened by clicking a card
+    /// while Solo mode is off, or double-clicking one in any mode (spec/05
+    /// §5.2, M3.16 — see `show_card`); multiple may be open at once
+    /// (spec/05 §5.1). Only ever grows from a card click — closing an entry
+    /// is the window's own job (OS chrome / `CloseWaveformWindow`), matching
+    /// how Diagnostics already doesn't react to its own close button either.
     open_waveform_windows: std::collections::BTreeSet<u32>,
     /// The one-line export result ("Exporting…", "Exported to …", or an
     /// error), written by the export worker thread (see
@@ -852,6 +911,9 @@ impl MictraceApp {
             selection: ListenSelection::None,
             shared_selection: SharedSelection::default(),
             focused_index: 0,
+            solo_mode_armed: false,
+            solo_awaiting_first_click: false,
+            pending_solo_click: None,
             audio: None,
             audio_error: None,
             audio_start: Arc::new(Mutex::new(AudioStartState::Idle)),
@@ -1490,6 +1552,20 @@ impl MictraceApp {
                 self.reset_diagnostics_counters();
                 return;
             }
+            // Grid Solo mode's global arm toggle (spec/05 §5.2, M3.16):
+            // independent of any channel/focus state, so it's handled here
+            // alongside the other channel-count-independent commands rather
+            // than falling through to the `channels.is_empty()` guard below.
+            UiCommand::ToggleSoloMode => {
+                self.set_solo_mode_armed(!self.solo_mode_armed);
+                return;
+            }
+            // "⌥-click the toggle (or ⇧S) clears all solos" (spec/05 §5.2) —
+            // clears the listen selection only, leaving armed state alone.
+            UiCommand::ClearAllSolos => {
+                self.set_selection(ListenSelection::None);
+                return;
+            }
             _ => {}
         }
         if self.channels.is_empty() {
@@ -1530,8 +1606,32 @@ impl MictraceApp {
             | UiCommand::CloseSettings
             | UiCommand::CloseBigLtcWindow
             | UiCommand::CloseWaveformWindow(_)
-            | UiCommand::ResetDiagnosticsCounters => {}
+            | UiCommand::ResetDiagnosticsCounters
+            | UiCommand::ToggleSoloMode
+            | UiCommand::ClearAllSolos => {}
         }
+    }
+
+    /// Arms/disarms grid Solo mode (spec/05 §5.2, M3.16). Arming always
+    /// starts a fresh "first click is exclusive" cycle
+    /// (`solo_awaiting_first_click`), even if it was already armed a moment
+    /// ago — re-arming (e.g. `S`, `S` twice) should behave the same as
+    /// arming for the first time, not silently resume a stale cycle.
+    /// Disarming never touches `selection` — the listen selection persists
+    /// across mode changes (spec: "the mode changes what clicks do, never
+    /// what you hear").
+    ///
+    /// Every arm/disarm transition also clears `pending_solo_click` (round-2
+    /// review finding): once the mode changes, any outstanding double-click
+    /// undo record can no longer be the pending half of a double-click still
+    /// in flight on the card that wrote it — `resolve_double_click_revert`'s
+    /// timestamp check would reject a genuinely stale record anyway, but
+    /// dropping it here means there's nothing left to accidentally match at
+    /// all.
+    fn set_solo_mode_armed(&mut self, armed: bool) {
+        self.solo_mode_armed = armed;
+        self.solo_awaiting_first_click = armed;
+        self.pending_solo_click = None;
     }
 
     fn set_export_status(&self, status: &str) {
@@ -1613,6 +1713,7 @@ impl MictraceApp {
     }
 
     fn show_card(&mut self, ui: &mut egui::Ui, card: &ChannelCardVm) {
+        let audio_running = self.audio.is_some();
         // `egui::Frame::show` positions itself via `available_rect_before_wrap`
         // and allocates its own already-fixed rect afterward — it never goes
         // through the wrap-checking codepath `horizontal_wrapped` relies on,
@@ -1621,7 +1722,7 @@ impl MictraceApp {
         // `allocate_ui` first routes through `Placer::next_space`, which
         // *does* check "does this fit in what's left of the row" — that's
         // what makes wrapping actually happen.
-        ui.allocate_ui(egui::vec2(CARD_SIZE, CARD_SIZE), |ui| {
+        let outer = ui.allocate_ui(egui::vec2(CARD_SIZE, CARD_SIZE), |ui| {
             let mut frame = egui::Frame::group(ui.style()).inner_margin(CARD_MARGIN);
             // Card alert tinting (spec/05 §5.2: "alert states tint the
             // whole card — peak = red flash, SCP = amber, silence =
@@ -1676,7 +1777,7 @@ impl MictraceApp {
                     // the half-waveform (spec/05 §5.2's "SCP ▁▁▂▁▆▁",
                     // TODO M3.15) — subtracted from the waveform's own
                     // height budget up front so both rows fit in the card's
-                    // fixed square footprint alongside the button row.
+                    // fixed square footprint.
                     let scp_sparkline_height: f32 = 12.0;
 
                     // Half-waveform (spec/05 §5.2): the last ~60 s as a unipolar
@@ -1686,13 +1787,14 @@ impl MictraceApp {
                     // directly with `Painter`, O(pixel columns) per §5.10; both
                     // scratch buffers live on `self`, so steady-state frames
                     // allocate nothing here. Fills the remaining space in the
-                    // card down to the SCP sparkline + button rows, rather than
-                    // a fixed height, so the square footprint above holds
-                    // regardless of how much text the label/meter/CLIP rows
-                    // above end up using.
+                    // card down to the SCP sparkline row, rather than a fixed
+                    // height, so the square footprint above holds regardless
+                    // of how much text the label/meter/CLIP rows above end up
+                    // using. No more reserved button-row height (M3.16
+                    // removed the card's 🎧/Scrub buttons) — the waveform
+                    // just grows to fill what that row used to take.
                     let waveform_height =
-                        (ui.available_height() - 28.0 - scp_sparkline_height - CARD_SPACING)
-                            .max(16.0);
+                        (ui.available_height() - scp_sparkline_height - CARD_SPACING).max(16.0);
                     let (rect, _resp) = ui.allocate_exact_size(
                         egui::vec2(content_size, waveform_height),
                         egui::Sense::hover(),
@@ -1772,65 +1874,120 @@ impl MictraceApp {
                             }
                         }
                     });
-
-                    ui.horizontal(|ui| {
-                        // Listening state is shown via the button's fill color
-                        // rather than an appended glyph (e.g. "🎧●"), for the
-                        // same font-coverage reason — a color fill can't fail
-                        // to render.
-                        let audio_running = self.audio.is_some();
-                        let button = egui::Button::new("🎧").fill(match card.listen {
-                            ListenState::None => ui.visuals().widgets.inactive.bg_fill,
-                            ListenState::Soloed => egui::Color32::from_rgb(255, 179, 0),
-                            ListenState::Multi => egui::Color32::from_rgb(46, 139, 87),
-                        });
-                        let listen_response = ui.add_enabled(audio_running, button);
-                        let listen_response = if audio_running {
-                            listen_response
-                        } else {
-                            listen_response.on_disabled_hover_text("Start audio to listen")
-                        };
-                        if listen_response.clicked() {
-                            let multi = ui.input(|i| i.modifiers.command);
-                            let next = apply_card_click(&self.selection, card.channel, multi);
-                            self.set_selection(next);
-                        }
-
-                        // Waveform/scrub window (spec/05 §5.3's per-channel
-                        // Timeline Window, scoped for M2 to just the audio lane
-                        // — SCP/RF lanes land in M3.13): opens or closes a
-                        // separate viewport plotting this channel's full replay
-                        // buffer, scrubbable microphone-tracking-tool-style. Moved here (M2's UX
-                        // resolution) instead of living in the old always-
-                        // visible main-screen strip, so it doesn't compete with
-                        // the grid for space and multiple channels can be open
-                        // at once (spec/05 §5.1: "Timeline Window ... multiple
-                        // may be open"). ASCII label rather than an icon, to
-                        // sidestep the font-coverage gap noted above for
-                        // anything past common emoji like 🎧.
-                        let scrub_open = self.open_waveform_windows.contains(&card.channel);
-                        let scrub_button = egui::Button::new("Scrub").fill(if scrub_open {
-                            egui::Color32::from_rgb(70, 130, 180)
-                        } else {
-                            ui.visuals().widgets.inactive.bg_fill
-                        });
-                        let scrub_response = ui.add_enabled(audio_running, scrub_button);
-                        let scrub_response = if audio_running {
-                            scrub_response
-                        } else {
-                            scrub_response.on_disabled_hover_text("Start audio to scrub")
-                        };
-                        if scrub_response.clicked() {
-                            if scrub_open {
-                                self.open_waveform_windows.remove(&card.channel);
-                            } else {
-                                self.open_waveform_windows.insert(card.channel);
-                            }
-                        }
-                    });
                 });
             });
         });
+
+        // Card clicks are moded by the global Solo toggle (spec/05 §5.2 rev.
+        // 2026-07-17, M3.16) — this one click target spanning the whole card
+        // replaces the removed per-card 🎧/Scrub buttons. Every element
+        // painted inside the frame above only senses hover
+        // (`Sense::hover()`), and `Frame::show` itself defaults to hover
+        // too, so this is the one thing on the card that actually claims
+        // clicks; a stable id keyed on the channel (rather than relying on
+        // widget call order) survives the grid reordering drag-to-reorder
+        // will eventually do (spec/05 §5.2's "drag to reorder").
+        let card_id = ui.id().with(("channel-card", card.channel));
+        let response = ui.interact(outer.response.rect, card_id, egui::Sense::click());
+        if audio_running {
+            let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+            if response.double_clicked() {
+                // Double-click always opens the Timeline Window, even while
+                // Solo mode is armed (spec/05 §5.2: "an escape hatch so the
+                // operator never has to disarm just to inspect a channel
+                // mid-listen"). Never toggles it closed — closing is the
+                // window's own job (OS chrome / `CloseWaveformWindow`), same
+                // as the old Scrub button never closed on a second open
+                // elsewhere while multiple windows were open.
+                //
+                // egui 0.35 has no click delay, so the double-click's first
+                // raw click already ran through the `clicked()` branch below
+                // on its own frame, one frame before `double_clicked()` fires
+                // here — armed, that means this card's plain-click toggle
+                // already mutated (or exclusively replaced) the listen
+                // selection before the operator's actual intent ("just let
+                // me look") is known. Undo that leftover mutation here: if
+                // it was this same card's own *and still-fresh* click that
+                // did it — see `pending_solo_click`'s doc comment for why
+                // both the channel match and the timestamp check are
+                // required — restore the selection and
+                // `solo_awaiting_first_click` to what they were immediately
+                // beforehand.
+                let pending = self.pending_solo_click.take().map(|p| {
+                    (
+                        p.channel,
+                        p.prior_selection,
+                        p.prior_awaiting_first_click,
+                        p.clicked_at,
+                    )
+                });
+                let now = ui.input(|i| i.time);
+                let max_double_click_delay =
+                    ui.ctx().options(|o| o.input_options.max_double_click_delay);
+                if let Some((prior_selection, prior_awaiting_first_click)) =
+                    resolve_double_click_revert(pending, card.channel, now, max_double_click_delay)
+                {
+                    self.set_selection(prior_selection);
+                    self.solo_awaiting_first_click = prior_awaiting_first_click;
+                }
+                self.open_waveform_windows.insert(card.channel);
+            } else if response.clicked() {
+                if self.solo_mode_armed {
+                    // First click after arming replaces the selection
+                    // (exclusive); every click after that is an additive
+                    // toggle (spec/05 §5.2) — see `apply_solo_mode_click`.
+                    let first_click = self.solo_awaiting_first_click;
+                    let prior_selection = self.selection.clone();
+                    self.solo_awaiting_first_click = false;
+                    let next = apply_solo_mode_click(&self.selection, card.channel, first_click);
+                    self.set_selection(next);
+                    // Remember what this click overwrote in case it turns
+                    // out to be the first half of a double-click — see
+                    // `pending_solo_click`'s doc comment.
+                    self.pending_solo_click = Some(PendingSoloClick {
+                        channel: card.channel,
+                        prior_selection,
+                        prior_awaiting_first_click: first_click,
+                        clicked_at: ui.input(|i| i.time),
+                    });
+                } else {
+                    self.open_waveform_windows.insert(card.channel);
+                    // Disarmed clicks never write `pending_solo_click`, but
+                    // one could still be sitting there from before the mode
+                    // was disarmed if this frame raced the disarm somehow;
+                    // any card click that isn't itself the armed toggle
+                    // branch above should never leave a stale record behind
+                    // for a later double-click to (mis)match against — see
+                    // `pending_solo_click`'s doc comment.
+                    self.pending_solo_click = None;
+                }
+            }
+        } else {
+            response.on_hover_text("Start audio to listen or inspect this channel");
+        }
+
+        // Solo highlight ring (spec/05 §5.2: "drawn as a bright accent
+        // highlight ring around every solo'd card so the current listen set
+        // is legible across the whole grid at a glance") — the replacement
+        // for the removed 🎧 button's fill-color indicator as the one place
+        // listen state shows on the card now. Unlike that button, this stays
+        // lit even after Solo mode is disarmed: the mode only changes what a
+        // click does, never what's audible, so the operator must still be
+        // able to see what they're hearing (spec/05 §5.2). Colors match the
+        // old button's fill exactly, so the visual vocabulary is unchanged.
+        if card.listen != ListenState::None {
+            let ring_color = match card.listen {
+                ListenState::Soloed => egui::Color32::from_rgb(255, 179, 0),
+                ListenState::Multi => egui::Color32::from_rgb(46, 139, 87),
+                ListenState::None => unreachable!("guarded by the enclosing if"),
+            };
+            ui.painter().rect_stroke(
+                outer.response.rect.shrink(1.0),
+                4.0,
+                egui::Stroke::new(3.0, ring_color),
+                egui::StrokeKind::Inside,
+            );
+        }
     }
 
     /// Per-channel Timeline windows (spec/05 §5.3): one deferred viewport
@@ -2930,6 +3087,48 @@ impl eframe::App for MictraceApp {
                 } else if ui.button("Start audio").clicked() {
                     self.start_audio();
                 }
+                ui.separator();
+                // Grid Solo mode toggle (spec/05 §5.2 rev. 2026-07-17, §5.4,
+                // M3.16's "global Solo toggle in the transport strip"): arms
+                // or disarms whether a plain card click toggles that
+                // channel's listen state or opens its Timeline Window — see
+                // `show_card`. Fill color carries armed state (amber,
+                // matching the removed 🎧 button's old Soloed-state fill)
+                // rather than an appended glyph, the same font-coverage-safe
+                // convention every other stateful button in this row already
+                // uses; the active-solo count badges the label the same way
+                // `Alerts`'s open-alert count does.
+                let solo_count = match &self.selection {
+                    ListenSelection::Solo(_) => 1,
+                    ListenSelection::Multi(trims) => trims.len(),
+                    ListenSelection::None => 0,
+                };
+                let solo_label = if solo_count > 0 {
+                    format!("Solo ({solo_count})")
+                } else {
+                    "Solo".to_string()
+                };
+                let solo_button = egui::Button::new(solo_label).fill(if self.solo_mode_armed {
+                    egui::Color32::from_rgb(255, 179, 0)
+                } else {
+                    ui.visuals().widgets.inactive.bg_fill
+                });
+                let solo_response = ui.add(solo_button).on_hover_text(
+                    "Arm grid Solo mode (S) — card clicks toggle listen instead of opening \
+                     Timeline. ⌥-click or ⇧S clears all solos.",
+                );
+                if solo_response.clicked() {
+                    // ⌥-click clears the listen selection only, without
+                    // touching whether Solo mode is armed (spec/05 §5.2's
+                    // "⌥-click the toggle (or ⇧S) clears all solos" — a
+                    // distinct action from arming/disarming).
+                    if ui.input(|i| i.modifiers.alt) {
+                        self.set_selection(ListenSelection::None);
+                    } else {
+                        self.set_solo_mode_armed(!self.solo_mode_armed);
+                    }
+                }
+                ui.separator();
                 if ui.button("Patch editor").clicked() {
                     self.show_patch_editor = !self.show_patch_editor;
                 }
@@ -2942,7 +3141,7 @@ impl eframe::App for MictraceApp {
                 // Sidebar tab toggle + badge count (spec/05 §5.8). Fill
                 // color carries the "has active alerts" state rather than an
                 // appended glyph — same font-coverage-safe convention the
-                // 🎧 listen button's fill already uses.
+                // Solo toggle's armed-state fill already uses.
                 let alerts_label = if alert_badge > 0 {
                     format!("Alerts ({alert_badge})")
                 } else {
@@ -3205,7 +3404,8 @@ impl eframe::App for MictraceApp {
 
         // Per-channel waveform/scrub windows (spec/05 §5.3, M2's UX
         // resolution) — one deferred viewport per entry in
-        // `open_waveform_windows`, toggled from each card's "Scrub" button.
+        // `open_waveform_windows`, opened by a card click/double-click
+        // (spec/05 §5.2, M3.16 — see `show_card`).
         self.show_waveform_windows(&ctx);
 
         if self.show_diagnostics {

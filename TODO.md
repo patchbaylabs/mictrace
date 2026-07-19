@@ -790,13 +790,38 @@ program material found it practically imperceptible for this product's actual us
       module doc calls `process_block` a tick-path function (61.2 µs, unchanged from
       baseline — that bench target doesn't exercise the decimator at all, so this
       change couldn't have moved it; `tick.rs`/`EngineTick` itself was not touched).)_
-- [ ] **M3.16** Grid interaction rework to moded solo (05 §5.2 rev. 2026-07-17):
+- [x] (2026-07-18) **M3.16** Grid interaction rework to moded solo (05 §5.2 rev. 2026-07-17):
       global Solo toggle in the transport strip (`S`, amber when armed, active-solo
       count badge, ⌥-click/`⇧S` clears); armed = click toggles solo with accent
       highlight ring (first click exclusive, then additive), off = click opens the
       channel's Timeline/scrub window; double-click opens it in any mode; listen
       selection persists across mode changes. Removes the per-card 🎧 and "Scrub"
       buttons (M1.8 + M2.7 follow-up). Mixbus/`ListenSelection` unchanged — UI-only.
+      _(`mictrace-desktop` only, no `mictrace-engine`/hot-tick-path touched. New
+      `App` fields `solo_mode_armed`/`solo_awaiting_first_click`; new `UiCommand`s
+      `ToggleSoloMode`/`ClearAllSolos` bound to `S`/`⇧S` in `keymap.rs`. `show_card`
+      drops the old 🎧/Scrub button row entirely and instead senses one
+      `Sense::click()` region over the whole card (`ui.interact` on the frame's
+      allocated rect, since every element painted inside only senses hover):
+      `double_clicked()` always opens the channel's Timeline window regardless of
+      mode (never toggles it closed — closing stays the window's own job);
+      otherwise a plain click either toggles solo (armed, via new
+      `viewmodel::apply_solo_mode_click` — first click after arming replaces the
+      selection exclusively, every click after that reuses `apply_card_click`'s
+      existing multi-modifier additive-toggle path) or opens the Timeline window
+      (disarmed). The removed button's fill-color listen indicator is replaced by
+      a painted accent ring around any card in the current listen selection
+      (`card.listen != None`) — deliberately independent of `solo_mode_armed` so
+      it stays visible after disarming, since the mode changes what clicks do,
+      never what's audible (spec's own wording). Transport strip gained a `Solo`
+      button (amber fill when armed, `(N)` active-solo-count suffix matching the
+      `Alerts` panel's badge convention, ⌥-click clears without touching armed
+      state) in the toolbar row M2.7's follow-up already established as this
+      codebase's persistent transport strip. Keyboard `ToggleSoloFocused`/
+      `ToggleMultiFocused` (Space/⌘-Space on the focused card) were left as-is —
+      out of this task's explicitly click-scoped rework. `cargo fmt --all`,
+      `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test
+      --workspace` all clean.)_
 
 **Gate:** 07 §M3 — fixture precision ≥ 0.9 / recall ≥ 0.8 per class (real corpus);
 LTC locks within 2 frames on all fps fixtures; every fired alert replayable in one
