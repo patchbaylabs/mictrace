@@ -28,6 +28,7 @@ use std::time::Duration;
 
 use mictrace_core::alerts::{AlertEvent, AlertKind, AlertStatus, LikelyCause, SampleTime};
 use mictrace_core::project::ChannelEntry;
+use serde::{Deserialize, Serialize};
 
 /// Local-operator placeholder for `Acked`/`Dismissed`'s `by` field, pending
 /// M4's `ClientName` — mirrors `mictrace_core::alerts`' own documented scope
@@ -35,7 +36,7 @@ use mictrace_core::project::ChannelEntry;
 pub const LOCAL_OPERATOR: &str = "local";
 
 /// spec/05 §5.8: "Alert sound configurable per kind (off / soft / loud)".
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SoundLevel {
     Off,
     Soft,
@@ -78,7 +79,7 @@ impl SoundLevel {
 /// engine actually evaluates today (M3.9's scope cut: `Battery`/`LowRf` need
 /// `TelemetrySample`, which lands in M5.1) get a control — those two always
 /// read `Off` and are never consulted.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct AlertSoundSettings {
     pub peak: SoundLevel,
     pub scp: SoundLevel,

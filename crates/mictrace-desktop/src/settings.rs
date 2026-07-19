@@ -14,6 +14,7 @@
 
 use mictrace_core::alerts::{AlertKind, AlertThresholds};
 use mictrace_server::device::{DeviceInfo, DeviceKind};
+use serde::{Deserialize, Serialize};
 
 use crate::alerts_panel::AlertSoundSettings;
 
@@ -35,7 +36,7 @@ const SILENCE_HOLD_RANGE: std::ops::RangeInclusive<u16> = 0..=60;
 /// comment for the same caveat). `None` for either device means "use the OS
 /// default," matching `capture::start`'s existing fallback behavior so
 /// opening this screen is never required just to get audio running.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioSettings {
     pub input_device: Option<String>,
     pub output_device: Option<String>,

@@ -11,7 +11,7 @@ use mictrace_core::alerts::{
 use mictrace_core::diagnostics::LogRing;
 use mictrace_core::marked_events::{FeatureSlice, MarkedEvent};
 use mictrace_core::patch::Patch;
-use mictrace_core::project::ChannelEntry;
+use mictrace_core::project::{ChannelEntry, Project};
 use mictrace_engine::decimate::{TimelinePoint, WaveformColumn};
 use mictrace_engine::ltc::LtcFrame;
 use mictrace_engine::mixbus::ListenSelection;
@@ -33,6 +33,7 @@ use crate::keymap::{command_for_key, UiCommand};
 use crate::ltc_window::{build_ltc_readout, digit_segments, LtcReadoutState, SEGMENT_ENDPOINTS};
 use crate::patch_editor;
 use crate::settings::{self, AudioSettings};
+use crate::show_file::{self, ShowFile};
 use crate::timeline_window::{
     fault_class_label, fault_class_options, feature_samples_from_pcm, TimelineDragState,
 };
@@ -679,8 +680,25 @@ pub struct MictraceApp {
     process_ram_bytes: Option<u64>,
     process_ram_last_refresh: Instant,
 
-    channels: Vec<ChannelEntry>,
+    /// Shared with the Patch Editor viewport (`Arc<Mutex<Patch>>`'s own
+    /// pattern, right below) so renaming a channel there is visible back
+    /// here the next frame without a `UiCommand` round trip.
+    channels: Arc<Mutex<Vec<ChannelEntry>>>,
     patch: Arc<Mutex<Patch>>,
+    /// Show-file save/load (`show_file::ShowFile`, pulled forward from its
+    /// later-milestone home — see `TODO.md`'s cross-cutting entry). `None`
+    /// until the first Save/Save As/Open — plain "Save Show" then reuses
+    /// this path instead of prompting again.
+    current_show_path: Option<PathBuf>,
+    show_file_error: Option<String>,
+    /// macOS-native File menu (see `native_menu.rs`) — other platforms use
+    /// the in-window egui menu instead (`ui()`'s menu bar code). `None` in
+    /// unit test builds: `muda` can only create menu items on the real
+    /// process main thread, which `cargo test`'s harness threads aren't —
+    /// tests never drive `ui()` anyway, so `install_native_menu` skips the
+    /// real `muda` calls entirely under `cfg(test)` rather than panicking.
+    #[cfg(target_os = "macos")]
+    native_menu: Option<crate::native_menu::NativeMenu>,
     selection: ListenSelection,
     shared_selection: SharedSelection,
     focused_index: usize,
@@ -911,16 +929,69 @@ fn active_channel_count(device_channel_count: u16, active_input_channels: Option
     active_input_channels.map_or(device_channel_count, |n| n.clamp(1, device_channel_count))
 }
 
+/// Real app runs install the native menu; `cargo test`'s harness threads
+/// aren't `muda`'s required main thread and unit tests never drive `ui()`
+/// (where it'd be polled) anyway, so skip the real call under `cfg(test)`.
+#[cfg(target_os = "macos")]
+fn install_native_menu() -> Option<crate::native_menu::NativeMenu> {
+    #[cfg(test)]
+    {
+        None
+    }
+    #[cfg(not(test))]
+    {
+        Some(crate::native_menu::NativeMenu::install())
+    }
+}
+
+/// A brand-new show's starting grid: sized to whichever input device is the
+/// OS default (falling back to `FALLBACK_CHANNEL_COUNT`), 1:1 patched.
+/// Shared by `new()` (no show file to load, or the remembered one is
+/// missing/corrupt) and the File menu's "New".
+fn default_channels_and_patch(devices: &[DeviceInfo]) -> (Vec<ChannelEntry>, Patch) {
+    let channel_count = devices
+        .iter()
+        .find(|d| d.kind == DeviceKind::Input && d.is_default)
+        .map_or(FALLBACK_CHANNEL_COUNT, |d| d.channels)
+        .clamp(1, MAX_CHANNEL_COUNT);
+    let channels = build_channel_entries(channel_count);
+    let mut patch = Patch::new();
+    patch.map_one_to_one(channel_count);
+    (channels, patch)
+}
+
 impl MictraceApp {
     pub fn new(devices: Vec<DeviceInfo>, log_ring: LogRing, options: CliOptions) -> Self {
-        let channel_count = devices
-            .iter()
-            .find(|d| d.kind == DeviceKind::Input && d.is_default)
-            .map_or(FALLBACK_CHANNEL_COUNT, |d| d.channels)
-            .clamp(1, MAX_CHANNEL_COUNT);
-        let channels: Vec<ChannelEntry> = build_channel_entries(channel_count);
-        let mut patch = Patch::new();
-        patch.map_one_to_one(channel_count);
+        let (mut channels, mut patch) = default_channels_and_patch(&devices);
+        let mut audio_settings = AudioSettings::default();
+        let mut alert_thresholds = AlertThresholds::default();
+        let mut alert_sound_settings = AlertSoundSettings::default();
+        // "open the previously opened show file when opening, if it doesn't
+        // exist then start new" — the remembered path is only ever written
+        // by a successful Save/Save As/Open (see `show_file::remember_last_show_path`),
+        // so a missing file here just means "nothing to reopen," not an error.
+        let mut current_show_path = None;
+        let mut show_file_error = None;
+        if let Some(last_path) = show_file::last_show_path() {
+            if last_path.is_file() {
+                match ShowFile::load(&last_path) {
+                    Ok(show) => {
+                        patch = show.project.patch;
+                        channels = show.project.channels;
+                        audio_settings = show.audio_settings;
+                        alert_thresholds = show.alert_thresholds;
+                        alert_sound_settings = show.alert_sound_settings;
+                        current_show_path = Some(last_path);
+                    }
+                    Err(e) => {
+                        show_file_error = Some(format!(
+                            "Failed to reopen last show ({}): {e}",
+                            last_path.display()
+                        ));
+                    }
+                }
+            }
+        }
 
         Self {
             devices,
@@ -929,15 +1000,19 @@ impl MictraceApp {
             show_diagnostics: false,
             show_patch_editor: false,
             show_settings: false,
-            audio_settings: Arc::new(Mutex::new(AudioSettings::default())),
+            audio_settings: Arc::new(Mutex::new(audio_settings)),
             diagnostics_stats: None,
             diagnostics_last_refresh: Instant::now(),
             occupancy_history: OccupancyHistory::default(),
             occupancy_peak_frac: 0.0,
             process_ram_bytes: None,
             process_ram_last_refresh: Instant::now(),
-            channels,
+            channels: Arc::new(Mutex::new(channels)),
             patch: Arc::new(Mutex::new(patch)),
+            current_show_path,
+            show_file_error,
+            #[cfg(target_os = "macos")]
+            native_menu: install_native_menu(),
             selection: ListenSelection::None,
             shared_selection: SharedSelection::default(),
             focused_index: 0,
@@ -966,12 +1041,150 @@ impl MictraceApp {
             pending_marked_events: Arc::new(Mutex::new(Vec::new())),
             window_sizes: Arc::new(Mutex::new(WindowSizes::default())),
             show_alerts_panel: false,
-            alert_sound_settings: Arc::new(Mutex::new(AlertSoundSettings::default())),
-            alert_thresholds: Arc::new(Mutex::new(AlertThresholds::default())),
+            alert_sound_settings: Arc::new(Mutex::new(alert_sound_settings)),
+            alert_thresholds: Arc::new(Mutex::new(alert_thresholds)),
             alert_ack_all_confirm: false,
             show_big_ltc: false,
             big_ltc_always_on_top: Arc::new(AtomicBool::new(false)),
             ltc_frame: None,
+        }
+    }
+
+    /// Snapshots current channel names/patch (spec/04 §4.1) plus the
+    /// desktop-only settings an operator would otherwise re-enter every
+    /// session. `marked_events` is left empty — it's session/replay-clock
+    /// scoped (see `AudioSession::marked_events`'s doc comment) and has no
+    /// stable meaning outside a running session yet.
+    fn build_show_file(&self) -> ShowFile {
+        ShowFile {
+            project: Project {
+                patch: self.patch.lock().unwrap_or_else(|p| p.into_inner()).clone(),
+                channels: self
+                    .channels
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone(),
+                marked_events: Vec::new(),
+            },
+            audio_settings: self
+                .audio_settings
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone(),
+            alert_thresholds: *self
+                .alert_thresholds
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()),
+            alert_sound_settings: *self
+                .alert_sound_settings
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()),
+        }
+    }
+
+    /// Applies a loaded show file back onto live state — same shared
+    /// `Arc<Mutex<>>` fields the Patch Editor/Settings viewports already
+    /// mutate, so an open Patch Editor picks up the new names/patch the very
+    /// next frame. Audio device/buffer changes only take effect the next
+    /// time audio is started (same caveat `settings::show`'s banner already
+    /// documents).
+    fn apply_show_file(&mut self, show: ShowFile) {
+        *self.patch.lock().unwrap_or_else(|p| p.into_inner()) = show.project.patch;
+        let channel_count = {
+            let mut channels_guard = self.channels.lock().unwrap_or_else(|p| p.into_inner());
+            *channels_guard = show.project.channels;
+            channels_guard.len()
+        };
+        self.focused_index = self.focused_index.min(channel_count.saturating_sub(1));
+        *self
+            .audio_settings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = show.audio_settings;
+        *self
+            .alert_thresholds
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = show.alert_thresholds;
+        *self
+            .alert_sound_settings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = show.alert_sound_settings;
+    }
+
+    /// File menu "New": discards the current show in memory (back to a
+    /// fresh default grid, same as a first launch with nothing to reopen)
+    /// without touching whatever's on disk — the remembered show path
+    /// (`show_file::last_show_path`) is only updated by a successful Save/
+    /// Save As/Open, so quitting right after New still reopens whatever was
+    /// last actually saved next launch, not this discarded one.
+    fn new_show(&mut self) {
+        let (channels, patch) = default_channels_and_patch(&self.devices);
+        *self.channels.lock().unwrap_or_else(|p| p.into_inner()) = channels;
+        *self.patch.lock().unwrap_or_else(|p| p.into_inner()) = patch;
+        self.focused_index = 0;
+        *self
+            .audio_settings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = AudioSettings::default();
+        *self
+            .alert_thresholds
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = AlertThresholds::default();
+        *self
+            .alert_sound_settings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = AlertSoundSettings::default();
+        self.current_show_path = None;
+        self.show_file_error = None;
+    }
+
+    /// File menu "Save": reuses `current_show_path` once set, otherwise
+    /// falls back to the same Save-As dialog `save_show_as` uses — so a
+    /// fresh session's first Save still prompts exactly once.
+    fn save_show(&mut self) {
+        match self.current_show_path.clone() {
+            Some(path) => self.write_show_to(&path),
+            None => self.save_show_as(),
+        }
+    }
+
+    fn save_show_as(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Save Show")
+            .set_file_name("show.mictrace")
+            .add_filter("mictrace show", &["mictrace"])
+            .save_file()
+        {
+            self.write_show_to(&path);
+        }
+    }
+
+    fn write_show_to(&mut self, path: &Path) {
+        let show = self.build_show_file();
+        match show.save(path) {
+            Ok(()) => {
+                show_file::remember_last_show_path(path);
+                self.current_show_path = Some(path.to_path_buf());
+                self.show_file_error = None;
+            }
+            Err(e) => self.show_file_error = Some(format!("Failed to save show: {e}")),
+        }
+    }
+
+    fn open_show(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Open Show")
+            .add_filter("mictrace show", &["mictrace"])
+            .pick_file()
+        {
+            match ShowFile::load(&path) {
+                Ok(show) => {
+                    self.apply_show_file(show);
+                    show_file::remember_last_show_path(&path);
+                    self.current_show_path = Some(path);
+                    self.show_file_error = None;
+                }
+                Err(e) => self.show_file_error = Some(format!("Failed to open show: {e}")),
+            }
         }
     }
 
@@ -1036,11 +1249,16 @@ impl MictraceApp {
                 // "Unpatched" one by one in the Patch Editor.
                 let capped_channel_count =
                     active_channel_count(device_channel_count, settings.active_input_channels);
-                resize_channels_for_device(
-                    &mut self.channels,
-                    &mut self.focused_index,
-                    capped_channel_count,
-                );
+                let channel_count = {
+                    let mut channels_guard =
+                        self.channels.lock().unwrap_or_else(|p| p.into_inner());
+                    resize_channels_for_device(
+                        &mut channels_guard,
+                        &mut self.focused_index,
+                        capped_channel_count,
+                    );
+                    channels_guard.len()
+                };
                 // `map_one_to_one` only ever runs once, at `new()`, sized to
                 // whatever device was the OS default at app launch —
                 // switching to a bigger device (or raising the Active Input
@@ -1053,7 +1271,6 @@ impl MictraceApp {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .ensure_default_mapping(capped_channel_count);
-                let channel_count = self.channels.len();
 
                 // Low-memory guard (spec/01 §memory budget, M2.8): warn —
                 // advisory only, the session still starts — when the
@@ -1431,7 +1648,8 @@ impl MictraceApp {
         let sample_rate = session.capture.sample_rate();
 
         let mut fired: Vec<AlertEvent> = Vec::new();
-        for ch in &self.channels {
+        let channels_guard = self.channels.lock().unwrap_or_else(|p| p.into_inner());
+        for ch in channels_guard.iter() {
             let meter = meters
                 .iter()
                 .find(|m| m.channel == u32::from(ch.id))
@@ -1450,6 +1668,7 @@ impl MictraceApp {
             };
             fired.extend(session.alert_engine.evaluate(&reading));
         }
+        drop(channels_guard);
         if fired.is_empty() {
             return;
         }
@@ -1491,14 +1710,16 @@ impl MictraceApp {
             return events;
         }
 
+        let channels_guard = self.channels.lock().unwrap_or_else(|p| p.into_inner());
         let rows = self.audio.as_ref().map_or_else(Vec::new, |session| {
             alerts_panel::build_alert_rows(
                 events.iter(),
-                &self.channels,
+                &channels_guard,
                 session.transport_view.snapshot().live_edge,
                 session.capture.sample_rate(),
             )
         });
+        drop(channels_guard);
 
         let mut actions = Vec::new();
         egui::Panel::right("alerts-panel")
@@ -1629,20 +1850,23 @@ impl MictraceApp {
             }
             _ => {}
         }
-        if self.channels.is_empty() {
-            return;
-        }
-        let count = self.channels.len();
+        let (count, focused_channel) = {
+            let channels_guard = self.channels.lock().unwrap_or_else(|p| p.into_inner());
+            if channels_guard.is_empty() {
+                return;
+            }
+            (channels_guard.len(), channels_guard[self.focused_index].id)
+        };
         match cmd {
             UiCommand::FocusNext => self.focused_index = (self.focused_index + 1) % count,
             UiCommand::FocusPrev => self.focused_index = (self.focused_index + count - 1) % count,
             UiCommand::ToggleSoloFocused => {
-                let channel = u32::from(self.channels[self.focused_index].id);
+                let channel = u32::from(focused_channel);
                 let next = apply_card_click(&self.selection, channel, false);
                 self.set_selection(next);
             }
             UiCommand::ToggleMultiFocused => {
-                let channel = u32::from(self.channels[self.focused_index].id);
+                let channel = u32::from(focused_channel);
                 let next = apply_card_click(&self.selection, channel, true);
                 self.set_selection(next);
             }
@@ -2157,12 +2381,13 @@ impl MictraceApp {
         // anyway so a future close-request handler can safely shrink the
         // real set mid-loop without this needing to change.
         for channel in self.open_waveform_windows.clone() {
-            let Some((channel_id, name)) = self
-                .channels
-                .iter()
-                .find(|ch| u32::from(ch.id) == channel)
-                .map(|ch| (ch.id, ch.name.clone()))
-            else {
+            let Some((channel_id, name)) = ({
+                let channels_guard = self.channels.lock().unwrap_or_else(|p| p.into_inner());
+                channels_guard
+                    .iter()
+                    .find(|ch| u32::from(ch.id) == channel)
+                    .map(|ch| (ch.id, ch.name.clone()))
+            }) else {
                 continue;
             };
             let waveforms = waveforms.clone();
@@ -3050,6 +3275,57 @@ fn paint_seven_segment_clock(
 impl eframe::App for MictraceApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // Show file (channel names/patch/settings, spec/04 §4.6) — pulled
+        // forward from its later-milestone home for testing convenience
+        // (TODO.md's cross-cutting entry). macOS gets a real native menu
+        // bar (`native_menu.rs`, polled below); other platforms fall back
+        // to this in-window egui one — a genuine native menu there needs
+        // per-window-handle wiring this codebase can't verify
+        // cross-platform in this environment yet.
+        #[cfg(not(target_os = "macos"))]
+        egui::Panel::top("menu_bar").show(ui, |ui| {
+            egui::MenuBar::new().ui(ui, |ui| {
+                ui.menu_button("File", |ui| {
+                    if ui.button("New").clicked() {
+                        self.new_show();
+                        ui.close();
+                    }
+                    if ui.button("Open…").clicked() {
+                        self.open_show();
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Save").clicked() {
+                        self.save_show();
+                        ui.close();
+                    }
+                    if ui.button("Save As…").clicked() {
+                        self.save_show_as();
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Quit").clicked() {
+                        ui.close();
+                        ui.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                });
+            });
+        });
+        // Same actions, dispatched from the native File menu's click events
+        // instead of egui buttons — see `native_menu.rs`'s doc comment for
+        // why this is macOS-only. At most one per frame, same "poll a queue"
+        // shape as `pending_ui_commands` below. No `Quit` arm: the app
+        // menu's native Quit item terminates the process directly, without
+        // ever reaching this event loop.
+        #[cfg(target_os = "macos")]
+        if let Some(action) = self.native_menu.as_ref().and_then(|m| m.poll()) {
+            match action {
+                crate::native_menu::FileMenuAction::New => self.new_show(),
+                crate::native_menu::FileMenuAction::Open => self.open_show(),
+                crate::native_menu::FileMenuAction::Save => self.save_show(),
+                crate::native_menu::FileMenuAction::SaveAs => self.save_show_as(),
+            }
+        }
         ctx.input(|i| {
             for event in &i.events {
                 if let egui::Event::Key {
@@ -3131,7 +3407,10 @@ impl eframe::App for MictraceApp {
         let open_alerts = self.render_alerts_panel(ui);
         let alert_badge = alerts_panel::badge_count(open_alerts.iter());
         let alert_tints = alerts_panel::card_tints(open_alerts.iter());
-        let cards = build_channel_cards(&self.channels, &meters, &self.selection, &alert_tints);
+        let cards = {
+            let channels_guard = self.channels.lock().unwrap_or_else(|p| p.into_inner());
+            build_channel_cards(&channels_guard, &meters, &self.selection, &alert_tints)
+        };
 
         egui::CentralPanel::default().show(ui, |ui| {
             ui.heading("mictrace");
@@ -3252,6 +3531,9 @@ impl eframe::App for MictraceApp {
             if let Some(err) = &self.audio_error {
                 ui.colored_label(egui::Color32::RED, err);
             }
+            if let Some(err) = &self.show_file_error {
+                ui.colored_label(egui::Color32::RED, err);
+            }
             // M2.8's low-memory guard: advisory, so it's a warning banner
             // here (not routed through `audio_error`, which is red/fatal)
             // rather than blocking session start. Full RAM/channel
@@ -3299,7 +3581,7 @@ impl eframe::App for MictraceApp {
                 .audio
                 .as_ref()
                 .map(|a| a.capture.input_rings().len() as u16)
-                .unwrap_or(self.channels.len() as u16);
+                .unwrap_or_else(|| channels.lock().unwrap_or_else(|p| p.into_inner()).len() as u16);
             let pending = self.pending_ui_commands.clone();
             let window_sizes = self.window_sizes.clone();
             let initial_size = window_sizes
@@ -3337,8 +3619,14 @@ impl eframe::App for MictraceApp {
                         ctx.request_repaint_of(egui::ViewportId::ROOT);
                     }
                     egui::CentralPanel::default().show(ui, |ui| {
-                        let mut guard = patch.lock().unwrap_or_else(|p| p.into_inner());
-                        patch_editor::show(ui, &mut guard, &channels, device_input_count);
+                        let mut patch_guard = patch.lock().unwrap_or_else(|p| p.into_inner());
+                        let mut channels_guard = channels.lock().unwrap_or_else(|p| p.into_inner());
+                        patch_editor::show(
+                            ui,
+                            &mut patch_guard,
+                            &mut channels_guard,
+                            device_input_count,
+                        );
                     });
                 },
             );
@@ -4038,8 +4326,9 @@ mod tests {
     fn default_channels_and_patch_share_the_same_indexing() {
         let app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
         let patch = app.patch.lock().unwrap_or_else(|p| p.into_inner());
-        assert!(!app.channels.is_empty());
-        for ch in &app.channels {
+        let channels = app.channels.lock().unwrap_or_else(|p| p.into_inner());
+        assert!(!channels.is_empty());
+        for ch in channels.iter() {
             assert_eq!(
                 patch.input_for_channel(ch.id),
                 Some(ch.id),

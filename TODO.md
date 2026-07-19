@@ -1105,3 +1105,37 @@ consistent; snapshot round-trip; fusion + drift tests).
       "programmatic consumption" consumer / a third seed-corpus acquisition path
       (alongside §8.9's Phase 1 bench-record and Phase 2 app-is-the-rig) in the
       same PR — spec wins over this file, so update it there too.
+- [x] (2026-07-19) **X.10** Patch Editor: per-channel name text fields (05 §5.2/§5.9).
+      Show file save/load — channel names, patch, audio/alert settings — via a new
+      `mictrace-desktop::show_file::ShowFile` wrapping `mictrace_core::project::Project`
+      (spec/04 §4.6); File menu (New/Open…/Save/Save As…), native macOS app-menu +
+      File menu bar via `muda`, in-window egui menu on other platforms; last-opened
+      show auto-reopens on launch (missing file → start new, never an error).
+      _(Pulled forward from its natural M4/M5-ish home — testing needed channel
+      names/patch/settings to survive an app restart well before those land.
+      `Project`'s save/load/autosave already existed from M1.6 but nothing in
+      `mictrace-desktop` loaded or saved one yet; `ShowFile` composes it with
+      desktop-only settings (`AudioSettings`, `AlertThresholds`,
+      `AlertSoundSettings`) rather than adding them to `Project` itself, since
+      those are desktop UI state and `mictrace-core` can't depend on
+      `mictrace-desktop` types (dependency direction, AGENTS.md). `channels` moved
+      from a plain `Vec` to `Arc<Mutex<Vec<ChannelEntry>>>` on `MictraceApp`,
+      mirroring the existing `patch: Arc<Mutex<Patch>>` pattern, so the Patch
+      Editor's deferred viewport can rename channels live. `marked_events` is
+      deliberately left out of the show file — it's session/replay-clock scoped
+      (`AudioSession::marked_events`'s own doc comment), with no stable meaning
+      outside a running session yet.
+      Native macOS menu chosen over a fully cross-platform native one: `muda`'s
+      no-window-handle `init_for_nsapp()` only exists on macOS (the menu bar is
+      process-global there); Windows/Linux would each need per-window-handle
+      wiring this codebase can't verify cross-platform in this environment, so
+      those platforms keep the in-window egui menu until that lands. The first
+      cut of the native menu only kept cloned `MenuId`s and let the `Menu`/
+      `Submenu`/`MenuItem` values drop at the end of `install()` — `muda` ties
+      its click-dispatch bookkeeping to those objects staying alive, so the
+      still-attached native items pointed at freed state and aborted the process
+      the moment "Save As…" was actually clicked (found via a real click +
+      macOS crash report, not caught by `cargo test`/`clippy` — muda also can't
+      run off the main thread, so the native menu is skipped entirely under
+      `cfg(test)`). Fixed by holding every item as a `NativeMenu` struct field
+      for the app's lifetime, matching `muda`'s own example convention.)_
