@@ -1,0 +1,6 @@
+# Makes `cargo xtask <cmd>` (as documented throughout AGENTS.md, TODO.md,
+# spec/, and README.md) actually resolve -- the standard cargo-xtask pattern.
+# Cargo picks this up from any directory inside the workspace, so the alias
+# works regardless of cwd.
+[alias]
+xtask = "run --package xtask --"

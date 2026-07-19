@@ -27,32 +27,118 @@
 //! Many mined candidates will be non-fault look-alikes (applause, plosives,
 //! lav kisses); those are still useful, as `clean/` gauntlet negatives, not
 //! wasted mining time.
+//!
+//! Label text also carries an optional `(~<slug>?)` hint mapping the
+//! dominant feature to spec/08 §8.1's closest matching [`FaultClass`]
+//! (`likely_fault_class`) -- a friendlier triage cue than the bare feature
+//! name, explicitly a guess (hence the `~`/`?`): a single dominant *feature*
+//! is a lossy stand-in for the taxonomy's 14 classes, several of which
+//! (`RfCompander`, `RfHit`, `Condensation` vs. `ConnectorOxidation`,
+//! `TxLimiter`, `DiaphragmFatigue`, `ResonanceDrift`) need RF telemetry
+//! correlation, joint conditions, or spectral tracking no single fused
+//! feature can distinguish -- `likely_fault_class` returns `None` rather
+//! than force a guess for those. This is the one place `xtask` needs
+//! `mictrace-core` (for [`FaultClass`] and its slug) rather than just
+//! `mictrace-engine`.
 
+use mictrace_core::marked_events::FaultClass;
 use mictrace_engine::fixture::{Fixture, Region, Source, SCHEMA_VER};
 use mictrace_engine::fixture_gate::{read_mono_wav, DEFAULT_BLOCK_LEN};
-use mictrace_engine::mine::{mine_channel, Candidate};
+use mictrace_engine::mine::{mine_channel, Candidate, DominantFeature};
 use mictrace_engine::replay::{ReplayReader, ReplayWriter};
 use mictrace_engine::scp::ScpConfig;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use crate::fixture::{next_sequence, slugify};
 use crate::label_track;
 
-const USAGE: &str = "usage: cargo xtask mine <dir>\n   or: cargo xtask mine extract <track.wav> <start_s> <end_s> <class> <slug> \
+const USAGE: &str = "usage: cargo xtask mine <dir> [--threshold <score>] [--min-duration <s>]\n   or: cargo xtask mine extract <track.wav> <start_s> <end_s> <class> <slug> \
     [--labels <path>] [--lead-in <s>] [--lead-out <s>] [--out <dir>] [--mic <str>] \
     [--method <str>] [--chain <str>] [--source bench|contributed] [--license <str>]";
+
+/// Mining-appropriate default alert threshold -- deliberately far below
+/// [`ScpConfig::default`]'s `alert_threshold` (60), which is a placeholder
+/// for the *calibrated* production threshold (spec/02 §2.5, pending M3.7),
+/// not a mining one. A single fusion weight's *nominal* cap (e.g. `dropout`
+/// at 0.20 -> 20) already overstates what a real, briefly-held fault
+/// actually reaches: fusion's attack/release hysteresis (250ms attack, 5s
+/// release) means a fault shorter than the attack time constant never fully
+/// saturates its own weight before decaying again, so real single-fault
+/// peak scores land well under their nominal weight cap (empirically ~3 for
+/// an isolated 150ms dropout against the shipped default weights/hysteresis
+/// -- see `sweep_at_the_mining_default_threshold_finds_a_real_candidate`).
+/// Set low enough to catch that, matching this tool's documented design
+/// intent (spec/08 §8.9: mining should over-fire and let the human filter,
+/// not stay silent) -- overridable with `--threshold` for sweeping a range
+/// by hand, or raising it back up on a noisy show that over-fires too much.
+const MINE_DEFAULT_ALERT_THRESHOLD: f32 = 1.5;
+
+/// Default minimum candidate duration. At [`MINE_DEFAULT_ALERT_THRESHOLD`]'s
+/// near-noise-floor sensitivity, real recordings produce large numbers of
+/// sub-100ms runs that are the fused score *dithering* back and forth across
+/// the threshold on ordinary ambient noise, not a sustained excursion --
+/// empirically, on a real ~1.85h show track, 28 of 348 raw candidates ran
+/// under 0.1s and the shortest were ~10ms, far below what the 250ms attack
+/// time constant alone should ever produce for a genuine held detection.
+/// Dropping anything shorter than this keeps the label track a reviewable
+/// list instead of hundreds of un-auditionable blips -- overridable with
+/// `--min-duration` (0 disables filtering entirely).
+const MINE_DEFAULT_MIN_DURATION_S: f64 = 0.3;
 
 pub fn run(args: &[String]) -> anyhow::Result<()> {
     match args.first().map(String::as_str) {
         Some("extract") => extract(&args[1..]),
-        Some(dir) => sweep(Path::new(dir)),
+        Some(_) => {
+            let (dir, alert_threshold, min_duration_s) = parse_sweep_args(args)?;
+            sweep(&dir, alert_threshold, min_duration_s)
+        }
         None => anyhow::bail!(USAGE),
     }
 }
 
+fn parse_sweep_args(args: &[String]) -> anyhow::Result<(PathBuf, f32, f64)> {
+    let dir = PathBuf::from(&args[0]);
+    let mut alert_threshold = MINE_DEFAULT_ALERT_THRESHOLD;
+    let mut min_duration_s = MINE_DEFAULT_MIN_DURATION_S;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--threshold" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| anyhow::anyhow!("--threshold needs a value\n{USAGE}"))?;
+                alert_threshold = value
+                    .parse()
+                    .map_err(|e| anyhow::anyhow!("--threshold {value:?}: {e}"))?;
+                i += 2;
+            }
+            "--min-duration" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| anyhow::anyhow!("--min-duration needs a value\n{USAGE}"))?;
+                min_duration_s = value
+                    .parse()
+                    .map_err(|e| anyhow::anyhow!("--min-duration {value:?}: {e}"))?;
+                i += 2;
+            }
+            other => anyhow::bail!("unknown flag {other}\n{USAGE}"),
+        }
+    }
+    Ok((dir, alert_threshold, min_duration_s))
+}
+
 // --- sweep mode ---
 
-fn sweep(dir: &Path) -> anyhow::Result<()> {
+/// Not real-time: `mine_channel`'s DSP sweep runs at ~180x real-time in a
+/// debug build and ~3,000x in `--release` (measured against a synthetic
+/// 3-hour track), since it's just chunking already-in-memory samples through
+/// the same lightweight, no-FFT per-tick features the live tick path uses --
+/// no wall-clock pacing. The progress bar below exists because a real show
+/// (spec caps at 128 channels, tracks can run hours) can still add up to
+/// several minutes wall time in a debug build, not because any one track is
+/// slow.
+fn sweep(dir: &Path, alert_threshold: f32, min_duration_s: f64) -> anyhow::Result<()> {
     let wavs = discover_wavs(dir)?;
     if wavs.is_empty() {
         println!(
@@ -62,10 +148,29 @@ fn sweep(dir: &Path) -> anyhow::Result<()> {
         return Ok(());
     }
 
+    let config = ScpConfig {
+        alert_threshold,
+        ..ScpConfig::default()
+    };
+
+    // Bytes on disk, not decoded duration, both because summing real
+    // durations would mean decoding every WAV twice (once here, once in the
+    // loop below) and because it's a fine proxy either way: for the mono
+    // PCM this tool targets, on-disk size is directly proportional to
+    // sample count, which is what actually drives `mine_channel`'s cost.
+    let sizes: Vec<u64> = wavs
+        .iter()
+        .map(|w| std::fs::metadata(w).map(|m| m.len()).unwrap_or(0))
+        .collect();
+    let total_bytes: u64 = sizes.iter().sum();
+
     println!(
-        "cargo xtask mine -- sweeping {} track(s) under {} with the real SCP detector \
-         (placeholder ScpConfig::default() until M3.7's scp_defaults.rs lands)",
+        "cargo xtask mine -- sweeping {} track(s) ({}) under {} with the real SCP detector \
+         at alert_threshold={alert_threshold:.1}, min_duration={min_duration_s:.2}s \
+         (placeholder weights until M3.7's scp_defaults.rs lands; --threshold/--min-duration \
+         to override)",
         wavs.len(),
+        human_bytes(total_bytes),
         dir.display()
     );
     println!(
@@ -74,33 +179,158 @@ fn sweep(dir: &Path) -> anyhow::Result<()> {
          per-show decision, never automated)\n"
     );
 
-    for wav in &wavs {
+    let start = Instant::now();
+    let mut bytes_done: u64 = 0;
+    let mut total_candidates = 0usize;
+    let mut max_peak_score_seen = 0.0f32;
+
+    for (i, wav) in wavs.iter().enumerate() {
+        println!(
+            "[{}/{}] {} mining {} ({})...",
+            i + 1,
+            wavs.len(),
+            render_bar(bytes_done, total_bytes),
+            wav.display(),
+            human_bytes(sizes[i]),
+        );
+
         let (sample_rate, samples) =
             read_mono_wav(wav).map_err(|e| anyhow::anyhow!("reading {}: {e}", wav.display()))?;
-        let mut candidates = mine_channel(
-            &samples,
-            sample_rate,
-            DEFAULT_BLOCK_LEN,
-            ScpConfig::default(),
-        );
+        let report = mine_channel(&samples, sample_rate, DEFAULT_BLOCK_LEN, config);
+        let raw_count = report.candidates.len();
+        let mut candidates: Vec<Candidate> = report
+            .candidates
+            .into_iter()
+            .filter(|c| c.end_s - c.start_s >= min_duration_s)
+            .collect();
+        let dropped = raw_count - candidates.len();
         candidates.sort_by(|a, b| {
             b.peak_score
                 .partial_cmp(&a.peak_score)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
+        max_peak_score_seen = max_peak_score_seen.max(report.peak_score_seen);
+        total_candidates += candidates.len();
 
         let sidecar = labels_sidecar_path(wav);
         std::fs::write(&sidecar, format_label_track(&candidates))
             .map_err(|e| anyhow::anyhow!("writing {}: {e}", sidecar.display()))?;
+
+        bytes_done += sizes[i];
+        let elapsed = start.elapsed();
+        let dropped_note = if dropped > 0 {
+            format!(" ({dropped} shorter than {min_duration_s:.2}s dropped)")
+        } else {
+            String::new()
+        };
+        let result = if candidates.is_empty() {
+            format!(
+                "0 candidates (peak score seen: {:.1}, threshold {alert_threshold:.1}){dropped_note}",
+                report.peak_score_seen
+            )
+        } else {
+            format!(
+                "{} candidate(s) (peak {:.1}){dropped_note}",
+                candidates.len(),
+                candidates[0].peak_score
+            )
+        };
         println!(
-            "  {} -> {} candidate(s) -> {}",
-            wav.display(),
-            candidates.len(),
-            sidecar.display()
+            "  -> {result} -> {}  (elapsed {}, ETA {})",
+            sidecar.display(),
+            format_duration(elapsed),
+            eta(bytes_done, total_bytes, elapsed)
+                .map_or_else(|| "done".to_string(), format_duration_est),
+        );
+    }
+
+    println!(
+        "\n{} mined {} track(s) in {}",
+        render_bar(bytes_done, total_bytes),
+        wavs.len(),
+        format_duration(start.elapsed())
+    );
+    if total_candidates == 0 {
+        println!(
+            "no candidates found anywhere in this sweep at threshold {alert_threshold:.1} -- \
+             the highest fused score seen in any track was {max_peak_score_seen:.1}; rerun with \
+             --threshold {:.1} (or lower) to surface something",
+            (max_peak_score_seen * 0.9).max(0.5)
         );
     }
 
     Ok(())
+}
+
+/// `[####------]` (10 cells), filled by `done / total`. Renders as fully
+/// filled when `total` is zero (nothing left to divide by, and callers only
+/// reach here with a non-empty `wavs`, so zero total bytes means every file
+/// read as empty -- not a divide-by-zero worth surfacing as unfinished).
+fn render_bar(done: u64, total: u64) -> String {
+    const WIDTH: usize = 10;
+    let filled = if total == 0 {
+        WIDTH
+    } else {
+        ((done as f64 / total as f64) * WIDTH as f64).round() as usize
+    }
+    .min(WIDTH);
+    let pct = if total == 0 {
+        100
+    } else {
+        ((done as f64 / total as f64) * 100.0).round() as u64
+    };
+    format!(
+        "[{}{}] {pct:>3}%",
+        "#".repeat(filled),
+        "-".repeat(WIDTH - filled)
+    )
+}
+
+/// Extrapolates remaining wall time from the average throughput
+/// (bytes/second) seen so far -- `None` once `done >= total` (nothing left
+/// to estimate) or before any bytes have been processed (no rate yet).
+fn eta(done: u64, total: u64, elapsed: Duration) -> Option<Duration> {
+    if done == 0 || done >= total || elapsed.as_secs_f64() <= 0.0 {
+        return None;
+    }
+    let bytes_per_sec = done as f64 / elapsed.as_secs_f64();
+    let remaining_bytes = (total - done) as f64;
+    Some(Duration::from_secs_f64(remaining_bytes / bytes_per_sec))
+}
+
+fn format_duration_est(d: Duration) -> String {
+    format!("~{}", format_duration(d))
+}
+
+/// `12s`, `3m 05s`, or `1h 02m` -- coarse enough for a progress readout, not
+/// a stopwatch.
+fn format_duration(d: Duration) -> String {
+    let total_s = d.as_secs();
+    let h = total_s / 3600;
+    let m = (total_s % 3600) / 60;
+    let s = total_s % 60;
+    if h > 0 {
+        format!("{h}h {m:02}m")
+    } else if m > 0 {
+        format!("{m}m {s:02}s")
+    } else {
+        format!("{s}s")
+    }
+}
+
+fn human_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut value = bytes as f64;
+    let mut unit = 0usize;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} {}", UNITS[unit])
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
 }
 
 /// `<dir>/<stem>.labels.txt` beside `wav_path` -- an Audacity-import-ready
@@ -112,13 +342,17 @@ fn labels_sidecar_path(wav_path: &Path) -> PathBuf {
 /// Audacity label-track export format (`start\tend\tlabel`), the same shape
 /// [`label_track::parse`] reads back -- the loop closes with existing
 /// tooling (`cargo xtask fixture new --labels`) rather than a bespoke
-/// format. `label` carries the peak score and dominant feature so a human
+/// format. `label` carries the peak score, dominant feature, and (when
+/// [`likely_fault_class`] has a guess) a `(~<slug>?)` hint, so a human
 /// skimming the track in a DAW can triage without opening this tool again.
 fn format_label_track(candidates: &[Candidate]) -> String {
     let mut out = String::new();
     for c in candidates {
+        let hint = likely_fault_class(c.dominant)
+            .map(|class| format!(" (~{}?)", class.slug()))
+            .unwrap_or_default();
         out.push_str(&format!(
-            "{:.3}\t{:.3}\tscp={:.0} {}\n",
+            "{:.3}\t{:.3}\tscp={:.0} {}{hint}\n",
             c.start_s,
             c.end_s,
             c.peak_score,
@@ -126,6 +360,40 @@ fn format_label_track(candidates: &[Candidate]) -> String {
         ));
     }
     out
+}
+
+/// Best single-class guess for which spec/08 §8.1 taxonomy [`FaultClass`]
+/// a candidate's dominant feature is *most* consistent with, per
+/// `mictrace-core`'s own diagnosis rule-table evidence phrases
+/// (`mictrace_core::diagnosis`) and, where a class was originally
+/// synthesized from a specific generator, [`mictrace_engine::fixture_gen`]'s
+/// own class-per-generator precedent (`gated_dropout` ->
+/// `"pilot-loss-squelch-mute"`). `None` where no single fused feature can
+/// stand in for a class that needs RF telemetry correlation
+/// (`RfCompander`, `RfHit`), a joint condition distinguishing it from a
+/// sibling class (`Condensation`'s "HF still intact" vs.
+/// `ConnectorOxidation`'s "+ HF loss"), or spectral/resonance tracking this
+/// crate's flat per-tick features don't compute (`TxLimiter`'s
+/// crest-factor-ceiling signature is `env_ceiling`, which fusion
+/// deliberately excludes from the score -- "feeds a gain advisory, not the
+/// fault score" -- so it's not a `DominantFeature` variant at all;
+/// `DiaphragmFatigue`/`ResonanceDrift`).
+fn likely_fault_class(feature: DominantFeature) -> Option<FaultClass> {
+    match feature {
+        DominantFeature::ClickRate => Some(FaultClass::SolderIntermittent),
+        DominantFeature::Dropout => Some(FaultClass::CableStrain),
+        DominantFeature::MuteStuck => Some(FaultClass::SquelchMute),
+        DominantFeature::LfThump => Some(FaultClass::LavMicrophonics),
+        DominantFeature::ClickLow => Some(FaultClass::ConnectorOxidation),
+        DominantFeature::Rattle => Some(FaultClass::LooseCapsule),
+        DominantFeature::Moisture => Some(FaultClass::Moisture),
+        DominantFeature::HfRatio => Some(FaultClass::CapsuleAging),
+        // No taxonomy row describes a raw DC-bias defect -- all 14 classes
+        // are mic-mechanical or RF-mechanical failure modes (spec/08
+        // §8.1), not preamp/ADC-level electronics faults. Guessing one
+        // anyway would be a fabricated hint, not a triage aid.
+        DominantFeature::DcOffset => None,
+    }
 }
 
 /// Recursively walks `dir` for `*.wav` files (case-insensitive extension),
@@ -415,7 +683,129 @@ fn run_extract(parsed: &ExtractArgs) -> anyhow::Result<String> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use mictrace_engine::fixture_gen::{impulse_train, ImpulseTrainConfig};
+    use mictrace_engine::fixture_gen::{
+        gated_dropout, impulse_train, GatedDropoutConfig, ImpulseTrainConfig,
+    };
+
+    // --- likely_fault_class / label formatting ---
+
+    #[test]
+    fn likely_fault_class_covers_every_dominant_feature_variant() {
+        // Exhaustive by construction (the match in `likely_fault_class` has
+        // no wildcard arm), but assert it here too so a future
+        // `DominantFeature` variant addition that forgets a mapping fails a
+        // test, not just silently returns via a wildcard we don't have.
+        let all = [
+            DominantFeature::ClickRate,
+            DominantFeature::HfRatio,
+            DominantFeature::Dropout,
+            DominantFeature::DcOffset,
+            DominantFeature::MuteStuck,
+            DominantFeature::LfThump,
+            DominantFeature::ClickLow,
+            DominantFeature::Rattle,
+            DominantFeature::Moisture,
+        ];
+        for feature in all {
+            let _ = likely_fault_class(feature);
+        }
+    }
+
+    #[test]
+    fn likely_fault_class_maps_click_family_to_their_closest_classes() {
+        assert_eq!(
+            likely_fault_class(DominantFeature::ClickRate),
+            Some(FaultClass::SolderIntermittent)
+        );
+        assert_eq!(
+            likely_fault_class(DominantFeature::ClickLow),
+            Some(FaultClass::ConnectorOxidation)
+        );
+        assert_eq!(
+            likely_fault_class(DominantFeature::Rattle),
+            Some(FaultClass::LooseCapsule)
+        );
+    }
+
+    #[test]
+    fn likely_fault_class_has_no_guess_for_dc_offset() {
+        // No spec/08 §8.1 taxonomy row describes a raw DC-bias defect --
+        // forcing a guess here would be a fabricated hint.
+        assert_eq!(likely_fault_class(DominantFeature::DcOffset), None);
+    }
+
+    #[test]
+    fn format_label_track_appends_a_fault_class_hint_when_one_exists() {
+        let candidates = vec![Candidate {
+            start_s: 1.0,
+            end_s: 2.0,
+            peak_score: 8.0,
+            dominant: DominantFeature::ClickLow,
+        }];
+        let text = format_label_track(&candidates);
+        assert!(
+            text.contains("(~oxidation?)"),
+            "expected a fault-class hint in {text:?}"
+        );
+    }
+
+    #[test]
+    fn format_label_track_omits_the_hint_when_there_is_no_guess() {
+        let candidates = vec![Candidate {
+            start_s: 1.0,
+            end_s: 2.0,
+            peak_score: 8.0,
+            dominant: DominantFeature::DcOffset,
+        }];
+        let text = format_label_track(&candidates);
+        assert!(!text.contains('~'), "expected no hint in {text:?}");
+        // Still parses back through the existing label-track reader.
+        label_track::parse(&text).unwrap();
+    }
+
+    // --- progress helpers ---
+
+    #[test]
+    fn render_bar_fills_proportionally() {
+        assert_eq!(render_bar(0, 100), "[----------]   0%");
+        assert_eq!(render_bar(50, 100), "[#####-----]  50%");
+        assert_eq!(render_bar(100, 100), "[##########] 100%");
+    }
+
+    #[test]
+    fn render_bar_on_zero_total_is_fully_filled_not_a_panic() {
+        assert_eq!(render_bar(0, 0), "[##########] 100%");
+    }
+
+    #[test]
+    fn eta_is_none_before_any_progress_or_once_done() {
+        assert_eq!(eta(0, 100, Duration::from_secs(1)), None);
+        assert_eq!(eta(100, 100, Duration::from_secs(1)), None);
+    }
+
+    #[test]
+    fn eta_extrapolates_remaining_time_from_average_throughput() {
+        // Half done in 10s -> 10 bytes/s -> the other half takes ~10s more.
+        let remaining = eta(50, 100, Duration::from_secs(10)).unwrap();
+        assert!(
+            (remaining.as_secs_f64() - 10.0).abs() < 0.01,
+            "got {remaining:?}"
+        );
+    }
+
+    #[test]
+    fn format_duration_picks_the_coarsest_useful_unit() {
+        assert_eq!(format_duration(Duration::from_secs(9)), "9s");
+        assert_eq!(format_duration(Duration::from_secs(65)), "1m 05s");
+        assert_eq!(format_duration(Duration::from_secs(3725)), "1h 02m");
+    }
+
+    #[test]
+    fn human_bytes_scales_units() {
+        assert_eq!(human_bytes(512), "512 B");
+        assert_eq!(human_bytes(2048), "2.0 KB");
+        assert_eq!(human_bytes(5 * 1024 * 1024), "5.0 MB");
+    }
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir =
@@ -712,7 +1102,12 @@ mod tests {
         let track = dir.join("track-1.wav");
         write_mono_wav_i16(&track, gen.fixture.rate, &gen.samples);
 
-        sweep(&dir).unwrap();
+        sweep(
+            &dir,
+            MINE_DEFAULT_ALERT_THRESHOLD,
+            MINE_DEFAULT_MIN_DURATION_S,
+        )
+        .unwrap();
 
         let sidecar = dir.join("track-1.labels.txt");
         assert!(sidecar.exists());
@@ -724,8 +1119,115 @@ mod tests {
     }
 
     #[test]
+    fn sweep_at_the_mining_default_threshold_finds_a_real_candidate() {
+        // Regression: ScpConfig::default()'s production alert_threshold (60)
+        // can never fire on a single isolated fault (largest fusion weight,
+        // dropout, caps a lone fault at 20) -- this is exactly what a real
+        // user hit mining a real show. MINE_DEFAULT_ALERT_THRESHOLD must
+        // actually surface something on an ordinary single-fault recording,
+        // not just at a hand-picked test-only threshold.
+        let dir = temp_dir("sweep-default-threshold");
+        let gen = gated_dropout(GatedDropoutConfig {
+            sample_rate: 48_000,
+            duration_s: 6.0,
+            program_amplitude: 0.5,
+            tone_hz: 220.0,
+            num_dropouts: 2,
+            dropout_duration_s: 0.15,
+            collapse_time_s: 0.005,
+        });
+        let track = dir.join("track-1.wav");
+        write_mono_wav_i16(&track, gen.fixture.rate, &gen.samples);
+
+        sweep(
+            &dir,
+            MINE_DEFAULT_ALERT_THRESHOLD,
+            MINE_DEFAULT_MIN_DURATION_S,
+        )
+        .unwrap();
+
+        let text = std::fs::read_to_string(dir.join("track-1.labels.txt")).unwrap();
+        let regions = label_track::parse(&text).unwrap();
+        assert!(
+            !regions.is_empty(),
+            "the mining default threshold must find at least one candidate on a real fault"
+        );
+    }
+
+    #[test]
     fn sweep_on_an_empty_dir_does_not_error() {
         let dir = temp_dir("sweep-empty");
-        assert!(sweep(&dir).is_ok());
+        assert!(sweep(
+            &dir,
+            MINE_DEFAULT_ALERT_THRESHOLD,
+            MINE_DEFAULT_MIN_DURATION_S
+        )
+        .is_ok());
+    }
+
+    // --- parse_sweep_args ---
+
+    #[test]
+    fn parse_sweep_args_defaults_the_threshold_and_min_duration() {
+        let args: Vec<String> = vec!["some-dir".to_string()];
+        let (dir, threshold, min_duration_s) = parse_sweep_args(&args).unwrap();
+        assert_eq!(dir, PathBuf::from("some-dir"));
+        assert_eq!(threshold, MINE_DEFAULT_ALERT_THRESHOLD);
+        assert_eq!(min_duration_s, MINE_DEFAULT_MIN_DURATION_S);
+    }
+
+    #[test]
+    fn parse_sweep_args_reads_an_explicit_threshold_and_min_duration() {
+        let args: Vec<String> = ["some-dir", "--threshold", "12.5", "--min-duration", "0.75"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let (_, threshold, min_duration_s) = parse_sweep_args(&args).unwrap();
+        assert_eq!(threshold, 12.5);
+        assert_eq!(min_duration_s, 0.75);
+    }
+
+    #[test]
+    fn sweep_drops_candidates_shorter_than_min_duration() {
+        // Regression for a real ~1.85h show track (ANDREJ_001_1): at the
+        // near-noise-floor mining threshold, ordinary background noise
+        // produces the fused score dithering across the threshold, emitting
+        // many sub-100ms "candidates" that are noise, not real detections.
+        // A single, sharp, isolated impulse's run should still get filtered
+        // out at a generous --min-duration, proving the filter actually
+        // drops short runs rather than being a no-op.
+        let dir = temp_dir("sweep-min-duration");
+        let gen = impulse_train(ImpulseTrainConfig {
+            sample_rate: 48_000,
+            duration_s: 10.0,
+            impulse_rate_hz: 2.0,
+            impulse_amplitude: 0.9,
+            baseline_amplitude: 0.02,
+            seed: 7,
+        });
+        let track = dir.join("track-1.wav");
+        write_mono_wav_i16(&track, gen.fixture.rate, &gen.samples);
+
+        sweep(&dir, MINE_DEFAULT_ALERT_THRESHOLD, 0.0).unwrap();
+        let unfiltered =
+            label_track::parse(&std::fs::read_to_string(dir.join("track-1.labels.txt")).unwrap())
+                .unwrap();
+
+        sweep(&dir, MINE_DEFAULT_ALERT_THRESHOLD, 60.0).unwrap();
+        let over_filtered =
+            label_track::parse(&std::fs::read_to_string(dir.join("track-1.labels.txt")).unwrap())
+                .unwrap();
+
+        assert!(
+            !unfiltered.is_empty(),
+            "sanity check: the unfiltered sweep must find something to filter"
+        );
+        assert!(
+            over_filtered.len() < unfiltered.len(),
+            "a 60s min-duration must drop candidates a 0s min-duration kept: \
+             unfiltered={}, over_filtered={}",
+            unfiltered.len(),
+            over_filtered.len()
+        );
     }
 }

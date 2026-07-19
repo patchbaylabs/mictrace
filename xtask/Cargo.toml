@@ -16,6 +16,13 @@ sha2 = "0.11"
 # hand-rolled duplicate here. mictrace-engine is dependency-light so this
 # doesn't drag anything heavy into xtask.
 mictrace-engine = { workspace = true }
+# Only for `mine.rs`'s optional DominantFeature -> FaultClass label hint
+# (spec/08 §8.1's taxonomy + slugs live in mictrace-core::marked_events) --
+# the one place xtask needs anything beyond mictrace-engine. mictrace-core
+# itself stays dependency-light (mictrace-engine/-proto, serde, tracing,
+# thiserror -- no UI/audio-I-O crates), so this doesn't drag anything heavy
+# in either.
+mictrace-core = { workspace = true }
 
 [[bin]]
 name = "xtask"

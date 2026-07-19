@@ -405,6 +405,7 @@ pub enum AlertAction {
     Dismiss(u64),
     AckAll(Vec<u64>),
     ReplayJump { channel: u32, at: SampleTime },
+    Close,
 }
 
 fn tint_color(tint: Option<AlertTint>) -> egui::Color32 {
@@ -417,39 +418,25 @@ fn tint_color(tint: Option<AlertTint>) -> egui::Color32 {
     }
 }
 
-/// Renders the alerts panel body (spec/05 §5.8) into `ui`: the per-kind
-/// sound section, "Ack all" (with an inline confirm, `ack_all_confirm`
-/// tracks whether that confirm is currently showing), and one row per open
-/// alert. Returns whatever actions were clicked this frame; never mutates
-/// `rows` or the engine directly.
+/// Renders the alerts panel body (spec/05 §5.8) into `ui`: "Ack all" (with
+/// an inline confirm, `ack_all_confirm` tracks whether that confirm is
+/// currently showing) and one row per open alert. Per-kind sound is
+/// configured from Settings→Alerts (`settings::show_alerts`) instead of here
+/// — see that function's doc comment for why it moved. Returns whatever
+/// actions were clicked this frame; never mutates `rows` or the engine
+/// directly.
 pub fn show(
     ui: &mut egui::Ui,
     rows: &[AlertRowVm],
-    sound_settings: &mut AlertSoundSettings,
     ack_all_confirm: &mut bool,
 ) -> Vec<AlertAction> {
     let mut actions = Vec::new();
-    ui.heading("Alerts");
-
-    egui::CollapsingHeader::new("Sound")
-        .default_open(false)
-        .show(ui, |ui| {
-            for (label, kind) in [
-                ("Peak", AlertKind::Peak),
-                ("SCP", AlertKind::Scp),
-                ("Silence", AlertKind::Silence),
-            ] {
-                ui.horizontal(|ui| {
-                    ui.label(label);
-                    let level = sound_settings.level_for(kind);
-                    if ui.button(level.label()).clicked() {
-                        sound_settings.set_level_for(kind, level.cycle());
-                    }
-                });
-            }
-        });
-
-    ui.separator();
+    ui.horizontal(|ui| {
+        ui.heading("Alerts");
+        if ui.small_button("✕").on_hover_text("Close").clicked() {
+            actions.push(AlertAction::Close);
+        }
+    });
 
     if rows.is_empty() {
         ui.label("No alerts.");

@@ -12,13 +12,23 @@
 //! devices with the reason, rather than letting the operator hit
 //! `CaptureError::SampleRateMismatch` after clicking Start.
 
+use mictrace_core::alerts::{AlertKind, AlertThresholds};
 use mictrace_server::device::{DeviceInfo, DeviceKind};
+
+use crate::alerts_panel::AlertSoundSettings;
 
 /// A manual buffer-size choice starts here when the operator first
 /// unchecks "Auto" — a reasonable mid-range default (5.3 ms at 48 kHz) they
 /// can then drag from, rather than opening on some arbitrary extreme.
 const DEFAULT_MANUAL_BUFFER_FRAMES: u32 = 256;
 const BUFFER_FRAMES_RANGE: std::ops::RangeInclusive<u32> = 16..=4096;
+
+/// `mictrace_engine::meters::FLOOR_DB` (-120.0) at the quiet end up to 0
+/// dBFS -- the full range a channel's metered RMS can actually read.
+const SILENCE_DBFS_RANGE: std::ops::RangeInclusive<f32> = -120.0..=0.0;
+/// A minute is already a very patient silence hold for a live show; 0
+/// (fire immediately once under the trigger level) is the permissive end.
+const SILENCE_HOLD_RANGE: std::ops::RangeInclusive<u16> = 0..=60;
 
 /// Persisted across sessions only for as long as the app process lives (M1
 /// has no project file yet — see `crate::app`'s FALLBACK_CHANNEL_COUNT doc
@@ -34,6 +44,14 @@ pub struct AudioSettings {
     /// operator override, still clamped to what the device supports at
     /// stream-open time.
     pub buffer_frames: Option<u32>,
+    /// `None` = expose every channel the input device reports (today's
+    /// behavior). `Some(n)` caps how many `ChannelEntry`/patch slots
+    /// `resize_channels_for_device` builds for it — the rest of the
+    /// device's inputs are simply never patched, so they can't trip the
+    /// `Silence` alert (`mictrace_core::alerts`) the way a fully-1:1-mapped
+    /// but unused Dante channel does today. Clamped to the device's actual
+    /// channel count at stream-open time, same as `buffer_frames`.
+    pub active_input_channels: Option<u16>,
 }
 
 /// Renders the Audio settings body into `ui`, mutating `settings` directly
@@ -67,14 +85,15 @@ pub fn show(
         .filter(|d| d.kind == DeviceKind::Output)
         .collect();
 
-    // What sample rate the chosen (or default) input reports — the yardstick
-    // every output device is checked against below.
-    let input_rate = settings
+    // The chosen (or default) input device — the yardstick every output
+    // device's sample rate is checked against below, and the ceiling the
+    // active-channel slider is bounded by.
+    let selected_input = settings
         .input_device
         .as_deref()
         .and_then(|name| inputs.iter().find(|d| d.name == name))
-        .or_else(|| inputs.iter().find(|d| d.is_default))
-        .map(|d| d.sample_rate);
+        .or_else(|| inputs.iter().find(|d| d.is_default));
+    let input_rate = selected_input.map(|d| d.sample_rate);
 
     egui::Grid::new("settings-audio-devices")
         .num_columns(2)
@@ -158,6 +177,109 @@ pub fn show(
             ));
         }
     }
+
+    ui.separator();
+    ui.label("Active input channels");
+    match selected_input.map(|d| d.channels) {
+        Some(max_channels) => {
+            let mut all = settings.active_input_channels.is_none();
+            if ui
+                .checkbox(&mut all, format!("All ({max_channels} available)"))
+                .changed()
+            {
+                settings.active_input_channels = if all {
+                    None
+                } else {
+                    Some(
+                        settings
+                            .active_input_channels
+                            .unwrap_or(max_channels)
+                            .min(max_channels),
+                    )
+                };
+            }
+            if let Some(count) = settings.active_input_channels.as_mut() {
+                *count = (*count).clamp(1, max_channels);
+                ui.add(egui::Slider::new(count, 1..=max_channels).text("channels"));
+                ui.small(
+                    "Only the first N inputs get channel cards/patch slots — the rest of the \
+                     device's channels are never patched, so an unused Dante/interface input \
+                     can't trip a Silence alert.",
+                );
+            }
+        }
+        None => {
+            ui.small("Select an input device to set an active-channel limit.");
+        }
+    }
+}
+
+/// Renders the Settings→Alerts body into `ui`, grouped by [`AlertKind`]
+/// (Peak / SCP / Silence) rather than by control type -- each kind's sound
+/// preference (spec/05 §5.8's "Alert sound configurable per kind (off /
+/// soft / loud)") sits next to its own threshold sliders, so tuning one
+/// kind's behavior stays in one place instead of split across a "Sound"
+/// section and a separate thresholds section. `peak_dbfs`/`battery_min`/
+/// `rf_min_dbm` have no UI control yet -- they stay at
+/// `AlertThresholds::default()`, so Peak's group is sound-only for now.
+/// This used to live as a "Sound" collapsible section inside the Alerts
+/// sidebar panel itself (`alerts_panel::show`, landed with M3.12) but moved
+/// here so every settings screen lives in one window (spec/05 §5.9 groups
+/// "Alerts" alongside Audio/Patch editor/Network/Telemetry) — the sidebar
+/// panel is left showing only live alert rows/ack/dismiss.
+pub fn show_alerts(
+    ui: &mut egui::Ui,
+    sound_settings: &mut AlertSoundSettings,
+    thresholds: &mut AlertThresholds,
+) {
+    ui.heading("Settings — Alerts");
+    ui.separator();
+
+    ui.label("Peak");
+    sound_row(ui, sound_settings, AlertKind::Peak);
+
+    ui.separator();
+    ui.label("SCP");
+    sound_row(ui, sound_settings, AlertKind::Scp);
+    ui.add(egui::Slider::new(&mut thresholds.scp_score, 0..=100).text("threshold (score)"));
+    ui.label(
+        "The shipped default (60) is a placeholder pending real calibration against a \
+         fault corpus (spec/08 §8.8) -- with the placeholder fusion weights, no single \
+         isolated fault can cross it alone, so SCP alerts effectively never fire at 60. \
+         Lower this to see live SCP activity before calibration lands; expect more false \
+         positives the lower it goes (cargo xtask mine's own mining-tuned default is 1.5, \
+         deliberately over-firing so nothing gets missed for a human to curate).",
+    );
+
+    ui.separator();
+    ui.label("Silence");
+    sound_row(ui, sound_settings, AlertKind::Silence);
+    ui.add(
+        egui::Slider::new(&mut thresholds.silence_dbfs, SILENCE_DBFS_RANGE)
+            .text("trigger level (dBFS)"),
+    );
+    ui.add(
+        egui::Slider::new(&mut thresholds.silence_hold_s, SILENCE_HOLD_RANGE)
+            .text("hold before firing (s)"),
+    );
+    ui.label(
+        "A channel fires Silence once its RMS stays at or below the trigger level for the \
+         full hold duration; it clears once RMS climbs back above the trigger level with \
+         some headroom, sustained.",
+    );
+}
+
+/// One kind's Sound row (label + cycling Off/Soft/Loud button) -- shared by
+/// every group in [`show_alerts`] so the click-to-cycle behavior stays in
+/// one place rather than copy-pasted per kind.
+fn sound_row(ui: &mut egui::Ui, sound_settings: &mut AlertSoundSettings, kind: AlertKind) {
+    ui.horizontal(|ui| {
+        ui.label("Sound");
+        let level = sound_settings.level_for(kind);
+        if ui.button(level.label()).clicked() {
+            sound_settings.set_level_for(kind, level.cycle());
+        }
+    });
 }
 
 fn device_label(name: Option<&str>) -> String {
@@ -203,6 +325,7 @@ mod tests {
         assert_eq!(settings.input_device, None);
         assert_eq!(settings.output_device, None);
         assert_eq!(settings.buffer_frames, None);
+        assert_eq!(settings.active_input_channels, None);
     }
 
     #[test]
