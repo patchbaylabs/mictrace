@@ -120,7 +120,7 @@ fn decimator_process_block_allocates_nothing_after_init() {
         let mut emitted_columns = 0usize;
         let mut emitted_points = 0usize;
         for _ in 0..(48_000 / block_len) {
-            let out = dec.process_block(&block);
+            let out = dec.process_block(&block, 0.0);
             emitted_columns += out.columns.len();
             emitted_points += out.points.len();
         }

@@ -10,7 +10,7 @@ use mictrace_core::diagnostics::LogRing;
 use mictrace_core::marked_events::{FeatureSlice, MarkedEvent};
 use mictrace_core::patch::Patch;
 use mictrace_core::project::ChannelEntry;
-use mictrace_engine::decimate::WaveformColumn;
+use mictrace_engine::decimate::{TimelinePoint, WaveformColumn};
 use mictrace_engine::ltc::LtcFrame;
 use mictrace_engine::mixbus::ListenSelection;
 use mictrace_engine::replay::{ReplayHandle, ReplayReader, ReplayWriter};
@@ -19,8 +19,9 @@ use mictrace_engine::transport::TransportCommand;
 use mictrace_server::capture::{self, CaptureHost};
 use mictrace_server::device::{self, DeviceInfo, DeviceKind};
 use mictrace_server::engine_thread::{
-    self, EngineThreadHandle, LatestMeters, LatestTransport, LatestWaveforms, PendingImpulse,
-    SharedSelection, TickLoad, TransportControl, CARD_WAVEFORM_COLUMNS,
+    self, EngineThreadHandle, LatestMeters, LatestScp, LatestTimeline, LatestTransport,
+    LatestWaveforms, PendingImpulse, SharedSelection, TickLoad, TransportControl,
+    CARD_WAVEFORM_COLUMNS,
 };
 use mictrace_server::latency::{self, LatencyResult};
 
@@ -35,8 +36,8 @@ use crate::timeline_window::{
 };
 use crate::viewmodel::{
     apply_card_click, build_channel_cards, build_transport_strip, card_waveform_amplitudes,
-    crosshair_at, drag_select_range, export_range, marker_fraction, scp_score_fraction,
-    scrub_seek_sample, scrub_window_amplitudes, ChannelCardVm, ListenState,
+    crosshair_at, drag_select_range, export_range, marker_fraction, scp_amplitudes,
+    scp_score_fraction, scrub_seek_sample, scrub_window_amplitudes, ChannelCardVm, ListenState,
 };
 
 /// A Timeline window's drag-select "Export selection" Save-As dialog result
@@ -84,6 +85,16 @@ struct AudioSession {
     /// Latest-wins per-channel card waveform windows (spec/05 §5.2, M2.6),
     /// snapshotted per card each frame like `meters`.
     waveforms: LatestWaveforms,
+    /// Latest-wins per-channel fused SCP score (spec/02 §2.5, TODO M3.15),
+    /// published every tick (unlike `meters`' 30 Hz decoupling — see
+    /// `LatestScp::publish`'s doc comment) — feeds `evaluate_alerts`'
+    /// `ChannelReading::scp_score`.
+    scp: LatestScp,
+    /// Latest-wins per-channel 1 Hz timeline series (RMS/peak + fused SCP
+    /// score, spec/02 §2.7/§2.5, TODO M3.15), snapshotted for the card SCP
+    /// sparkline (spec/05 §5.2) and the Timeline window's SCP lane
+    /// (spec/05 §5.3) like `waveforms` is for the level lane.
+    timeline: LatestTimeline,
     /// This session's replay rings — RAM-resident and transient (spec/02
     /// §2.3): they free themselves when the session (and any in-flight
     /// export worker's clone) drops, nothing to clean up on stop.
@@ -690,6 +701,11 @@ pub struct MictraceApp {
     /// allocates nothing for waveforms (§5.10's "keep painting O(columns)").
     waveform_columns: Vec<WaveformColumn>,
     waveform_amps: Vec<f32>,
+    /// Reused scratch for the card SCP sparkline paint path (spec/05 §5.2,
+    /// TODO M3.15) — same allocation-free-once-settled convention as the
+    /// waveform scratch pair above.
+    timeline_points: Vec<TimelinePoint>,
+    scp_amps: Vec<f32>,
     /// Channels with an open per-channel Timeline window (spec/05 §5.3),
     /// scoped for M2 to just the audio lane; the SCP lane, crosshair, and
     /// drag-select (export/mark) land in M3.13. Toggled by each card's
@@ -848,6 +864,8 @@ impl MictraceApp {
             pending_ui_commands: Arc::new(Mutex::new(Vec::new())),
             waveform_columns: Vec::with_capacity(CARD_WAVEFORM_COLUMNS),
             waveform_amps: Vec::new(),
+            timeline_points: Vec::new(),
+            scp_amps: Vec::new(),
             open_waveform_windows: std::collections::BTreeSet::new(),
             export_status: Arc::new(Mutex::new(None)),
             pending_channel_export: Arc::new(Mutex::new(None)),
@@ -1024,7 +1042,7 @@ impl MictraceApp {
         };
 
         let transport = TransportControl::default();
-        let (engine, meters, tick_load, pending_impulse, transport_view, waveforms) =
+        let (engine, meters, tick_load, pending_impulse, transport_view, waveforms, scp, timeline) =
             engine_thread::spawn(
                 host.input_rings().to_vec(),
                 self.patch.clone(),
@@ -1062,6 +1080,8 @@ impl MictraceApp {
             transport,
             transport_view,
             waveforms,
+            scp,
+            timeline,
             replay,
             replay_ram_bytes,
             replay_low_memory,
@@ -1269,10 +1289,12 @@ impl MictraceApp {
     /// per §5.8, sounds only play "locally" while this instance actually has
     /// an output device open.
     ///
-    /// `scp_score` is always `None`: SCP fusion isn't wired into `tick.rs`'s
-    /// per-channel pipeline yet (the same M3.5/M3.6/M3.7 scope cut noted in
-    /// TODO.md), so there's no live score to feed it. `group` is always
-    /// `None` — the real `Group` entity lands in M5.9, matching
+    /// `scp_score` joins from `session.scp`'s live per-tick snapshot as of
+    /// TODO M3.15 (SCP fusion is now wired into the tick pipeline's per-
+    /// channel loop, `mictrace_server::engine_thread::spawn`) — closing the
+    /// M3.9/M3.12 "fully wired end-to-end ... for the moment something
+    /// feeds it a score" cut; `AlertKind::Scp` can fire live now. `group` is
+    /// always `None` — the real `Group` entity lands in M5.9, matching
     /// `mictrace_core::alerts`' own documented placeholder.
     fn evaluate_alerts(&mut self) {
         let Some(session) = &mut self.audio else {
@@ -1283,6 +1305,7 @@ impl MictraceApp {
         session.alert_last_eval = now;
 
         let meters = session.meters.snapshot();
+        let scp_scores = session.scp.snapshot();
         let live_edge = session.transport_view.snapshot().live_edge;
         let sample_rate = session.capture.sample_rate();
 
@@ -1292,13 +1315,17 @@ impl MictraceApp {
                 .iter()
                 .find(|m| m.channel == u32::from(ch.id))
                 .copied();
+            let scp_score = scp_scores
+                .iter()
+                .find(|s| s.channel == u32::from(ch.id))
+                .map(|s| s.score);
             let reading = ChannelReading {
                 channel: ch.id,
                 group: None,
                 at: live_edge,
                 dt_s,
                 meter,
-                scp_score: None,
+                scp_score,
             };
             fired.extend(session.alert_engine.evaluate(&reading));
         }
@@ -1645,6 +1672,13 @@ impl MictraceApp {
                         ui.colored_label(egui::Color32::RED, "CLIP");
                     }
 
+                    // Reserved for the SCP sparkline row painted just below
+                    // the half-waveform (spec/05 §5.2's "SCP ▁▁▂▁▆▁",
+                    // TODO M3.15) — subtracted from the waveform's own
+                    // height budget up front so both rows fit in the card's
+                    // fixed square footprint alongside the button row.
+                    let scp_sparkline_height: f32 = 12.0;
+
                     // Half-waveform (spec/05 §5.2): the last ~60 s as a unipolar
                     // envelope — baseline at the bottom, flat when silent,
                     // spikes on program — re-decimated UI-side to this strip's
@@ -1652,10 +1686,13 @@ impl MictraceApp {
                     // directly with `Painter`, O(pixel columns) per §5.10; both
                     // scratch buffers live on `self`, so steady-state frames
                     // allocate nothing here. Fills the remaining space in the
-                    // card down to the button row, rather than a fixed height,
-                    // so the square footprint above holds regardless of how
-                    // much text the label/meter/CLIP rows above end up using.
-                    let waveform_height = (ui.available_height() - 28.0).max(16.0);
+                    // card down to the SCP sparkline + button rows, rather than
+                    // a fixed height, so the square footprint above holds
+                    // regardless of how much text the label/meter/CLIP rows
+                    // above end up using.
+                    let waveform_height =
+                        (ui.available_height() - 28.0 - scp_sparkline_height - CARD_SPACING)
+                            .max(16.0);
                     let (rect, _resp) = ui.allocate_exact_size(
                         egui::vec2(content_size, waveform_height),
                         egui::Sense::hover(),
@@ -1690,6 +1727,51 @@ impl MictraceApp {
                             );
                         }
                     }
+
+                    // SCP sparkline (spec/05 §5.2: "🔋 74%   SCP ▁▁▂▁▆▁",
+                    // TODO M3.15): a compact bar history of this channel's
+                    // fused SCP score, same re-decimation-to-pixel-width and
+                    // reused-scratch-buffer discipline as the half-waveform
+                    // above — just unipolar over the fixed 0-100 SCP scale
+                    // (`scp_amplitudes`) instead of dBFS, and amber to match
+                    // the SCP alert tint elsewhere on the card (spec/05
+                    // §5.2's "SCP = amber"). Battery/RF (the rest of that
+                    // spec row) stay out — no telemetry entity exists yet in
+                    // this codebase (M5.1+), the same cut every other
+                    // telemetry-dependent card element has made so far.
+                    ui.horizontal(|ui| {
+                        ui.small("SCP");
+                        let (rect, _resp) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), scp_sparkline_height),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter()
+                            .rect_filled(rect, 2.0, egui::Color32::from_gray(28));
+                        if let Some(session) = &self.audio {
+                            session
+                                .timeline
+                                .snapshot_channel(card.channel, &mut self.timeline_points);
+                            let width_px = rect.width().round().max(1.0) as usize;
+                            scp_amplitudes(&self.timeline_points, width_px, &mut self.scp_amps);
+                            let count = self.scp_amps.len().max(1) as f32;
+                            let stroke =
+                                egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(255, 179, 0));
+                            for (i, &amp) in self.scp_amps.iter().enumerate() {
+                                let height = (amp / 100.0).clamp(0.0, 1.0) * (rect.height() - 1.0);
+                                if height <= 0.0 {
+                                    continue;
+                                }
+                                let x = rect.left() + (i as f32 + 0.5) * rect.width() / count;
+                                ui.painter().line_segment(
+                                    [
+                                        egui::pos2(x, rect.bottom()),
+                                        egui::pos2(x, rect.bottom() - height),
+                                    ],
+                                    stroke,
+                                );
+                            }
+                        }
+                    });
 
                     ui.horizontal(|ui| {
                         // Listening state is shown via the button's fill color
@@ -1759,17 +1841,23 @@ impl MictraceApp {
     /// - **Level** (M2): mirrored min/max waveform, click/drag-to-scrub. A
     ///   plain click solos that channel and seeks there in one motion
     ///   (microphone-tracking-tool-style — see `UiCommand::SoloChannel`'s doc comment);
-    ///   hovering (not dragging) shows a crosshair with the time/level at
-    ///   that instant (M3.13, `crate::viewmodel::crosshair_at`). Alert and
-    ///   marked-event markers pin along its top/bottom edge (spec/05 §5.3:
-    ///   "alert markers pinned" / "Marked events render as their own
-    ///   markers alongside alert markers") — visual only; clicking near one
-    ///   scrubs to that instant via the same click-anywhere path rather than
-    ///   a dedicated marker hit-test (out of scope, see this fn's module).
-    /// - **SCP** (M3.13): a 0-100 lane with the channel's configured SCP
-    ///   alert threshold drawn as a line. No live per-channel score series
-    ///   exists to plot yet (`crate::timeline_window`'s doc comment) — the
-    ///   lane's geometry is real, the area itself is empty pending M3.15.
+    ///   hovering (not dragging) shows a crosshair with the time/level/SCP
+    ///   score at that instant (M3.13's level readout, SCP score joined as
+    ///   of TODO M3.15 — `crate::viewmodel::crosshair_at`) — spec/05 §5.3's
+    ///   "hover = crosshair with values at that instant" over the *stacked*
+    ///   lanes, so one label covers both rather than the SCP lane growing
+    ///   its own separate hover readout. Alert and marked-event markers pin
+    ///   along its top/bottom edge (spec/05 §5.3: "alert markers pinned" /
+    ///   "Marked events render as their own markers alongside alert
+    ///   markers") — visual only; clicking near one scrubs to that instant
+    ///   via the same click-anywhere path rather than a dedicated marker
+    ///   hit-test (out of scope, see this fn's module).
+    /// - **SCP** (M3.13, area chart real as of TODO M3.15): a 0-100 lane
+    ///   plotting the channel's live 1 Hz fused-score series
+    ///   (`LatestTimeline`/`crate::viewmodel::scp_amplitudes`) with its
+    ///   configured SCP alert threshold drawn as a line; its value at the
+    ///   hovered instant appears in the level lane's crosshair label above
+    ///   rather than a second crosshair of its own.
     ///
     /// A drag-select on the level lane (M3.13, `crate::viewmodel::
     /// drag_select_range`) opens a small toolbar: **Export selection**
@@ -1802,6 +1890,7 @@ impl MictraceApp {
         let snapshot = session.transport_view.snapshot();
         let live_edge = snapshot.live_edge;
         let waveforms = session.waveforms.clone();
+        let timeline = session.timeline.clone();
         let window_secs = self.replay_window_secs;
         let export_status = self.export_status.clone();
         let replay_store = session.replay.clone();
@@ -1859,6 +1948,7 @@ impl MictraceApp {
                 continue;
             };
             let waveforms = waveforms.clone();
+            let timeline = timeline.clone();
             let pending = self.pending_ui_commands.clone();
             let pending_channel_export = self.pending_channel_export.clone();
             let pending_range_export = self.pending_range_export.clone();
@@ -2208,6 +2298,17 @@ impl MictraceApp {
                         // crate's no-alloc guarantees actually cover.
                         let mut columns = Vec::new();
                         waveforms.snapshot_channel(channel, &mut columns);
+                        // Local scratch for the SCP lane below (same
+                        // rationale as `columns` above — this closure has no
+                        // access to `self`). Snapshotted up front, not lazily
+                        // right before the SCP lane paints: the level lane's
+                        // crosshair (below) reads the SCP score at the
+                        // hovered instant too (spec/05 §5.3's crosshair
+                        // covers all the stacked lanes, not just level), so
+                        // it needs `scp_points` before that point.
+                        let mut scp_points = Vec::new();
+                        timeline.snapshot_channel(channel, &mut scp_points);
+                        let mut scp_amps = Vec::new();
                         let total_size = ui.available_size().max(egui::vec2(200.0, 160.0));
                         let scp_lane_height: f32 = 60.0;
                         let lane_gap: f32 = 4.0;
@@ -2392,9 +2493,13 @@ impl MictraceApp {
                         }
 
                         // Crosshair (spec/05 §5.3: "hover = crosshair with
-                        // values at that instant"), suppressed while a drag
-                        // is in progress so it doesn't fight the selection
-                        // band for the same pixels.
+                        // values at that instant" — over the *stacked* lanes,
+                        // so this one readout carries both the level lane's
+                        // dBFS and the SCP lane's score rather than the SCP
+                        // lane growing a second crosshair of its own),
+                        // suppressed while a drag is in progress so it
+                        // doesn't fight the selection band for the same
+                        // pixels.
                         if state.drag_start_frac.is_none() {
                             if let Some(pos) = response.hover_pos() {
                                 let fraction =
@@ -2410,19 +2515,30 @@ impl MictraceApp {
                                 let readout = crosshair_at(
                                     fraction,
                                     &columns,
+                                    &scp_points,
                                     live_edge,
                                     sample_rate,
                                     window_secs,
                                 );
-                                let label = match readout.level_db {
-                                    Some(db) => format!("{}  {db:.1} dBFS", readout.time_label),
-                                    None => readout.time_label,
-                                };
-                                let label_x =
-                                    (cross_x + 6.0).min(rect.right() - 100.0).max(rect.left());
+                                let mut label = readout.time_label;
+                                if let Some(db) = readout.level_db {
+                                    label = format!("{label}  {db:.1} dBFS");
+                                }
+                                if let Some(scp) = readout.scp_score {
+                                    label = format!("{label}  SCP {scp:.0}");
+                                }
+                                // Widened from the level-only box (98px) to
+                                // fit the appended "  SCP NNN" segment too.
+                                let label_width = 160.0_f32;
+                                let label_x = (cross_x + 6.0)
+                                    .min(rect.right() - label_width)
+                                    .max(rect.left());
                                 let label_pos = egui::pos2(label_x, rect.top() + 4.0);
                                 painter.rect_filled(
-                                    egui::Rect::from_min_size(label_pos, egui::vec2(98.0, 14.0)),
+                                    egui::Rect::from_min_size(
+                                        label_pos,
+                                        egui::vec2(label_width, 14.0),
+                                    ),
                                     2.0,
                                     egui::Color32::from_black_alpha(200),
                                 );
@@ -2438,19 +2554,46 @@ impl MictraceApp {
 
                         ui.add_space(lane_gap);
 
-                        // SCP lane (spec/05 §5.3 item 2): 0-100 scale with
-                        // this channel's configured SCP alert threshold
-                        // drawn as a line. No live per-channel score series
-                        // exists to plot yet (see this fn's doc comment /
-                        // `crate::timeline_window`'s) — the geometry is
-                        // real and ready, the area itself stays empty
-                        // rather than fabricated data.
+                        // SCP lane (spec/05 §5.3 item 2): 0-100 area chart —
+                        // the channel's 1 Hz fused-score timeline series
+                        // (TODO M3.15's `LatestTimeline`), re-decimated to
+                        // lane pixel width (`crate::viewmodel::
+                        // scp_amplitudes`, same bucket-max/reused-scratch
+                        // convention the level lane's `columns`/`amps`
+                        // already use just above) and drawn as per-pixel
+                        // vertical bars from the baseline, the same
+                        // filled-area approximation the level lane's own
+                        // half-waveform-style rendering already uses
+                        // elsewhere in this codebase — plus this channel's
+                        // configured SCP alert threshold drawn as a line.
                         let (scp_rect, _scp_response) = ui.allocate_exact_size(
                             egui::vec2(total_size.x, scp_lane_height),
                             egui::Sense::hover(),
                         );
                         let painter = ui.painter();
                         painter.rect_filled(scp_rect, 2.0, egui::Color32::from_gray(18));
+                        // `scp_points` was already snapshotted above (before
+                        // the level lane's crosshair, which reads it too).
+                        let scp_width_px = scp_rect.width().round().max(1.0) as usize;
+                        scp_amplitudes(&scp_points, scp_width_px, &mut scp_amps);
+                        let scp_count = scp_amps.len().max(1) as f32;
+                        let scp_stroke =
+                            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(255, 179, 0));
+                        for (i, &amp) in scp_amps.iter().enumerate() {
+                            let height = (amp / 100.0).clamp(0.0, 1.0) * scp_rect.height();
+                            if height <= 0.0 {
+                                continue;
+                            }
+                            let x =
+                                scp_rect.left() + (i as f32 + 0.5) * scp_rect.width() / scp_count;
+                            painter.line_segment(
+                                [
+                                    egui::pos2(x, scp_rect.bottom()),
+                                    egui::pos2(x, scp_rect.bottom() - height),
+                                ],
+                                scp_stroke,
+                            );
+                        }
                         let threshold_y = scp_rect.bottom()
                             - scp_score_fraction(scp_threshold) * scp_rect.height();
                         painter.line_segment(
@@ -2480,13 +2623,6 @@ impl MictraceApp {
                             format!("SCP threshold {scp_threshold}"),
                             egui::FontId::monospace(9.0),
                             egui::Color32::from_rgb(255, 179, 0),
-                        );
-                        painter.text(
-                            scp_rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            "no live SCP score source yet (M3.15)",
-                            egui::FontId::proportional(10.0),
-                            egui::Color32::from_gray(110),
                         );
                         if let (Some(start), Some(current)) =
                             (state.drag_start_frac, state.drag_current_frac)

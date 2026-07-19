@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use mictrace_core::project::ChannelEntry;
-use mictrace_engine::decimate::WaveformColumn;
+use mictrace_engine::decimate::{TimelinePoint, WaveformColumn};
 use mictrace_engine::meters::MeterFrame;
 use mictrace_engine::mixbus::ListenSelection;
 use mictrace_engine::transport::TransportState;
@@ -297,6 +297,37 @@ pub fn marker_fraction(at: u64, live_edge: u64, sample_rate: u32, window_secs: u
     (1.0 - behind as f64 / window as f64).clamp(0.0, 1.0) as f32
 }
 
+/// Re-decimates the engine's 1 Hz timeline series to a pixel width — the
+/// SCP-score analog of [`card_waveform_amplitudes`]/[`scrub_window_amplitudes`]
+/// (spec/05 §5.2's card SCP sparkline, §5.3's SCP lane, TODO M3.15): each
+/// pixel's bucket of points takes the *max* `scp_score` seen in it, so a
+/// brief fault survives shrinking to card/lane width rather than being
+/// averaged toward normal — the same "worst case survives" choice
+/// [`TimelinePoint::scp_score`] itself already makes one decimation stage
+/// earlier, and the same one [`card_waveform_amplitudes`] makes for level.
+/// `out` is cleared and refilled with exactly `width_px` values in
+/// `0.0..=100.0`, oldest first (right edge = now); reusing one buffer
+/// across cards/lanes keeps painting allocation-free per frame once its
+/// capacity settles. Empty input yields all zeros — no fault, flat baseline.
+pub fn scp_amplitudes(points: &[TimelinePoint], width_px: usize, out: &mut Vec<f32>) {
+    out.clear();
+    if points.is_empty() {
+        out.resize(width_px, 0.0);
+        return;
+    }
+    let n = points.len();
+    for px in 0..width_px {
+        // Bucket [lo, hi): at least one point, never past the end.
+        let lo = px * n / width_px;
+        let hi = ((px + 1) * n / width_px).max(lo + 1).min(n);
+        let mut amp = 0.0f32;
+        for point in &points[lo..hi] {
+            amp = amp.max(point.scp_score);
+        }
+        out.push(amp);
+    }
+}
+
 /// Where the SCP alert threshold (spec/04 §4.3's `AlertThresholds::scp_score`,
 /// `0..=100`) sits on the SCP lane's 0-100 area chart (spec/05 §5.3): 0.0 =
 /// the lane's bottom (score 0), 1.0 = the top (score 100). Its own tiny
@@ -307,30 +338,26 @@ pub fn scp_score_fraction(threshold: u8) -> f32 {
     (f32::from(threshold) / 100.0).clamp(0.0, 1.0)
 }
 
-/// spec/05 §5.3: "hover = crosshair with values at that instant". Pure
-/// readout derived from the level lane's waveform columns (min/max pairs, M2)
-/// at whatever fraction the pointer is hovering — `level_db` is `None` only
-/// when there's no waveform data at all (e.g. a brand-new session with zero
-/// columns yet), never as a result of an out-of-range fraction (which clamps
-/// like every other fraction in this module).
-///
-/// The SCP lane has no live per-channel score series to read yet (SCP fusion
-/// isn't wired into `tick.rs`'s per-channel pipeline — the same M3.5/M3.6/
-/// M3.7 scope cut `mictrace_core::alerts`/`alerts_panel` already carry, closed
-/// out by TODO M3.15's "SCP score joins the 1 Hz timeline series"), so this
-/// intentionally has no `scp_score` field yet — the Timeline window's own
-/// crosshair label just shows "—" for that lane until M3.15 lands a real
-/// source.
+/// spec/05 §5.3: "hover = crosshair with values at that instant" over the
+/// stacked, time-aligned lanes — so one readout covers both the level lane
+/// (waveform columns, M2) and the SCP lane (1 Hz score series, TODO M3.15)
+/// at whatever fraction the pointer is hovering. `level_db`/`scp_score` are
+/// `None` only when that series has no data at all yet (e.g. a brand-new
+/// session with zero columns/points), never as a result of an out-of-range
+/// fraction (which clamps like every other fraction in this module).
 #[derive(Debug, Clone, PartialEq)]
 pub struct CrosshairReadout {
     /// `-MM:SS.T` behind now, same convention as [`TransportStripVm::cursor_label`].
     pub time_label: String,
     pub level_db: Option<f32>,
+    /// `0.0..=100.0`, same scale as [`TimelinePoint::scp_score`]/[`scp_amplitudes`].
+    pub scp_score: Option<f32>,
 }
 
 pub fn crosshair_at(
     fraction: f32,
     columns: &[WaveformColumn],
+    scp_points: &[TimelinePoint],
     live_edge: u64,
     sample_rate: u32,
     window_secs: u64,
@@ -345,9 +372,16 @@ pub fn crosshair_at(
         let column = columns[idx];
         Some(amplitude_to_db(column.min.abs().max(column.max.abs())))
     };
+    let scp_score = if scp_points.is_empty() {
+        None
+    } else {
+        let idx = ((fraction * scp_points.len() as f32) as usize).min(scp_points.len() - 1);
+        Some(scp_points[idx].scp_score)
+    };
     CrosshairReadout {
         time_label: behind_label(behind, sample_rate),
         level_db,
+        scp_score,
     }
 }
 
@@ -735,6 +769,50 @@ mod tests {
         );
     }
 
+    fn point(scp_score: f32) -> TimelinePoint {
+        TimelinePoint {
+            rms_db: -20.0,
+            peak_db: -10.0,
+            scp_score,
+        }
+    }
+
+    #[test]
+    fn scp_amplitudes_redecimation_keeps_the_bucket_max_so_a_spike_survives() {
+        // 6 points → 3 px: each pixel takes the worst (highest) score of its
+        // two points, mirroring `card_waveform_amplitudes`'s own bucket-max
+        // test — a brief fault must survive shrinking to card width.
+        let points = [
+            point(5.0),
+            point(87.0), // spike lands in px 0
+            point(0.0),
+            point(12.0),
+            point(30.0),
+            point(4.0),
+        ];
+        let mut out = Vec::new();
+        scp_amplitudes(&points, 3, &mut out);
+        assert_eq!(out, vec![87.0, 12.0, 30.0]);
+    }
+
+    #[test]
+    fn scp_amplitudes_wider_than_points_spans_each_point_over_pixels() {
+        let points = [point(10.0), point(70.0)];
+        let mut out = Vec::new();
+        scp_amplitudes(&points, 4, &mut out);
+        assert_eq!(out, vec![10.0, 10.0, 70.0, 70.0]);
+    }
+
+    #[test]
+    fn scp_amplitudes_empty_input_reads_flat_zero() {
+        let mut out = vec![9.9]; // stale contents must be cleared
+        scp_amplitudes(&[], 5, &mut out);
+        assert_eq!(out, vec![0.0; 5]);
+
+        scp_amplitudes(&[point(0.0)], 0, &mut out);
+        assert!(out.is_empty());
+    }
+
     #[test]
     fn scp_score_fraction_spans_the_0_to_100_scale() {
         assert_eq!(scp_score_fraction(0), 0.0);
@@ -759,22 +837,26 @@ mod tests {
     #[test]
     fn crosshair_at_reports_time_and_level_from_the_hovered_column() {
         let columns = [column(-0.9, 0.2), column(-0.1, 0.1), column(-0.1, 0.5)];
+        let scp_points = [point(12.0), point(40.0), point(90.0)];
         let live_edge = 2 * WINDOW;
-        let readout = crosshair_at(0.0, &columns, live_edge, RATE, WINDOW_SECS);
+        let readout = crosshair_at(0.0, &columns, &scp_points, live_edge, RATE, WINDOW_SECS);
         assert_eq!(readout.time_label, "-05:00.0"); // left edge = WINDOW_SECS ago
         assert_eq!(readout.level_db, Some(amplitude_to_db(0.9)));
+        assert_eq!(readout.scp_score, Some(12.0));
 
-        // Right edge (fraction 1.0) must clamp into the last column, not
-        // read one past the end.
-        let readout = crosshair_at(1.0, &columns, live_edge, RATE, WINDOW_SECS);
+        // Right edge (fraction 1.0) must clamp into the last column/point,
+        // not read one past the end.
+        let readout = crosshair_at(1.0, &columns, &scp_points, live_edge, RATE, WINDOW_SECS);
         assert_eq!(readout.time_label, "-00:00.0");
         assert_eq!(readout.level_db, Some(amplitude_to_db(0.5)));
+        assert_eq!(readout.scp_score, Some(90.0));
     }
 
     #[test]
-    fn crosshair_at_reports_no_level_with_an_empty_waveform() {
-        let readout = crosshair_at(0.5, &[], 2 * WINDOW, RATE, WINDOW_SECS);
+    fn crosshair_at_reports_no_level_or_score_with_empty_series() {
+        let readout = crosshair_at(0.5, &[], &[], 2 * WINDOW, RATE, WINDOW_SECS);
         assert_eq!(readout.level_db, None);
+        assert_eq!(readout.scp_score, None);
     }
 
     #[test]
