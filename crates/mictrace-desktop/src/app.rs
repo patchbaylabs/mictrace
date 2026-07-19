@@ -2035,7 +2035,8 @@ impl MictraceApp {
                 ui.spacing_mut().item_spacing.y = CARD_SPACING;
                 ui.vertical(|ui| {
                     ui.add(
-                        egui::Label::new(format!("{} — {}", card.channel, card.name)).truncate(),
+                        egui::Label::new(format!("{} — {}", card.channel + 1, card.name))
+                            .truncate(),
                     );
 
                     let level = ((card.rms_db + 60.0) / 60.0).clamp(0.0, 1.0);
