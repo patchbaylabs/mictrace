@@ -10,6 +10,7 @@ pub mod fixture_gate;
 pub mod fixture_gen;
 pub mod ltc;
 pub mod meters;
+pub mod mine;
 pub mod mixbus;
 pub mod replay;
 pub mod ring;

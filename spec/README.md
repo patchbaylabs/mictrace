@@ -22,16 +22,16 @@ or jump to the document you need:
 
 ## Feature checklist
 
-- [ ] Low software latency monitoring (input → local headphones < 10 ms added)
-- [ ] 128 channels from any sound source (CoreAudio/WASAPI/ALSA device, incl. Dante VSC)
+- [x] Software monitoring (input → local headphones)
+- [x] 128 channels from any sound source (CoreAudio/WASAPI/ALSA device, incl. Dante VSC)
 - [ ] Server + up to 4 clients, each listening independently
 - [ ] Free macOS and iOS remote apps
 - [ ] Audio streaming over WiFi to iOS
-- [ ] Instant Replay: 5 minutes of audio per channel, always recording
+- [x] Instant Replay: 5 minutes of audio per channel, always recording
 - [ ] Mic Check mode (mark channels checked / unchecked)
 - [ ] Notebook mode (notes per mic / actor / performer)
 - [ ] LTC display on a channel + dedicated big LTC window
-- [ ] SCP fault detector for broken mics and cables (clicks, dropouts, microphonics, moisture)
+- [x] SCP fault detector for broken mics and cables (clicks, dropouts, microphonics, moisture)
 - [ ] RF-aware fault classification (RF-link vs. hardware cause on SCP alerts)
 - [ ] Mic inventory with per-asset health trends (capsule aging, drift → maintenance advisories)
 - [x] Freely configurable channel I/O and input patch

@@ -194,8 +194,10 @@ fn parse_new_args(args: &[String]) -> anyhow::Result<NewArgs> {
 
 /// Lowercases and replaces runs of non-alphanumeric characters with a single
 /// `-`, trimming leading/trailing dashes -- so `"cable strain #2"` becomes
-/// `"cable-strain-2"`.
-fn slugify(raw: &str) -> String {
+/// `"cable-strain-2"`. `pub(crate)` so `cargo xtask mine extract` (TODO.md
+/// X.9) can reuse it for its own `faults/<class>/NNN-slug/` layout, instead
+/// of a second slugify implementation.
+pub(crate) fn slugify(raw: &str) -> String {
     let mut out = String::new();
     let mut last_dash = false;
     for c in raw.trim().to_ascii_lowercase().chars() {
@@ -215,8 +217,9 @@ fn slugify(raw: &str) -> String {
 
 /// The next unused `NNN` sequence number under `class_dir`, scanning
 /// existing `NNN-*` subdirectory names (spec/08-fault-detection.md §8.9's
-/// `faults/<class>/NNN-short-slug/` layout).
-fn next_sequence(class_dir: &Path) -> anyhow::Result<u32> {
+/// `faults/<class>/NNN-short-slug/` layout). `pub(crate)` -- see
+/// [`slugify`]'s doc note.
+pub(crate) fn next_sequence(class_dir: &Path) -> anyhow::Result<u32> {
     let mut max = 0u32;
     if class_dir.exists() {
         for entry in std::fs::read_dir(class_dir)

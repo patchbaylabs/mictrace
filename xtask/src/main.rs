@@ -3,6 +3,7 @@ mod fixture;
 mod fixture_gen;
 mod fixtures_lock;
 mod label_track;
+mod mine;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -11,6 +12,7 @@ fn main() {
         Some("fixture") => fixture::run(&args[1..]),
         Some("calibrate") => calibrate::run(&args[1..]),
         Some("fixture-gen") => fixture_gen::run(&args[1..]),
+        Some("mine") => mine::run(&args[1..]),
         _ => {
             print_usage();
             Ok(())
@@ -44,6 +46,19 @@ fn print_usage() {
          \x20                            crates/mictrace-engine/src/scp_defaults.rs with\n\
          \x20                            corpus-hash provenance; --check verifies it's\n\
          \x20                            reproducible (CI mode) without writing; skips\n\
-         \x20                            with a warning if the corpus isn't synced"
+         \x20                            with a warning if the corpus isn't synced\n\
+         \x20 mine <dir>                  sweep per-track mono WAVs under <dir> through the\n\
+         \x20                            real SCP detector, writing an Audacity label-track\n\
+         \x20                            sidecar per track (review aid; the show is never\n\
+         \x20                            written anywhere) -- spec/08-fault-detection.md\n\
+         \x20                            §8.9's mining bootstrap path\n\
+         \x20 mine extract <track.wav> <start_s> <end_s> <class> <slug>\n\
+         \x20                            [--labels <path>] [--lead-in <s>] [--lead-out <s>]\n\
+         \x20                            [--out <dir>] [--mic <str>] [--method <str>]\n\
+         \x20                            [--chain <str>] [--source bench|contributed]\n\
+         \x20                            [--license <str>]\n\
+         \x20                            slice a rights-cleared excerpt into a ready\n\
+         \x20                            faults/<class>/NNN-slug/ fixture, region rebased\n\
+         \x20                            to the clip's own timebase"
     );
 }
