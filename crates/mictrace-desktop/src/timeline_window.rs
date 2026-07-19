@@ -9,29 +9,30 @@
 //! and this module owns the state that geometry produces plus what it's for.
 //!
 //! Scope cuts (spec is normative):
-//! - The SCP lane (spec/05 §5.3 item 2) has no live per-channel score series
-//!   to plot yet — same M3.5-M3.7 scope cut `mictrace_core::alerts`/
-//!   `alerts_panel` already carry (SCP fusion isn't wired into `tick.rs`'s
-//!   per-channel pipeline), closed out by TODO M3.15's "SCP score joins the
-//!   1 Hz timeline series". `app.rs` still paints the lane's frame and
-//!   threshold line (`crate::viewmodel::scp_score_fraction`) — the geometry
-//!   is real and ready the moment a score series exists — but the area
-//!   itself renders empty rather than fabricated data.
+//! - The SCP lane (spec/05 §5.3 item 2) now plots a real per-channel score
+//!   series (TODO M3.15 wired SCP fusion into `engine_thread.rs`'s tick
+//!   loop and published it through `LatestTimeline`) — `app.rs` paints it
+//!   with `crate::viewmodel::scp_amplitudes`/`scp_score_fraction`, closing
+//!   the M3.5-M3.7/M3.9-M3.13 "no live score series yet" cut those tasks'
+//!   own doc comments carried.
 //! - The RF A/RF B lane (spec/05 §5.3 item 3) needs telemetry (spec/04 §4.5,
 //!   M5.1) that doesn't exist anywhere in this codebase yet; TODO M3.13's own
 //!   task line only asks for the level + SCP lanes, so this is in line with
 //!   scope, not a cut made unilaterally here.
 //! - `FeatureSample`'s SCP-derived fields (`scp_score`, `moisture`,
 //!   `click_rate`, `hf_ratio`, `dropout`, `dc_offset`, `mute_stuck`,
-//!   `lf_thump`, `click_low`, `rattle`, `env_ceiling`) sample as neutral
-//!   placeholders (`0.0`/`false`) in [`feature_samples_from_pcm`] for the
-//!   same reason: nothing in this codebase computes them from a live audio
-//!   stream outside `mictrace_engine::scp`'s own tests/calibration harness.
-//!   Only `rms_db`/`peak_db` (spec/02 §2.7's decimator-owned level series)
-//!   are real, computed straight from the replay ring's own samples with the
-//!   identical RMS/peak math `mictrace_engine::decimate::ChannelDecimator`
-//!   uses. A marked event's embedded slice will start reporting real SCP
-//!   features the moment M3.15's live series exists to sample from instead.
+//!   `lf_thump`, `click_low`, `rattle`, `env_ceiling`) still sample as
+//!   neutral placeholders (`0.0`/`false`) in [`feature_samples_from_pcm`] —
+//!   a live 1 Hz score series exists now (see above), but that function
+//!   builds a mark's embedded slice from an arbitrary drag-selected range of
+//!   *raw replay PCM*, which doesn't line up with the decimator's own
+//!   absolute 1-second point boundaries unless the range happens to start
+//!   exactly on one; joining the two is a distinct alignment problem this
+//!   task's own scope ("the 1 Hz timeline series + card SCP sparkline")
+//!   doesn't cover, so it stays cut. Only `rms_db`/`peak_db` (spec/02 §2.7's
+//!   decimator-owned level series) are real, computed straight from the
+//!   replay ring's own samples with the identical RMS/peak math
+//!   `mictrace_engine::decimate::ChannelDecimator` uses.
 //! - The Timeline window's header (spec/05 §5.3: actor photo, role, mic-asset
 //!   chip, notebook note) needs `ActorProfile`/`MicAsset`/`Notebook` entities
 //!   that don't exist in this codebase yet (M5.7/M5.11) — mirrors
@@ -156,8 +157,9 @@ pub fn fault_class_options() -> impl Iterator<Item = Option<FaultClass>> {
 /// stays total rather than panicking either way).
 ///
 /// SCP-derived fields sample as neutral placeholders — see this module's doc
-/// comment for why: nothing in this codebase computes them from a live
-/// stream yet outside `mictrace_engine::scp`'s own tests.
+/// comment for why (a live 1 Hz score series exists as of TODO M3.15, but
+/// this function samples raw replay PCM, not that series, and joining the
+/// two is a distinct alignment problem left uncut here).
 pub fn feature_samples_from_pcm(
     pcm: &[i16],
     range_start: u64,

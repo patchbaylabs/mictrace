@@ -731,7 +731,65 @@ program material found it practically imperceptible for this product's actual us
       was deliberately removed for crowding the grid, and no replacement
       always-visible bar exists to add an LTC readout to instead. No
       `mictrace-engine`/hot-tick-path code touched, so no bench run needed.)_
-- [ ] **M3.15** SCP score joins the 1 Hz timeline series + card SCP sparkline
+- [x] (2026-07-18) **M3.15** SCP score joins the 1 Hz timeline series + card SCP sparkline
+      _(This is the "SCP fusion isn't wired into `tick.rs`'s per-channel pipeline"
+      wiring M3.9/M3.12/M3.13/M3.14's own doc comments all deferred here. `mictrace_
+      engine::decimate`: `TimelinePoint` gains `scp_score: f32`; `ChannelDecimator::
+      process_block` takes a new `scp_score: f32` argument (the caller's already-
+      fused score for this block — the decimator doesn't recompute it) and folds it
+      into the completed 1 Hz point via **max**, not mean, matching `peak_db`'s
+      "worst case survives" semantics so a sub-second fault doesn't get averaged
+      away. `mictrace-server::engine_thread`: the tick loop now builds one
+      `ScpChannel`/`ScpFusion` pair per channel (alongside the existing per-channel
+      decimators) and runs both every tick over the just-drained live block plus
+      that tick's meter `rms_db` (`carrier_present: None` — no telemetry source
+      exists yet, spec/02 §2.5's documented "optional input" default), feeding the
+      fused score into the decimator. Two new latest-wins publish structures mirror
+      the existing `LatestMeters`/`LatestWaveforms` pattern: `LatestScp` (every
+      channel's fused score, published every tick — not gated behind the 30 Hz
+      meter-emit cadence like `LatestMeters`, since an O(channel_count) copy is the
+      same cost class `LatestWaveforms::append` already pays unconditionally, and
+      the fusion state itself must advance every tick regardless) and
+      `LatestTimeline` (the 1 Hz `TimelinePoint` series, one fixed ring per channel
+      sized to `replay_window_secs` exactly like `LatestWaveforms`). `mictrace-
+      desktop`: `evaluate_alerts` now joins `session.scp.snapshot()` by channel into
+      `ChannelReading::scp_score` instead of the hardcoded `None` M3.9/M3.12 left as
+      a placeholder — `AlertKind::Scp` can fire live now. New `viewmodel::
+      scp_amplitudes` (bucket-max re-decimation to pixel width, same convention as
+      `card_waveform_amplitudes`) feeds two consumers: the channel grid card grew an
+      "SCP" sparkline row under the half-waveform (spec/05 §5.2's "SCP ▁▁▂▁▆▁",
+      amber, reusing `self`-owned scratch buffers for the allocation-free-once-
+      settled paint path the waveform row already established), and the Timeline
+      window's SCP lane (M3.13's geometry-only placeholder) now paints a real area
+      chart from `LatestTimeline` instead of the "no live SCP score source yet
+      (M3.15)" text. The level lane's crosshair (M3.13, `viewmodel::crosshair_at`)
+      also gains the SCP score at the hovered instant now that a real series
+      exists — spec/05 §5.3's "hover = crosshair with values at that instant"
+      covers the stacked lanes together, so this is one readout appended to the
+      existing time/dBFS label rather than a second crosshair on the SCP lane
+      itself; M3.13's doc comment deferring this ("shows '—' … until M3.15 lands a
+      real source") is resolved, not carried forward. One deliberate scope cut,
+      documented in `timeline_window.rs`'s
+      module doc: `feature_samples_from_pcm` (a marked event's embedded
+      `FeatureSlice`) still reports neutral SCP-derived placeholders — a live score
+      series exists now, but that function samples arbitrary drag-selected *raw
+      replay PCM*, which doesn't line up with the decimator's own absolute 1-second
+      point boundaries unless the range happens to start exactly on one; aligning
+      the two is a distinct problem this task's own scope ("the 1 Hz timeline series
+      + card SCP sparkline") doesn't cover. 4 new unit tests in `decimate.rs`
+      (score joins the point, defaults to zero, takes the max within a point not the
+      last value, resets after a point completes), 6 in `engine_thread.rs`
+      (`LatestScp` publish/snapshot/overwrite, `LatestTimeline` snapshot/wraparound/
+      unknown-channel, plus a live-thread wiring test — a sustained DC bias
+      deterministically drives `dc_offset` above zero, avoiding a flaky dependency on
+      exact click/dropout timing — confirming the real spawned tick thread actually
+      publishes a nonzero score and a matching timeline point end to end), and 3 in
+      `viewmodel.rs` (`scp_amplitudes` bucket-max/wider-than-input/empty-input,
+      mirroring `card_waveform_amplitudes`'s own test shape). `cargo bench -p
+      mictrace-engine --bench tick` re-run as due diligence since `decimate.rs`'s own
+      module doc calls `process_block` a tick-path function (61.2 µs, unchanged from
+      baseline — that bench target doesn't exercise the decimator at all, so this
+      change couldn't have moved it; `tick.rs`/`EngineTick` itself was not touched).)_
 - [ ] **M3.16** Grid interaction rework to moded solo (05 §5.2 rev. 2026-07-17):
       global Solo toggle in the transport strip (`S`, amber when armed, active-solo
       count badge, ⌥-click/`⇧S` clears); armed = click toggles solo with accent
