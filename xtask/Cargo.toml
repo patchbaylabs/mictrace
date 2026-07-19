@@ -10,6 +10,19 @@ publish.workspace = true
 [dependencies]
 anyhow = { workspace = true }
 sha2 = "0.11"
+# `fixture new` scaffolding builds/validates/writes fixture.json through the
+# same schema+loader the fixture gate (M3.2) and calibrate (M3.7) consume
+# (spec/08-fault-detection.md §8.9) -- one source of truth, not a
+# hand-rolled duplicate here. mictrace-engine is dependency-light so this
+# doesn't drag anything heavy into xtask.
+mictrace-engine = { workspace = true }
+# Only for `mine.rs`'s optional DominantFeature -> FaultClass label hint
+# (spec/08 §8.1's taxonomy + slugs live in mictrace-core::marked_events) --
+# the one place xtask needs anything beyond mictrace-engine. mictrace-core
+# itself stays dependency-light (mictrace-engine/-proto, serde, tracing,
+# thiserror -- no UI/audio-I-O crates), so this doesn't drag anything heavy
+# in either.
+mictrace-core = { workspace = true }
 
 [[bin]]
 name = "xtask"

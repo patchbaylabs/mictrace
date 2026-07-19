@@ -1,6 +1,6 @@
 .PHONY: help build check run dev prod test test-engine bench bench-tick bench-replay bench-compare \
         fmt fmt-check clippy lint miri loom dep-direction \
-        fixtures-sync fixtures-new fixtures-import fixtures-gen calibrate ci clean
+        fixtures-sync fixtures-new fixtures-import fixtures-gen calibrate mine mine-extract ci clean
 
 help:
 	@echo "mictrace make targets:"
@@ -30,6 +30,14 @@ help:
 	@echo "  fixtures-import import a *.mtfixture bundle (FILE=...)"
 	@echo "  fixtures-gen    synthesize fixtures at test time"
 	@echo "  calibrate       sweep + generate scp_defaults.rs"
+	@echo "  mine            sweep per-track WAVs under DIR=... (default: mineable/) with the"
+	@echo "                  real SCP detector, writing an Audacity label-track sidecar per"
+	@echo "                  track (THRESHOLD=... to override the mining-tuned default score,"
+	@echo "                  e.g. THRESHOLD=1 to over-fire more, or higher on a noisy show;"
+	@echo "                  MIN_DURATION=... to override the 0.3s candidate-length floor)"
+	@echo "  mine-extract    slice TRACK=... START=... END=... CLASS=... SLUG=... into a ready"
+	@echo "                  faults/<class>/NNN-slug/ fixture (ARGS=... for extra mine flags,"
+	@echo "                  e.g. ARGS=\"--labels labels.txt --lead-in 2\")"
 	@echo "  ci              everything CI runs: lint, test, dep-direction, bench-compare, miri"
 	@echo "  clean           cargo clean"
 
@@ -128,20 +136,33 @@ miri:
 loom:
 	RUSTFLAGS="--cfg loom" cargo test --release -p mictrace-engine --lib ring::loom_tests
 
+# No `xtask` cargo alias is configured (no .cargo/config.toml) -- these run
+# the xtask binary the same way `cargo run -p xtask --` always resolves,
+# rather than depending on each dev's machine having such an alias set up.
+
 fixtures-sync:
-	cargo xtask fixture sync
+	cargo run -p xtask -- fixture sync
 
 fixtures-new:
-	cargo xtask fixture new $(CLASS) $(SLUG)
+	cargo run -p xtask -- fixture new $(CLASS) $(SLUG)
 
 fixtures-import:
-	cargo xtask fixture import $(FILE)
+	cargo run -p xtask -- fixture import $(FILE)
 
 fixtures-gen:
-	cargo xtask fixture-gen
+	cargo run -p xtask -- fixture-gen
 
 calibrate:
-	cargo xtask calibrate
+	cargo run -p xtask -- calibrate
+
+DIR ?= mineable
+
+mine:
+	cargo run -p xtask -- mine $(DIR) $(if $(THRESHOLD),--threshold $(THRESHOLD)) \
+		$(if $(MIN_DURATION),--min-duration $(MIN_DURATION))
+
+mine-extract:
+	cargo run -p xtask -- mine extract $(TRACK) $(START) $(END) $(CLASS) $(SLUG) $(ARGS)
 
 ci: lint test dep-direction bench-compare miri
 

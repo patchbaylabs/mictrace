@@ -382,53 +382,446 @@ program material found it practically imperceptible for this product's actual us
 
 ## M3 — Detection: SCP + LTC + alerts (spec/07 §M3, spec/08)
 
-- [ ] **M3.1** Fixture infrastructure: `fixture.json` schema + loader (region
+- [x] (2026-07-18) **M3.1** Fixture infrastructure: `fixture.json` schema + loader (region
       annotations, telemetry track, 08 §8.9); `cargo xtask fixture new <class> <slug>`
       scaffolding incl. external label-track conversion
-- [ ] **M3.2** Fixture gate harness in `engine`: walk synced corpus, stream WAVs
+      _(Loader lives in `mictrace-engine` since fixture gate harness (M3.2) runs inside
+      the engine crate; unknown JSON fields ignored on load so the corpus schema can grow
+      without a lockstep loader bump. `xtask fixture new` writes through the same
+      `Fixture::save`/`validate` as the loader — one schema source of truth, not a
+      hand-rolled duplicate. `xtask fixture import` remains a stub, out of scope here
+      (M5.14).)_
+- [x] (2026-07-18) **M3.2** Fixture gate harness in `engine`: walk synced corpus, stream WAVs
       through the real tick path, region-overlap scoring (±250 ms), per-class
       precision/recall assertion; skip-with-warning when unsynced; CI caches by lock
       hash (08 §8.9)
-- [ ] **M3.3** `cargo xtask fixture-gen`: synthetic fixtures at test time — impulse
+      _(Built ahead of the real detector (`scp.rs` lands in M3.5): `fixture_gate.rs`
+      streams corpus WAVs through the real tick path via a hand-rolled RIFF/WAVE reader
+      (no new dependency, matching `replay.rs`'s existing hand-rolled writer) and scores
+      rising-edge detections against labeled regions with ±250 ms tolerance per spec/08
+      §8.9. Since v1 SCP is one fused score rather than a per-class classifier,
+      per-class precision/recall is defined structurally from the corpus — a fixture
+      with regions is a positive for its own `class`; a fixture with empty regions
+      (the clean/ gauntlet) is a shared negative whose FPs count against every class.
+      Verified against the real (currently absent) `.fixtures/` corpus, exercising the
+      skip-with-warning path. Scope cut: "CI caches by lock hash" is left undone and
+      the box only reflects the in-process harness — wiring `xtask fixture sync` + a
+      hash-keyed cache into `ci.yml` needs the private `mictrace-fixtures` deploy-key
+      secret, which isn't available/verifiable here; flagging for a follow-up task or
+      a human decision on folding it into this PR.)_
+- [x] (2026-07-18) **M3.3** `cargo xtask fixture-gen`: synthetic fixtures at test time — impulse
       trains, gated dropouts, HF-rolloff ramps, envelope pumping (08 §8.9). Never
       counts toward the acceptance gate.
+      _(Generators live in `mictrace_engine::fixture_gen` -- pure, deterministic
+      (seeded), file-I/O-free functions returning a `GeneratedFixture`
+      (`Fixture` + in-memory samples) that M3.5's detector unit tests can hand
+      straight to `fixture_gate::stream_events`/`score_events`, matching §8.9's
+      "nothing synthetic is stored in the repo" and §8.5's "nothing synthetic
+      counts toward acceptance" -- no fixture-gen output ever reaches
+      `run_fixture_gate`'s corpus walk. `cargo xtask fixture-gen` is a thin CLI
+      over the same four generators: prints each synthesized class's exact
+      ground truth by default (no file I/O at all), and an opt-in
+      `--preview <dir>` materializes `audio.wav` + `fixture.json` outside the
+      repo for a human to listen to, reusing `replay.rs`'s existing WAV export
+      rather than a second hand-rolled writer.)_
 - [ ] **M3.4** ⛔ HUMAN Seed corpus phase 1: bench-record the reproduction table
       (08 §8.8) + negative gauntlet (applause, walla, combat, whispering); annotate;
       PR to `mictrace-fixtures`; bump `fixtures.lock`. (M3.5–M3.7 can develop against
       fixture-gen synthetics meanwhile, but the Gate needs real fixtures.)
-- [ ] **M3.5** `engine/scp.rs` per-tick features: `click_rate`, `hf_ratio`, `dropout`,
+- [x] (2026-07-18) **M3.5** `engine/scp.rs` per-tick features: `click_rate`, `hf_ratio`, `dropout`,
       `dc_offset`, `mute_stuck`, `lf_thump`, `click_low`, `rattle`, `env_ceiling`
       (02 §2.5). Unit tests per feature with synthetic signals.
-- [ ] **M3.6** SCP 1 Hz layer: `moisture` joint detector; feature fusion → 0–100 score
+      _(`ScpChannel::process_block`, same per-channel/per-tick shape as
+      `meters.rs`'s `ChannelMeter`. `click_rate`/`click_low`/`rattle` share one
+      2nd-order-difference outlier scan, thresholded three different ways
+      (block MAD, slow envelope, block MAD gated to loud passages) per 02 §2.5
+      + 08 §8.2. `hf_ratio`/`lf_thump`'s band splits use a bilinear-
+      transformed (prewarped) one-pole, not a plain exponential-smoothing
+      leaky integrator -- the latter badly under-separates once the cutoff is
+      a sizable fraction of the sample rate (8 kHz at 48 kHz), which the
+      module doc's deviation notes derive numerically. `dropout` and
+      `dc_offset`/`env_ceiling`/`mute_stuck` follow 08 §8.8's physics-derived
+      and self-normalizing/minimum-statistics guidance directly. `moisture`
+      and the fused 0-100 score are explicitly out of scope (M3.6), as is
+      wiring `ScpChannel` into `tick.rs`'s live pipeline -- this task is the
+      feature vector only, matching TODO's own scoping and 02 §2.5's closing
+      line ("This crate only ever computes per-channel features and scores
+      from samples"). Free constants (`k` multipliers, gates, time constants)
+      are documented placeholders, not calibrated data -- that's `cargo xtask
+      calibrate` (M3.7) once the seed corpus (M3.4) exists. 22 unit tests
+      with hand-rolled synthetic signals (sine/impulse/noise/clipped/bursty)
+      plus two reusing M3.3's `fixture_gen` generators (`gated_dropout`,
+      `hf_rolloff_ramp`) for `dropout`/`hf_ratio`.)_
+- [x] (2026-07-18) **M3.6** SCP 1 Hz layer: `moisture` joint detector; feature fusion → 0–100 score
       with 250 ms/5 s hysteresis (02 §2.5, 08 §8.2)
-- [ ] **M3.7** `cargo xtask calibrate`: constant sweep → per-class ROC → generated
-      `scp_defaults.rs` with corpus-hash provenance matching `fixtures.lock` (08 §8.8).
-      CI check: defaults file is reproducible (hash matches).
-- [ ] **M3.8** `engine/ltc.rs`: biphase-mark decode, sync word, 24/25/29.97DF/30
+      _(Both land in `scp.rs`, one layer above M3.5's per-tick features, per
+      that module's own doc pointer to M3.6. `MoistureDetector` decimates
+      hf_ratio/click_rate (from `ScpFeatures`) plus a host-supplied block
+      `rms_db` into 1 Hz buckets and tests the joint falling/rising/falling
+      trend across a 60-sample sliding window's own early vs. recent
+      halves -- a self-normalizing baseline scoped to the window itself
+      (08 §8.8's per-show baseline is a longer-lived, host-side concern,
+      out of scope here). `ScpFusion` reads "exponentially-weighted score
+      per feature -> combined 0-100 score with hysteresis" as one
+      attack/release EWMA (250 ms/5 s) per feature's normalized 0-1
+      contribution, then a fixed-weight linear combination (weights sum to
+      1.0) into the final score; `env_ceiling` is excluded per spec/02
+      §2.5's "feeds a gain advisory, not the fault score". `alert = score >
+      60` (`SCP_ALERT_THRESHOLD`). Normalization references and fusion
+      weights are placeholders pending `cargo xtask calibrate` (M3.7),
+      matching M3.5's own precedent for free constants. Wiring
+      `ScpFusion`/`MoistureDetector` into `tick.rs`'s live pipeline is left
+      to whichever later task actually consumes the score (alert engine,
+      M3.9) -- out of this task's scope, same cut M3.5 made for
+      `ScpChannel`. 14 unit tests: moisture's joint-vs-single-condition
+      cases, window-not-full, and sub-second-tick bucketing; fusion's
+      clean-audio near-zero score, env_ceiling exclusion, attack/release
+      ballistics (fast rise, slow decay), threshold crossing with multiple
+      vs. one feature, and moisture feeding the score.)_
+- [x] (2026-07-18) **M3.7** `cargo xtask calibrate`: constant sweep → per-class ROC →
+      generated `scp_defaults.rs` with corpus-hash provenance matching `fixtures.lock`
+      (08 §8.8). CI check: defaults file is reproducible (hash matches).
+      _(Two halves, split per AGENTS.md's dependency direction: the sweep itself --
+      "evaluate one `ScpConfig` against the whole corpus", "pick the highest-margin
+      candidate that clears the gate for every class" -- is pure and file-I/O-free in
+      `mictrace_engine::calibrate` (`ScpConfig` bundles the §8.8 free constants;
+      `ScpChannel`/`ScpFusion` grew `with_config` constructors alongside their
+      existing placeholder-default ones), unit-tested against in-memory fixtures.
+      `cargo xtask calibrate [--check]` is the repo-automation half: loads
+      `fixtures.lock` + the synced `.fixtures/` cache, runs that sweep over a 63-point
+      threshold×k grid, and (default mode) writes the provenance-headered
+      `scp_defaults.rs`, or (`--check`, CI mode) re-sweeps and diffs against what's
+      checked in without writing -- catching hand-edits per §8.8's "rejected in
+      review". The header's `generated:` date line is excluded from `--check`'s
+      comparison (a wall-clock stamp isn't part of what "reproducible" means for a
+      sweep over a pinned corpus); the corpus hash and every swept constant are.
+      **No `scp_defaults.rs` is checked in by this commit** -- M3.4 (recording the
+      real seed corpus) is the ⛔ HUMAN task that hasn't landed yet, `fixtures.lock`
+      pins a scaffold-only revision with no audio, and fabricating a file with fake
+      "generated from a real corpus" provenance would be worse than not having one;
+      both `calibrate` and `calibrate --check` skip with a warning (exit 0) on an
+      unconfigured/unsynced corpus, matching `fixture_gate.rs`'s (M3.2) own
+      skip-with-warning precedent and keeping tests/CI green without the corpus, per
+      AGENTS.md. The first real `cargo xtask calibrate` run once M3.4 lands both
+      creates the file and gives `--check` something to verify from then on -- a new
+      CI job runs `--check` unconditionally so that transition needs no further CI
+      change. 24 unit tests: 13 in `calibrate.rs` (per-candidate scoring incl. the
+      empty-corpus/unreachable-threshold edge cases; `choose_best` unit-tested
+      directly against hand-built `CandidateOutcome`s for margin-ranking, the
+      earlier-index tie-break, gate-failure exclusion, and the all-fail/empty-slice
+      `None` cases; plus two `sweep`-level tests against a real, gate-satisfiable
+      corpus confirming the same margin-ranking and tie-break end-to-end; the default
+      grid's shape), 11 in `xtask`'s `calibrate.rs` (arg parsing, the hand-rolled date
+      formatter against known calendar dates, the generated-line stripper, both skip
+      paths, gate-failure refusing to write, write-then-check round-trip, drift
+      detection on a simulated hand-edit, and check-with-no-file-yet's error
+      message).)_
+- [x] (2026-07-18) **M3.8** `engine/ltc.rs`: biphase-mark decode, sync word, 24/25/29.97DF/30
       auto-detect, ±10 % speed, either polarity, −40..0 dBFS, lock + freewheel age
       (02 §2.6). Encode-then-decode round-trip tests + generated fps fixtures.
-- [ ] **M3.9** `core` alert engine: peak/SCP/silence kinds, `AlertThresholds` +
+      _(Two deliberate deviations from a literal reading: fps auto-detect combines a
+      coarse bit-rate guess with exact confirmation via the frame-count rollover, since
+      raw bit rate alone can't separate 24/25/29.97/30 under ±10 % speed; freewheel is
+      live extrapolation of the last-good timecode rather than a frozen value, with
+      `locked` dropping only after 2 consecutive missed frames to avoid UI flicker. Not
+      yet wired into `tick.rs`'s per-channel pipeline — standalone module, same state as
+      M3.5/M3.6's SCP modules until a later integration task.)_
+- [x] (2026-07-18) **M3.9** `core` alert engine: peak/SCP/silence kinds, `AlertThresholds` +
       per-group/channel overrides, hysteresis, auto-linked replay range
       `at−10s..at+5s`, `Active→Acked|Dismissed→Cleared` (04 §4.3)
-- [ ] **M3.10** `core`: `MarkedEvent` — creation, mic resolution at mark time,
+      _(New `mictrace_core::alerts` module, one layer above `mictrace-engine`'s
+      `meters`/`scp` (per spec's "alert engine on T3" placement): `AlertEngine`
+      takes one `ChannelReading` (a `MeterFrame` and/or an SCP score, whatever
+      the host has this cycle) per channel per call and runs each of
+      Peak/Scp/Silence through a shared Schmitt-trigger-with-dwell
+      (`Hysteresis`) -- trigger side uses `silence_hold_s` for Silence (the
+      only dwell spec names) and fires immediately for Peak/Scp, clear side
+      uses a documented-placeholder margin+dwell per kind (matching the
+      free-constant precedent M3.5/M3.6/M3.7 set), so a value hovering right
+      at threshold can't flap the alert list. `AlertConfig` resolves
+      channel-override → group-override → global exactly per 04 §4.1's
+      `alert_overrides: AlertThresholds? (else group/global)`, keyed by a
+      placeholder `GroupId` since the real `Group` entity doesn't land until
+      M5.9. `AlertEvent.replay_range` is `at−10s..at+5s` in samples
+      (saturating, so alerts in the first 10s of a session don't underflow).
+      Lifecycle is `Active → Acked{by}|Dismissed{by} → Cleared`: ack/dismiss
+      are only legal from `Active`; `Cleared` is reached automatically, from
+      any prior status, once the underlying condition's hysteresis confirms
+      resolved -- a tech doesn't have to touch an alert for it to stop being
+      true. Two deliberate scope cuts, both noted in the module doc: (1)
+      `AlertKind` includes `Battery`/`LowRf` per spec's enum but only
+      Peak/Scp/Silence are evaluated -- those two need `TelemetrySample`
+      (M5.1); (2) `likely_cause` is always `Unknown` -- RF-correlation fusion
+      (08 §8.3) is explicitly "the M3/M5 boundary" and needs telemetry types
+      that don't exist yet, and `Unknown` is spec's own documented v1 default
+      for "no telemetry bound". `Acked`/`Dismissed`'s `by` is a plain
+      `String` pending M4's `ClientName`. Not yet wired to `Project` or to a
+      live tick source -- that's server/UI integration (M3.12+, M4). 20 unit
+      tests: defaults match spec, override resolution (channel beats group
+      beats global, unbound group falls through), replay-range math + its
+      zero-underflow clamp, per-kind fire/no-flap/clear ballistics (peak,
+      silence's hold-then-fire and its reset-on-interruption, SCP), a cleared
+      alert being able to fire again as a distinct event, ack/dismiss state
+      transitions and their by-field, both illegal-transition errors
+      (unknown id, already-acked), both lifecycle chains
+      (Active→Acked→Cleared and Active→Dismissed→Cleared) end to end,
+      independent per-channel state, and `open_events` excluding `Cleared`
+      while including `Acked`/`Dismissed`.)_
+- [x] (2026-07-18) **M3.10** `core`: `MarkedEvent` — creation, mic resolution at mark time,
       embedded `FeatureSlice` copy (04 §4.8); persists in project file
-- [ ] **M3.11** Diagnosis rule table v0: (fault class / evidence pattern) → message +
-      suggested action (08 §8.7); unit-tested as a pure function
-- [ ] **M3.12** UI: alerts panel (rows, badge, ack/dismiss, ▶ replay, per-kind sound,
-      05 §5.8); alert→replay jump; card alert tinting (05 §5.2)
-- [ ] **M3.13** UI: Timeline Window as deferred viewport — level lane (min/max) + SCP
+      _(New `mictrace_core::marked_events` module. `MarkedEvent::create`
+      resolves `mic` from a caller-supplied `channel -> MicAssetId`
+      snapshot at call time and never re-reads it afterward, so a later
+      re-patch (the caller's map mutated) can't rewrite an already-created
+      event's `mic` — the spec's "AT MARK TIME" invariant. `FeatureSlice`/
+      `FeatureSample` are defined as their own persisted snapshot shape,
+      field-for-field matching `mictrace_engine::scp::ScpFeatures` +
+      `ScpScore` (02 §2.5, 08 §8.2), decoupled from the live engine types so
+      the persisted shape doesn't move if engine internals do; actually
+      sampling a replay ring into a `FeatureSlice` over a drag-selected
+      range is UI/host integration left to M3.13. `FaultClass` enumerates
+      08 §8.1's 14-row taxonomy as a closed enum (v1's fixed class-picker
+      set, matched exhaustively by M3.11's rule table) with a `slug()`
+      matching `mictrace_engine::fixture::Fixture::class`'s free-text
+      convention for the one spec-confirmed slug ("solder-intermittent")
+      — a deliberately different choice than `Fixture::class`'s own
+      unenumerated `String`, whose module doc explains why the corpus needs
+      that freedom and a UI picker doesn't. Three scope-cut placeholders,
+      each mirroring an existing precedent in this codebase (`crate::alerts`
+      M3.9's `GroupId`/`by: String`): `MicAssetId` (`u32`, real `MicAsset`
+      entity lands M5.7), `author: String` and `NotebookEntryId` (`u64`,
+      real `ClientName`/`Notebook` land M4/M5.11). `Project` grew a
+      `#[serde(default)] marked_events: Vec<MarkedEvent>` field so old
+      project files without the key still load. 7 unit tests in
+      `marked_events.rs` (mic resolution incl. the frozen-at-mark-time
+      re-patch scenario, unlinked-channel None, embedded feature-slice
+      equality, slug uniqueness, serde round-trip incl. `class: None`) plus
+      2 in `project.rs` (save/load round-trip through a real project file,
+      legacy-file-without-the-field backward compat).)_
+- [x] (2026-07-18) **M3.11** Diagnosis rule table v0: (fault class / evidence pattern) →
+      message + suggested action (08 §8.7); unit-tested as a pure function
+      _(New `mictrace_core::diagnosis` module — named to avoid colliding with the
+      existing unrelated `diagnostics` tracing-ring-buffer module. `diagnose(FaultClass,
+      &DiagnosisEvidence) -> Diagnosis` is pure; `DiagnosisEvidence` reuses
+      `crate::alerts::LikelyCause` rather than a new type. A private per-`FaultClass`
+      `Template` table is matched exhaustively over all 14 08 §8.1 taxonomy rows (spec's
+      own "~9 classes" undercounts it), honoring `marked_events.rs`'s doc-comment promise
+      that this table would cover `FaultClass` totally. Only trend-described classes
+      (moisture, condensation, oxidation, the three T2 fingerprint-drift classes) get a
+      duration clause; the RF clause is omitted for `LikelyCause::Unknown` per spec's "no
+      telemetry bound -> Unknown" default. Moisture's template reproduces 08 §8.7's
+      worked example verbatim. Classifying raw features into a `FaultClass` guess is out
+      of scope — `class` is a caller-supplied parameter (from `MarkedEvent::class` in v1);
+      an automatic classifier is a later integration task. 13 unit tests. No
+      engine/hot-path code touched, so no bench run needed.)_
+- [x] (2026-07-18) **M3.12** UI: alerts panel (rows, badge, ack/dismiss, ▶ replay, per-kind
+      sound, 05 §5.8); alert→replay jump; card alert tinting (05 §5.2)
+      _(New `mictrace_desktop::alerts_panel` module (pure view-model + chime-synthesis +
+      tint logic, `viewmodel.rs`'s split) plus wiring in `app.rs`: this is the
+      "server/UI integration (M3.12+...)" M3.9's module doc explicitly deferred —
+      `MictraceApp::evaluate_alerts` feeds one `ChannelReading` per channel per UI frame
+      (not a fixed tick) from the session's latest `MeterFrame` snapshot through a
+      session-scoped `AlertEngine`, `dt_s` measured from wall-clock elapsed time between
+      frames (the engine's own contract: "the host's evaluation cadence need not be
+      fixed"). `scp_score` stays `None` (SCP fusion still isn't wired into `tick.rs`'s
+      per-channel pipeline — same M3.5/M3.6/M3.7 scope cut) and `group` stays `None`
+      (M5.9's `Group` doesn't exist yet) — both match `AlertEngine`'s own documented
+      placeholders, so `AlertKind::Scp` never actually fires yet but is fully wired
+      end-to-end (labels, colors, sound, tint) for the moment something feeds it a score.
+      The panel itself is a plain `egui::Panel::right` toggled from a toolbar button
+      (badge count in the button label/fill, spec/05 §5.8) rendered inline in the Main
+      Window rather than a deferred viewport — spec/05 §5.1 places the sidebar inside the
+      Main Window, unlike Patch Editor/Settings/Diagnostics' separate OS windows, so no
+      `Arc<Mutex<>>` cross-closure relay is needed; ack/dismiss/"Ack all"/▶-replay clicks
+      collect into an `AlertAction` list `show()` returns and `app.rs` applies against the
+      live engine afterward (same ViewModel-renders-a-snapshot split as everywhere else in
+      this crate). "▶ replay" reuses the exact solo-then-seek `UiCommand` pairing a
+      waveform-window scrub click already uses, jumping to the alert's own auto-linked
+      `replay_range.start` (`at-10s`). Per-kind sound is a real local audio cue, not just a
+      setting: `chime_samples` synthesizes a short sine tone (distinct pitch per kind,
+      Peak double-beeped) queued through the *existing* `PendingImpulse` single-producer
+      queue the M1 latency test already established as the tick thread's one safe path for
+      an ad-hoc local-output signal — reused rather than duplicated, at the cost of a
+      simultaneous multi-kind fire only ever sounding its last kind (every alert still
+      shows up in the panel and tints its card regardless of which chime won). Card
+      tinting extends `ChannelCardVm`/`build_channel_cards` (viewmodel.rs) with a
+      `card_tints`-derived `Option<AlertTint>`, painted as a fill+border on the card's
+      `Frame` in `show_card`, one tint per card picked by severity (Peak > Scp > Silence)
+      when several kinds are open at once; Peak additionally pulses ("red flash") via a
+      sine of wall-clock time riding the existing 30 Hz repaint-while-live cadence — no
+      extra repaint request needed. Three scope cuts, all noted in the module doc: (1) the
+      alert *detail* view (rule-table diagnosis text + [Contribute…], spec/05 §5.8's
+      second paragraph) is out — nothing classifies a live alert's `FaultClass`
+      automatically (only a human-supplied `MarkedEvent`, M3.10, carries one) and the
+      export dialog it offers is M5.14; TODO's own task line doesn't list it either. (2)
+      The sidebar is a single toggleable Alerts panel, not a Groups/Alerts/Notebook tab
+      strip — those two sibling tabs are separate un-landed milestones (M5.9, M5.11) and
+      stubbing them was judged more confusing than a plain single panel. (3) "alert tints
+      composite above the photo" (spec/05 §5.2) doesn't apply yet — the grid has no
+      headshot/photo layer at all until M5.7/M5.12. 15 unit tests in `alerts_panel.rs`
+      (sound-level cycling and per-kind routing incl. Battery/LowRf's always-Off, chime
+      synthesis empty-on-Off/zero-rate + Loud-louder-than-Soft + Peak's longer double-beep,
+      newly-fired sound filtering, tint severity-picking incl. Battery/LowRf's no-tint,
+      badge counting Active only, row-building's channel-name join + fallback + age
+      (incl. its zero-underflow clamp) + ackable flag + newest-first sort, age
+      formatting across seconds/minutes/hours), 1 new in `viewmodel.rs` (a card carries
+      its channel's tint through `build_channel_cards`) alongside the 3 existing tests
+      there updated for the new parameter. No `mictrace-engine`/hot-tick-path code
+      touched, so no bench run needed.)_
+- [x] (2026-07-18) **M3.13** UI: Timeline Window as deferred viewport — level lane (min/max) + SCP
       lane with threshold line; crosshair hover; click = replay from that instant;
       drag-select = export WAV **or Mark as fault** with class picker (05 §5.3)
-- [ ] **M3.14** UI: Big LTC window (borderless viewport, scaling seven-segment,
+      _(Built on the M2 per-channel waveform deferred viewport (`app.rs::show_waveform_windows`)
+      rather than a new window type, extending it with a new `timeline_window` module for
+      drag-select/crosshair/mark-form state and pure geometry helpers in `viewmodel.rs`.
+      Deliberate scope cuts, documented in `timeline_window.rs`'s module doc: the SCP lane's
+      threshold line and geometry are real but has no live per-channel score series to plot
+      yet (SCP fusion isn't wired into `tick.rs`'s per-channel pipeline — closed out by
+      M3.15); a mark's `FeatureSlice` samples real RMS/peak from the replay ring but neutral
+      placeholders for SCP-derived fields, same reason; the spec's "optional note" has no
+      persistence target yet (`MarkedEvent::note` is a `NotebookEntryId` FK, Notebook lands
+      M5.11) so the Mark-as-fault form omits a text box; RF lane and header actor/mic-asset
+      chip stay out (no telemetry/`ActorProfile`/`MicAsset` entities exist yet). No
+      `mictrace-engine`/hot-tick-path code touched, so no bench run needed.)_
+- [x] (2026-07-18) **M3.14** UI: Big LTC window (borderless viewport, scaling seven-segment,
       freewheel state) + transport-strip mini LTC (05 §5.5)
-- [ ] **M3.15** SCP score joins the 1 Hz timeline series + card SCP sparkline
-- [ ] **M3.16** Grid interaction rework to moded solo (05 §5.2 rev. 2026-07-17):
+      _(New `mictrace_desktop::ltc_window` module: a pure, egui-independent
+      `LtcReadoutVm`/`LtcReadoutState` (NoSignal/Locked/Freewheel{age_label})
+      built from `mictrace_engine::ltc::LtcFrame` — matches `viewmodel.rs`'s
+      "core logic testable without a UI context" convention — plus a
+      standard seven-segment glyph table (`digit_segments`, `SEGMENT_
+      ENDPOINTS`) as plain data so `app.rs` is the only place touching
+      `egui::Painter`. `app.rs` gained: a borderless (`with_decorations
+      (false)`), resizable deferred viewport ("Big LTC") with its own in-
+      frame "✕"/"Always on top" controls (no OS titlebar to rely on;
+      `close_requested()` still honored too) painting a giant seven-segment
+      `HH:MM:SS:FF` that scales to fill the window, dimmed on/off colors +
+      a "FREE <age>" badge while freewheeling past the decoder's own grace
+      period (`LtcFrame::locked == false`), and dashes for "never decoded
+      anything"; plus a monospace mini `LTC HH:MM:SS:FF ...` readout + "Big
+      LTC" toggle button in the main window's toolbar row. 12 unit tests in
+      `ltc_window.rs` (no-signal dashes, locked digit/fps formatting, every
+      fps label, freewheel age-from-fps, drop-frame carry-through, the full
+      0-9 digit-segment table pinned against the standard seven-segment
+      encoding incl. rejection of non-digit/non-dash chars, and a
+      unit-square sanity check on the segment geometry table).
+      Two deliberate scope cuts (spec is normative; both mirror this
+      branch's own established precedent for "the decoder/detector module
+      exists but nothing feeds it a live reading yet" — M3.9-M3.13's
+      identical `scp_score`/SCP-lane cut): (1) no live LTC source — `engine/
+      ltc.rs`'s `LtcDecoder` (M3.8) is still a standalone module, not wired
+      into `tick.rs`'s per-channel pipeline, and `ltc_source: bool` (spec/04
+      §4.1) lives on the full `Channel` entity `mictrace_core::project::
+      ChannelEntry`'s own doc comment defers to "M3-M5" — there is nowhere
+      yet to designate *which* channel is the LTC source. That's real-time
+      engine/core integration work this task's own TODO line doesn't list
+      ("UI: Big LTC window ... + transport-strip mini LTC"); `build_ltc_
+      readout` takes an `Option<LtcFrame>` so it renders correctly the
+      moment a later task feeds it one — `app.rs` always passes `None`
+      today (`MictraceApp::ltc_frame`), which is the spec-correct "no
+      signal" state, not a stub. (2) the spec/05 §5.5 clause "also rendered
+      mini ... on the LTC source channel's card" is out for the identical
+      reason — no `ltc_source` designation to hang a per-card badge off;
+      TODO's own M3.14 line only lists the big window + transport-strip
+      mini. Also folded in: the "transport-strip mini LTC" lands in the
+      main window's toolbar row (Start/Stop/Patch editor/Diagnostics/
+      Settings/Alerts), because that row is what actually survived M2.7's
+      own follow-up revision as this codebase's persistent "transport
+      strip" — the always-visible scrub-bar strip that revision describes
+      was deliberately removed for crowding the grid, and no replacement
+      always-visible bar exists to add an LTC readout to instead. No
+      `mictrace-engine`/hot-tick-path code touched, so no bench run needed.)_
+- [x] (2026-07-18) **M3.15** SCP score joins the 1 Hz timeline series + card SCP sparkline
+      _(This is the "SCP fusion isn't wired into `tick.rs`'s per-channel pipeline"
+      wiring M3.9/M3.12/M3.13/M3.14's own doc comments all deferred here. `mictrace_
+      engine::decimate`: `TimelinePoint` gains `scp_score: f32`; `ChannelDecimator::
+      process_block` takes a new `scp_score: f32` argument (the caller's already-
+      fused score for this block — the decimator doesn't recompute it) and folds it
+      into the completed 1 Hz point via **max**, not mean, matching `peak_db`'s
+      "worst case survives" semantics so a sub-second fault doesn't get averaged
+      away. `mictrace-server::engine_thread`: the tick loop now builds one
+      `ScpChannel`/`ScpFusion` pair per channel (alongside the existing per-channel
+      decimators) and runs both every tick over the just-drained live block plus
+      that tick's meter `rms_db` (`carrier_present: None` — no telemetry source
+      exists yet, spec/02 §2.5's documented "optional input" default), feeding the
+      fused score into the decimator. Two new latest-wins publish structures mirror
+      the existing `LatestMeters`/`LatestWaveforms` pattern: `LatestScp` (every
+      channel's fused score, published every tick — not gated behind the 30 Hz
+      meter-emit cadence like `LatestMeters`, since an O(channel_count) copy is the
+      same cost class `LatestWaveforms::append` already pays unconditionally, and
+      the fusion state itself must advance every tick regardless) and
+      `LatestTimeline` (the 1 Hz `TimelinePoint` series, one fixed ring per channel
+      sized to `replay_window_secs` exactly like `LatestWaveforms`). `mictrace-
+      desktop`: `evaluate_alerts` now joins `session.scp.snapshot()` by channel into
+      `ChannelReading::scp_score` instead of the hardcoded `None` M3.9/M3.12 left as
+      a placeholder — `AlertKind::Scp` can fire live now. New `viewmodel::
+      scp_amplitudes` (bucket-max re-decimation to pixel width, same convention as
+      `card_waveform_amplitudes`) feeds two consumers: the channel grid card grew an
+      "SCP" sparkline row under the half-waveform (spec/05 §5.2's "SCP ▁▁▂▁▆▁",
+      amber, reusing `self`-owned scratch buffers for the allocation-free-once-
+      settled paint path the waveform row already established), and the Timeline
+      window's SCP lane (M3.13's geometry-only placeholder) now paints a real area
+      chart from `LatestTimeline` instead of the "no live SCP score source yet
+      (M3.15)" text. The level lane's crosshair (M3.13, `viewmodel::crosshair_at`)
+      also gains the SCP score at the hovered instant now that a real series
+      exists — spec/05 §5.3's "hover = crosshair with values at that instant"
+      covers the stacked lanes together, so this is one readout appended to the
+      existing time/dBFS label rather than a second crosshair on the SCP lane
+      itself; M3.13's doc comment deferring this ("shows '—' … until M3.15 lands a
+      real source") is resolved, not carried forward. One deliberate scope cut,
+      documented in `timeline_window.rs`'s
+      module doc: `feature_samples_from_pcm` (a marked event's embedded
+      `FeatureSlice`) still reports neutral SCP-derived placeholders — a live score
+      series exists now, but that function samples arbitrary drag-selected *raw
+      replay PCM*, which doesn't line up with the decimator's own absolute 1-second
+      point boundaries unless the range happens to start exactly on one; aligning
+      the two is a distinct problem this task's own scope ("the 1 Hz timeline series
+      + card SCP sparkline") doesn't cover. 4 new unit tests in `decimate.rs`
+      (score joins the point, defaults to zero, takes the max within a point not the
+      last value, resets after a point completes), 6 in `engine_thread.rs`
+      (`LatestScp` publish/snapshot/overwrite, `LatestTimeline` snapshot/wraparound/
+      unknown-channel, plus a live-thread wiring test — a sustained DC bias
+      deterministically drives `dc_offset` above zero, avoiding a flaky dependency on
+      exact click/dropout timing — confirming the real spawned tick thread actually
+      publishes a nonzero score and a matching timeline point end to end), and 3 in
+      `viewmodel.rs` (`scp_amplitudes` bucket-max/wider-than-input/empty-input,
+      mirroring `card_waveform_amplitudes`'s own test shape). `cargo bench -p
+      mictrace-engine --bench tick` re-run as due diligence since `decimate.rs`'s own
+      module doc calls `process_block` a tick-path function (61.2 µs, unchanged from
+      baseline — that bench target doesn't exercise the decimator at all, so this
+      change couldn't have moved it; `tick.rs`/`EngineTick` itself was not touched).)_
+- [x] (2026-07-18) **M3.16** Grid interaction rework to moded solo (05 §5.2 rev. 2026-07-17):
       global Solo toggle in the transport strip (`S`, amber when armed, active-solo
       count badge, ⌥-click/`⇧S` clears); armed = click toggles solo with accent
       highlight ring (first click exclusive, then additive), off = click opens the
       channel's Timeline/scrub window; double-click opens it in any mode; listen
       selection persists across mode changes. Removes the per-card 🎧 and "Scrub"
       buttons (M1.8 + M2.7 follow-up). Mixbus/`ListenSelection` unchanged — UI-only.
+      _(`mictrace-desktop` only, no `mictrace-engine`/hot-tick-path touched. New
+      `App` fields `solo_mode_armed`/`solo_awaiting_first_click`; new `UiCommand`s
+      `ToggleSoloMode`/`ClearAllSolos` bound to `S`/`⇧S` in `keymap.rs`. `show_card`
+      drops the old 🎧/Scrub button row entirely and instead senses one
+      `Sense::click()` region over the whole card (`ui.interact` on the frame's
+      allocated rect, since every element painted inside only senses hover):
+      `double_clicked()` always opens the channel's Timeline window regardless of
+      mode (never toggles it closed — closing stays the window's own job);
+      otherwise a plain click either toggles solo (armed, via new
+      `viewmodel::apply_solo_mode_click` — first click after arming replaces the
+      selection exclusively, every click after that reuses `apply_card_click`'s
+      existing multi-modifier additive-toggle path) or opens the Timeline window
+      (disarmed). The removed button's fill-color listen indicator is replaced by
+      a painted accent ring around any card in the current listen selection
+      (`card.listen != None`) — deliberately independent of `solo_mode_armed` so
+      it stays visible after disarming, since the mode changes what clicks do,
+      never what's audible (spec's own wording). Transport strip gained a `Solo`
+      button (amber fill when armed, `(N)` active-solo-count suffix matching the
+      `Alerts` panel's badge convention, ⌥-click clears without touching armed
+      state) in the toolbar row M2.7's follow-up already established as this
+      codebase's persistent transport strip. Keyboard `ToggleSoloFocused`/
+      `ToggleMultiFocused` (Space/⌘-Space on the focused card) were left as-is —
+      out of this task's explicitly click-scoped rework. `cargo fmt --all`,
+      `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test
+      --workspace` all clean.)_
 
 **Gate:** 07 §M3 — fixture precision ≥ 0.9 / recall ≥ 0.8 per class (real corpus);
 LTC locks within 2 frames on all fps fixtures; every fired alert replayable in one
@@ -599,3 +992,150 @@ consistent; snapshot round-trip; fusion + drift tests).
       ring in the same tick, so all channels stay time-aligned with each other
       while collectively drift-correcting against the audio clock — not 128
       independent watermark state machines.)_
+- [x] (2026-07-18) **X.9** `cargo xtask mine <dir>` — offline SCP candidate-mining over existing
+      multitrack show recordings, to bootstrap the seed corpus from real audio
+      (spec/08 §8.8, §8.9) without hours of manual listening. Walks `<dir>` for
+      **per-track mono WAVs** (one file per actor/track — the confirmed input
+      shape; multichannel poly-WAV de-interleaving is explicitly out of scope, so
+      no `read_mono_wav` change is needed and per-track monos hit the existing mono
+      path), streams each through the **real** SCP detector, and emits one
+      Audacity-style **label track per track** (`start⇥end⇥label`, label = peak
+      score + dominant feature), candidates ranked by score. The label track is a
+      review aid only — a sidecar the human loads next to the show in a DAW to jump
+      marker-to-marker, audition, and keep only the real faults. The whole show WAV
+      is input to the finder and **never** enters the corpus.
+      Reuse — don't duplicate:
+      - `fixture_gate::stream_events` already streams one mono channel through the
+        real `EngineTick` path (same block size as live audio) and returns fired
+        runs as `(start_s, end_s)` intervals — the mining sweep *is* this sweep,
+        emitting intervals as candidates instead of scoring them against known
+        regions.
+      - `ScpFusion`/`ScpChannel` are the real detector (per-tick `ScpFeatures` from
+        `ScpChannel::process_block`, fused to a per-tick `ScpScore` by
+        `ScpFusion::process`). Note: there is **no** real SCP-wired detector closure
+        anywhere yet — `tests/fixture_gate.rs` uses a `|_| false` placeholder — so
+        the score-capturing sweep (gap 1) must do this wiring itself; it is not a
+        closure you can lift from existing code.
+      - The label-track format is exactly what `xtask/label_track.rs` parses and
+        `fixture new --labels` consumes — the loop closes with existing tooling.
+
+      **Gap 1 — score-capturing sweep (lives in `mictrace-engine`, pure, no I/O).**
+      `stream_events` returns *boolean* `(start_s, end_s)` intervals — no score, so
+      candidates can't be ranked or labeled. Add a sibling that wires SCP and keeps
+      the peak score + dominant feature per run. Put it in a new module
+      `crates/mictrace-engine/src/mine.rs` (register `pub mod mine;` in `lib.rs`) —
+      it belongs in the engine, not xtask, both to match the `calibrate` engine-pure
+      / xtask-I/O split and because it needs `meters::linear_to_db` (which is
+      `pub(crate)`, reachable only from inside the engine) to compute the `rms_db`
+      that `ScpFusion::process` requires. Target API:
+      ```rust
+      // crates/mictrace-engine/src/mine.rs
+      #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+      pub enum DominantFeature {
+          ClickRate, HfRatio, Dropout, DcOffset, MuteStuck,
+          LfThump, ClickLow, Rattle, Moisture,
+      }
+      #[derive(Debug, Clone, PartialEq)]
+      pub struct Candidate {
+          pub start_s: f64,
+          pub end_s: f64,
+          pub peak_score: f32,        // max ScpScore.score over the run
+          pub dominant: DominantFeature,
+      }
+      /// Chunks `samples` into `block_len` blocks — same per-channel path as live
+      /// audio — running each through `ScpChannel::process_block` then
+      /// `ScpFusion::process` (`dt_s = block_len / sample_rate`,
+      /// `rms_db = linear_to_db(rms(block))`, `carrier_present = None`). Emits one
+      /// `Candidate` per contiguous run of `ScpScore.alert` ticks (rising/falling
+      /// edge detection, exactly like `stream_events`), carrying that run's peak
+      /// score and dominant feature. Fresh detector state per call.
+      pub fn mine_channel(
+          samples: &[f32], sample_rate: u32, block_len: usize, config: ScpConfig,
+      ) -> Vec<Candidate>;
+      ```
+      For `dominant`: `ScpFusion`'s per-feature contributions (`click_rate_s`,
+      `hf_ratio_s`, …, `moisture_s`) are private. Add a small
+      `pub fn ScpFusion::dominant_feature(&self) -> DominantFeature` that argmaxes
+      them (this reflects what actually drove the fused score *including* hysteresis,
+      which a raw-`ScpFeatures` argmax would not) and sample it at the run's
+      peak-score tick. Unit-test `mine_channel` with `fixture_gen` signals
+      (`impulse_train` → `ClickRate`, `gated_dropout` → `Dropout`,
+      `hf_rolloff_ramp` → `HfRatio`) asserting run count, `peak_score` ordering, and
+      dominant feature.
+
+      **Gap 2 — `--extract <start_s> <end_s>` clip-cutter (xtask I/O side).** Slices
+      a **short excerpt** (add generous clean lead-in/lead-out per §8.9) out of a
+      show track *and* writes a `fixture.json` region **rebased to the clip's
+      timebase**: `region_in_clip = region_in_show − extract_start` (unit-test this
+      arithmetic — the one correctness-critical bit). Result is a ready
+      `faults/<class>/NNN-slug/{audio.wav,fixture.json}` folder in one command, with
+      no manual math and the whole show never touched. Reuse
+      `mictrace_engine::replay::ReplayWriter` for `audio.wav` (as `fixture-gen
+      --preview` does) and the same `mictrace_engine::fixture::Fixture` schema
+      `fixture new` writes — do not hand-roll either. Any `--labels` fed to `fixture
+      new` must likewise be **clip-relative**, not show-relative — the rebasing is
+      what makes that correct.
+
+      **xtask wiring (`cargo xtask mine`).** New module `xtask/src/mine.rs` with
+      `pub fn run(args: &[String]) -> anyhow::Result<()>`, mirroring
+      `xtask/src/fixture_gen.rs`'s shape. In `xtask/src/main.rs`: add `mod mine;` and
+      a `Some("mine") => mine::run(&args[1..]),` dispatch arm, and a usage line in
+      `print_usage()`. `run` walks `<dir>` for `*.wav` (per-track monos), decodes
+      each via the engine's mono WAV reader — **promote `fixture_gate::read_mono_wav`
+      to `pub`** (or add a thin public `fn` alongside it) and reuse it rather than
+      writing a second decoder — calls `mine_channel`, and writes one Audacity-format
+      label track per track (`start\tend\tlabel`, e.g. `12.40\t12.95\tscp=87
+      moisture`), candidates sorted by `peak_score` descending. `xtask/Cargo.toml`
+      already depends on `mictrace-engine`; no new dep needed for the core path.
+      (Optional nicety: map `DominantFeature` → likely `FaultClass` via
+      `mictrace-core`'s M3.11 diagnosis rule table for friendlier labels — this is
+      the *only* part that would add a `mictrace-core` dep to xtask, so keep it
+      behind that clearly-optional line.)
+      **Rights caveat (load-bearing):** live-show recordings are rights-encumbered
+      (§8.6 — copyrighted performance, actors' voices, possibly Equity/SAG). This
+      tool is local/offline (no network — consistent with the no-WAN story), but
+      *what actually gets PR'd to the public corpus stays a per-show human
+      rights-clearance decision*, never automated. Many candidates will be
+      non-fault look-alikes (applause, plosives, kisses near lavs) — still valuable
+      as `clean/` gauntlet negatives, not waste. Runs on placeholder
+      `ScpConfig::default()` until M3.4 + `calibrate` land a real `scp_defaults.rs`
+      — fine for mining (it over-fires, the human filters); nice flywheel: mine →
+      curate first real fixtures → `calibrate` → sharper detector → re-mine.
+      If this lands as a normative capability, add it to spec/08 §8.9 as a fourth
+      "programmatic consumption" consumer / a third seed-corpus acquisition path
+      (alongside §8.9's Phase 1 bench-record and Phase 2 app-is-the-rig) in the
+      same PR — spec wins over this file, so update it there too.
+- [x] (2026-07-19) **X.10** Patch Editor: per-channel name text fields (05 §5.2/§5.9).
+      Show file save/load — channel names, patch, audio/alert settings — via a new
+      `mictrace-desktop::show_file::ShowFile` wrapping `mictrace_core::project::Project`
+      (spec/04 §4.6); File menu (New/Open…/Save/Save As…), native macOS app-menu +
+      File menu bar via `muda`, in-window egui menu on other platforms; last-opened
+      show auto-reopens on launch (missing file → start new, never an error).
+      _(Pulled forward from its natural M4/M5-ish home — testing needed channel
+      names/patch/settings to survive an app restart well before those land.
+      `Project`'s save/load/autosave already existed from M1.6 but nothing in
+      `mictrace-desktop` loaded or saved one yet; `ShowFile` composes it with
+      desktop-only settings (`AudioSettings`, `AlertThresholds`,
+      `AlertSoundSettings`) rather than adding them to `Project` itself, since
+      those are desktop UI state and `mictrace-core` can't depend on
+      `mictrace-desktop` types (dependency direction, AGENTS.md). `channels` moved
+      from a plain `Vec` to `Arc<Mutex<Vec<ChannelEntry>>>` on `MictraceApp`,
+      mirroring the existing `patch: Arc<Mutex<Patch>>` pattern, so the Patch
+      Editor's deferred viewport can rename channels live. `marked_events` is
+      deliberately left out of the show file — it's session/replay-clock scoped
+      (`AudioSession::marked_events`'s own doc comment), with no stable meaning
+      outside a running session yet.
+      Native macOS menu chosen over a fully cross-platform native one: `muda`'s
+      no-window-handle `init_for_nsapp()` only exists on macOS (the menu bar is
+      process-global there); Windows/Linux would each need per-window-handle
+      wiring this codebase can't verify cross-platform in this environment, so
+      those platforms keep the in-window egui menu until that lands. The first
+      cut of the native menu only kept cloned `MenuId`s and let the `Menu`/
+      `Submenu`/`MenuItem` values drop at the end of `install()` — `muda` ties
+      its click-dispatch bookkeeping to those objects staying alive, so the
+      still-attached native items pointed at freed state and aborted the process
+      the moment "Save As…" was actually clicked (found via a real click +
+      macOS crash report, not caught by `cargo test`/`clippy` — muda also can't
+      run off the main thread, so the native menu is skipped entirely under
+      `cfg(test)`). Fixed by holding every item as a `NativeMenu` struct field
+      for the app's lifetime, matching `muda`'s own example convention.)_

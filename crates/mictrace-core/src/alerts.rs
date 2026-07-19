@@ -1,0 +1,746 @@
+//! Core alert engine (spec/04-data-model.md §4.3): threshold evaluation with
+//! hysteresis, per-channel/per-group threshold overrides, the auto-linked
+//! replay range, and the `Active -> Acked|Dismissed -> Cleared` lifecycle.
+//!
+//! Runs host-side (spec calls it "the alert engine on T3"), not in
+//! `mictrace-engine`'s per-tick hot path: it's fed already-computed
+//! [`MeterFrame`]s and SCP scores once per evaluation cadence (the host
+//! decides that cadence — nothing here assumes a fixed tick rate beyond the
+//! `dt_s` each [`ChannelReading`] carries), and does ordinary allocation
+//! (`Vec`/`HashMap`) freely; the `mictrace-engine` no-alloc/no-unwrap rules
+//! are specific to the audio callback path and don't apply to this crate.
+//!
+//! Scope cuts (spec is normative; TODO M3.9 covers "peak/SCP/silence kinds"
+//! specifically):
+//! - `AlertKind` includes `Battery`/`LowRf` per spec/04 §4.3's enum, but this
+//!   module only *evaluates* Peak/Scp/Silence — Battery/LowRf need
+//!   `TelemetrySample` (spec/04 §4.5), which doesn't land until M5.1. The
+//!   variants exist now so `AlertThresholds`/wire shapes don't need a
+//!   breaking change later, matching the "don't need a release to accept a
+//!   new class" spirit already used elsewhere in this codebase (e.g.
+//!   `mictrace_engine::fixture::Fixture::class`).
+//! - `likely_cause` is present on every `AlertEvent` (spec/04 §4.3) but is
+//!   always `Unknown` here: RF-correlation fusion (spec/08 §8.3) is
+//!   explicitly scoped as "the M3/M5 boundary" and needs telemetry types
+//!   that don't exist yet. "No telemetry bound -> `Unknown`" is spec's own
+//!   v1 default, so this is a real (if temporary) value, not a stub.
+//! - Per-group overrides are keyed by a placeholder [`GroupId`] the caller
+//!   supplies — the real `Group` entity lands in M5.9. `AlertConfig`'s
+//!   resolution order (channel override, then group override, then global)
+//!   is spec-correct today; wiring it to actual channel/group membership is
+//!   a later integration task.
+//! - `Acked`/`Dismissed`'s `by` field is a plain `String` (a display name)
+//!   rather than spec's `ClientName` — that type doesn't exist anywhere in
+//!   the codebase yet (it's introduced with M4's network/proto layer).
+
+use std::collections::HashMap;
+use std::ops::Range;
+
+use serde::{Deserialize, Serialize};
+
+use mictrace_engine::meters::MeterFrame;
+
+pub use crate::patch::ChannelId;
+
+/// Placeholder key for per-group threshold overrides (spec/04 §4.3's
+/// `AlertConfig`). The real `Group` entity (spec/04 §4.1) lands in M5.9;
+/// until then callers that don't group channels can simply always pass
+/// `None` to [`AlertConfig::thresholds_for`].
+pub type GroupId = u32;
+
+/// Samples since engine start — the same clock `mictrace_engine::replay`
+/// uses (spec/02 §2.3).
+pub type SampleTime = u64;
+
+/// spec/04 §4.3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AlertKind {
+    Peak,
+    Scp,
+    Silence,
+    Battery,
+    LowRf,
+}
+
+/// spec/04 §4.3. Field-for-field match, including the documented defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct AlertThresholds {
+    pub peak_dbfs: f32,
+    pub scp_score: u8,
+    pub silence_dbfs: f32,
+    pub silence_hold_s: u16,
+    pub battery_min: u8,
+    pub rf_min_dbm: i16,
+}
+
+impl Default for AlertThresholds {
+    fn default() -> Self {
+        Self {
+            peak_dbfs: -1.0,
+            scp_score: 60,
+            silence_dbfs: -60.0,
+            silence_hold_s: 10,
+            battery_min: 20,
+            rf_min_dbm: -85,
+        }
+    }
+}
+
+/// spec/04 §4.3 / spec/08 §8.3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum LikelyCause {
+    #[default]
+    Unknown,
+    RfLink,
+    Hardware,
+}
+
+/// spec/04 §4.3's lifecycle: `Active -> Acked { by } | Dismissed { by } ->
+/// Cleared`. Ack/Dismiss are only legal from `Active` (see
+/// [`AlertEngine::ack`]/[`AlertEngine::dismiss`]); `Cleared` is reached
+/// automatically, from *any* prior state, once the underlying condition
+/// resolves (hysteresis-confirmed) — a tech doesn't have to touch an alert
+/// for it to stop being true.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum AlertStatus {
+    Active,
+    Acked { by: String },
+    Dismissed { by: String },
+    Cleared,
+}
+
+/// spec/04 §4.3: "An `AlertEvent` carries kind, channel, sample-time, peak
+/// value, and auto-links the matching replay range."
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AlertEvent {
+    pub id: u64,
+    pub kind: AlertKind,
+    pub channel: ChannelId,
+    /// Sample-time the alert first fired (post-hysteresis).
+    pub at: SampleTime,
+    /// Spec's "peak value" — the metric that crossed the threshold: peak
+    /// dBFS for `Peak`, RMS dBFS for `Silence`, the 0..=100 SCP score for
+    /// `Scp`.
+    pub value: f32,
+    /// `at - 10s .. at + 5s` (spec/04 §4.3), in samples.
+    pub replay_range: Range<SampleTime>,
+    pub likely_cause: LikelyCause,
+    pub status: AlertStatus,
+}
+
+/// spec/04 §4.3: `AlertConfig` — "global thresholds + per-group/channel
+/// overrides".
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AlertConfig {
+    pub global: AlertThresholds,
+    pub group_overrides: HashMap<GroupId, AlertThresholds>,
+    pub channel_overrides: HashMap<ChannelId, AlertThresholds>,
+}
+
+impl AlertConfig {
+    pub fn new(global: AlertThresholds) -> Self {
+        Self {
+            global,
+            group_overrides: HashMap::new(),
+            channel_overrides: HashMap::new(),
+        }
+    }
+
+    /// Resolution order per spec/04 §4.1's `alert_overrides: AlertThresholds?
+    /// (else group/global)`: a channel-level override wins, then a
+    /// group-level override (if `group` is `Some` and bound), else `global`.
+    pub fn thresholds_for(&self, channel: ChannelId, group: Option<GroupId>) -> AlertThresholds {
+        if let Some(t) = self.channel_overrides.get(&channel) {
+            return *t;
+        }
+        if let Some(g) = group {
+            if let Some(t) = self.group_overrides.get(&g) {
+                return *t;
+            }
+        }
+        self.global
+    }
+}
+
+/// Errors from [`AlertEngine::ack`]/[`AlertEngine::dismiss`].
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum AlertError {
+    #[error("no alert with id {0}")]
+    NotFound(u64),
+    #[error("alert {0} is not Active (already acked, dismissed, or cleared)")]
+    NotActive(u64),
+}
+
+/// One evaluation cycle's input for one channel: whatever the host has
+/// freshly computed this call (a live `MeterFrame`, an SCP score, or both —
+/// either may be `None` if that signal isn't available for this channel,
+/// e.g. no SCP fusion running yet, per M3.6's own scope cut).
+#[derive(Debug, Clone, Copy)]
+pub struct ChannelReading {
+    pub channel: ChannelId,
+    pub group: Option<GroupId>,
+    /// Sample-time this reading represents.
+    pub at: SampleTime,
+    /// Elapsed seconds since the previous reading for this channel — drives
+    /// the hysteresis dwell timers. The host's evaluation cadence need not
+    /// be fixed; this is measured, not assumed.
+    pub dt_s: f32,
+    pub meter: Option<MeterFrame>,
+    /// SCP fused score, `0.0..=100.0` (`mictrace_engine::scp::ScpScore::score`).
+    pub scp_score: Option<f32>,
+}
+
+/// `at - 10s .. at + 5s` (spec/04 §4.3), clamped to `0` so an alert in the
+/// first 10 s of a session doesn't underflow.
+pub fn replay_range(at: SampleTime, sample_rate: u32) -> Range<SampleTime> {
+    let pre = u64::from(sample_rate) * 10;
+    let post = u64::from(sample_rate) * 5;
+    at.saturating_sub(pre)..at.saturating_add(post)
+}
+
+/// A Schmitt-trigger-with-dwell: the raw "is this reading bad" test and the
+/// raw "is this reading definitely fine" test are deliberately
+/// non-complementary (there's a dead band between them), and each edge needs
+/// its condition to hold continuously for its own dwell time before the
+/// confirmed `condition` flips — "hysteresis on every kind so alerts don't
+/// flap" (spec/04 §4.3).
+#[derive(Debug, Clone, Copy)]
+struct Hysteresis {
+    condition: bool,
+    dwell_s: f32,
+}
+
+impl Hysteresis {
+    fn new() -> Self {
+        Self {
+            condition: false,
+            dwell_s: 0.0,
+        }
+    }
+
+    /// Advances by `dt_s` and returns the confirmed state after this step.
+    fn step(
+        &mut self,
+        raw_bad: bool,
+        raw_fine: bool,
+        dt_s: f32,
+        trigger_hold_s: f32,
+        clear_hold_s: f32,
+    ) -> bool {
+        let dt_s = dt_s.max(0.0);
+        if self.condition {
+            if raw_fine {
+                self.dwell_s += dt_s;
+                if self.dwell_s >= clear_hold_s {
+                    self.condition = false;
+                    self.dwell_s = 0.0;
+                }
+            } else {
+                self.dwell_s = 0.0;
+            }
+        } else if raw_bad {
+            self.dwell_s += dt_s;
+            if self.dwell_s >= trigger_hold_s {
+                self.condition = true;
+                self.dwell_s = 0.0;
+            }
+        } else {
+            self.dwell_s = 0.0;
+        }
+        self.condition
+    }
+}
+
+// Clear-side hysteresis margins/dwell. No trigger-side dwell is defined by
+// spec for Peak/Scp (only `silence_hold_s` is spec'd, for Silence); these
+// are free constants pending calibration, matching the precedent already
+// set for placeholder constants in `mictrace_engine::scp` (M3.5/M3.6/M3.7).
+const PEAK_CLEAR_MARGIN_DB: f32 = 1.0;
+const PEAK_CLEAR_HOLD_S: f32 = 2.0;
+const SCP_CLEAR_MARGIN: f32 = 5.0;
+const SCP_CLEAR_HOLD_S: f32 = 2.0;
+const SILENCE_CLEAR_MARGIN_DB: f32 = 3.0;
+const SILENCE_CLEAR_HOLD_S: f32 = 1.0;
+
+/// Per-channel/per-kind threshold evaluation, hysteresis, and the
+/// `Active -> Acked|Dismissed -> Cleared` lifecycle (spec/04 §4.3).
+pub struct AlertEngine {
+    sample_rate: u32,
+    config: AlertConfig,
+    hysteresis: HashMap<(ChannelId, AlertKind), Hysteresis>,
+    /// The currently-open (not yet `Cleared`) alert's index into `events`
+    /// for each `(channel, kind)` that has one.
+    open: HashMap<(ChannelId, AlertKind), usize>,
+    /// Full history, insertion order; an event's `id` is its index.
+    events: Vec<AlertEvent>,
+}
+
+impl AlertEngine {
+    pub fn new(sample_rate: u32, config: AlertConfig) -> Self {
+        Self {
+            sample_rate,
+            config,
+            hysteresis: HashMap::new(),
+            open: HashMap::new(),
+            events: Vec::new(),
+        }
+    }
+
+    pub fn config(&self) -> &AlertConfig {
+        &self.config
+    }
+
+    pub fn config_mut(&mut self) -> &mut AlertConfig {
+        &mut self.config
+    }
+
+    /// Look up an event (any status) by id.
+    pub fn event(&self, id: u64) -> Option<&AlertEvent> {
+        self.events.get(id as usize)
+    }
+
+    /// All events ever raised, oldest first.
+    pub fn all_events(&self) -> &[AlertEvent] {
+        &self.events
+    }
+
+    /// Events not yet `Cleared` (`Active`, `Acked`, or `Dismissed`) — what
+    /// an alerts panel shows (spec/05 §5.8).
+    pub fn open_events(&self) -> impl Iterator<Item = &AlertEvent> {
+        self.events
+            .iter()
+            .filter(|e| !matches!(e.status, AlertStatus::Cleared))
+    }
+
+    /// Feeds one channel's fresh reading through Peak/Scp/Silence threshold
+    /// and hysteresis evaluation, returning any alerts that newly fired this
+    /// call (rising edges only — clears and later Ack/Dismiss transitions
+    /// are visible via [`Self::event`]/[`Self::open_events`], not this
+    /// return value, since a host driving many channels per evaluation pass
+    /// mostly cares about "what just started" for sounds/notifications).
+    pub fn evaluate(&mut self, reading: &ChannelReading) -> Vec<AlertEvent> {
+        let thresholds = self.config.thresholds_for(reading.channel, reading.group);
+        let mut fired = Vec::new();
+
+        if let Some(meter) = reading.meter {
+            if let Some(e) = self.step_kind(
+                reading.channel,
+                AlertKind::Peak,
+                reading.at,
+                reading.dt_s,
+                meter.peak_db,
+                meter.peak_db >= thresholds.peak_dbfs,
+                meter.peak_db < thresholds.peak_dbfs - PEAK_CLEAR_MARGIN_DB,
+                0.0,
+                PEAK_CLEAR_HOLD_S,
+            ) {
+                fired.push(e);
+            }
+
+            if let Some(e) = self.step_kind(
+                reading.channel,
+                AlertKind::Silence,
+                reading.at,
+                reading.dt_s,
+                meter.rms_db,
+                meter.rms_db <= thresholds.silence_dbfs,
+                meter.rms_db > thresholds.silence_dbfs + SILENCE_CLEAR_MARGIN_DB,
+                f32::from(thresholds.silence_hold_s),
+                SILENCE_CLEAR_HOLD_S,
+            ) {
+                fired.push(e);
+            }
+        }
+
+        if let Some(score) = reading.scp_score {
+            let threshold = f32::from(thresholds.scp_score);
+            if let Some(e) = self.step_kind(
+                reading.channel,
+                AlertKind::Scp,
+                reading.at,
+                reading.dt_s,
+                score,
+                score >= threshold,
+                score < threshold - SCP_CLEAR_MARGIN,
+                0.0,
+                SCP_CLEAR_HOLD_S,
+            ) {
+                fired.push(e);
+            }
+        }
+
+        fired
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_kind(
+        &mut self,
+        channel: ChannelId,
+        kind: AlertKind,
+        at: SampleTime,
+        dt_s: f32,
+        value: f32,
+        raw_bad: bool,
+        raw_fine: bool,
+        trigger_hold_s: f32,
+        clear_hold_s: f32,
+    ) -> Option<AlertEvent> {
+        let key = (channel, kind);
+        let hysteresis = self.hysteresis.entry(key).or_insert_with(Hysteresis::new);
+        let was_active = hysteresis.condition;
+        let now_active = hysteresis.step(raw_bad, raw_fine, dt_s, trigger_hold_s, clear_hold_s);
+
+        if !was_active && now_active {
+            let id = self.events.len() as u64;
+            let event = AlertEvent {
+                id,
+                kind,
+                channel,
+                at,
+                value,
+                replay_range: replay_range(at, self.sample_rate),
+                likely_cause: LikelyCause::Unknown,
+                status: AlertStatus::Active,
+            };
+            self.events.push(event.clone());
+            self.open.insert(key, id as usize);
+            return Some(event);
+        }
+
+        if was_active && !now_active {
+            if let Some(&idx) = self.open.get(&key) {
+                if let Some(event) = self.events.get_mut(idx) {
+                    event.status = AlertStatus::Cleared;
+                }
+                self.open.remove(&key);
+            }
+        }
+
+        None
+    }
+
+    /// `Active -> Acked { by }`. Errors if the alert doesn't exist or isn't
+    /// currently `Active`.
+    pub fn ack(&mut self, id: u64, by: impl Into<String>) -> Result<(), AlertError> {
+        self.transition(id, AlertStatus::Acked { by: by.into() })
+    }
+
+    /// `Active -> Dismissed { by }`. Errors if the alert doesn't exist or
+    /// isn't currently `Active`.
+    pub fn dismiss(&mut self, id: u64, by: impl Into<String>) -> Result<(), AlertError> {
+        self.transition(id, AlertStatus::Dismissed { by: by.into() })
+    }
+
+    fn transition(&mut self, id: u64, new_status: AlertStatus) -> Result<(), AlertError> {
+        let event = self
+            .events
+            .get_mut(id as usize)
+            .ok_or(AlertError::NotFound(id))?;
+        if !matches!(event.status, AlertStatus::Active) {
+            return Err(AlertError::NotActive(id));
+        }
+        event.status = new_status;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn meter(peak_db: f32, rms_db: f32) -> MeterFrame {
+        MeterFrame {
+            channel: 0,
+            rms_db,
+            peak_db,
+            clip: false,
+        }
+    }
+
+    fn reading(channel: ChannelId, at: SampleTime, dt_s: f32, meter: MeterFrame) -> ChannelReading {
+        ChannelReading {
+            channel,
+            group: None,
+            at,
+            dt_s,
+            meter: Some(meter),
+            scp_score: None,
+        }
+    }
+
+    #[test]
+    fn thresholds_default_matches_spec() {
+        let t = AlertThresholds::default();
+        assert_eq!(t.peak_dbfs, -1.0);
+        assert_eq!(t.scp_score, 60);
+        assert_eq!(t.silence_dbfs, -60.0);
+        assert_eq!(t.silence_hold_s, 10);
+        assert_eq!(t.battery_min, 20);
+        assert_eq!(t.rf_min_dbm, -85);
+    }
+
+    #[test]
+    fn resolves_channel_override_before_group_before_global() {
+        let mut config = AlertConfig::new(AlertThresholds {
+            peak_dbfs: -1.0,
+            ..AlertThresholds::default()
+        });
+        config.group_overrides.insert(
+            7,
+            AlertThresholds {
+                peak_dbfs: -3.0,
+                ..AlertThresholds::default()
+            },
+        );
+        config.channel_overrides.insert(
+            2,
+            AlertThresholds {
+                peak_dbfs: -6.0,
+                ..AlertThresholds::default()
+            },
+        );
+
+        // Channel 2 has its own override, wins even though it's in group 7.
+        assert_eq!(config.thresholds_for(2, Some(7)).peak_dbfs, -6.0);
+        // Channel 3 has no override, falls back to its group's.
+        assert_eq!(config.thresholds_for(3, Some(7)).peak_dbfs, -3.0);
+        // Channel 4, no channel override, no group -> global.
+        assert_eq!(config.thresholds_for(4, None).peak_dbfs, -1.0);
+        // Channel 5, group given but unbound -> global.
+        assert_eq!(config.thresholds_for(5, Some(99)).peak_dbfs, -1.0);
+    }
+
+    #[test]
+    fn replay_range_is_at_minus_10s_plus_5s() {
+        let range = replay_range(480_000, 48_000); // at = 10s in
+        assert_eq!(range.start, 0);
+        assert_eq!(range.end, 480_000 + 5 * 48_000);
+
+        let range = replay_range(48_000_000, 48_000); // at = 1000s in
+        assert_eq!(range.start, 48_000_000 - 10 * 48_000);
+        assert_eq!(range.end, 48_000_000 + 5 * 48_000);
+    }
+
+    #[test]
+    fn replay_range_saturates_at_zero_near_session_start() {
+        let range = replay_range(100, 48_000);
+        assert_eq!(range.start, 0, "must not underflow u64");
+        assert_eq!(range.end, 100 + 5 * 48_000);
+    }
+
+    #[test]
+    fn peak_alert_fires_immediately_on_threshold_cross() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        let fired = engine.evaluate(&reading(1, 100, 0.1, meter(-0.5, -10.0)));
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].kind, AlertKind::Peak);
+        assert_eq!(fired[0].status, AlertStatus::Active);
+        assert_eq!(fired[0].value, -0.5);
+        assert_eq!(fired[0].likely_cause, LikelyCause::Unknown);
+    }
+
+    #[test]
+    fn peak_alert_does_not_flap_on_brief_dip_below_threshold() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        let fired = engine.evaluate(&reading(1, 0, 0.1, meter(-0.5, -10.0)));
+        let id = fired[0].id;
+
+        // Dips just under the trigger threshold but still inside the
+        // hysteresis dead band (not past the clear margin) -- must not clear.
+        let fired = engine.evaluate(&reading(1, 4_800, 0.1, meter(-1.5, -10.0)));
+        assert!(fired.is_empty());
+        assert_eq!(engine.event(id).unwrap().status, AlertStatus::Active);
+    }
+
+    #[test]
+    fn peak_alert_clears_after_sustained_recovery_past_the_margin() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        let fired = engine.evaluate(&reading(1, 0, 0.1, meter(-0.5, -10.0)));
+        let id = fired[0].id;
+
+        // Past the clear margin (-1.0 default threshold - 1.0dB margin =
+        // -2.0), but needs to hold for PEAK_CLEAR_HOLD_S (2s) first.
+        engine.evaluate(&reading(1, 4_800, 1.0, meter(-10.0, -10.0)));
+        assert_eq!(engine.event(id).unwrap().status, AlertStatus::Active);
+
+        engine.evaluate(&reading(1, 9_600, 1.5, meter(-10.0, -10.0)));
+        assert_eq!(engine.event(id).unwrap().status, AlertStatus::Cleared);
+    }
+
+    #[test]
+    fn cleared_alert_can_fire_again_as_a_new_event() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        let first = engine.evaluate(&reading(1, 0, 0.1, meter(-0.5, -10.0)))[0].id;
+        engine.evaluate(&reading(1, 48_000, 3.0, meter(-10.0, -10.0)));
+        assert_eq!(engine.event(first).unwrap().status, AlertStatus::Cleared);
+
+        let fired = engine.evaluate(&reading(1, 96_000, 0.1, meter(-0.5, -10.0)));
+        assert_eq!(fired.len(), 1);
+        assert_ne!(fired[0].id, first, "must be a distinct new alert");
+        assert_eq!(fired[0].status, AlertStatus::Active);
+    }
+
+    #[test]
+    fn silence_alert_requires_hold_duration_before_firing() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        // Peak held well clear of its own threshold so only Silence is under
+        // test here. silence_hold_s default is 10; feed 9s worth first.
+        let fired = engine.evaluate(&reading(1, 0, 9.0, meter(-20.0, -70.0)));
+        assert!(fired.is_empty(), "must not fire before the hold elapses");
+
+        let fired = engine.evaluate(&reading(1, 432_000, 1.5, meter(-20.0, -70.0)));
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].kind, AlertKind::Silence);
+        assert_eq!(fired[0].value, -70.0);
+    }
+
+    #[test]
+    fn silence_alert_resets_hold_timer_on_interruption() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        let fired = engine.evaluate(&reading(1, 0, 9.0, meter(-20.0, -70.0)));
+        assert!(fired.is_empty());
+
+        // A loud moment interrupts the silence before the hold completes
+        // (peak still held clear of its own threshold).
+        let fired = engine.evaluate(&reading(1, 432_000, 0.1, meter(-20.0, -6.0)));
+        assert!(fired.is_empty());
+
+        // Even after another 9s of quiet, the timer restarted -- still no fire.
+        let fired = engine.evaluate(&reading(1, 800_000, 9.0, meter(-20.0, -70.0)));
+        assert!(
+            fired.is_empty(),
+            "hold timer must have reset on interruption"
+        );
+    }
+
+    #[test]
+    fn scp_alert_fires_on_threshold_and_clears_past_margin() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        let mut r = reading(1, 0, 0.1, meter(-20.0, -20.0));
+        r.scp_score = Some(75.0); // default threshold is 60
+        let fired = engine.evaluate(&r);
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].kind, AlertKind::Scp);
+        assert_eq!(fired[0].value, 75.0);
+        let id = fired[0].id;
+
+        // Below 60 - 5 margin (55), held for SCP_CLEAR_HOLD_S.
+        let mut clear = reading(1, 48_000, 3.0, meter(-20.0, -20.0));
+        clear.scp_score = Some(10.0);
+        engine.evaluate(&clear);
+        assert_eq!(engine.event(id).unwrap().status, AlertStatus::Cleared);
+    }
+
+    #[test]
+    fn evaluate_without_meter_or_scp_produces_no_alerts() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        let r = ChannelReading {
+            channel: 1,
+            group: None,
+            at: 0,
+            dt_s: 0.1,
+            meter: None,
+            scp_score: None,
+        };
+        assert!(engine.evaluate(&r).is_empty());
+    }
+
+    #[test]
+    fn ack_transitions_active_to_acked_and_persists_by() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        let id = engine.evaluate(&reading(1, 0, 0.1, meter(-0.5, -10.0)))[0].id;
+        engine.ack(id, "Cole").unwrap();
+        assert_eq!(
+            engine.event(id).unwrap().status,
+            AlertStatus::Acked { by: "Cole".into() }
+        );
+    }
+
+    #[test]
+    fn dismiss_transitions_active_to_dismissed() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        let id = engine.evaluate(&reading(1, 0, 0.1, meter(-0.5, -10.0)))[0].id;
+        engine.dismiss(id, "Cole").unwrap();
+        assert_eq!(
+            engine.event(id).unwrap().status,
+            AlertStatus::Dismissed { by: "Cole".into() }
+        );
+    }
+
+    #[test]
+    fn ack_unknown_id_errors_not_found() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        assert_eq!(engine.ack(42, "Cole"), Err(AlertError::NotFound(42)));
+    }
+
+    #[test]
+    fn ack_on_already_acked_alert_errors_not_active() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        let id = engine.evaluate(&reading(1, 0, 0.1, meter(-0.5, -10.0)))[0].id;
+        engine.ack(id, "Cole").unwrap();
+        assert_eq!(engine.ack(id, "Dana"), Err(AlertError::NotActive(id)));
+    }
+
+    #[test]
+    fn acked_alert_still_clears_when_condition_resolves() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        let id = engine.evaluate(&reading(1, 0, 0.1, meter(-0.5, -10.0)))[0].id;
+        engine.ack(id, "Cole").unwrap();
+        assert_eq!(
+            engine.event(id).unwrap().status,
+            AlertStatus::Acked { by: "Cole".into() }
+        );
+
+        engine.evaluate(&reading(1, 48_000, 1.0, meter(-10.0, -10.0)));
+        engine.evaluate(&reading(1, 96_000, 1.5, meter(-10.0, -10.0)));
+        assert_eq!(
+            engine.event(id).unwrap().status,
+            AlertStatus::Cleared,
+            "Acked -> Cleared per spec/04 §4.3's lifecycle"
+        );
+    }
+
+    #[test]
+    fn dismissed_alert_still_clears_when_condition_resolves() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        let id = engine.evaluate(&reading(1, 0, 0.1, meter(-0.5, -10.0)))[0].id;
+        engine.dismiss(id, "Cole").unwrap();
+
+        engine.evaluate(&reading(1, 48_000, 1.0, meter(-10.0, -10.0)));
+        engine.evaluate(&reading(1, 96_000, 1.5, meter(-10.0, -10.0)));
+        assert_eq!(
+            engine.event(id).unwrap().status,
+            AlertStatus::Cleared,
+            "Dismissed -> Cleared per spec/04 §4.3's lifecycle"
+        );
+    }
+
+    #[test]
+    fn multiple_channels_track_independent_hysteresis_state() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        let fired1 = engine.evaluate(&reading(1, 0, 0.1, meter(-0.5, -10.0)));
+        let fired2 = engine.evaluate(&reading(2, 0, 0.1, meter(-40.0, -10.0)));
+        assert_eq!(fired1.len(), 1);
+        assert!(
+            fired2.is_empty(),
+            "channel 2 never crossed the peak threshold"
+        );
+
+        // Channel 2 still hasn't fired even after channel 1 clears.
+        engine.evaluate(&reading(1, 48_000, 1.0, meter(-10.0, -10.0)));
+        engine.evaluate(&reading(1, 96_000, 1.5, meter(-10.0, -10.0)));
+        assert!(!engine.open_events().any(|e| e.channel == 1));
+    }
+
+    #[test]
+    fn open_events_excludes_cleared_but_includes_acked_and_dismissed() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        let id = engine.evaluate(&reading(1, 0, 0.1, meter(-0.5, -10.0)))[0].id;
+        engine.ack(id, "Cole").unwrap();
+        assert!(engine.open_events().any(|e| e.id == id));
+
+        engine.evaluate(&reading(1, 48_000, 1.0, meter(-10.0, -10.0)));
+        engine.evaluate(&reading(1, 96_000, 1.5, meter(-10.0, -10.0)));
+        assert!(!engine.open_events().any(|e| e.id == id));
+    }
+}

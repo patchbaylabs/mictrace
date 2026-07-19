@@ -7,8 +7,14 @@
 //!    width are UI-side choices (spec/05 §5.2, M2.6) — the engine keeps the
 //!    signed pair.
 //! 2. **Timeline series** — 1 point/s of RMS dB + peak dB (same dB convention
-//!    as `meters.rs`). The SCP score joins the same series in M3; RF/battery
-//!    join from telemetry outside this crate.
+//!    as `meters.rs`), plus the channel's fused SCP score (spec/02 §2.5's
+//!    `mictrace_engine::scp::ScpScore::score`, TODO M3.15). Unlike RMS/peak,
+//!    the score isn't derived from `samples` here — `ScpFusion::process`
+//!    already turns a tick's raw block into one `0.0..=100.0` value one
+//!    layer up the stack (this crate keeps "one score per already-computed
+//!    tick", not a second feature-extraction pass) — so `process_block`
+//!    takes it as an extra parameter, computed by the same host call that
+//!    hands it `samples`. RF/battery join from telemetry outside this crate.
 //!
 //! Both series are addressed by **absolute index** on the same sample clock
 //! as replay/meters/alerts (u64 samples since engine start): column `i`
@@ -38,11 +44,19 @@ pub struct WaveformColumn {
     pub max: f32,
 }
 
-/// One 1 Hz timeline point. SCP score joins in M3 (spec/02 §2.7).
+/// One 1 Hz timeline point (spec/02 §2.7).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TimelinePoint {
     pub rms_db: f32,
     pub peak_db: f32,
+    /// The channel's fused SCP score during this second, `0.0..=100.0`
+    /// (spec/02 §2.5, TODO M3.15). Takes the **max** of every
+    /// `process_block` call's `scp_score` argument that contributed to this
+    /// point — like `peak_db`, not `rms_db` — so a brief fault that attacks
+    /// and releases within one second still survives decimation instead of
+    /// being averaged toward normal; a host that never supplies a nonzero
+    /// score (no SCP fusion wired up) reads a steady `0.0`.
+    pub scp_score: f32,
 }
 
 /// What one `process_block` call completed, borrowed from buffers owned by
@@ -71,6 +85,10 @@ pub struct ChannelDecimator {
     point_sum_sq: f64,
     point_peak: f32,
     point_fill: u64,
+    // Running max of `process_block`'s `scp_score` argument since the point
+    // in progress started (see `TimelinePoint::scp_score`'s doc comment for
+    // why max, not mean).
+    point_scp_max: f32,
     // Absolute index of the *next* column/point to be emitted.
     columns_end: u64,
     points_end: u64,
@@ -121,6 +139,7 @@ impl ChannelDecimator {
             point_sum_sq: 0.0,
             point_peak: 0.0,
             point_fill: 0,
+            point_scp_max: 0.0,
             columns_end: 0,
             points_end: 0,
             column_history: vec![WaveformColumn { min: 0.0, max: 0.0 }; column_window],
@@ -128,6 +147,7 @@ impl ChannelDecimator {
                 TimelinePoint {
                     rms_db: FLOOR_DB,
                     peak_db: FLOOR_DB,
+                    scp_score: 0.0,
                 };
                 point_window
             ],
@@ -197,12 +217,18 @@ impl ChannelDecimator {
 
     /// Processes one tick's worth of samples in a single pass, updating both
     /// resolutions, and returns whatever columns/points completed inside this
-    /// block (usually zero or one column, rarely a point).
-    pub fn process_block(&mut self, samples: &[f32]) -> DecimatedBlock<'_> {
+    /// block (usually zero or one column, rarely a point). `scp_score` is
+    /// this whole block's already-fused SCP score (spec/02 §2.5) — one value
+    /// per call, applied uniformly to every sample in it, since fusion runs
+    /// once per tick over the same block rather than per sample; pass `0.0`
+    /// if no SCP fusion is wired up (matching [`TimelinePoint::scp_score`]'s
+    /// "no fault" baseline).
+    pub fn process_block(&mut self, samples: &[f32], scp_score: f32) -> DecimatedBlock<'_> {
         self.emitted_columns.clear();
         self.emitted_points.clear();
         let first_column = self.columns_end;
         let first_point = self.points_end;
+        self.point_scp_max = self.point_scp_max.max(scp_score);
 
         for &s in samples {
             // Waveform accumulator.
@@ -232,6 +258,7 @@ impl ChannelDecimator {
                 let point = TimelinePoint {
                     rms_db: linear_to_db(rms),
                     peak_db: linear_to_db(self.point_peak),
+                    scp_score: self.point_scp_max,
                 };
                 let slot = (self.points_end % self.point_history.len() as u64) as usize;
                 self.point_history[slot] = point;
@@ -240,6 +267,7 @@ impl ChannelDecimator {
                 self.point_sum_sq = 0.0;
                 self.point_peak = 0.0;
                 self.point_fill = 0;
+                self.point_scp_max = 0.0;
             }
         }
 
@@ -259,13 +287,26 @@ mod tests {
     /// Emissions collected by `feed`, tagged with their absolute indices.
     type Emitted = (Vec<(u64, WaveformColumn)>, Vec<(u64, TimelinePoint)>);
 
-    /// Feeds `samples` in `block_len`-sized blocks (last one may be short),
-    /// collecting every emitted column and point with its absolute index.
+    /// Feeds `samples` in `block_len`-sized blocks (last one may be short)
+    /// with a constant `scp_score` on every call, collecting every emitted
+    /// column and point with its absolute index. Most tests here care only
+    /// about the RMS/peak/waveform math, so `0.0` (no fault) is the usual
+    /// argument — see `feed_with_scores` for tests exercising `scp_score`
+    /// itself.
     fn feed(dec: &mut ChannelDecimator, samples: &[f32], block_len: usize) -> Emitted {
+        feed_with_scores(dec, samples, block_len, 0.0)
+    }
+
+    fn feed_with_scores(
+        dec: &mut ChannelDecimator,
+        samples: &[f32],
+        block_len: usize,
+        scp_score: f32,
+    ) -> Emitted {
         let mut columns = Vec::new();
         let mut points = Vec::new();
         for block in samples.chunks(block_len) {
-            let out = dec.process_block(block);
+            let out = dec.process_block(block, scp_score);
             for (k, &c) in out.columns.iter().enumerate() {
                 columns.push((out.first_column + k as u64, c));
             }
@@ -385,7 +426,7 @@ mod tests {
         samples[100] = -0.2; // column 0
         samples[900] = 0.4; // column 1
         samples[2300] = -0.9; // column 2
-        let out = dec.process_block(&samples);
+        let out = dec.process_block(&samples, 0.0);
         assert_eq!(out.first_column, 0);
         assert_eq!(out.columns.len(), 3);
         assert_eq!(out.columns[0].min, -0.2);
@@ -474,8 +515,77 @@ mod tests {
     fn zero_sample_rate_does_not_panic_or_divide_by_zero() {
         let mut dec = ChannelDecimator::new(0, 0, 16, WAVEFORM_WINDOW_SECS);
         // Degenerate but must stay well-defined: 1 sample per column/point.
-        let out = dec.process_block(&[0.5, -0.5]);
+        let out = dec.process_block(&[0.5, -0.5], 0.0);
         assert_eq!(out.columns.len(), 2);
         assert_eq!(out.points.len(), 2);
+    }
+
+    // --- scp_score ---
+
+    #[test]
+    fn scp_score_joins_the_timeline_point() {
+        let sample_rate = 48_000;
+        let mut dec = ChannelDecimator::new(0, sample_rate, 240, WAVEFORM_WINDOW_SECS);
+        let samples = vec![0.0f32; sample_rate as usize];
+        let (_columns, points) = feed_with_scores(&mut dec, &samples, 240, 42.5);
+        assert_eq!(points.len(), 1);
+        assert_eq!(points[0].1.scp_score, 42.5);
+    }
+
+    #[test]
+    fn scp_score_defaults_to_zero_when_the_host_supplies_none() {
+        let sample_rate = 48_000;
+        let mut dec = ChannelDecimator::new(0, sample_rate, 240, WAVEFORM_WINDOW_SECS);
+        let samples = vec![0.0f32; sample_rate as usize];
+        let (_columns, points) = feed(&mut dec, &samples, 240); // feed's constant 0.0
+        assert_eq!(points.len(), 1);
+        assert_eq!(points[0].1.scp_score, 0.0);
+    }
+
+    #[test]
+    fn scp_score_takes_the_max_within_a_point_not_the_last_value() {
+        // A point spans 48 000 samples fed in 240-sample blocks (200 ticks).
+        // The score spikes mid-point then drops back down before the point
+        // completes -- the emitted point must still show the spike (like
+        // `peak_db`), not whatever the score happened to be on the last
+        // tick.
+        let sample_rate = 48_000;
+        let mut dec = ChannelDecimator::new(0, sample_rate, 240, WAVEFORM_WINDOW_SECS);
+        let block = vec![0.0f32; 240];
+        let mut points = Vec::new();
+        for i in 0..200 {
+            let score = if i == 100 { 87.0 } else { 5.0 };
+            let out = dec.process_block(&block, score);
+            for (k, &p) in out.points.iter().enumerate() {
+                points.push((out.first_point + k as u64, p));
+            }
+        }
+        assert_eq!(points.len(), 1);
+        assert_eq!(
+            points[0].1.scp_score, 87.0,
+            "the mid-point spike must survive"
+        );
+    }
+
+    #[test]
+    fn scp_score_resets_after_a_point_completes() {
+        // First point scores high, second point scores low: the second
+        // point's max must not be contaminated by the first point's already-
+        // emitted spike.
+        let sample_rate = 60; // 1 sample/point block below, tiny for a short test
+        let mut dec = ChannelDecimator::new(0, sample_rate, 4, WAVEFORM_WINDOW_SECS);
+        let mut points = Vec::new();
+        let block = vec![0.0f32; 4];
+        for i in 0..30 {
+            // 30 * 4 = 120 samples = two 60-sample points.
+            let score = if i < 15 { 90.0 } else { 3.0 };
+            let out = dec.process_block(&block, score);
+            for (k, &p) in out.points.iter().enumerate() {
+                points.push((out.first_point + k as u64, p));
+            }
+        }
+        assert_eq!(points.len(), 2);
+        assert_eq!(points[0].1.scp_score, 90.0);
+        assert_eq!(points[1].1.scp_score, 3.0);
     }
 }
