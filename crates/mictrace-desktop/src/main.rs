@@ -3,8 +3,11 @@ mod app;
 mod cli;
 mod keymap;
 mod ltc_window;
+#[cfg(target_os = "macos")]
+mod native_menu;
 mod patch_editor;
 mod settings;
+mod show_file;
 mod timeline_window;
 mod viewmodel;
 
