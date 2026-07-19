@@ -191,13 +191,11 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: cargo miri test (mictrace-engine)
-        run: cargo +nightly miri test -p mictrace-engine
+      - name: cargo miri test (mictrace-engine ring.rs)
+        run: cargo +nightly miri test -p mictrace-engine -- ring
         env:
-          # -disable-isolation: replay.rs's export_wav tests do real file
-          # I/O (staged-write-then-rename, read-back verification) as part
-          # of what they're testing — Miri's default sandbox blocks real
-          # filesystem syscalls (`unlink` etc.) outright, which isn't a UB
-          # finding, just isolation doing its job. Disabling it lets those
-          # tests actually run under Miri instead of erroring out.
-          MIRIFLAGS: -Zmiri-strict-provenance -Zmiri-disable-isolation
+          # ring.rs is the only file in this workspace with hand-rolled
+          # atomics.  Run only its tests (module path ::ring) under Miri
+          # so CI doesn't burn hours interpreting SCP / LTC / fixture-gate
+          # workloads through the MIR-level UB detector.
+          MIRIFLAGS: -Zmiri-strict-provenance
