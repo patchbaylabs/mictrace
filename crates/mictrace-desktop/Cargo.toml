@@ -14,7 +14,17 @@ eframe.workspace = true
 egui.workspace = true
 image.workspace = true
 rfd.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 tracing.workspace = true
+
+# Native macOS menu bar (File: New/Open/Save/Save As/Quit) — macOS-only for
+# now since `muda`'s no-window-handle `init_for_nsapp()` path only exists on
+# macOS; Windows/Linux would need per-window-handle wiring this codebase
+# can't verify cross-platform here yet, so they keep the in-window egui menu
+# (see `app.rs`'s menu bar code).
+[target.'cfg(target_os = "macos")'.dependencies]
+muda = "0.19"
 
 [[bin]]
 name = "mictrace"

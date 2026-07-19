@@ -1,14 +1,19 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use mictrace_core::alerts::{
+    AlertConfig, AlertEngine, AlertEvent, AlertThresholds, ChannelReading,
+};
 use mictrace_core::diagnostics::LogRing;
+use mictrace_core::marked_events::{FeatureSlice, MarkedEvent};
 use mictrace_core::patch::Patch;
-use mictrace_core::project::ChannelEntry;
-use mictrace_engine::decimate::WaveformColumn;
+use mictrace_core::project::{ChannelEntry, Project};
+use mictrace_engine::decimate::{TimelinePoint, WaveformColumn};
+use mictrace_engine::ltc::LtcFrame;
 use mictrace_engine::mixbus::ListenSelection;
 use mictrace_engine::replay::{ReplayHandle, ReplayReader, ReplayWriter};
 use mictrace_engine::ring::SampleRing;
@@ -16,19 +21,35 @@ use mictrace_engine::transport::TransportCommand;
 use mictrace_server::capture::{self, CaptureHost};
 use mictrace_server::device::{self, DeviceInfo, DeviceKind};
 use mictrace_server::engine_thread::{
-    self, EngineThreadHandle, LatestMeters, LatestTransport, LatestWaveforms, PendingImpulse,
-    SharedSelection, TickLoad, TransportControl, CARD_WAVEFORM_COLUMNS,
+    self, EngineThreadHandle, LatestMeters, LatestScp, LatestTimeline, LatestTransport,
+    LatestWaveforms, PendingImpulse, SharedSelection, TickLoad, TransportControl,
+    CARD_WAVEFORM_COLUMNS,
 };
 use mictrace_server::latency::{self, LatencyResult};
 
+use crate::alerts_panel::{self, AlertSoundSettings};
 use crate::cli::CliOptions;
 use crate::keymap::{command_for_key, UiCommand};
+use crate::ltc_window::{build_ltc_readout, digit_segments, LtcReadoutState, SEGMENT_ENDPOINTS};
 use crate::patch_editor;
 use crate::settings::{self, AudioSettings};
-use crate::viewmodel::{
-    apply_card_click, build_channel_cards, build_transport_strip, card_waveform_amplitudes,
-    export_range, scrub_seek_sample, scrub_window_amplitudes, ChannelCardVm, ListenState,
+use crate::show_file::{self, ShowFile};
+use crate::timeline_window::{
+    fault_class_label, fault_class_options, feature_samples_from_pcm, TimelineDragState,
 };
+use crate::viewmodel::{
+    apply_card_click, apply_solo_mode_click, build_channel_cards, build_transport_strip,
+    card_waveform_amplitudes, crosshair_at, drag_select_range, export_range, marker_fraction,
+    resolve_double_click_revert, scp_amplitudes, scp_score_fraction, scrub_seek_sample,
+    scrub_window_amplitudes, ChannelCardVm, ListenState,
+};
+
+/// A Timeline window's drag-select "Export selection" Save-As dialog result
+/// (channel, absolute sample range, destination path) — named so
+/// `Arc<Mutex<Option<RangeExportRequest>>>` reads as one thing rather than
+/// clippy's `type_complexity` lint tripping on the raw tuple type spelled out
+/// inline (see `pending_range_export`'s doc comment for the field it backs).
+type RangeExportRequest = (u32, Range<u64>, PathBuf);
 
 /// M1 has no persisted project yet (M2+ wires load/save into the UI), so the
 /// grid starts sized to the default input device's channel count (falling
@@ -68,6 +89,16 @@ struct AudioSession {
     /// Latest-wins per-channel card waveform windows (spec/05 §5.2, M2.6),
     /// snapshotted per card each frame like `meters`.
     waveforms: LatestWaveforms,
+    /// Latest-wins per-channel fused SCP score (spec/02 §2.5, TODO M3.15),
+    /// published every tick (unlike `meters`' 30 Hz decoupling — see
+    /// `LatestScp::publish`'s doc comment) — feeds `evaluate_alerts`'
+    /// `ChannelReading::scp_score`.
+    scp: LatestScp,
+    /// Latest-wins per-channel 1 Hz timeline series (RMS/peak + fused SCP
+    /// score, spec/02 §2.7/§2.5, TODO M3.15), snapshotted for the card SCP
+    /// sparkline (spec/05 §5.2) and the Timeline window's SCP lane
+    /// (spec/05 §5.3) like `waveforms` is for the level lane.
+    timeline: LatestTimeline,
     /// This session's replay rings — RAM-resident and transient (spec/02
     /// §2.3): they free themselves when the session (and any in-flight
     /// export worker's clone) drops, nothing to clean up on stop.
@@ -80,6 +111,33 @@ struct AudioSession {
     /// session still starts; per-channel allocation failures (logged
     /// separately) are what actually costs a channel its replay.
     replay_low_memory: bool,
+    /// Peak/SCP/Silence threshold evaluation (spec/04 §4.3, M3.9), fed one
+    /// `ChannelReading` per channel per UI frame from the latest meters
+    /// snapshot (`evaluate_alerts`) — session-scoped like `meters`/
+    /// `waveforms`: a fresh session starts with a clean alert history rather
+    /// than carrying stale events across a Stop/Start.
+    alert_engine: AlertEngine,
+    /// Wall-clock time of the last `evaluate_alerts` call, driving the
+    /// `ChannelReading::dt_s` the hysteresis dwell timers integrate against
+    /// (the UI's evaluation cadence isn't fixed — see that field's doc
+    /// comment).
+    alert_last_eval: Instant,
+    /// Manual fault labels (spec/04 §4.8, M3.10's data model; this session's
+    /// in-memory store — M3.13 is the "creation, UI/host integration" half
+    /// M3.10's own doc comment deferred to it). Session-scoped like
+    /// `alert_engine`: a `MarkedEvent::range` is an absolute sample time on
+    /// *this* session's replay clock (spec/02 §2.3), so it's meaningless
+    /// (and would misplace its marker pin) once a session stops and a new
+    /// one's clock restarts at 0 — there's no project-file persistence wired
+    /// into `MictraceApp` yet for these to survive a Stop/Start into anyway
+    /// (`mictrace_core::project::Project` exists, but nothing here loads or
+    /// saves one).
+    marked_events: Vec<mictrace_core::marked_events::MarkedEvent>,
+    /// Next id to assign a newly created `MarkedEvent` (mirrors
+    /// `AlertEvent::id`'s plain incrementing `u64` — see
+    /// `mictrace_core::alerts::AlertEngine`'s identical counter). Starts at 1
+    /// each session, alongside `marked_events` itself.
+    next_marked_event_id: u64,
 }
 
 /// This session's per-channel replay ring handles (spec/01 §memory budget:
@@ -257,6 +315,79 @@ fn run_export_to(store: &ReplayStore, channel: u32, range: &Range<u64>, path: &P
         Ok(()) => format!("Exported to {}", path.display()),
         Err(err) => format!("Export failed: {err}"),
     }
+}
+
+/// Whether `range` still has *any* overlap with `channel`'s replay ring
+/// (spec/04 §4.8) — the guard `feature_samples_from_pcm`'s own doc comment
+/// calls out as "the caller's job to reject before offering 'Create mark'":
+/// a mark built from a range with zero overlap would embed an empty
+/// `FeatureSlice`, defeating the embedded copy's whole stated purpose ("the
+/// replay ring holding the audio is gone hours later, but the mark must
+/// still be reviewable"). `false` both when the channel has no ring at all
+/// and when the range has genuinely aged out — either way there is nothing
+/// left to sample. Used by the Timeline window's mark-as-fault form to
+/// disable "Create mark" and warn instead of silently creating a featureless
+/// mark (M3.13 review major finding).
+fn selection_still_replayable(store: &ReplayStore, channel: u32, range: &Range<u64>) -> bool {
+    let Ok(reader) = store.open_reader(channel) else {
+        return false;
+    };
+    let valid = reader.valid_range();
+    range.start.max(valid.start) < range.end.min(valid.end)
+}
+
+/// Builds a marked event's embedded `FeatureSlice` (spec/04 §4.8) by reading
+/// `channel`'s replay ring over `range` and handing the raw PCM to
+/// `crate::timeline_window::feature_samples_from_pcm` — the IO-boundary
+/// wrapper around that pure function, same split `run_export_to` draws
+/// between "read from the ring" and "do the actual work". Clamps to what the
+/// ring still holds (same rule every other range-taking read in this file
+/// follows) rather than padding a range that's partly aged out.
+///
+/// Returns `Err` instead of silently building an empty slice when there is
+/// nothing left to sample — the caller (the Timeline window's "Create mark"
+/// button) should already have gated on [`selection_still_replayable`], but
+/// this re-checks rather than trusting a value computed on an earlier frame
+/// (the ring keeps aging between renders). Also retries `ReplayReader::
+/// read_at` a bounded number of times when it returns 0 samples for a range
+/// `valid_range()` still reports as covered: per `read_at`'s own doc
+/// comment, that can be a torn read racing the live writer rather than a
+/// genuine miss, and a retry against the (possibly shifted) *current* valid
+/// range often succeeds where the first attempt raced (M3.13 review major
+/// finding — this path previously swallowed both cases into a silently
+/// empty `FeatureSlice`).
+fn sample_feature_slice(
+    store: &ReplayStore,
+    channel: u32,
+    range: &Range<u64>,
+) -> Result<FeatureSlice, String> {
+    let reader = store
+        .open_reader(channel)
+        .map_err(|err| format!("no replay ring for this channel: {err}"))?;
+    const MAX_ATTEMPTS: u32 = 3;
+    for _ in 0..MAX_ATTEMPTS {
+        let valid = reader.valid_range();
+        let clamped = range.start.max(valid.start)..range.end.min(valid.end);
+        if clamped.start >= clamped.end {
+            return Err("selection has aged out of the replay window".to_string());
+        }
+        let n = (clamped.end - clamped.start) as usize;
+        let mut buf = vec![0i16; n];
+        let read = reader.read_at(clamped.start, &mut buf);
+        if read > 0 {
+            buf.truncate(read);
+            return Ok(FeatureSlice::new(feature_samples_from_pcm(
+                &buf,
+                clamped.start,
+                reader.sample_rate(),
+            )));
+        }
+        // `read_at` returned 0 even though `clamped` was non-empty a moment
+        // ago — a torn read racing the live writer. Retry against whatever
+        // `valid_range()` reports next rather than reporting failure on the
+        // first race.
+    }
+    Err("replay read raced the live writer repeatedly; try marking again".to_string())
 }
 
 /// The latency loopback test blocks its thread for ~300ms and must not race
@@ -479,17 +610,42 @@ struct WindowSizes {
     patch_editor: egui::Vec2,
     settings: egui::Vec2,
     diagnostics: egui::Vec2,
+    /// Big LTC Window (spec/05 §5.5, M3.14) — "resizable to projector-size"
+    /// means this one gets resized far more than the others; the default is
+    /// just a sane starting point, same as every other entry here.
+    big_ltc: egui::Vec2,
 }
 
 impl Default for WindowSizes {
     fn default() -> Self {
         Self {
-            waveform: egui::vec2(640.0, 240.0),
+            // Taller than M2's 240 px default: M3.13 stacks an SCP lane and
+            // a drag-select toolbar/mark-form under the level lane (spec/05
+            // §5.3), which a 240 px window cramped badly. Still just a
+            // starting point — the operator's own resize wins from then on.
+            waveform: egui::vec2(680.0, 420.0),
             patch_editor: egui::vec2(420.0, 480.0),
             settings: egui::vec2(460.0, 420.0),
             diagnostics: egui::vec2(520.0, 460.0),
+            big_ltc: egui::vec2(560.0, 220.0),
         }
     }
+}
+
+/// The pre-toggle state an armed plain card click saves, so a following
+/// `double_clicked()` on the same card can undo it — see
+/// `MictraceApp::pending_solo_click`'s doc comment for why this is needed
+/// and why matching on `channel` alone is **not** sound (a `clicked_at`
+/// timestamp is also required — see `resolve_double_click_revert`).
+struct PendingSoloClick {
+    channel: u32,
+    prior_selection: ListenSelection,
+    prior_awaiting_first_click: bool,
+    /// `ui.input(|i| i.time)` at the moment this record was written, so a
+    /// stale record (surviving a mode disarm, or an intervening click on a
+    /// different card) can be told apart from the actual first half of the
+    /// double-click currently firing — see `resolve_double_click_revert`.
+    clicked_at: f64,
 }
 
 pub struct MictraceApp {
@@ -524,11 +680,71 @@ pub struct MictraceApp {
     process_ram_bytes: Option<u64>,
     process_ram_last_refresh: Instant,
 
-    channels: Vec<ChannelEntry>,
+    /// Shared with the Patch Editor viewport (`Arc<Mutex<Patch>>`'s own
+    /// pattern, right below) so renaming a channel there is visible back
+    /// here the next frame without a `UiCommand` round trip.
+    channels: Arc<Mutex<Vec<ChannelEntry>>>,
     patch: Arc<Mutex<Patch>>,
+    /// Show-file save/load (`show_file::ShowFile`, pulled forward from its
+    /// later-milestone home — see `TODO.md`'s cross-cutting entry). `None`
+    /// until the first Save/Save As/Open — plain "Save Show" then reuses
+    /// this path instead of prompting again.
+    current_show_path: Option<PathBuf>,
+    show_file_error: Option<String>,
+    /// macOS-native File menu (see `native_menu.rs`) — other platforms use
+    /// the in-window egui menu instead (`ui()`'s menu bar code). `None` in
+    /// unit test builds: `muda` can only create menu items on the real
+    /// process main thread, which `cargo test`'s harness threads aren't —
+    /// tests never drive `ui()` anyway, so `install_native_menu` skips the
+    /// real `muda` calls entirely under `cfg(test)` rather than panicking.
+    #[cfg(target_os = "macos")]
+    native_menu: Option<crate::native_menu::NativeMenu>,
     selection: ListenSelection,
     shared_selection: SharedSelection,
     focused_index: usize,
+    /// Grid Solo mode's global arm state (spec/05 §5.2 rev. 2026-07-17,
+    /// M3.16): lives in the transport strip as the `[SOLO]` toggle (`S`).
+    /// While armed, a plain card click toggles that channel in the listen
+    /// selection instead of opening its Timeline Window — see `show_card`.
+    /// Toggling this off never touches `selection` itself (spec: "the mode
+    /// changes what clicks do, never what you hear").
+    solo_mode_armed: bool,
+    /// Set on every armed transition (off→on) and cleared by the next card
+    /// click; drives [`apply_solo_mode_click`]'s "first click after arming
+    /// is exclusive, every click after that is additive" rule (spec/05
+    /// §5.2). Meaningless while `solo_mode_armed` is false.
+    solo_awaiting_first_click: bool,
+    /// Undo record for the plain-click half of a double-click landing on an
+    /// armed card (spec/05 §5.2, M3.16 review fix): egui 0.35 has no click
+    /// delay, so `clicked()` fires on the *first* click's own frame — a
+    /// double-click meant purely as the "inspect mid-listen" escape hatch
+    /// still runs the armed single-click toggle first, one frame before
+    /// `double_clicked()` fires and opens the Timeline Window. Every armed
+    /// plain click stashes the channel it touched, the selection/
+    /// `solo_awaiting_first_click` state from *before* that toggle, and the
+    /// click's own timestamp here; if `double_clicked()` then fires for that
+    /// same card, `show_card` restores the selection/awaiting state from this
+    /// record before opening the window, so the escape hatch never leaves a
+    /// stray listen-selection mutation behind.
+    ///
+    /// A channel match alone is **not** sound (round-2 review finding): this
+    /// field is only overwritten by the next armed plain click, never
+    /// invalidated by one — so without more, a click on card 12 while armed,
+    /// a later disarm (which by itself never touched the field), and a much
+    /// later unrelated double-click back on card 12 would still match and
+    /// resurrect a minutes-old selection. Nor is egui's `double_clicked()`
+    /// itself a per-widget guarantee that the *immediately preceding* click
+    /// on this same field was the one that wrote it: it's a pointer-global
+    /// time+distance check (see `egui::input_state::InputOptions`), so a
+    /// stale record on card X plus an unrelated later click merely *near* X
+    /// can also satisfy it. Both are closed the same way, in
+    /// `resolve_double_click_revert`: the record also carries the
+    /// `ui.input(|i| i.time)` timestamp it was written at, and is only
+    /// honored when that's within egui's own `max_double_click_delay` of
+    /// now. `set_solo_mode_armed` and the disarmed-click branch below also
+    /// clear this field outright whenever it can no longer be the pending
+    /// half of anything, as defense in depth on top of the timestamp check.
+    pending_solo_click: Option<PendingSoloClick>,
 
     audio: Option<AudioSession>,
     audio_error: Option<String>,
@@ -565,14 +781,19 @@ pub struct MictraceApp {
     /// allocates nothing for waveforms (§5.10's "keep painting O(columns)").
     waveform_columns: Vec<WaveformColumn>,
     waveform_amps: Vec<f32>,
-    /// Channels with an open per-channel waveform/scrub window (spec/05
-    /// §5.3's Timeline Window, scoped for M2 to just the audio lane — SCP/RF
-    /// lanes land in M3.13). Toggled by each card's "Scrub" button; multiple
-    /// may be open at once (spec/05 §5.1). Unlike `show_diagnostics`'s
-    /// checkbox, there's no per-window close-request handling — closing via
-    /// the OS window chrome doesn't clear the entry here, matching how
-    /// Diagnostics already doesn't react to its own close button either;
-    /// the card's toggle button is the one source of truth either way.
+    /// Reused scratch for the card SCP sparkline paint path (spec/05 §5.2,
+    /// TODO M3.15) — same allocation-free-once-settled convention as the
+    /// waveform scratch pair above.
+    timeline_points: Vec<TimelinePoint>,
+    scp_amps: Vec<f32>,
+    /// Channels with an open per-channel Timeline window (spec/05 §5.3),
+    /// scoped for M2 to just the audio lane; the SCP lane, crosshair, and
+    /// drag-select (export/mark) land in M3.13. Opened by clicking a card
+    /// while Solo mode is off, or double-clicking one in any mode (spec/05
+    /// §5.2, M3.16 — see `show_card`); multiple may be open at once
+    /// (spec/05 §5.1). Only ever grows from a card click — closing an entry
+    /// is the window's own job (OS chrome / `CloseWaveformWindow`), matching
+    /// how Diagnostics already doesn't react to its own close button either.
     open_waveform_windows: std::collections::BTreeSet<u32>,
     /// The one-line export result ("Exporting…", "Exported to …", or an
     /// error), written by the export worker thread (see
@@ -587,11 +808,82 @@ pub struct MictraceApp {
     /// (same constraint `pending_ui_commands` works around), so the chosen
     /// `(channel, path)` lands here for `update()` to pick up and clear.
     pending_channel_export: Arc<Mutex<Option<(u32, PathBuf)>>>,
+    /// Per-channel Timeline window drag-select/mark-as-fault form state
+    /// (spec/05 §5.3, M3.13) — same `Arc<Mutex<>>`-behind-a-`HashMap`
+    /// cross-closure pattern `pending_channel_export` uses, keyed by channel
+    /// since multiple Timeline windows may be open at once. See
+    /// `crate::timeline_window::TimelineDragState`'s doc comment.
+    timeline_drag: Arc<Mutex<HashMap<u32, TimelineDragState>>>,
+    /// A Timeline window's drag-select "Export selection" button's Save-As
+    /// dialog result: `(channel, absolute sample range, path)` — the same
+    /// cross-closure relay `pending_channel_export` uses for the whole-
+    /// channel Export button, just carrying an explicit range instead of
+    /// `export_range()`'s cursor-derived one.
+    pending_range_export: Arc<Mutex<Option<RangeExportRequest>>>,
+    /// Marked events a Timeline window's "Create mark" button finished
+    /// building (spec/04 §4.8, M3.10's data model + this task's replay-
+    /// sampling integration) — `id` is a placeholder `0` here;
+    /// `apply_pending_marks` assigns the session's real next id and appends
+    /// to `AudioSession::marked_events` on the next `update()`. A queue
+    /// (unlike `pending_channel_export`'s single slot) since two different
+    /// channels' Timeline windows could each finish a mark in the same
+    /// frame.
+    pending_marked_events: Arc<Mutex<Vec<MarkedEvent>>>,
     /// See [`WindowSizes`]. `Arc<Mutex<>>` for the same reason `patch`/
     /// `audio_settings` are: each deferred viewport's closure can't call
     /// `&mut self` methods, so it writes its current size back through this
     /// lock every frame instead.
     window_sizes: Arc<Mutex<WindowSizes>>,
+    /// Alerts panel (spec/05 §5.8, M3.12) — part of the Main Window's own
+    /// sidebar (spec/05 §5.1), not a separate viewport like Patch
+    /// Editor/Settings/Diagnostics, so it's rendered inline from `ui()`
+    /// (plain `&mut self` access, no `Arc<Mutex<>>` cross-closure relay
+    /// needed) and toggled the same way those are.
+    show_alerts_panel: bool,
+    /// Per-kind sound preference (spec/05 §5.8), edited from Settings→Alerts
+    /// (`settings::show_alerts`). `Arc<Mutex<>>` for the same reason
+    /// `audio_settings` is: the Settings deferred viewport's closure can't
+    /// call `&mut self` methods, so it mutates through this lock instead.
+    /// Process-scoped only, same caveat as `audio_settings` — no project/
+    /// settings file to persist it in yet.
+    alert_sound_settings: Arc<Mutex<AlertSoundSettings>>,
+    /// Global alert threshold overrides (spec/04 §4.3's `AlertThresholds`),
+    /// edited from Settings→Alerts (`settings::show_alerts`) -- today just
+    /// `scp_score` and the `Silence` pair (`silence_dbfs`/`silence_hold_s`);
+    /// `peak_dbfs`/`battery_min`/`rf_min_dbm` stay at
+    /// `AlertThresholds::default()` (no UI for those yet). `scp_score`'s
+    /// default (60) is a placeholder pending real calibration (M3.7,
+    /// spec/08 §8.8) -- with the shipped placeholder fusion weights, no
+    /// single isolated fault can cross 60 alone, so a session never sees a
+    /// live SCP alert unless an operator lowers this. Synced into
+    /// `session.alert_engine`'s live `AlertConfig` every `evaluate_alerts()`
+    /// call, same `Arc<Mutex<>>` cross-closure relay as
+    /// `alert_sound_settings`, same process-scoped-only caveat.
+    alert_thresholds: Arc<Mutex<AlertThresholds>>,
+    /// Whether the panel's "Ack all" confirm ("Ack all open alerts?") is
+    /// currently showing.
+    alert_ack_all_confirm: bool,
+    /// Big LTC Window toggle (spec/05 §5.5, M3.14) — one instance, so a
+    /// plain bool like `show_diagnostics`/`show_settings` rather than the
+    /// waveform windows' per-channel `BTreeSet`.
+    show_big_ltc: bool,
+    /// The Big LTC Window's "Always on top" checkbox state — read by that
+    /// deferred viewport's own closure every frame it's open and sent on as
+    /// a `ViewportCommand::WindowLevel` (cheap/idempotent to resend, so a
+    /// freshly (re)created viewport picks up the current preference
+    /// immediately rather than only on the frame it's toggled). `Arc<Atomic
+    /// Bool>` rather than a plain field for the same reason every other
+    /// deferred-viewport-owned bit of state here is: the closure can't call
+    /// `&mut self` methods.
+    big_ltc_always_on_top: Arc<AtomicBool>,
+    /// Live LTC reading for the Big LTC Window + transport-strip mini
+    /// readout (spec/05 §5.5). Always `None` today — see
+    /// `crate::ltc_window`'s module doc comment for why: nothing in this
+    /// codebase wires `mictrace_engine::ltc::LtcDecoder` (M3.8) to a live
+    /// per-channel source yet. Kept as a real field (rather than a literal
+    /// `None` inlined at each read site) so the one place that eventually
+    /// feeds it a decoded reading only has to change here.
+    ltc_frame: Option<LtcFrame>,
 }
 
 /// Ids are 0-indexed to match `Patch`/`EngineTick`/`MeterFrame`, which all
@@ -625,16 +917,81 @@ fn resize_channels_for_device(
     }
 }
 
+/// Applies Settings→Audio's "Active input channels" cap (`AudioSettings::
+/// active_input_channels`) to the device's actual opened channel count,
+/// before that count reaches `resize_channels_for_device`. `None` (the
+/// default) passes the device count through unchanged — today's behavior of
+/// exposing every channel the device reports. Clamped to `1..=
+/// device_channel_count` so a stale setting from a previously-larger device
+/// can't ask for more channels than are actually open, and never down to 0
+/// (an empty grid).
+fn active_channel_count(device_channel_count: u16, active_input_channels: Option<u16>) -> u16 {
+    active_input_channels.map_or(device_channel_count, |n| n.clamp(1, device_channel_count))
+}
+
+/// Real app runs install the native menu; `cargo test`'s harness threads
+/// aren't `muda`'s required main thread and unit tests never drive `ui()`
+/// (where it'd be polled) anyway, so skip the real call under `cfg(test)`.
+#[cfg(target_os = "macos")]
+fn install_native_menu() -> Option<crate::native_menu::NativeMenu> {
+    #[cfg(test)]
+    {
+        None
+    }
+    #[cfg(not(test))]
+    {
+        Some(crate::native_menu::NativeMenu::install())
+    }
+}
+
+/// A brand-new show's starting grid: sized to whichever input device is the
+/// OS default (falling back to `FALLBACK_CHANNEL_COUNT`), 1:1 patched.
+/// Shared by `new()` (no show file to load, or the remembered one is
+/// missing/corrupt) and the File menu's "New".
+fn default_channels_and_patch(devices: &[DeviceInfo]) -> (Vec<ChannelEntry>, Patch) {
+    let channel_count = devices
+        .iter()
+        .find(|d| d.kind == DeviceKind::Input && d.is_default)
+        .map_or(FALLBACK_CHANNEL_COUNT, |d| d.channels)
+        .clamp(1, MAX_CHANNEL_COUNT);
+    let channels = build_channel_entries(channel_count);
+    let mut patch = Patch::new();
+    patch.map_one_to_one(channel_count);
+    (channels, patch)
+}
+
 impl MictraceApp {
     pub fn new(devices: Vec<DeviceInfo>, log_ring: LogRing, options: CliOptions) -> Self {
-        let channel_count = devices
-            .iter()
-            .find(|d| d.kind == DeviceKind::Input && d.is_default)
-            .map_or(FALLBACK_CHANNEL_COUNT, |d| d.channels)
-            .clamp(1, MAX_CHANNEL_COUNT);
-        let channels: Vec<ChannelEntry> = build_channel_entries(channel_count);
-        let mut patch = Patch::new();
-        patch.map_one_to_one(channel_count);
+        let (mut channels, mut patch) = default_channels_and_patch(&devices);
+        let mut audio_settings = AudioSettings::default();
+        let mut alert_thresholds = AlertThresholds::default();
+        let mut alert_sound_settings = AlertSoundSettings::default();
+        // "open the previously opened show file when opening, if it doesn't
+        // exist then start new" — the remembered path is only ever written
+        // by a successful Save/Save As/Open (see `show_file::remember_last_show_path`),
+        // so a missing file here just means "nothing to reopen," not an error.
+        let mut current_show_path = None;
+        let mut show_file_error = None;
+        if let Some(last_path) = show_file::last_show_path() {
+            if last_path.is_file() {
+                match ShowFile::load(&last_path) {
+                    Ok(show) => {
+                        patch = show.project.patch;
+                        channels = show.project.channels;
+                        audio_settings = show.audio_settings;
+                        alert_thresholds = show.alert_thresholds;
+                        alert_sound_settings = show.alert_sound_settings;
+                        current_show_path = Some(last_path);
+                    }
+                    Err(e) => {
+                        show_file_error = Some(format!(
+                            "Failed to reopen last show ({}): {e}",
+                            last_path.display()
+                        ));
+                    }
+                }
+            }
+        }
 
         Self {
             devices,
@@ -643,18 +1000,25 @@ impl MictraceApp {
             show_diagnostics: false,
             show_patch_editor: false,
             show_settings: false,
-            audio_settings: Arc::new(Mutex::new(AudioSettings::default())),
+            audio_settings: Arc::new(Mutex::new(audio_settings)),
             diagnostics_stats: None,
             diagnostics_last_refresh: Instant::now(),
             occupancy_history: OccupancyHistory::default(),
             occupancy_peak_frac: 0.0,
             process_ram_bytes: None,
             process_ram_last_refresh: Instant::now(),
-            channels,
+            channels: Arc::new(Mutex::new(channels)),
             patch: Arc::new(Mutex::new(patch)),
+            current_show_path,
+            show_file_error,
+            #[cfg(target_os = "macos")]
+            native_menu: install_native_menu(),
             selection: ListenSelection::None,
             shared_selection: SharedSelection::default(),
             focused_index: 0,
+            solo_mode_armed: false,
+            solo_awaiting_first_click: false,
+            pending_solo_click: None,
             audio: None,
             audio_error: None,
             audio_start: Arc::new(Mutex::new(AudioStartState::Idle)),
@@ -667,10 +1031,160 @@ impl MictraceApp {
             pending_ui_commands: Arc::new(Mutex::new(Vec::new())),
             waveform_columns: Vec::with_capacity(CARD_WAVEFORM_COLUMNS),
             waveform_amps: Vec::new(),
+            timeline_points: Vec::new(),
+            scp_amps: Vec::new(),
             open_waveform_windows: std::collections::BTreeSet::new(),
             export_status: Arc::new(Mutex::new(None)),
             pending_channel_export: Arc::new(Mutex::new(None)),
+            timeline_drag: Arc::new(Mutex::new(HashMap::new())),
+            pending_range_export: Arc::new(Mutex::new(None)),
+            pending_marked_events: Arc::new(Mutex::new(Vec::new())),
             window_sizes: Arc::new(Mutex::new(WindowSizes::default())),
+            show_alerts_panel: false,
+            alert_sound_settings: Arc::new(Mutex::new(alert_sound_settings)),
+            alert_thresholds: Arc::new(Mutex::new(alert_thresholds)),
+            alert_ack_all_confirm: false,
+            show_big_ltc: false,
+            big_ltc_always_on_top: Arc::new(AtomicBool::new(false)),
+            ltc_frame: None,
+        }
+    }
+
+    /// Snapshots current channel names/patch (spec/04 §4.1) plus the
+    /// desktop-only settings an operator would otherwise re-enter every
+    /// session. `marked_events` is left empty — it's session/replay-clock
+    /// scoped (see `AudioSession::marked_events`'s doc comment) and has no
+    /// stable meaning outside a running session yet.
+    fn build_show_file(&self) -> ShowFile {
+        ShowFile {
+            project: Project {
+                patch: self.patch.lock().unwrap_or_else(|p| p.into_inner()).clone(),
+                channels: self
+                    .channels
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone(),
+                marked_events: Vec::new(),
+            },
+            audio_settings: self
+                .audio_settings
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone(),
+            alert_thresholds: *self
+                .alert_thresholds
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()),
+            alert_sound_settings: *self
+                .alert_sound_settings
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()),
+        }
+    }
+
+    /// Applies a loaded show file back onto live state — same shared
+    /// `Arc<Mutex<>>` fields the Patch Editor/Settings viewports already
+    /// mutate, so an open Patch Editor picks up the new names/patch the very
+    /// next frame. Audio device/buffer changes only take effect the next
+    /// time audio is started (same caveat `settings::show`'s banner already
+    /// documents).
+    fn apply_show_file(&mut self, show: ShowFile) {
+        *self.patch.lock().unwrap_or_else(|p| p.into_inner()) = show.project.patch;
+        let channel_count = {
+            let mut channels_guard = self.channels.lock().unwrap_or_else(|p| p.into_inner());
+            *channels_guard = show.project.channels;
+            channels_guard.len()
+        };
+        self.focused_index = self.focused_index.min(channel_count.saturating_sub(1));
+        *self
+            .audio_settings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = show.audio_settings;
+        *self
+            .alert_thresholds
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = show.alert_thresholds;
+        *self
+            .alert_sound_settings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = show.alert_sound_settings;
+    }
+
+    /// File menu "New": discards the current show in memory (back to a
+    /// fresh default grid, same as a first launch with nothing to reopen)
+    /// without touching whatever's on disk — the remembered show path
+    /// (`show_file::last_show_path`) is only updated by a successful Save/
+    /// Save As/Open, so quitting right after New still reopens whatever was
+    /// last actually saved next launch, not this discarded one.
+    fn new_show(&mut self) {
+        let (channels, patch) = default_channels_and_patch(&self.devices);
+        *self.channels.lock().unwrap_or_else(|p| p.into_inner()) = channels;
+        *self.patch.lock().unwrap_or_else(|p| p.into_inner()) = patch;
+        self.focused_index = 0;
+        *self
+            .audio_settings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = AudioSettings::default();
+        *self
+            .alert_thresholds
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = AlertThresholds::default();
+        *self
+            .alert_sound_settings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = AlertSoundSettings::default();
+        self.current_show_path = None;
+        self.show_file_error = None;
+    }
+
+    /// File menu "Save": reuses `current_show_path` once set, otherwise
+    /// falls back to the same Save-As dialog `save_show_as` uses — so a
+    /// fresh session's first Save still prompts exactly once.
+    fn save_show(&mut self) {
+        match self.current_show_path.clone() {
+            Some(path) => self.write_show_to(&path),
+            None => self.save_show_as(),
+        }
+    }
+
+    fn save_show_as(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Save Show")
+            .set_file_name("show.mictrace")
+            .add_filter("mictrace show", &["mictrace"])
+            .save_file()
+        {
+            self.write_show_to(&path);
+        }
+    }
+
+    fn write_show_to(&mut self, path: &Path) {
+        let show = self.build_show_file();
+        match show.save(path) {
+            Ok(()) => {
+                show_file::remember_last_show_path(path);
+                self.current_show_path = Some(path.to_path_buf());
+                self.show_file_error = None;
+            }
+            Err(e) => self.show_file_error = Some(format!("Failed to save show: {e}")),
+        }
+    }
+
+    fn open_show(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Open Show")
+            .add_filter("mictrace show", &["mictrace"])
+            .pick_file()
+        {
+            match ShowFile::load(&path) {
+                Ok(show) => {
+                    self.apply_show_file(show);
+                    show_file::remember_last_show_path(&path);
+                    self.current_show_path = Some(path);
+                    self.show_file_error = None;
+                }
+                Err(e) => self.show_file_error = Some(format!("Failed to open show: {e}")),
+            }
         }
     }
 
@@ -728,12 +1242,35 @@ impl MictraceApp {
                 // otherwise never touched again after `new()`).
                 let device_channel_count =
                     (host.input_rings().len() as u16).clamp(1, MAX_CHANNEL_COUNT);
-                resize_channels_for_device(
-                    &mut self.channels,
-                    &mut self.focused_index,
-                    device_channel_count,
-                );
-                let channel_count = self.channels.len();
+                // Settings→Audio's active-channel cap, if the operator set
+                // one — keeps unused Dante/interface inputs from ever
+                // getting a patch slot (and so a Silence alert) in the
+                // first place, rather than requiring them to be flipped to
+                // "Unpatched" one by one in the Patch Editor.
+                let capped_channel_count =
+                    active_channel_count(device_channel_count, settings.active_input_channels);
+                let channel_count = {
+                    let mut channels_guard =
+                        self.channels.lock().unwrap_or_else(|p| p.into_inner());
+                    resize_channels_for_device(
+                        &mut channels_guard,
+                        &mut self.focused_index,
+                        capped_channel_count,
+                    );
+                    channels_guard.len()
+                };
+                // `map_one_to_one` only ever runs once, at `new()`, sized to
+                // whatever device was the OS default at app launch —
+                // switching to a bigger device (or raising the Active Input
+                // Channels cap) afterward left every newly-exposed channel
+                // with no patch entry at all, so it read silence forever no
+                // matter what got selected. Backfilling here, rather than a
+                // full `map_one_to_one` reset, leaves any patch the operator
+                // already hand-edited alone.
+                self.patch
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .ensure_default_mapping(capped_channel_count);
 
                 // Low-memory guard (spec/01 §memory budget, M2.8): warn —
                 // advisory only, the session still starts — when the
@@ -834,7 +1371,7 @@ impl MictraceApp {
         };
 
         let transport = TransportControl::default();
-        let (engine, meters, tick_load, pending_impulse, transport_view, waveforms) =
+        let (engine, meters, tick_load, pending_impulse, transport_view, waveforms, scp, timeline) =
             engine_thread::spawn(
                 host.input_rings().to_vec(),
                 self.patch.clone(),
@@ -872,9 +1409,15 @@ impl MictraceApp {
             transport,
             transport_view,
             waveforms,
+            scp,
+            timeline,
             replay,
             replay_ram_bytes,
             replay_low_memory,
+            alert_engine: AlertEngine::new(sample_rate, AlertConfig::default()),
+            alert_last_eval: Instant::now(),
+            marked_events: Vec::new(),
+            next_marked_event_id: 1,
         });
     }
 
@@ -898,10 +1441,23 @@ impl MictraceApp {
         // per-channel scrub windows were open rather than leaving them
         // showing a frozen last frame.
         self.open_waveform_windows.clear();
+        // Any in-progress drag-select/mark-form state referenced absolute
+        // sample times on the now-gone session's replay clock (spec/02
+        // §2.3) — carrying it into a fresh session (whose clock restarts at
+        // 0) would misplace a selection band or resurrect a stale mark form.
+        self.timeline_drag
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
         self.last_latency = None;
         self.latency_error = None;
         *self.latency_test.lock().unwrap_or_else(|p| p.into_inner()) = LatencyTestState::Idle;
         self.diagnostics_stats = None;
+        // The alert engine itself is session-scoped (dropped with `session`
+        // above); this just clears the panel's own leftover UI state so a
+        // stale "Ack all open alerts?" confirm doesn't survive into the next
+        // session.
+        self.alert_ack_all_confirm = false;
     }
 
     /// Recomputes Diagnostics' counters/tick-load at most once every
@@ -1054,6 +1610,171 @@ impl MictraceApp {
         self.shared_selection.set(self.selection.clone());
     }
 
+    /// Feeds one `ChannelReading` per channel per frame through the running
+    /// session's `AlertEngine` (spec/04 §4.3, M3.9's core engine — M3.12
+    /// wires it to a live source) and queues a local chime for any kind that
+    /// newly fired this call and has a non-`Off` sound level configured.
+    /// No-op when no session is running — there's nothing to evaluate and,
+    /// per §5.8, sounds only play "locally" while this instance actually has
+    /// an output device open.
+    ///
+    /// `scp_score` joins from `session.scp`'s live per-tick snapshot as of
+    /// TODO M3.15 (SCP fusion is now wired into the tick pipeline's per-
+    /// channel loop, `mictrace_server::engine_thread::spawn`) — closing the
+    /// M3.9/M3.12 "fully wired end-to-end ... for the moment something
+    /// feeds it a score" cut; `AlertKind::Scp` can fire live now. `group` is
+    /// always `None` — the real `Group` entity lands in M5.9, matching
+    /// `mictrace_core::alerts`' own documented placeholder.
+    fn evaluate_alerts(&mut self) {
+        let Some(session) = &mut self.audio else {
+            return;
+        };
+        // Re-synced every call (cheap: one struct copy) rather than only on
+        // change, matching `sound_settings`'s snapshot-read-each-time
+        // pattern below -- the settings viewport's closure can't call back
+        // into `session.alert_engine.config_mut()` directly, so this is the
+        // one place that relay actually lands.
+        session.alert_engine.config_mut().global = *self
+            .alert_thresholds
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let now = Instant::now();
+        let dt_s = now.duration_since(session.alert_last_eval).as_secs_f32();
+        session.alert_last_eval = now;
+
+        let meters = session.meters.snapshot();
+        let scp_scores = session.scp.snapshot();
+        let live_edge = session.transport_view.snapshot().live_edge;
+        let sample_rate = session.capture.sample_rate();
+
+        let mut fired: Vec<AlertEvent> = Vec::new();
+        let channels_guard = self.channels.lock().unwrap_or_else(|p| p.into_inner());
+        for ch in channels_guard.iter() {
+            let meter = meters
+                .iter()
+                .find(|m| m.channel == u32::from(ch.id))
+                .copied();
+            let scp_score = scp_scores
+                .iter()
+                .find(|s| s.channel == u32::from(ch.id))
+                .map(|s| s.score);
+            let reading = ChannelReading {
+                channel: ch.id,
+                group: None,
+                at: live_edge,
+                dt_s,
+                meter,
+                scp_score,
+            };
+            fired.extend(session.alert_engine.evaluate(&reading));
+        }
+        drop(channels_guard);
+        if fired.is_empty() {
+            return;
+        }
+
+        // `PendingImpulse` (originally the M1 latency-test impulse queue,
+        // see its doc comment) holds exactly one in-flight signal — a fresh
+        // `queue()` call replaces whatever's still playing. If several kinds
+        // fired in the same frame, only the last one's chime is actually
+        // heard; a rare simultaneous-multi-alert frame losing a chime to a
+        // louder/later one is an acceptable simplification (every alert
+        // still shows up in the panel and tints its card regardless of
+        // whether its sound won the race).
+        let sound_settings = *self
+            .alert_sound_settings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let sounds = alerts_panel::sounds_for_newly_fired(fired.iter(), sound_settings);
+        if let Some(&(kind, level)) = sounds.last() {
+            let samples = alerts_panel::chime_samples(kind, level, sample_rate);
+            if !samples.is_empty() {
+                session.pending_impulse.queue(&samples);
+            }
+        }
+    }
+
+    /// Renders the alerts sidebar (spec/05 §5.1's "Sidebar: Groups / Alerts
+    /// / Notebook", spec/05 §5.8) when open, and always returns this frame's
+    /// open (non-`Cleared`) alert events regardless of whether the panel is
+    /// showing — the grid's card tinting (spec/05 §5.2) needs them whether
+    /// or not the sidebar is open. Called before the central grid panel so
+    /// the docked panel claims its slice of `ui` first.
+    fn render_alerts_panel(&mut self, ui: &mut egui::Ui) -> Vec<AlertEvent> {
+        let events: Vec<AlertEvent> = self
+            .audio
+            .as_ref()
+            .map(|session| session.alert_engine.open_events().cloned().collect())
+            .unwrap_or_default();
+        if !self.show_alerts_panel {
+            return events;
+        }
+
+        let channels_guard = self.channels.lock().unwrap_or_else(|p| p.into_inner());
+        let rows = self.audio.as_ref().map_or_else(Vec::new, |session| {
+            alerts_panel::build_alert_rows(
+                events.iter(),
+                &channels_guard,
+                session.transport_view.snapshot().live_edge,
+                session.capture.sample_rate(),
+            )
+        });
+        drop(channels_guard);
+
+        let mut actions = Vec::new();
+        egui::Panel::right("alerts-panel")
+            .resizable(true)
+            .default_size(340.0)
+            .show(ui, |ui| {
+                actions = alerts_panel::show(ui, &rows, &mut self.alert_ack_all_confirm);
+            });
+        for action in actions {
+            self.apply_alert_action(action);
+        }
+        events
+    }
+
+    /// Applies one panel click (spec/05 §5.8: ack/dismiss, "Ack all", "▶
+    /// replay") against the live `AlertEngine`/transport. Ack/dismiss
+    /// failures (e.g. a double-click racing an already-Acked row) are
+    /// silently ignored — the panel already only shows those buttons on
+    /// `Active` rows, so a failure here means a stale click from a row that
+    /// changed status between frames, not something worth surfacing.
+    fn apply_alert_action(&mut self, action: alerts_panel::AlertAction) {
+        match action {
+            alerts_panel::AlertAction::Ack(id) => {
+                if let Some(session) = &mut self.audio {
+                    let _ = session.alert_engine.ack(id, alerts_panel::LOCAL_OPERATOR);
+                }
+            }
+            alerts_panel::AlertAction::Dismiss(id) => {
+                if let Some(session) = &mut self.audio {
+                    let _ = session
+                        .alert_engine
+                        .dismiss(id, alerts_panel::LOCAL_OPERATOR);
+                }
+            }
+            alerts_panel::AlertAction::AckAll(ids) => {
+                if let Some(session) = &mut self.audio {
+                    for id in ids {
+                        let _ = session.alert_engine.ack(id, alerts_panel::LOCAL_OPERATOR);
+                    }
+                }
+            }
+            // Alert→replay jump (M3.12): solo the alert's channel and seek
+            // to its auto-linked replay range's start, same
+            // solo-then-seek pairing a waveform-window scrub click uses
+            // (`UiCommand::SoloChannel`'s doc comment).
+            alerts_panel::AlertAction::ReplayJump { channel, at } => {
+                self.handle_command(UiCommand::SoloChannel(channel));
+                self.handle_command(UiCommand::TransportSeek(at));
+            }
+            alerts_panel::AlertAction::Close => {
+                self.show_alerts_panel = false;
+            }
+        }
+    }
+
     fn handle_command(&mut self, cmd: UiCommand) {
         // Transport commands go straight to the tick thread's queue (M2.3);
         // they need a running session but not any channels/focus state.
@@ -1095,6 +1816,10 @@ impl MictraceApp {
                 self.show_settings = false;
                 return;
             }
+            UiCommand::CloseBigLtcWindow => {
+                self.show_big_ltc = false;
+                return;
+            }
             // Closing a scrub window leaves the shared transport wherever it
             // was mid-scrub (spec/05 §5.4: one replay cursor for every
             // listener) — without snapping back to LIVE here, audio would
@@ -1109,22 +1834,39 @@ impl MictraceApp {
                 self.reset_diagnostics_counters();
                 return;
             }
+            // Grid Solo mode's global arm toggle (spec/05 §5.2, M3.16):
+            // independent of any channel/focus state, so it's handled here
+            // alongside the other channel-count-independent commands rather
+            // than falling through to the `channels.is_empty()` guard below.
+            UiCommand::ToggleSoloMode => {
+                self.set_solo_mode_armed(!self.solo_mode_armed);
+                return;
+            }
+            // "⌥-click the toggle (or ⇧S) clears all solos" (spec/05 §5.2) —
+            // clears the listen selection only, leaving armed state alone.
+            UiCommand::ClearAllSolos => {
+                self.set_selection(ListenSelection::None);
+                return;
+            }
             _ => {}
         }
-        if self.channels.is_empty() {
-            return;
-        }
-        let count = self.channels.len();
+        let (count, focused_channel) = {
+            let channels_guard = self.channels.lock().unwrap_or_else(|p| p.into_inner());
+            if channels_guard.is_empty() {
+                return;
+            }
+            (channels_guard.len(), channels_guard[self.focused_index].id)
+        };
         match cmd {
             UiCommand::FocusNext => self.focused_index = (self.focused_index + 1) % count,
             UiCommand::FocusPrev => self.focused_index = (self.focused_index + count - 1) % count,
             UiCommand::ToggleSoloFocused => {
-                let channel = u32::from(self.channels[self.focused_index].id);
+                let channel = u32::from(focused_channel);
                 let next = apply_card_click(&self.selection, channel, false);
                 self.set_selection(next);
             }
             UiCommand::ToggleMultiFocused => {
-                let channel = u32::from(self.channels[self.focused_index].id);
+                let channel = u32::from(focused_channel);
                 let next = apply_card_click(&self.selection, channel, true);
                 self.set_selection(next);
             }
@@ -1147,9 +1889,34 @@ impl MictraceApp {
             | UiCommand::ClosePatchEditor
             | UiCommand::CloseDiagnostics
             | UiCommand::CloseSettings
+            | UiCommand::CloseBigLtcWindow
             | UiCommand::CloseWaveformWindow(_)
-            | UiCommand::ResetDiagnosticsCounters => {}
+            | UiCommand::ResetDiagnosticsCounters
+            | UiCommand::ToggleSoloMode
+            | UiCommand::ClearAllSolos => {}
         }
+    }
+
+    /// Arms/disarms grid Solo mode (spec/05 §5.2, M3.16). Arming always
+    /// starts a fresh "first click is exclusive" cycle
+    /// (`solo_awaiting_first_click`), even if it was already armed a moment
+    /// ago — re-arming (e.g. `S`, `S` twice) should behave the same as
+    /// arming for the first time, not silently resume a stale cycle.
+    /// Disarming never touches `selection` — the listen selection persists
+    /// across mode changes (spec: "the mode changes what clicks do, never
+    /// what you hear").
+    ///
+    /// Every arm/disarm transition also clears `pending_solo_click` (round-2
+    /// review finding): once the mode changes, any outstanding double-click
+    /// undo record can no longer be the pending half of a double-click still
+    /// in flight on the card that wrote it — `resolve_double_click_revert`'s
+    /// timestamp check would reject a genuinely stale record anyway, but
+    /// dropping it here means there's nothing left to accidentally match at
+    /// all.
+    fn set_solo_mode_armed(&mut self, armed: bool) {
+        self.solo_mode_armed = armed;
+        self.solo_awaiting_first_click = armed;
+        self.pending_solo_click = None;
     }
 
     fn set_export_status(&self, status: &str) {
@@ -1181,7 +1948,57 @@ impl MictraceApp {
         });
     }
 
+    /// The Timeline window's drag-select "Export selection" Save-As dialog
+    /// result (spec/05 §5.3: "drag-select = export range to WAV"): unlike
+    /// `export_channel_to`, the range is exactly what the user dragged
+    /// (`crate::viewmodel::drag_select_range`), not the cursor/whole-window
+    /// rule `export_range` applies to the plain per-channel Export button.
+    fn export_channel_range_to(&mut self, channel: u32, range: Range<u64>, path: PathBuf) {
+        let Some(session) = &self.audio else {
+            return;
+        };
+        if range.start >= range.end {
+            self.set_export_status("Nothing to export — empty selection");
+            return;
+        }
+        let store = session.replay.clone();
+        self.set_export_status("Exporting selection…");
+        let status = self.export_status.clone();
+        std::thread::spawn(move || {
+            let message = run_export_to(&store, channel, &range, &path);
+            *status.lock().unwrap_or_else(|p| p.into_inner()) = Some(message);
+        });
+    }
+
+    /// Drains `pending_marked_events` (spec/04 §4.8, M3.13's "Mark as fault"
+    /// button — see that field's doc comment), assigning each a real
+    /// sequential id off the live session's counter and appending it to
+    /// `AudioSession::marked_events`. Silently drops queued marks if the
+    /// session ended before this ran (the id counter/store they'd land in no
+    /// longer exists) — the same "no session, nothing to do" shape every
+    /// other session-scoped apply in this file already has.
+    fn apply_pending_marks(&mut self) {
+        let new_marks: Vec<MarkedEvent> = std::mem::take(
+            &mut *self
+                .pending_marked_events
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()),
+        );
+        if new_marks.is_empty() {
+            return;
+        }
+        let Some(session) = &mut self.audio else {
+            return;
+        };
+        for mut event in new_marks {
+            event.id = session.next_marked_event_id;
+            session.next_marked_event_id += 1;
+            session.marked_events.push(event);
+        }
+    }
+
     fn show_card(&mut self, ui: &mut egui::Ui, card: &ChannelCardVm) {
+        let audio_running = self.audio.is_some();
         // `egui::Frame::show` positions itself via `available_rect_before_wrap`
         // and allocates its own already-fixed rect afterward — it never goes
         // through the wrap-checking codepath `horizontal_wrapped` relies on,
@@ -1190,74 +2007,145 @@ impl MictraceApp {
         // `allocate_ui` first routes through `Placer::next_space`, which
         // *does* check "does this fit in what's left of the row" — that's
         // what makes wrapping actually happen.
-        ui.allocate_ui(egui::vec2(CARD_SIZE, CARD_SIZE), |ui| {
-            egui::Frame::group(ui.style())
-                .inner_margin(CARD_MARGIN)
-                .show(ui, |ui| {
-                    let content_size = CARD_SIZE - 2.0 * CARD_MARGIN;
-                    ui.set_width(content_size);
-                    ui.set_height(content_size);
-                    ui.spacing_mut().item_spacing.y = CARD_SPACING;
-                    ui.vertical(|ui| {
-                        ui.add(
-                            egui::Label::new(format!("{} — {}", card.channel, card.name))
-                                .truncate(),
-                        );
+        let outer = ui.allocate_ui(egui::vec2(CARD_SIZE, CARD_SIZE), |ui| {
+            let mut frame = egui::Frame::group(ui.style()).inner_margin(CARD_MARGIN);
+            // Card alert tinting (spec/05 §5.2: "alert states tint the
+            // whole card — peak = red flash, SCP = amber, silence =
+            // blue-grey"). Peak additionally pulses (the spec's "flash") via
+            // a sine of wall-clock time; the 30 Hz repaint already running
+            // whenever audio is live (§5.10) is what actually animates it —
+            // no extra repaint request needed here.
+            if let Some(tint) = card.alert_tint {
+                let (r, g, b) = tint.rgb();
+                let pulse = if tint == alerts_panel::AlertTint::Peak {
+                    let t = ui.input(|i| i.time) as f32;
+                    0.35 + 0.55 * (0.5 + 0.5 * (t * 5.0).sin())
+                } else {
+                    0.30
+                };
+                let fill_alpha = (pulse.clamp(0.0, 1.0) * 90.0) as u8;
+                frame = frame
+                    .fill(egui::Color32::from_rgba_unmultiplied(r, g, b, fill_alpha))
+                    .stroke(egui::Stroke::new(2.0, egui::Color32::from_rgb(r, g, b)));
+            }
+            frame.show(ui, |ui| {
+                let content_size = CARD_SIZE - 2.0 * CARD_MARGIN;
+                ui.set_width(content_size);
+                ui.set_height(content_size);
+                ui.spacing_mut().item_spacing.y = CARD_SPACING;
+                ui.vertical(|ui| {
+                    ui.add(
+                        egui::Label::new(format!("{} — {}", card.channel + 1, card.name))
+                            .truncate(),
+                    );
 
-                        let level = ((card.rms_db + 60.0) / 60.0).clamp(0.0, 1.0);
-                        let (rect, _resp) = ui.allocate_exact_size(
-                            egui::vec2(content_size, 14.0),
-                            egui::Sense::hover(),
-                        );
-                        ui.painter()
-                            .rect_filled(rect, 2.0, egui::Color32::DARK_GRAY);
-                        let mut filled = rect;
-                        filled.set_width(rect.width() * level);
-                        ui.painter().rect_filled(filled, 2.0, egui::Color32::GREEN);
+                    let level = ((card.rms_db + 60.0) / 60.0).clamp(0.0, 1.0);
+                    let (rect, _resp) = ui
+                        .allocate_exact_size(egui::vec2(content_size, 14.0), egui::Sense::hover());
+                    ui.painter()
+                        .rect_filled(rect, 2.0, egui::Color32::DARK_GRAY);
+                    let mut filled = rect;
+                    filled.set_width(rect.width() * level);
+                    ui.painter().rect_filled(filled, 2.0, egui::Color32::GREEN);
 
-                        // "pk" rather than a Unicode triangle glyph: egui's bundled
-                        // font subset doesn't include every dingbat (▲, ● and
-                        // similar geometric-shape glyphs render as a tofu box on it,
-                        // even though common emoji like 🎧 are covered) — plain
-                        // ASCII renders correctly on every platform regardless of
-                        // font coverage.
-                        ui.label(format!("{:.1} dB  pk {:.1}", card.rms_db, card.peak_db));
-                        if card.clip {
-                            ui.colored_label(egui::Color32::RED, "CLIP");
+                    // "pk" rather than a Unicode triangle glyph: egui's bundled
+                    // font subset doesn't include every dingbat (▲, ● and
+                    // similar geometric-shape glyphs render as a tofu box on it,
+                    // even though common emoji like 🎧 are covered) — plain
+                    // ASCII renders correctly on every platform regardless of
+                    // font coverage.
+                    ui.label(format!("{:.1} dB  pk {:.1}", card.rms_db, card.peak_db));
+                    if card.clip {
+                        ui.colored_label(egui::Color32::RED, "CLIP");
+                    }
+
+                    // Reserved for the SCP sparkline row painted just below
+                    // the half-waveform (spec/05 §5.2's "SCP ▁▁▂▁▆▁",
+                    // TODO M3.15) — subtracted from the waveform's own
+                    // height budget up front so both rows fit in the card's
+                    // fixed square footprint.
+                    let scp_sparkline_height: f32 = 12.0;
+
+                    // Half-waveform (spec/05 §5.2): the last ~60 s as a unipolar
+                    // envelope — baseline at the bottom, flat when silent,
+                    // spikes on program — re-decimated UI-side to this strip's
+                    // pixel width from the latest-wins window snapshot. Painted
+                    // directly with `Painter`, O(pixel columns) per §5.10; both
+                    // scratch buffers live on `self`, so steady-state frames
+                    // allocate nothing here. Fills the remaining space in the
+                    // card down to the SCP sparkline row, rather than a fixed
+                    // height, so the square footprint above holds regardless
+                    // of how much text the label/meter/CLIP rows above end up
+                    // using. No more reserved button-row height (M3.16
+                    // removed the card's 🎧/Scrub buttons) — the waveform
+                    // just grows to fill what that row used to take.
+                    let waveform_height =
+                        (ui.available_height() - scp_sparkline_height - CARD_SPACING).max(16.0);
+                    let (rect, _resp) = ui.allocate_exact_size(
+                        egui::vec2(content_size, waveform_height),
+                        egui::Sense::hover(),
+                    );
+                    ui.painter()
+                        .rect_filled(rect, 2.0, egui::Color32::from_gray(28));
+                    if let Some(session) = &self.audio {
+                        session
+                            .waveforms
+                            .snapshot_channel(card.channel, &mut self.waveform_columns);
+                        let width_px = rect.width().round().max(1.0) as usize;
+                        card_waveform_amplitudes(
+                            &self.waveform_columns,
+                            width_px,
+                            &mut self.waveform_amps,
+                        );
+                        let count = self.waveform_amps.len().max(1) as f32;
+                        let stroke =
+                            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(120, 200, 140));
+                        for (i, &amp) in self.waveform_amps.iter().enumerate() {
+                            let height = amp.clamp(0.0, 1.0) * (rect.height() - 1.0);
+                            if height <= 0.0 {
+                                continue;
+                            }
+                            let x = rect.left() + (i as f32 + 0.5) * rect.width() / count;
+                            ui.painter().line_segment(
+                                [
+                                    egui::pos2(x, rect.bottom()),
+                                    egui::pos2(x, rect.bottom() - height),
+                                ],
+                                stroke,
+                            );
                         }
+                    }
 
-                        // Half-waveform (spec/05 §5.2): the last ~60 s as a unipolar
-                        // envelope — baseline at the bottom, flat when silent,
-                        // spikes on program — re-decimated UI-side to this strip's
-                        // pixel width from the latest-wins window snapshot. Painted
-                        // directly with `Painter`, O(pixel columns) per §5.10; both
-                        // scratch buffers live on `self`, so steady-state frames
-                        // allocate nothing here. Fills the remaining space in the
-                        // card down to the button row, rather than a fixed height,
-                        // so the square footprint above holds regardless of how
-                        // much text the label/meter/CLIP rows above end up using.
-                        let waveform_height = (ui.available_height() - 28.0).max(16.0);
+                    // SCP sparkline (spec/05 §5.2: "🔋 74%   SCP ▁▁▂▁▆▁",
+                    // TODO M3.15): a compact bar history of this channel's
+                    // fused SCP score, same re-decimation-to-pixel-width and
+                    // reused-scratch-buffer discipline as the half-waveform
+                    // above — just unipolar over the fixed 0-100 SCP scale
+                    // (`scp_amplitudes`) instead of dBFS, and amber to match
+                    // the SCP alert tint elsewhere on the card (spec/05
+                    // §5.2's "SCP = amber"). Battery/RF (the rest of that
+                    // spec row) stay out — no telemetry entity exists yet in
+                    // this codebase (M5.1+), the same cut every other
+                    // telemetry-dependent card element has made so far.
+                    ui.horizontal(|ui| {
+                        ui.small("SCP");
                         let (rect, _resp) = ui.allocate_exact_size(
-                            egui::vec2(content_size, waveform_height),
+                            egui::vec2(ui.available_width(), scp_sparkline_height),
                             egui::Sense::hover(),
                         );
                         ui.painter()
                             .rect_filled(rect, 2.0, egui::Color32::from_gray(28));
                         if let Some(session) = &self.audio {
                             session
-                                .waveforms
-                                .snapshot_channel(card.channel, &mut self.waveform_columns);
+                                .timeline
+                                .snapshot_channel(card.channel, &mut self.timeline_points);
                             let width_px = rect.width().round().max(1.0) as usize;
-                            card_waveform_amplitudes(
-                                &self.waveform_columns,
-                                width_px,
-                                &mut self.waveform_amps,
-                            );
-                            let count = self.waveform_amps.len().max(1) as f32;
+                            scp_amplitudes(&self.timeline_points, width_px, &mut self.scp_amps);
+                            let count = self.scp_amps.len().max(1) as f32;
                             let stroke =
-                                egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(120, 200, 140));
-                            for (i, &amp) in self.waveform_amps.iter().enumerate() {
-                                let height = amp.clamp(0.0, 1.0) * (rect.height() - 1.0);
+                                egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(255, 179, 0));
+                            for (i, &amp) in self.scp_amps.iter().enumerate() {
+                                let height = (amp / 100.0).clamp(0.0, 1.0) * (rect.height() - 1.0);
                                 if height <= 0.0 {
                                     continue;
                                 }
@@ -1271,85 +2159,172 @@ impl MictraceApp {
                                 );
                             }
                         }
-
-                        ui.horizontal(|ui| {
-                            // Listening state is shown via the button's fill color
-                            // rather than an appended glyph (e.g. "🎧●"), for the
-                            // same font-coverage reason — a color fill can't fail
-                            // to render.
-                            let audio_running = self.audio.is_some();
-                            let button = egui::Button::new("🎧").fill(match card.listen {
-                                ListenState::None => ui.visuals().widgets.inactive.bg_fill,
-                                ListenState::Soloed => egui::Color32::from_rgb(255, 179, 0),
-                                ListenState::Multi => egui::Color32::from_rgb(46, 139, 87),
-                            });
-                            let listen_response = ui.add_enabled(audio_running, button);
-                            let listen_response = if audio_running {
-                                listen_response
-                            } else {
-                                listen_response.on_disabled_hover_text("Start audio to listen")
-                            };
-                            if listen_response.clicked() {
-                                let multi = ui.input(|i| i.modifiers.command);
-                                let next = apply_card_click(&self.selection, card.channel, multi);
-                                self.set_selection(next);
-                            }
-
-                            // Waveform/scrub window (spec/05 §5.3's per-channel
-                            // Timeline Window, scoped for M2 to just the audio lane
-                            // — SCP/RF lanes land in M3.13): opens or closes a
-                            // separate viewport plotting this channel's full replay
-                            // buffer, scrubbable WaveTool-style. Moved here (M2's UX
-                            // resolution) instead of living in the old always-
-                            // visible main-screen strip, so it doesn't compete with
-                            // the grid for space and multiple channels can be open
-                            // at once (spec/05 §5.1: "Timeline Window ... multiple
-                            // may be open"). ASCII label rather than an icon, to
-                            // sidestep the font-coverage gap noted above for
-                            // anything past common emoji like 🎧.
-                            let scrub_open = self.open_waveform_windows.contains(&card.channel);
-                            let scrub_button = egui::Button::new("Scrub").fill(if scrub_open {
-                                egui::Color32::from_rgb(70, 130, 180)
-                            } else {
-                                ui.visuals().widgets.inactive.bg_fill
-                            });
-                            let scrub_response = ui.add_enabled(audio_running, scrub_button);
-                            let scrub_response = if audio_running {
-                                scrub_response
-                            } else {
-                                scrub_response.on_disabled_hover_text("Start audio to scrub")
-                            };
-                            if scrub_response.clicked() {
-                                if scrub_open {
-                                    self.open_waveform_windows.remove(&card.channel);
-                                } else {
-                                    self.open_waveform_windows.insert(card.channel);
-                                }
-                            }
-                        });
                     });
                 });
+            });
         });
+
+        // Card clicks are moded by the global Solo toggle (spec/05 §5.2 rev.
+        // 2026-07-17, M3.16) — this one click target spanning the whole card
+        // replaces the removed per-card 🎧/Scrub buttons. Every element
+        // painted inside the frame above only senses hover
+        // (`Sense::hover()`), and `Frame::show` itself defaults to hover
+        // too, so this is the one thing on the card that actually claims
+        // clicks; a stable id keyed on the channel (rather than relying on
+        // widget call order) survives the grid reordering drag-to-reorder
+        // will eventually do (spec/05 §5.2's "drag to reorder").
+        let card_id = ui.id().with(("channel-card", card.channel));
+        let response = ui.interact(outer.response.rect, card_id, egui::Sense::click());
+        if audio_running {
+            let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+            if response.double_clicked() {
+                // Double-click always opens the Timeline Window, even while
+                // Solo mode is armed (spec/05 §5.2: "an escape hatch so the
+                // operator never has to disarm just to inspect a channel
+                // mid-listen"). Never toggles it closed — closing is the
+                // window's own job (OS chrome / `CloseWaveformWindow`), same
+                // as the old Scrub button never closed on a second open
+                // elsewhere while multiple windows were open.
+                //
+                // egui 0.35 has no click delay, so the double-click's first
+                // raw click already ran through the `clicked()` branch below
+                // on its own frame, one frame before `double_clicked()` fires
+                // here — armed, that means this card's plain-click toggle
+                // already mutated (or exclusively replaced) the listen
+                // selection before the operator's actual intent ("just let
+                // me look") is known. Undo that leftover mutation here: if
+                // it was this same card's own *and still-fresh* click that
+                // did it — see `pending_solo_click`'s doc comment for why
+                // both the channel match and the timestamp check are
+                // required — restore the selection and
+                // `solo_awaiting_first_click` to what they were immediately
+                // beforehand.
+                let pending = self.pending_solo_click.take().map(|p| {
+                    (
+                        p.channel,
+                        p.prior_selection,
+                        p.prior_awaiting_first_click,
+                        p.clicked_at,
+                    )
+                });
+                let now = ui.input(|i| i.time);
+                let max_double_click_delay =
+                    ui.ctx().options(|o| o.input_options.max_double_click_delay);
+                if let Some((prior_selection, prior_awaiting_first_click)) =
+                    resolve_double_click_revert(pending, card.channel, now, max_double_click_delay)
+                {
+                    self.set_selection(prior_selection);
+                    self.solo_awaiting_first_click = prior_awaiting_first_click;
+                }
+                self.open_waveform_windows.insert(card.channel);
+            } else if response.clicked() {
+                if self.solo_mode_armed {
+                    // First click after arming replaces the selection
+                    // (exclusive); every click after that is an additive
+                    // toggle (spec/05 §5.2) — see `apply_solo_mode_click`.
+                    let first_click = self.solo_awaiting_first_click;
+                    let prior_selection = self.selection.clone();
+                    self.solo_awaiting_first_click = false;
+                    let next = apply_solo_mode_click(&self.selection, card.channel, first_click);
+                    self.set_selection(next);
+                    // Remember what this click overwrote in case it turns
+                    // out to be the first half of a double-click — see
+                    // `pending_solo_click`'s doc comment.
+                    self.pending_solo_click = Some(PendingSoloClick {
+                        channel: card.channel,
+                        prior_selection,
+                        prior_awaiting_first_click: first_click,
+                        clicked_at: ui.input(|i| i.time),
+                    });
+                } else {
+                    self.open_waveform_windows.insert(card.channel);
+                    // Disarmed clicks never write `pending_solo_click`, but
+                    // one could still be sitting there from before the mode
+                    // was disarmed if this frame raced the disarm somehow;
+                    // any card click that isn't itself the armed toggle
+                    // branch above should never leave a stale record behind
+                    // for a later double-click to (mis)match against — see
+                    // `pending_solo_click`'s doc comment.
+                    self.pending_solo_click = None;
+                }
+            }
+        } else {
+            response.on_hover_text("Start audio to listen or inspect this channel");
+        }
+
+        // Solo highlight ring (spec/05 §5.2: "drawn as a bright accent
+        // highlight ring around every solo'd card so the current listen set
+        // is legible across the whole grid at a glance") — the replacement
+        // for the removed 🎧 button's fill-color indicator as the one place
+        // listen state shows on the card now. Unlike that button, this stays
+        // lit even after Solo mode is disarmed: the mode only changes what a
+        // click does, never what's audible, so the operator must still be
+        // able to see what they're hearing (spec/05 §5.2). Colors match the
+        // old button's fill exactly, so the visual vocabulary is unchanged.
+        if card.listen != ListenState::None {
+            let ring_color = match card.listen {
+                ListenState::Soloed => egui::Color32::from_rgb(255, 179, 0),
+                ListenState::Multi => egui::Color32::from_rgb(46, 139, 87),
+                ListenState::None => unreachable!("guarded by the enclosing if"),
+            };
+            ui.painter().rect_stroke(
+                outer.response.rect.shrink(1.0),
+                4.0,
+                egui::Stroke::new(3.0, ring_color),
+                egui::StrokeKind::Inside,
+            );
+        }
     }
 
-    /// Per-channel waveform/scrub windows (spec/05 §5.3's Timeline Window,
-    /// scoped for M2 to just the audio lane): one deferred viewport per
-    /// channel in `open_waveform_windows`, each plotting that channel's
+    /// Per-channel Timeline windows (spec/05 §5.3): one deferred viewport
+    /// per channel in `open_waveform_windows`, each plotting that channel's
     /// full replay buffer (spec/01 §memory budget's configurable window,
     /// M2.2 — `self.replay_window_secs`, not a hardcoded 60 s/5 min slice)
-    /// as a mirrored min/max waveform, click/drag-to-scrub. A scrub click
-    /// solos that channel and seeks there in one motion (WaveTool-style —
-    /// see `UiCommand::SoloChannel`'s doc comment); Play/Pause and LIVE act
-    /// on the one shared per-listener transport (spec/05 §5.4's design —
-    /// there is only one replay cursor, whichever channel(s) are
-    /// currently selected), and Export is scoped to just this channel via
-    /// a Save-As dialog (`pending_channel_export`).
+    /// as two stacked lanes:
+    /// - **Level** (M2): mirrored min/max waveform, click/drag-to-scrub. A
+    ///   plain click solos that channel and seeks there in one motion
+    ///   (WaveTool-style — see `UiCommand::SoloChannel`'s doc comment);
+    ///   hovering (not dragging) shows a crosshair with the time/level/SCP
+    ///   score at that instant (M3.13's level readout, SCP score joined as
+    ///   of TODO M3.15 — `crate::viewmodel::crosshair_at`) — spec/05 §5.3's
+    ///   "hover = crosshair with values at that instant" over the *stacked*
+    ///   lanes, so one label covers both rather than the SCP lane growing
+    ///   its own separate hover readout. Alert and marked-event markers pin
+    ///   along its top/bottom edge (spec/05 §5.3: "alert markers pinned" /
+    ///   "Marked events render as their own markers alongside alert
+    ///   markers") — visual only; clicking near one scrubs to that instant
+    ///   via the same click-anywhere path rather than a dedicated marker
+    ///   hit-test (out of scope, see this fn's module).
+    /// - **SCP** (M3.13, area chart real as of TODO M3.15): a 0-100 lane
+    ///   plotting the channel's live 1 Hz fused-score series
+    ///   (`LatestTimeline`/`crate::viewmodel::scp_amplitudes`) with its
+    ///   configured SCP alert threshold drawn as a line; its value at the
+    ///   hovered instant appears in the level lane's crosshair label above
+    ///   rather than a second crosshair of its own.
+    ///
+    /// A drag-select on the level lane (M3.13, `crate::viewmodel::
+    /// drag_select_range`) opens a small toolbar: **Export selection**
+    /// (Save-As dialog, `pending_range_export`) or **Mark as fault**
+    /// (class picker, `pending_marked_events` — spec/04 §4.8's `MarkedEvent`,
+    /// `crate::timeline_window::feature_samples_from_pcm` for the embedded
+    /// `FeatureSlice`).
+    ///
+    /// Play/Pause and LIVE act on the one shared per-listener transport
+    /// (spec/05 §5.4's design — there is only one replay cursor, whichever
+    /// channel(s) are currently selected), and the plain per-channel Export
+    /// button is scoped to just this channel via a Save-As dialog
+    /// (`pending_channel_export`).
     ///
     /// Each deferred viewport closure can't call `&mut self` methods (the
     /// same constraint the existing Diagnostics/Patch-editor viewports
     /// work around), so clicks here go through `pending_ui_commands`
     /// instead of `handle_command` directly — drained at the top of the
-    /// next `update()`.
+    /// next `update()`. `timeline_drag`'s per-channel state follows the same
+    /// "lock briefly, work on an owned clone, lock briefly again to write
+    /// back" discipline `window_sizes` already uses, rather than holding the
+    /// mutex across the whole closure — a deferred viewport may repaint
+    /// independently of the main window (spec/05 §5.10), so a long-held lock
+    /// here could stall a different channel's Timeline window.
     fn show_waveform_windows(&mut self, ctx: &egui::Context) {
         let Some(session) = &self.audio else {
             return;
@@ -1358,8 +2333,10 @@ impl MictraceApp {
         let snapshot = session.transport_view.snapshot();
         let live_edge = snapshot.live_edge;
         let waveforms = session.waveforms.clone();
+        let timeline = session.timeline.clone();
         let window_secs = self.replay_window_secs;
         let export_status = self.export_status.clone();
+        let replay_store = session.replay.clone();
 
         // LIVE/REPLAY readout (spec/05 §5.4): one shared transport, so this
         // is computed once and shown identically in every open per-channel
@@ -1405,17 +2382,23 @@ impl MictraceApp {
         // anyway so a future close-request handler can safely shrink the
         // real set mid-loop without this needing to change.
         for channel in self.open_waveform_windows.clone() {
-            let Some(name) = self
-                .channels
-                .iter()
-                .find(|ch| u32::from(ch.id) == channel)
-                .map(|ch| ch.name.clone())
-            else {
+            let Some((channel_id, name)) = ({
+                let channels_guard = self.channels.lock().unwrap_or_else(|p| p.into_inner());
+                channels_guard
+                    .iter()
+                    .find(|ch| u32::from(ch.id) == channel)
+                    .map(|ch| (ch.id, ch.name.clone()))
+            }) else {
                 continue;
             };
             let waveforms = waveforms.clone();
+            let timeline = timeline.clone();
             let pending = self.pending_ui_commands.clone();
             let pending_channel_export = self.pending_channel_export.clone();
+            let pending_range_export = self.pending_range_export.clone();
+            let pending_marked_events = self.pending_marked_events.clone();
+            let timeline_drag = self.timeline_drag.clone();
+            let replay_store = replay_store.clone();
             let export_status = export_status.clone();
             let title = name.clone();
             let readout = readout.clone();
@@ -1424,6 +2407,31 @@ impl MictraceApp {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .waveform;
+            // Precomputed here (not inside the closure): the closure can't
+            // hold `session`/`self` across frames, only owned clones — same
+            // reason `waveforms`/`readout` above are cloned rather than
+            // referenced. `AlertEvent::channel`/`MarkedEvent::channel` are
+            // `ChannelId` (`u16`); comparing via `u32::from(...)` matches
+            // this codebase's established convention (e.g.
+            // `viewmodel::build_channel_cards`'s meter join) rather than a
+            // narrowing cast the other way.
+            let scp_threshold = session
+                .alert_engine
+                .config()
+                .thresholds_for(channel_id, None)
+                .scp_score;
+            let alert_marks: Vec<u64> = session
+                .alert_engine
+                .open_events()
+                .filter(|e| u32::from(e.channel) == channel)
+                .map(|e| e.replay_range.start)
+                .collect();
+            let fault_marks: Vec<u64> = session
+                .marked_events
+                .iter()
+                .filter(|e| u32::from(e.channel) == channel)
+                .map(|e| e.range.start)
+                .collect();
             ctx.show_viewport_deferred(
                 egui::ViewportId::from_hash_of(("waveform-window", channel)),
                 egui::ViewportBuilder::default()
@@ -1548,18 +2556,209 @@ impl MictraceApp {
                             }
                         });
 
-                        // Bipolar waveform, mirrored above/below a center
-                        // baseline (WaveTool-style — unlike the card's
-                        // collapsed-to-unipolar half-waveform, M2.6). Local
-                        // scratch buffers rather than reusing `self`'s card
-                        // scratch: this closure has no access to `self`, and
-                        // a per-repaint allocation here is fine — this is
-                        // UI paint work at ~15 Hz, not the audio tick path
-                        // the crate's no-alloc guarantees actually cover.
+                        // Timeline drag-select/mark-form state (M3.13): read
+                        // once as an owned clone, released immediately —
+                        // see this fn's doc comment on why the mutex isn't
+                        // held across the rest of this closure.
+                        let mut state: TimelineDragState = {
+                            let mut map = timeline_drag.lock().unwrap_or_else(|p| p.into_inner());
+                            map.entry(channel).or_default().clone()
+                        };
+
+                        // Drag-select toolbar (spec/05 §5.3: "export range
+                        // to WAV or Mark as fault"), shown only once a
+                        // drag-select has committed — rendered *before* the
+                        // lanes below so it can reserve its own space ahead
+                        // of them. `egui::Panel::bottom(..).show(..)`
+                        // (nested inside this window's own `ui`, not shown
+                        // at the top-level context) carves a strip off the
+                        // bottom of `ui`'s remaining rect sized to its own
+                        // content and shrinks what `ui.available_size()`
+                        // reports for everything added to `ui` afterwards —
+                        // previously the lanes were sized from
+                        // `ui.available_size()` *before* this toolbar/the
+                        // mark-as-fault form were placed, so the lanes
+                        // always consumed the CentralPanel's entire
+                        // remaining height and this toolbar/form landed
+                        // below the viewport's visible/clickable area,
+                        // completely unreachable (M3.13 review blocker).
+                        // Self-sizing (persisted across frames) rather than
+                        // a guessed pixel constant, so it stays correct as
+                        // the form's contents change (e.g. the aged-out
+                        // warning below appearing/disappearing).
+                        if let Some(selection) = state.selection.clone() {
+                            egui::Panel::bottom(egui::Id::new(("timeline-toolbar", channel)))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        let secs = (selection.end - selection.start) as f64
+                                            / f64::from(sample_rate.max(1));
+                                        ui.small(format!("Selection: {secs:.1}s"));
+                                        if ui.button("Export selection…").clicked() {
+                                            if let Some(path) = rfd::FileDialog::new()
+                                                .set_title("Export selection audio")
+                                                .set_directory(export_output_dir())
+                                                .set_file_name(format!(
+                                                    "mictrace-ch{:03}-selection.wav",
+                                                    channel + 1
+                                                ))
+                                                .add_filter("WAV audio", &["wav"])
+                                                .save_file()
+                                            {
+                                                *pending_range_export
+                                                    .lock()
+                                                    .unwrap_or_else(|p| p.into_inner()) =
+                                                    Some((channel, selection.clone(), path));
+                                                state.selection = None;
+                                            }
+                                        }
+                                        if ui.button("Mark as fault…").clicked() {
+                                            state.mark_form.open = true;
+                                        }
+                                        if ui.button("Clear selection").clicked() {
+                                            state.selection = None;
+                                            state.mark_form.reset();
+                                        }
+                                    });
+
+                                    if state.mark_form.open {
+                                        egui::Frame::group(ui.style()).show(ui, |ui| {
+                                            ui.label(
+                                                "Mark as fault (08 §8.1 taxonomy, or Unclassified):",
+                                            );
+                                            egui::ComboBox::from_id_salt((
+                                                "mark-fault-class",
+                                                channel,
+                                            ))
+                                            .selected_text(fault_class_label(state.mark_form.class))
+                                            .show_ui(ui, |ui| {
+                                                for option in fault_class_options() {
+                                                    ui.selectable_value(
+                                                        &mut state.mark_form.class,
+                                                        option,
+                                                        fault_class_label(option),
+                                                    );
+                                                }
+                                            });
+                                            // Whether the replay ring still
+                                            // has any audio left to embed for
+                                            // this exact selection (spec/04
+                                            // §4.8: the mark's embedded
+                                            // `FeatureSlice` is what keeps it
+                                            // reviewable once the replay ring
+                                            // itself is gone) — re-checked
+                                            // every frame the form stays open
+                                            // since the ring keeps aging
+                                            // while the operator is still
+                                            // picking a class, and the
+                                            // oldest end of a just-dragged
+                                            // selection (near the left edge)
+                                            // is exactly the part that ages
+                                            // out first (M3.13 review major
+                                            // finding).
+                                            let replayable = selection_still_replayable(
+                                                &replay_store,
+                                                channel,
+                                                &selection,
+                                            );
+                                            if !replayable {
+                                                ui.colored_label(
+                                                    egui::Color32::from_rgb(220, 80, 80),
+                                                    "Selection has aged out of the replay \
+                                                     window — creating a mark now would embed \
+                                                     no audio.",
+                                                );
+                                            }
+                                            ui.horizontal(|ui| {
+                                                if ui
+                                                    .add_enabled(
+                                                        replayable,
+                                                        egui::Button::new("Create mark"),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    match sample_feature_slice(
+                                                        &replay_store,
+                                                        channel,
+                                                        &selection,
+                                                    ) {
+                                                        Ok(features) => {
+                                                            let event = MarkedEvent::create(
+                                                                0,
+                                                                channel_id,
+                                                                selection.clone(),
+                                                                state.mark_form.class,
+                                                                features,
+                                                                alerts_panel::LOCAL_OPERATOR
+                                                                    .to_string(),
+                                                                live_edge,
+                                                                &HashMap::new(),
+                                                            );
+                                                            pending_marked_events
+                                                                .lock()
+                                                                .unwrap_or_else(|p| p.into_inner())
+                                                                .push(event);
+                                                            state.selection = None;
+                                                            state.mark_form.reset();
+                                                        }
+                                                        Err(err) => {
+                                                            // Leaves the
+                                                            // selection/form
+                                                            // in place so the
+                                                            // operator can
+                                                            // retry, instead
+                                                            // of silently
+                                                            // embedding an
+                                                            // empty
+                                                            // `FeatureSlice`
+                                                            // (M3.13 review
+                                                            // major finding).
+                                                            *export_status
+                                                                .lock()
+                                                                .unwrap_or_else(|p| {
+                                                                    p.into_inner()
+                                                                }) = Some(format!(
+                                                                "Mark not created: {err}"
+                                                            ));
+                                                        }
+                                                    }
+                                                }
+                                                if ui.button("Cancel").clicked() {
+                                                    state.mark_form.reset();
+                                                }
+                                            });
+                                        });
+                                    }
+                                });
+                        }
+
+                        // Level lane (spec/05 §5.3 item 1): bipolar
+                        // waveform, mirrored above/below a center baseline
+                        // (WaveTool-style — unlike the card's collapsed-to-
+                        // unipolar half-waveform, M2.6). Local scratch
+                        // buffers rather than reusing `self`'s card scratch:
+                        // this closure has no access to `self`, and a
+                        // per-repaint allocation here is fine — this is UI
+                        // paint work at ~15 Hz, not the audio tick path the
+                        // crate's no-alloc guarantees actually cover.
                         let mut columns = Vec::new();
                         waveforms.snapshot_channel(channel, &mut columns);
+                        // Local scratch for the SCP lane below (same
+                        // rationale as `columns` above — this closure has no
+                        // access to `self`). Snapshotted up front, not lazily
+                        // right before the SCP lane paints: the level lane's
+                        // crosshair (below) reads the SCP score at the
+                        // hovered instant too (spec/05 §5.3's crosshair
+                        // covers all the stacked lanes, not just level), so
+                        // it needs `scp_points` before that point.
+                        let mut scp_points = Vec::new();
+                        timeline.snapshot_channel(channel, &mut scp_points);
+                        let mut scp_amps = Vec::new();
+                        let total_size = ui.available_size().max(egui::vec2(200.0, 160.0));
+                        let scp_lane_height: f32 = 60.0;
+                        let lane_gap: f32 = 4.0;
+                        let level_height = (total_size.y - scp_lane_height - lane_gap).max(60.0);
                         let (rect, response) = ui.allocate_exact_size(
-                            ui.available_size().max(egui::vec2(200.0, 80.0)),
+                            egui::vec2(total_size.x, level_height),
                             egui::Sense::click_and_drag(),
                         );
                         let painter = ui.painter();
@@ -1600,12 +2799,60 @@ impl MictraceApp {
                             egui::Stroke::new(2.0_f32, egui::Color32::WHITE),
                         );
 
-                        // Click or drag anywhere on the plot = seek there
-                        // and solo this channel in one motion (spec/02
-                        // §2.3: "scrubbing = seek + play"; the solo half is
-                        // this window's own addition — see
-                        // `UiCommand::SoloChannel`).
-                        if response.clicked() || response.dragged() {
+                        // Alert/marked-event marker pins (spec/05 §5.3:
+                        // "alert markers pinned" / "Marked events render as
+                        // their own markers alongside alert markers") — a
+                        // tick at the lane's top edge for this channel's
+                        // open alerts (`AlertEvent::replay_range.start`, the
+                        // same instant the alerts panel's own ▶ replay
+                        // jumps to), a tick at the bottom edge for this
+                        // session's marks (`MarkedEvent::range.start`).
+                        // Visual only — see this fn's doc comment for why a
+                        // dedicated marker hit-test is out of scope; the
+                        // level lane is already click-to-seek anywhere,
+                        // including right at a marker's own position.
+                        let marker_len = 8.0_f32;
+                        let alert_marker_stroke =
+                            egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(220, 80, 80));
+                        for &at in &alert_marks {
+                            let x = rect.left()
+                                + marker_fraction(at, live_edge, sample_rate, window_secs)
+                                    * rect.width();
+                            painter.line_segment(
+                                [
+                                    egui::pos2(x, rect.top()),
+                                    egui::pos2(x, rect.top() + marker_len),
+                                ],
+                                alert_marker_stroke,
+                            );
+                        }
+                        let fault_marker_stroke =
+                            egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(90, 180, 255));
+                        for &at in &fault_marks {
+                            let x = rect.left()
+                                + marker_fraction(at, live_edge, sample_rate, window_secs)
+                                    * rect.width();
+                            painter.line_segment(
+                                [
+                                    egui::pos2(x, rect.bottom() - marker_len),
+                                    egui::pos2(x, rect.bottom()),
+                                ],
+                                fault_marker_stroke,
+                            );
+                        }
+
+                        // A plain click = seek there and solo this channel
+                        // in one motion (spec/02 §2.3: "scrubbing = seek +
+                        // play"; the solo half is this window's own
+                        // addition — see `UiCommand::SoloChannel`), exactly
+                        // as before M3.13. A drag instead builds a
+                        // drag-select range (spec/05 §5.3: "drag-select =
+                        // export range to WAV or Mark as fault") — egui's
+                        // `click_and_drag` sense makes these mutually
+                        // exclusive on release (a gesture that never
+                        // exceeded the drag threshold resolves as
+                        // `clicked()`, never both).
+                        if response.clicked() {
                             if let Some(pos) = response.interact_pointer_pos() {
                                 let fraction =
                                     ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
@@ -1620,6 +2867,253 @@ impl MictraceApp {
                                 queue.push(UiCommand::TransportSeek(sample));
                             }
                         }
+                        if response.drag_started() {
+                            if let Some(pos) = response.interact_pointer_pos() {
+                                let fraction =
+                                    ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+                                state.drag_start_frac = Some(fraction);
+                                state.drag_current_frac = Some(fraction);
+                            }
+                        } else if response.dragged() {
+                            if let Some(pos) = response.interact_pointer_pos() {
+                                state.drag_current_frac =
+                                    Some(((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0));
+                            }
+                        } else if response.drag_stopped() {
+                            if let (Some(start), Some(end)) =
+                                (state.drag_start_frac, state.drag_current_frac)
+                            {
+                                let select_range = drag_select_range(
+                                    start,
+                                    end,
+                                    live_edge,
+                                    sample_rate,
+                                    window_secs,
+                                );
+                                if select_range.start < select_range.end {
+                                    state.selection = Some(select_range);
+                                }
+                            }
+                            state.drag_start_frac = None;
+                            state.drag_current_frac = None;
+                        }
+
+                        // Live in-progress drag band, and the committed
+                        // selection band once a drag has finished — painted
+                        // over both lanes (the SCP lane's own copy below)
+                        // so it's visually clear the export/mark it feeds
+                        // isn't a level-lane-only concept.
+                        if let (Some(start), Some(current)) =
+                            (state.drag_start_frac, state.drag_current_frac)
+                        {
+                            let x0 = rect.left() + start.min(current) * rect.width();
+                            let x1 = rect.left() + start.max(current) * rect.width();
+                            painter.rect_filled(
+                                egui::Rect::from_min_max(
+                                    egui::pos2(x0, rect.top()),
+                                    egui::pos2(x1, rect.bottom()),
+                                ),
+                                0.0,
+                                egui::Color32::from_rgba_unmultiplied(120, 170, 255, 60),
+                            );
+                        }
+                        if let Some(selection) = &state.selection {
+                            let f0 = marker_fraction(
+                                selection.start,
+                                live_edge,
+                                sample_rate,
+                                window_secs,
+                            );
+                            let f1 =
+                                marker_fraction(selection.end, live_edge, sample_rate, window_secs);
+                            painter.rect_filled(
+                                egui::Rect::from_min_max(
+                                    egui::pos2(rect.left() + f0 * rect.width(), rect.top()),
+                                    egui::pos2(rect.left() + f1 * rect.width(), rect.bottom()),
+                                ),
+                                0.0,
+                                egui::Color32::from_rgba_unmultiplied(120, 170, 255, 35),
+                            );
+                        }
+
+                        // Crosshair (spec/05 §5.3: "hover = crosshair with
+                        // values at that instant" — over the *stacked* lanes,
+                        // so this one readout carries both the level lane's
+                        // dBFS and the SCP lane's score rather than the SCP
+                        // lane growing a second crosshair of its own),
+                        // suppressed while a drag is in progress so it
+                        // doesn't fight the selection band for the same
+                        // pixels.
+                        if state.drag_start_frac.is_none() {
+                            if let Some(pos) = response.hover_pos() {
+                                let fraction =
+                                    ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+                                let cross_x = rect.left() + fraction * rect.width();
+                                painter.line_segment(
+                                    [
+                                        egui::pos2(cross_x, rect.top()),
+                                        egui::pos2(cross_x, rect.bottom()),
+                                    ],
+                                    egui::Stroke::new(1.0_f32, egui::Color32::from_gray(160)),
+                                );
+                                let readout = crosshair_at(
+                                    fraction,
+                                    &columns,
+                                    &scp_points,
+                                    live_edge,
+                                    sample_rate,
+                                    window_secs,
+                                );
+                                let mut label = readout.time_label;
+                                if let Some(db) = readout.level_db {
+                                    label = format!("{label}  {db:.1} dBFS");
+                                }
+                                if let Some(scp) = readout.scp_score {
+                                    label = format!("{label}  SCP {scp:.0}");
+                                }
+                                // Widened from the level-only box (98px) to
+                                // fit the appended "  SCP NNN" segment too.
+                                let label_width = 160.0_f32;
+                                let label_x = (cross_x + 6.0)
+                                    .min(rect.right() - label_width)
+                                    .max(rect.left());
+                                let label_pos = egui::pos2(label_x, rect.top() + 4.0);
+                                painter.rect_filled(
+                                    egui::Rect::from_min_size(
+                                        label_pos,
+                                        egui::vec2(label_width, 14.0),
+                                    ),
+                                    2.0,
+                                    egui::Color32::from_black_alpha(200),
+                                );
+                                painter.text(
+                                    label_pos + egui::vec2(3.0, 1.0),
+                                    egui::Align2::LEFT_TOP,
+                                    label,
+                                    egui::FontId::monospace(10.0),
+                                    egui::Color32::WHITE,
+                                );
+                            }
+                        }
+
+                        ui.add_space(lane_gap);
+
+                        // SCP lane (spec/05 §5.3 item 2): 0-100 area chart —
+                        // the channel's 1 Hz fused-score timeline series
+                        // (TODO M3.15's `LatestTimeline`), re-decimated to
+                        // lane pixel width (`crate::viewmodel::
+                        // scp_amplitudes`, same bucket-max/reused-scratch
+                        // convention the level lane's `columns`/`amps`
+                        // already use just above) and drawn as per-pixel
+                        // vertical bars from the baseline, the same
+                        // filled-area approximation the level lane's own
+                        // half-waveform-style rendering already uses
+                        // elsewhere in this codebase — plus this channel's
+                        // configured SCP alert threshold drawn as a line.
+                        let (scp_rect, _scp_response) = ui.allocate_exact_size(
+                            egui::vec2(total_size.x, scp_lane_height),
+                            egui::Sense::hover(),
+                        );
+                        let painter = ui.painter();
+                        painter.rect_filled(scp_rect, 2.0, egui::Color32::from_gray(18));
+                        // `scp_points` was already snapshotted above (before
+                        // the level lane's crosshair, which reads it too).
+                        let scp_width_px = scp_rect.width().round().max(1.0) as usize;
+                        scp_amplitudes(&scp_points, scp_width_px, &mut scp_amps);
+                        let scp_count = scp_amps.len().max(1) as f32;
+                        let scp_stroke =
+                            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(255, 179, 0));
+                        for (i, &amp) in scp_amps.iter().enumerate() {
+                            let height = (amp / 100.0).clamp(0.0, 1.0) * scp_rect.height();
+                            if height <= 0.0 {
+                                continue;
+                            }
+                            let x =
+                                scp_rect.left() + (i as f32 + 0.5) * scp_rect.width() / scp_count;
+                            painter.line_segment(
+                                [
+                                    egui::pos2(x, scp_rect.bottom()),
+                                    egui::pos2(x, scp_rect.bottom() - height),
+                                ],
+                                scp_stroke,
+                            );
+                        }
+                        let threshold_y = scp_rect.bottom()
+                            - scp_score_fraction(scp_threshold) * scp_rect.height();
+                        painter.line_segment(
+                            [
+                                egui::pos2(scp_rect.left(), threshold_y),
+                                egui::pos2(scp_rect.right(), threshold_y),
+                            ],
+                            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(255, 179, 0)),
+                        );
+                        painter.text(
+                            egui::pos2(scp_rect.left() + 3.0, scp_rect.top() + 2.0),
+                            egui::Align2::LEFT_TOP,
+                            "100",
+                            egui::FontId::monospace(9.0),
+                            egui::Color32::from_gray(150),
+                        );
+                        painter.text(
+                            egui::pos2(scp_rect.left() + 3.0, scp_rect.bottom() - 2.0),
+                            egui::Align2::LEFT_BOTTOM,
+                            "0",
+                            egui::FontId::monospace(9.0),
+                            egui::Color32::from_gray(150),
+                        );
+                        painter.text(
+                            egui::pos2(scp_rect.right() - 3.0, threshold_y),
+                            egui::Align2::RIGHT_BOTTOM,
+                            format!("SCP threshold {scp_threshold}"),
+                            egui::FontId::monospace(9.0),
+                            egui::Color32::from_rgb(255, 179, 0),
+                        );
+                        if let (Some(start), Some(current)) =
+                            (state.drag_start_frac, state.drag_current_frac)
+                        {
+                            let x0 = scp_rect.left() + start.min(current) * scp_rect.width();
+                            let x1 = scp_rect.left() + start.max(current) * scp_rect.width();
+                            painter.rect_filled(
+                                egui::Rect::from_min_max(
+                                    egui::pos2(x0, scp_rect.top()),
+                                    egui::pos2(x1, scp_rect.bottom()),
+                                ),
+                                0.0,
+                                egui::Color32::from_rgba_unmultiplied(120, 170, 255, 60),
+                            );
+                        }
+                        if let Some(selection) = &state.selection {
+                            let f0 = marker_fraction(
+                                selection.start,
+                                live_edge,
+                                sample_rate,
+                                window_secs,
+                            );
+                            let f1 =
+                                marker_fraction(selection.end, live_edge, sample_rate, window_secs);
+                            painter.rect_filled(
+                                egui::Rect::from_min_max(
+                                    egui::pos2(
+                                        scp_rect.left() + f0 * scp_rect.width(),
+                                        scp_rect.top(),
+                                    ),
+                                    egui::pos2(
+                                        scp_rect.left() + f1 * scp_rect.width(),
+                                        scp_rect.bottom(),
+                                    ),
+                                ),
+                                0.0,
+                                egui::Color32::from_rgba_unmultiplied(120, 170, 255, 35),
+                            );
+                        }
+
+                        // Write this frame's state back — a brief re-lock,
+                        // not held across everything above (see this fn's
+                        // doc comment).
+                        timeline_drag
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .insert(channel, state);
                     });
                 },
             );
@@ -1639,9 +3133,200 @@ impl Drop for MictraceApp {
     }
 }
 
+/// Paints the Big LTC Window's contents (spec/05 §5.5): a thin control row
+/// (close, always-on-top, fps/DF badge, lock/freewheel readout) over a
+/// giant seven-segment `HH:MM:SS:FF` that fills whatever's left of the
+/// viewport. Free function (not a `MictraceApp` method) since the deferred
+/// viewport's closure only has owned clones to work with, same reason
+/// `show_waveform_windows`'s own per-window painting stays inline in its
+/// closure rather than calling back into `&mut self`.
+fn paint_big_ltc(
+    ui: &mut egui::Ui,
+    vm: crate::ltc_window::LtcReadoutVm,
+    pending: &Arc<Mutex<Vec<UiCommand>>>,
+    always_on_top: &Arc<AtomicBool>,
+) {
+    ui.horizontal(|ui| {
+        if ui.small_button("✕").on_hover_text("Close").clicked() {
+            pending
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(UiCommand::CloseBigLtcWindow);
+            ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+        }
+        let mut on_top = always_on_top.load(Ordering::Relaxed);
+        if ui.checkbox(&mut on_top, "Always on top").changed() {
+            always_on_top.store(on_top, Ordering::Relaxed);
+        }
+        ui.add_space(12.0);
+        ui.colored_label(
+            egui::Color32::GRAY,
+            format!(
+                "{} fps{}",
+                vm.fps_label,
+                if vm.drop_frame { " DF" } else { "" }
+            ),
+        );
+        match &vm.state {
+            LtcReadoutState::NoSignal => {
+                ui.colored_label(egui::Color32::from_rgb(120, 120, 120), "NO LTC SIGNAL");
+            }
+            LtcReadoutState::Locked => {
+                ui.colored_label(egui::Color32::from_rgb(46, 200, 87), "LOCK");
+            }
+            LtcReadoutState::Freewheel { age_label } => {
+                ui.colored_label(
+                    egui::Color32::from_rgb(255, 179, 0),
+                    format!("FREE {age_label}"),
+                );
+            }
+        }
+    });
+
+    // spec/05 §5.5: "freewheel shows dimmed digits" — same digit glyphs,
+    // just a dimmer on-color (and a dimmer off-color, so unlit segments
+    // don't suddenly read brighter than the lit ones).
+    let (on_color, off_color) = match &vm.state {
+        LtcReadoutState::NoSignal => (
+            egui::Color32::from_rgb(60, 60, 60),
+            egui::Color32::from_rgb(18, 18, 18),
+        ),
+        LtcReadoutState::Locked => (
+            egui::Color32::from_rgb(255, 140, 0),
+            egui::Color32::from_rgb(40, 26, 10),
+        ),
+        LtcReadoutState::Freewheel { .. } => (
+            egui::Color32::from_rgb(140, 90, 20),
+            egui::Color32::from_rgb(30, 22, 10),
+        ),
+    };
+
+    let rect = ui.available_rect_before_wrap();
+    ui.allocate_rect(rect, egui::Sense::hover());
+    paint_seven_segment_clock(ui.painter(), rect, &vm.digits, on_color, off_color);
+}
+
+/// Draws `text` (digits, `:` separators, `-` placeholders — anything
+/// `crate::ltc_window::digit_segments` recognizes) as scaling seven-segment
+/// glyphs centered in `rect`, sized to fill whichever of `rect`'s width or
+/// height is the tighter constraint (spec/05 §5.5: "font scales to
+/// window"). Unlit segments still paint in `off_color` rather than being
+/// skipped, so digits read as a real seven-segment display (all-segments
+/// visible, only some lit) instead of bare line strokes.
+fn paint_seven_segment_clock(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    text: &str,
+    on_color: egui::Color32,
+    off_color: egui::Color32,
+) {
+    const DIGIT_W_FRAC: f32 = 0.62;
+    const COLON_W_FRAC: f32 = 0.34;
+    const GAP_FRAC: f32 = 0.22;
+    // Leaves a little top/bottom margin instead of touching the rect edges.
+    const HEIGHT_MARGIN_FRAC: f32 = 0.86;
+
+    let n_chars = text.chars().count();
+    if n_chars == 0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
+    let content_units: f32 = text
+        .chars()
+        .map(|c| if c == ':' { COLON_W_FRAC } else { DIGIT_W_FRAC })
+        .sum::<f32>()
+        + GAP_FRAC * (n_chars.saturating_sub(1)) as f32;
+
+    let h_by_height = rect.height() * HEIGHT_MARGIN_FRAC;
+    let h_by_width = if content_units > 0.0 {
+        rect.width() / content_units
+    } else {
+        h_by_height
+    };
+    let h = h_by_height.min(h_by_width).max(1.0);
+    let total_w = content_units * h;
+
+    let mut x = rect.center().x - total_w / 2.0;
+    let top = rect.center().y - h / 2.0;
+
+    for c in text.chars() {
+        if c == ':' {
+            let w = COLON_W_FRAC * h;
+            let cx = x + w / 2.0;
+            let r = h * 0.05;
+            painter.circle_filled(egui::pos2(cx, top + h * 0.30), r, on_color);
+            painter.circle_filled(egui::pos2(cx, top + h * 0.70), r, on_color);
+            x += w + GAP_FRAC * h;
+            continue;
+        }
+        let w = DIGIT_W_FRAC * h;
+        if let Some(active) = digit_segments(c) {
+            let stroke_w = h * 0.09;
+            let origin = egui::pos2(x, top);
+            for (i, &(x1, y1, x2, y2)) in SEGMENT_ENDPOINTS.iter().enumerate() {
+                let color = if active[i] { on_color } else { off_color };
+                let p1 = origin + egui::vec2(x1 * w, y1 * h);
+                let p2 = origin + egui::vec2(x2 * w, y2 * h);
+                painter.line_segment([p1, p2], egui::Stroke::new(stroke_w, color));
+            }
+        }
+        x += w + GAP_FRAC * h;
+    }
+}
+
 impl eframe::App for MictraceApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // Show file (channel names/patch/settings, spec/04 §4.6) — pulled
+        // forward from its later-milestone home for testing convenience
+        // (TODO.md's cross-cutting entry). macOS gets a real native menu
+        // bar (`native_menu.rs`, polled below); other platforms fall back
+        // to this in-window egui one — a genuine native menu there needs
+        // per-window-handle wiring this codebase can't verify
+        // cross-platform in this environment yet.
+        #[cfg(not(target_os = "macos"))]
+        egui::Panel::top("menu_bar").show(ui, |ui| {
+            egui::MenuBar::new().ui(ui, |ui| {
+                ui.menu_button("File", |ui| {
+                    if ui.button("New").clicked() {
+                        self.new_show();
+                        ui.close();
+                    }
+                    if ui.button("Open…").clicked() {
+                        self.open_show();
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Save").clicked() {
+                        self.save_show();
+                        ui.close();
+                    }
+                    if ui.button("Save As…").clicked() {
+                        self.save_show_as();
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Quit").clicked() {
+                        ui.close();
+                        ui.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                });
+            });
+        });
+        // Same actions, dispatched from the native File menu's click events
+        // instead of egui buttons — see `native_menu.rs`'s doc comment for
+        // why this is macOS-only. At most one per frame, same "poll a queue"
+        // shape as `pending_ui_commands` below. No `Quit` arm: the app
+        // menu's native Quit item terminates the process directly, without
+        // ever reaching this event loop.
+        #[cfg(target_os = "macos")]
+        if let Some(action) = self.native_menu.as_ref().and_then(|m| m.poll()) {
+            match action {
+                crate::native_menu::FileMenuAction::New => self.new_show(),
+                crate::native_menu::FileMenuAction::Open => self.open_show(),
+                crate::native_menu::FileMenuAction::Save => self.save_show(),
+                crate::native_menu::FileMenuAction::SaveAs => self.save_show_as(),
+            }
+        }
         ctx.input(|i| {
             for event in &i.events {
                 if let egui::Event::Key {
@@ -1686,18 +3371,47 @@ impl eframe::App for MictraceApp {
         if let Some((channel, path)) = channel_export {
             self.export_channel_to(channel, path);
         }
+        // The Timeline window's drag-select "Export selection" Save-As
+        // dialog result (see `pending_range_export`'s doc comment) — same
+        // single-slot shape as `pending_channel_export`, just carrying an
+        // explicit range.
+        let range_export = self
+            .pending_range_export
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some((channel, range, path)) = range_export {
+            self.export_channel_range_to(channel, range, path);
+        }
+        // Marks a Timeline window's "Create mark" button finished building
+        // this frame (see `pending_marked_events`'s doc comment).
+        self.apply_pending_marks();
         self.poll_latency_test();
         if self.latency_test_requested.swap(false, Ordering::Relaxed) {
             self.run_latency_test();
         }
         self.poll_audio_start();
+        // Alert evaluation (spec/04 §4.3, M3.9's engine wired to a live
+        // source by M3.12): must run every frame regardless of whether the
+        // alerts sidebar is even open — card tinting (§5.2) and the local
+        // sound cue both depend on it.
+        self.evaluate_alerts();
 
         let meters = self
             .audio
             .as_ref()
             .map(|a| a.meters.snapshot())
             .unwrap_or_default();
-        let cards = build_channel_cards(&self.channels, &meters, &self.selection);
+        // Docked before the central panel so it claims its slice of `ui`
+        // first (spec/05 §5.1's sidebar is part of the Main Window, not a
+        // separate viewport — see `render_alerts_panel`'s doc comment).
+        let open_alerts = self.render_alerts_panel(ui);
+        let alert_badge = alerts_panel::badge_count(open_alerts.iter());
+        let alert_tints = alerts_panel::card_tints(open_alerts.iter());
+        let cards = {
+            let channels_guard = self.channels.lock().unwrap_or_else(|p| p.into_inner());
+            build_channel_cards(&channels_guard, &meters, &self.selection, &alert_tints)
+        };
 
         egui::CentralPanel::default().show(ui, |ui| {
             ui.heading("mictrace");
@@ -1714,6 +3428,48 @@ impl eframe::App for MictraceApp {
                 } else if ui.button("Start audio").clicked() {
                     self.start_audio();
                 }
+                ui.separator();
+                // Grid Solo mode toggle (spec/05 §5.2 rev. 2026-07-17, §5.4,
+                // M3.16's "global Solo toggle in the transport strip"): arms
+                // or disarms whether a plain card click toggles that
+                // channel's listen state or opens its Timeline Window — see
+                // `show_card`. Fill color carries armed state (amber,
+                // matching the removed 🎧 button's old Soloed-state fill)
+                // rather than an appended glyph, the same font-coverage-safe
+                // convention every other stateful button in this row already
+                // uses; the active-solo count badges the label the same way
+                // `Alerts`'s open-alert count does.
+                let solo_count = match &self.selection {
+                    ListenSelection::Solo(_) => 1,
+                    ListenSelection::Multi(trims) => trims.len(),
+                    ListenSelection::None => 0,
+                };
+                let solo_label = if solo_count > 0 {
+                    format!("Solo ({solo_count})")
+                } else {
+                    "Solo".to_string()
+                };
+                let solo_button = egui::Button::new(solo_label).fill(if self.solo_mode_armed {
+                    egui::Color32::from_rgb(255, 179, 0)
+                } else {
+                    ui.visuals().widgets.inactive.bg_fill
+                });
+                let solo_response = ui.add(solo_button).on_hover_text(
+                    "Arm grid Solo mode (S) — card clicks toggle listen instead of opening \
+                     Timeline. ⌥-click or ⇧S clears all solos.",
+                );
+                if solo_response.clicked() {
+                    // ⌥-click clears the listen selection only, without
+                    // touching whether Solo mode is armed (spec/05 §5.2's
+                    // "⌥-click the toggle (or ⇧S) clears all solos" — a
+                    // distinct action from arming/disarming).
+                    if ui.input(|i| i.modifiers.alt) {
+                        self.set_selection(ListenSelection::None);
+                    } else {
+                        self.set_solo_mode_armed(!self.solo_mode_armed);
+                    }
+                }
+                ui.separator();
                 if ui.button("Patch editor").clicked() {
                     self.show_patch_editor = !self.show_patch_editor;
                 }
@@ -1723,8 +3479,60 @@ impl eframe::App for MictraceApp {
                 if ui.button("Settings").clicked() {
                     self.show_settings = !self.show_settings;
                 }
+                // Sidebar tab toggle + badge count (spec/05 §5.8). Fill
+                // color carries the "has active alerts" state rather than an
+                // appended glyph — same font-coverage-safe convention the
+                // Solo toggle's armed-state fill already uses.
+                let alerts_label = if alert_badge > 0 {
+                    format!("Alerts ({alert_badge})")
+                } else {
+                    "Alerts".to_string()
+                };
+                let alerts_button = egui::Button::new(alerts_label).fill(if alert_badge > 0 {
+                    egui::Color32::from_rgb(178, 58, 58)
+                } else {
+                    ui.visuals().widgets.inactive.bg_fill
+                });
+                if ui.add(alerts_button).clicked() {
+                    self.show_alerts_panel = !self.show_alerts_panel;
+                }
+                // Transport-strip mini LTC (spec/05 §5.5) — the always-
+                // visible strip itself was moved off the main screen by
+                // M2.7's own follow-up revision (see that TODO entry's
+                // note: "the always-visible strip ... crowded the channel
+                // grid"), replaced by this same toolbar row's plain button
+                // group. That row is what survives as this codebase's
+                // "transport strip" in practice, so the mini LTC readout +
+                // its Big LTC toggle live here rather than inventing a new
+                // always-visible bar the M2.7 revision deliberately removed.
+                ui.separator();
+                let ltc_vm = build_ltc_readout(self.ltc_frame);
+                let (ltc_color, ltc_text) = match &ltc_vm.state {
+                    LtcReadoutState::NoSignal => (
+                        ui.visuals().weak_text_color(),
+                        format!("LTC {}", ltc_vm.digits),
+                    ),
+                    LtcReadoutState::Locked => {
+                        let df = if ltc_vm.drop_frame { " DF" } else { "" };
+                        (
+                            egui::Color32::from_rgb(255, 140, 0),
+                            format!("LTC {} {}fps{df}", ltc_vm.digits, ltc_vm.fps_label),
+                        )
+                    }
+                    LtcReadoutState::Freewheel { age_label } => (
+                        egui::Color32::from_rgb(255, 179, 0),
+                        format!("LTC {} FREE {age_label}", ltc_vm.digits),
+                    ),
+                };
+                ui.colored_label(ltc_color, egui::RichText::new(ltc_text).monospace());
+                if ui.button("Big LTC").clicked() {
+                    self.show_big_ltc = !self.show_big_ltc;
+                }
             });
             if let Some(err) = &self.audio_error {
+                ui.colored_label(egui::Color32::RED, err);
+            }
+            if let Some(err) = &self.show_file_error {
                 ui.colored_label(egui::Color32::RED, err);
             }
             // M2.8's low-memory guard: advisory, so it's a warning banner
@@ -1774,7 +3582,7 @@ impl eframe::App for MictraceApp {
                 .audio
                 .as_ref()
                 .map(|a| a.capture.input_rings().len() as u16)
-                .unwrap_or(self.channels.len() as u16);
+                .unwrap_or_else(|| channels.lock().unwrap_or_else(|p| p.into_inner()).len() as u16);
             let pending = self.pending_ui_commands.clone();
             let window_sizes = self.window_sizes.clone();
             let initial_size = window_sizes
@@ -1812,8 +3620,14 @@ impl eframe::App for MictraceApp {
                         ctx.request_repaint_of(egui::ViewportId::ROOT);
                     }
                     egui::CentralPanel::default().show(ui, |ui| {
-                        let mut guard = patch.lock().unwrap_or_else(|p| p.into_inner());
-                        patch_editor::show(ui, &mut guard, &channels, device_input_count);
+                        let mut patch_guard = patch.lock().unwrap_or_else(|p| p.into_inner());
+                        let mut channels_guard = channels.lock().unwrap_or_else(|p| p.into_inner());
+                        patch_editor::show(
+                            ui,
+                            &mut patch_guard,
+                            &mut channels_guard,
+                            device_input_count,
+                        );
                     });
                 },
             );
@@ -1822,6 +3636,8 @@ impl eframe::App for MictraceApp {
         if self.show_settings {
             let devices = self.devices.clone();
             let audio_settings = self.audio_settings.clone();
+            let alert_sound_settings = self.alert_sound_settings.clone();
+            let alert_thresholds = self.alert_thresholds.clone();
             let audio_running = self.audio.is_some();
             let pending = self.pending_ui_commands.clone();
             let window_sizes = self.window_sizes.clone();
@@ -1859,16 +3675,102 @@ impl eframe::App for MictraceApp {
                         ctx.request_repaint_of(egui::ViewportId::ROOT);
                     }
                     egui::CentralPanel::default().show(ui, |ui| {
-                        let mut guard = audio_settings.lock().unwrap_or_else(|p| p.into_inner());
-                        settings::show(ui, &devices, &mut guard, audio_running);
+                        egui::ScrollArea::vertical()
+                            .id_salt("settings-scroll")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                let mut guard =
+                                    audio_settings.lock().unwrap_or_else(|p| p.into_inner());
+                                settings::show(ui, &devices, &mut guard, audio_running);
+                                ui.separator();
+                                let mut sound_guard = alert_sound_settings
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner());
+                                let mut thresholds_guard =
+                                    alert_thresholds.lock().unwrap_or_else(|p| p.into_inner());
+                                settings::show_alerts(ui, &mut sound_guard, &mut thresholds_guard);
+                            });
                     });
+                },
+            );
+        }
+
+        if self.show_big_ltc {
+            let pending = self.pending_ui_commands.clone();
+            let window_sizes = self.window_sizes.clone();
+            let initial_size = window_sizes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .big_ltc;
+            let always_on_top = self.big_ltc_always_on_top.clone();
+            let ltc_frame = self.ltc_frame;
+            ctx.show_viewport_deferred(
+                egui::ViewportId::from_hash_of("big-ltc"),
+                egui::ViewportBuilder::default()
+                    .with_title("Big LTC")
+                    // spec/05 §5.5: "borderless" — no OS titlebar/frame, so
+                    // it can be blown up projector-size with no chrome
+                    // eating into the digits. That also means there's no OS
+                    // close button to rely on: `paint_big_ltc` draws its own
+                    // tiny "✕" overlay, and `close_requested()` is still
+                    // honored below for whatever a given platform can still
+                    // signal without decorations (e.g. Alt+F4 on Windows).
+                    .with_decorations(false)
+                    .with_resizable(true)
+                    .with_inner_size(initial_size),
+                move |ui, _class| {
+                    let ctx = ui.ctx().clone();
+                    if let Some(rect) = ctx.input(|i| i.viewport().inner_rect) {
+                        window_sizes
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .big_ltc = rect.size();
+                    }
+                    if ctx.input(|i| i.viewport().close_requested()) {
+                        pending
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push(UiCommand::CloseBigLtcWindow);
+                        ctx.request_repaint_of(egui::ViewportId::ROOT);
+                    }
+                    // "Optional always-on-top" (spec/05 §5.5): resent every
+                    // frame this window is open rather than only when the
+                    // checkbox is toggled — cheap/idempotent, and it means a
+                    // freshly (re)created viewport (e.g. after being closed
+                    // and reopened) honors whatever the operator last set
+                    // without needing the checkbox re-clicked.
+                    let on_top = always_on_top.load(Ordering::Relaxed);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(if on_top {
+                        egui::WindowLevel::AlwaysOnTop
+                    } else {
+                        egui::WindowLevel::Normal
+                    }));
+                    // The freewheel age readout advances even when nothing
+                    // else in this window changes, so it needs its own
+                    // repaint timer rather than only reacting to input —
+                    // a leisurely ~15 Hz, well under the main grid's 30 Hz
+                    // (spec/05 §5.10), since a giant clock face has nothing
+                    // that benefits from a tighter cadence.
+                    ctx.request_repaint_after(Duration::from_millis(66));
+
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE.fill(egui::Color32::BLACK))
+                        .show(ui, |ui| {
+                            paint_big_ltc(
+                                ui,
+                                build_ltc_readout(ltc_frame),
+                                &pending,
+                                &always_on_top,
+                            );
+                        });
                 },
             );
         }
 
         // Per-channel waveform/scrub windows (spec/05 §5.3, M2's UX
         // resolution) — one deferred viewport per entry in
-        // `open_waveform_windows`, toggled from each card's "Scrub" button.
+        // `open_waveform_windows`, opened by a card click/double-click
+        // (spec/05 §5.2, M3.16 — see `show_card`).
         self.show_waveform_windows(&ctx);
 
         if self.show_diagnostics {
@@ -2386,6 +4288,29 @@ mod tests {
     }
 
     #[test]
+    fn active_channel_count_passes_the_device_count_through_when_unset() {
+        assert_eq!(active_channel_count(48, None), 48);
+    }
+
+    #[test]
+    fn active_channel_count_caps_to_the_operator_chosen_limit() {
+        assert_eq!(active_channel_count(48, Some(8)), 8);
+    }
+
+    #[test]
+    fn active_channel_count_clamps_a_stale_cap_from_a_bigger_device() {
+        // e.g. the operator set "8 of 48" on a Dante device, then switched to
+        // a 2-channel interface — the cap must not ask for more channels
+        // than are actually open.
+        assert_eq!(active_channel_count(2, Some(8)), 2);
+    }
+
+    #[test]
+    fn active_channel_count_never_caps_to_zero() {
+        assert_eq!(active_channel_count(48, Some(0)), 1);
+    }
+
+    #[test]
     fn resize_channels_for_device_is_a_no_op_when_the_count_is_unchanged() {
         let mut channels = build_channel_entries(4);
         channels[2].name = "Renamed".to_string();
@@ -2402,8 +4327,9 @@ mod tests {
     fn default_channels_and_patch_share_the_same_indexing() {
         let app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
         let patch = app.patch.lock().unwrap_or_else(|p| p.into_inner());
-        assert!(!app.channels.is_empty());
-        for ch in &app.channels {
+        let channels = app.channels.lock().unwrap_or_else(|p| p.into_inner());
+        assert!(!channels.is_empty());
+        for ch in channels.iter() {
             assert_eq!(
                 patch.input_for_channel(ch.id),
                 Some(ch.id),
@@ -2466,5 +4392,155 @@ mod tests {
         let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
         app.export_channel_to(7, PathBuf::from("/tmp/should-not-be-written.wav"));
         assert!(app.audio.is_none(), "sanity: still no session");
+    }
+
+    #[test]
+    fn export_channel_range_to_rejects_an_empty_range_without_a_running_session() {
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        app.export_channel_range_to(
+            3,
+            50..50, // empty
+            PathBuf::from("/tmp/should-not-be-written-range.wav"),
+        );
+        assert!(app.audio.is_none(), "sanity: still no session");
+    }
+
+    #[test]
+    fn sample_feature_slice_reads_the_ring_and_reports_one_second_per_sample() {
+        let (mut writer, handle) = ReplayWriter::create_with_capacity(48_000, 96_000)
+            .unwrap_or_else(|e| panic!("create ring: {e}"));
+        writer.append(&[0.5_f32; 96_000]);
+        let store = ReplayStore(vec![Some(handle)]);
+
+        let slice = sample_feature_slice(&store, 0, &(0..48_000))
+            .unwrap_or_else(|e| panic!("sample_feature_slice: {e}"));
+
+        assert_eq!(slice.samples.len(), 1);
+        assert_eq!(slice.samples[0].at, 0);
+        // 0.5 amplitude constant tone reads near -6 dBFS, both RMS and peak.
+        assert!(
+            (slice.samples[0].rms_db - (-6.0)).abs() < 1.0,
+            "got {}",
+            slice.samples[0].rms_db
+        );
+        assert!(
+            (slice.samples[0].peak_db - (-6.0)).abs() < 1.0,
+            "got {}",
+            slice.samples[0].peak_db
+        );
+        // SCP-derived fields are neutral placeholders (see
+        // `crate::timeline_window`'s doc comment) — not fabricated data.
+        assert_eq!(slice.samples[0].scp_score, 0.0);
+        assert!(!slice.samples[0].moisture);
+    }
+
+    #[test]
+    fn sample_feature_slice_reports_an_error_when_the_channel_has_no_ring() {
+        let store = ReplayStore(vec![None]);
+        let result = sample_feature_slice(&store, 0, &(0..1_000));
+        assert!(
+            result.is_err(),
+            "a channel with no ring at all has nothing to embed and must not fabricate a slice"
+        );
+    }
+
+    #[test]
+    fn sample_feature_slice_clamps_to_what_the_ring_still_holds() {
+        let (mut writer, handle) = ReplayWriter::create_with_capacity(48_000, 1_000)
+            .unwrap_or_else(|e| panic!("create ring: {e}"));
+        // 2500 samples through a 1000-sample ring: only 1500..2500 survive.
+        writer.append(&[0.5_f32; 2_500]);
+        let store = ReplayStore(vec![Some(handle)]);
+
+        let slice = sample_feature_slice(&store, 0, &(0..2_500))
+            .unwrap_or_else(|e| panic!("sample_feature_slice: {e}"));
+
+        // Only the 1000 surviving samples are read, starting at the clamped
+        // range's own start rather than the caller's stale `0`.
+        assert_eq!(slice.samples.len(), 1);
+        assert_eq!(slice.samples[0].at, 1_500);
+    }
+
+    #[test]
+    fn sample_feature_slice_rejects_a_fully_aged_out_range() {
+        let (mut writer, handle) = ReplayWriter::create_with_capacity(48_000, 1_000)
+            .unwrap_or_else(|e| panic!("create ring: {e}"));
+        writer.append(&[0.5_f32; 5_000]); // valid range is now 4000..5000
+        let store = ReplayStore(vec![Some(handle)]);
+
+        let result = sample_feature_slice(&store, 0, &(0..500));
+
+        assert!(
+            result.is_err(),
+            "a range with no overlap left must be rejected, not silently emptied \
+             (M3.13 review major finding)"
+        );
+    }
+
+    #[test]
+    fn selection_still_replayable_rejects_a_fully_aged_out_range() {
+        let (mut writer, handle) = ReplayWriter::create_with_capacity(48_000, 1_000)
+            .unwrap_or_else(|e| panic!("create ring: {e}"));
+        writer.append(&[0.5_f32; 5_000]); // valid range is now 4000..5000
+        let store = ReplayStore(vec![Some(handle)]);
+
+        assert!(!selection_still_replayable(&store, 0, &(0..500)));
+    }
+
+    #[test]
+    fn selection_still_replayable_accepts_a_range_still_partially_covered() {
+        let (mut writer, handle) = ReplayWriter::create_with_capacity(48_000, 1_000)
+            .unwrap_or_else(|e| panic!("create ring: {e}"));
+        writer.append(&[0.5_f32; 2_500]); // valid range is now 1500..2500
+        let store = ReplayStore(vec![Some(handle)]);
+
+        // The caller's range (0..2500) only partly survives (1500..2500),
+        // but that's still real audio to embed — not a rejection case.
+        assert!(selection_still_replayable(&store, 0, &(0..2_500)));
+    }
+
+    #[test]
+    fn selection_still_replayable_is_false_without_a_ring() {
+        let store = ReplayStore(vec![None]);
+        assert!(!selection_still_replayable(&store, 0, &(0..1_000)));
+    }
+
+    /// `apply_pending_marks` must drain the queue (so it never grows
+    /// unbounded) even when there's no session for the marks to land in —
+    /// mirrors the "no session, nothing to do" guard every other
+    /// session-scoped apply in this file already has, and must not panic.
+    #[test]
+    fn apply_pending_marks_drains_the_queue_without_a_running_session() {
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        app.pending_marked_events
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(MarkedEvent::create(
+                0,
+                0,
+                0..1,
+                None,
+                FeatureSlice::default(),
+                "tech1".into(),
+                0,
+                &HashMap::new(),
+            ));
+
+        app.apply_pending_marks();
+
+        assert!(app
+            .pending_marked_events
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_empty());
+    }
+
+    #[test]
+    fn apply_pending_marks_is_a_no_op_with_an_empty_queue() {
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        // Must not panic reaching for `self.audio` when there's nothing
+        // queued either.
+        app.apply_pending_marks();
+        assert!(app.audio.is_none());
     }
 }

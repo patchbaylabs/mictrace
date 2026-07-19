@@ -3,15 +3,21 @@
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 #![forbid(unsafe_code)]
 
+pub mod calibrate;
 pub mod decimate;
+pub mod fixture;
+pub mod fixture_gate;
+pub mod fixture_gen;
+pub mod ltc;
 pub mod meters;
+pub mod mine;
 pub mod mixbus;
 pub mod replay;
 pub mod ring;
+pub mod scp;
 pub mod tick;
 pub mod transport;
 
-/// Remaining DSP modules (scp, ltc) land in M3.
 pub fn crate_name() -> &'static str {
     env!("CARGO_PKG_NAME")
 }

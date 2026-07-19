@@ -10,6 +10,17 @@ pub enum UiCommand {
     ToggleSoloFocused,
     ToggleMultiFocused,
     ClearSelection,
+    /// Arms/disarms grid Solo mode (spec/05 §5.2 rev. 2026-07-17, M3.16):
+    /// while armed, a plain card click toggles that channel in the listen
+    /// selection instead of opening its Timeline Window. Key `S`. Also
+    /// produced by clicking the transport strip's Solo toggle
+    /// (spec/05 §5.4).
+    ToggleSoloMode,
+    /// Clears the whole listen selection back to `ListenSelection::None`
+    /// without touching whether Solo mode is armed (spec/05 §5.2: "⌥-click
+    /// the toggle (or `⇧S`) clears all solos"). Key `⇧S`. Also produced by
+    /// ⌥-clicking the transport strip's Solo toggle.
+    ClearAllSolos,
     /// Transport (spec/05 §5.4): snap back to live.
     TransportLive,
     /// Transport: rewind 10 s and play (the strip's `<<10 s`).
@@ -53,6 +64,11 @@ pub enum UiCommand {
     /// Closes the Settings viewport. Not key-bound — same `close_requested`
     /// path as `ClosePatchEditor`.
     CloseSettings,
+    /// Closes the Big LTC Window (spec/05 §5.5, M3.14). Not key-bound —
+    /// same `close_requested` path as `ClosePatchEditor`, plus the window's
+    /// own in-frame "✕" button (it's borderless, so there's no OS close
+    /// control to rely on alone).
+    CloseBigLtcWindow,
 }
 
 /// Maps a key press to a `UiCommand`, or `None` if this key isn't bound.
@@ -67,6 +83,11 @@ pub fn command_for_key(key: egui::Key, modifiers: egui::Modifiers) -> Option<UiC
         }
         egui::Key::Space | egui::Key::Enter => Some(UiCommand::ToggleSoloFocused),
         egui::Key::Escape => Some(UiCommand::ClearSelection),
+        // Order matters: the shift-modified arm must be checked before the
+        // bare `S` arm below it, or `⇧S` would always match the first
+        // (unguarded) pattern instead.
+        egui::Key::S if modifiers.shift => Some(UiCommand::ClearAllSolos),
+        egui::Key::S => Some(UiCommand::ToggleSoloMode),
         egui::Key::L => Some(UiCommand::TransportLive),
         egui::Key::R => Some(UiCommand::TransportJumpBack10s),
         egui::Key::P => Some(UiCommand::TransportTogglePlay),
@@ -147,6 +168,23 @@ mod tests {
         assert_eq!(
             command_for_key(egui::Key::P, none),
             Some(UiCommand::TransportTogglePlay)
+        );
+    }
+
+    #[test]
+    fn s_arms_solo_mode_and_shift_s_clears_all_solos() {
+        let none = egui::Modifiers::default();
+        let shift = egui::Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            command_for_key(egui::Key::S, none),
+            Some(UiCommand::ToggleSoloMode)
+        );
+        assert_eq!(
+            command_for_key(egui::Key::S, shift),
+            Some(UiCommand::ClearAllSolos)
         );
     }
 

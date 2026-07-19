@@ -8,11 +8,13 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use mictrace_core::project::ChannelEntry;
-use mictrace_engine::decimate::WaveformColumn;
+use mictrace_engine::decimate::{TimelinePoint, WaveformColumn};
 use mictrace_engine::meters::MeterFrame;
 use mictrace_engine::mixbus::ListenSelection;
 use mictrace_engine::transport::TransportState;
 use mictrace_server::engine_thread::TransportSnapshot;
+
+use crate::alerts_panel::AlertTint;
 
 const FLOOR_DB: f32 = -120.0;
 
@@ -31,15 +33,23 @@ pub struct ChannelCardVm {
     pub peak_db: f32,
     pub clip: bool,
     pub listen: ListenState,
+    /// spec/05 §5.2: "alert states tint the whole card" — `None` when this
+    /// channel has no open (non-`Cleared`) alert. See
+    /// `crate::alerts_panel::card_tints` for how this is derived (one open
+    /// alert per channel wins by severity when several kinds are open at
+    /// once).
+    pub alert_tint: Option<AlertTint>,
 }
 
 /// Snapshots the channel grid: one card per configured channel, joined
 /// against the latest meter frame for that channel (missing meters — e.g. an
-/// unpatched channel — read as silence, never panic).
+/// unpatched channel — read as silence, never panic) and this frame's
+/// per-channel alert tint (M3.12, spec/05 §5.2).
 pub fn build_channel_cards(
     channels: &[ChannelEntry],
     meters: &[MeterFrame],
     selection: &ListenSelection,
+    alert_tints: &HashMap<u32, AlertTint>,
 ) -> Vec<ChannelCardVm> {
     channels
         .iter()
@@ -59,6 +69,7 @@ pub fn build_channel_cards(
                 peak_db: meter.map_or(FLOOR_DB, |m| m.peak_db),
                 clip: meter.is_some_and(|m| m.clip),
                 listen,
+                alert_tint: alert_tints.get(&u32::from(ch.id)).copied(),
             }
         })
         .collect()
@@ -164,14 +175,30 @@ fn scrub_window_samples(sample_rate: u32, window_secs: u64) -> u64 {
     (window_secs * u64::from(sample_rate)).max(1)
 }
 
-/// Formats "how far behind now" for the strip: `-MM:SS.T` (§5.4).
-fn behind_label(behind_samples: u64, sample_rate: u32) -> String {
+/// Formats "how far behind now" for the strip: `-MM:SS.T` (§5.4). `pub`
+/// (rather than the module-private helper it started as) so the Timeline
+/// window's crosshair readout (spec/05 §5.3, M3.13) can format an arbitrary
+/// hovered instant with the exact same convention the transport strip
+/// already uses for the replay cursor.
+pub fn behind_label(behind_samples: u64, sample_rate: u32) -> String {
     let behind_secs = behind_samples as f64 / f64::from(sample_rate.max(1));
     format!(
         "-{:02}:{:04.1}",
         (behind_secs / 60.0) as u64,
         behind_secs % 60.0
     )
+}
+
+/// Linear amplitude (nominal `0.0..=1.0`) to dBFS, floored like every other
+/// meter in this codebase (`mictrace_engine::meters`'s convention — that
+/// crate's own `linear_to_db` is `pub(crate)`, so the Timeline window's
+/// crosshair/feature-sampling paths (spec/05 §5.3, M3.13) mirror the same
+/// floor-and-log10 shape here rather than reaching into engine internals).
+pub(crate) fn amplitude_to_db(x: f32) -> f32 {
+    if x <= 0.0 {
+        return FLOOR_DB;
+    }
+    (20.0 * x.log10()).max(FLOOR_DB)
 }
 
 /// Derives a transport readout's view model from the tick thread's latest
@@ -235,9 +262,139 @@ pub fn export_range(snapshot: TransportSnapshot, sample_rate: u32, window_secs: 
     }
 }
 
-/// Applies a 🎧 click to the current selection (spec/05-desktop-ui.md §5.2):
-/// plain click = exclusive solo (click the soloed channel again to release
-/// it); ⌘-click = toggle that channel's membership in a multi-listen mix.
+/// Maps a Timeline window's drag-select gesture (spec/05 §5.3: "drag-select =
+/// export range to WAV or Mark as fault") to an absolute sample range, using
+/// the exact same fraction→sample mapping [`scrub_seek_sample`] uses for a
+/// plain click — the two edges are just two independent calls to it, sorted
+/// so the caller never has to care which direction the drag ran. A drag that
+/// collapses to (or crosses) a single point yields an empty range (`start ==
+/// end`), which every downstream consumer (export, mark-creation) already
+/// rejects rather than silently producing a zero-length WAV/mark.
+pub fn drag_select_range(
+    start_frac: f32,
+    end_frac: f32,
+    live_edge: u64,
+    sample_rate: u32,
+    window_secs: u64,
+) -> Range<u64> {
+    let a = scrub_seek_sample(start_frac, live_edge, sample_rate, window_secs);
+    let b = scrub_seek_sample(end_frac, live_edge, sample_rate, window_secs);
+    a.min(b)..a.max(b)
+}
+
+/// Where an arbitrary absolute sample time `at` falls across a
+/// `window_secs`-long scrub window ending at `live_edge` — the same 0=left/
+/// 1=right convention as [`TransportStripVm::cursor_fraction`], generalized
+/// to any instant rather than just the current replay cursor. Used to place
+/// alert/marked-event marker pins (spec/05 §5.3: "alert markers pinned" on
+/// the level lane, marked events "render as their own markers alongside
+/// alert markers") at the correct x-position in an open Timeline window.
+/// Clamped to `0.0..=1.0`: an event older than the window pins to the left
+/// edge rather than going negative.
+pub fn marker_fraction(at: u64, live_edge: u64, sample_rate: u32, window_secs: u64) -> f32 {
+    let window = scrub_window_samples(sample_rate, window_secs);
+    let behind = live_edge.saturating_sub(at);
+    (1.0 - behind as f64 / window as f64).clamp(0.0, 1.0) as f32
+}
+
+/// Re-decimates the engine's 1 Hz timeline series to a pixel width — the
+/// SCP-score analog of [`card_waveform_amplitudes`]/[`scrub_window_amplitudes`]
+/// (spec/05 §5.2's card SCP sparkline, §5.3's SCP lane, TODO M3.15): each
+/// pixel's bucket of points takes the *max* `scp_score` seen in it, so a
+/// brief fault survives shrinking to card/lane width rather than being
+/// averaged toward normal — the same "worst case survives" choice
+/// [`TimelinePoint::scp_score`] itself already makes one decimation stage
+/// earlier, and the same one [`card_waveform_amplitudes`] makes for level.
+/// `out` is cleared and refilled with exactly `width_px` values in
+/// `0.0..=100.0`, oldest first (right edge = now); reusing one buffer
+/// across cards/lanes keeps painting allocation-free per frame once its
+/// capacity settles. Empty input yields all zeros — no fault, flat baseline.
+pub fn scp_amplitudes(points: &[TimelinePoint], width_px: usize, out: &mut Vec<f32>) {
+    out.clear();
+    if points.is_empty() {
+        out.resize(width_px, 0.0);
+        return;
+    }
+    let n = points.len();
+    for px in 0..width_px {
+        // Bucket [lo, hi): at least one point, never past the end.
+        let lo = px * n / width_px;
+        let hi = ((px + 1) * n / width_px).max(lo + 1).min(n);
+        let mut amp = 0.0f32;
+        for point in &points[lo..hi] {
+            amp = amp.max(point.scp_score);
+        }
+        out.push(amp);
+    }
+}
+
+/// Where the SCP alert threshold (spec/04 §4.3's `AlertThresholds::scp_score`,
+/// `0..=100`) sits on the SCP lane's 0-100 area chart (spec/05 §5.3): 0.0 =
+/// the lane's bottom (score 0), 1.0 = the top (score 100). Its own tiny
+/// function (rather than inlined at each call site) so the one arithmetic
+/// fact — the SCP lane is a fixed 0-100 scale, unlike the level lane's dBFS
+/// scale — is asserted once and is unit-testable without an egui context.
+pub fn scp_score_fraction(threshold: u8) -> f32 {
+    (f32::from(threshold) / 100.0).clamp(0.0, 1.0)
+}
+
+/// spec/05 §5.3: "hover = crosshair with values at that instant" over the
+/// stacked, time-aligned lanes — so one readout covers both the level lane
+/// (waveform columns, M2) and the SCP lane (1 Hz score series, TODO M3.15)
+/// at whatever fraction the pointer is hovering. `level_db`/`scp_score` are
+/// `None` only when that series has no data at all yet (e.g. a brand-new
+/// session with zero columns/points), never as a result of an out-of-range
+/// fraction (which clamps like every other fraction in this module).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CrosshairReadout {
+    /// `-MM:SS.T` behind now, same convention as [`TransportStripVm::cursor_label`].
+    pub time_label: String,
+    pub level_db: Option<f32>,
+    /// `0.0..=100.0`, same scale as [`TimelinePoint::scp_score`]/[`scp_amplitudes`].
+    pub scp_score: Option<f32>,
+}
+
+pub fn crosshair_at(
+    fraction: f32,
+    columns: &[WaveformColumn],
+    scp_points: &[TimelinePoint],
+    live_edge: u64,
+    sample_rate: u32,
+    window_secs: u64,
+) -> CrosshairReadout {
+    let fraction = fraction.clamp(0.0, 1.0);
+    let sample = scrub_seek_sample(fraction, live_edge, sample_rate, window_secs);
+    let behind = live_edge.saturating_sub(sample);
+    let level_db = if columns.is_empty() {
+        None
+    } else {
+        let idx = ((fraction * columns.len() as f32) as usize).min(columns.len() - 1);
+        let column = columns[idx];
+        Some(amplitude_to_db(column.min.abs().max(column.max.abs())))
+    };
+    let scp_score = if scp_points.is_empty() {
+        None
+    } else {
+        let idx = ((fraction * scp_points.len() as f32) as usize).min(scp_points.len() - 1);
+        Some(scp_points[idx].scp_score)
+    };
+    CrosshairReadout {
+        time_label: behind_label(behind, sample_rate),
+        level_db,
+        scp_score,
+    }
+}
+
+/// Applies a listen-toggle click to the current selection
+/// (spec/05-desktop-ui.md §5.2): plain (`multi_modifier = false`) = exclusive
+/// solo (click the soloed channel again to release it); multi
+/// (`multi_modifier = true`) = toggle that channel's membership in a
+/// multi-listen mix. Originally the per-card 🎧 button's click handler
+/// (M1.8); that button is gone as of M3.16's moded-solo rework, but this
+/// stays the shared toggle primitive for `ToggleSoloFocused`/
+/// `ToggleMultiFocused`'s keyboard path and — via its `multi_modifier = true`
+/// arm — [`apply_solo_mode_click`]'s "subsequent clicks are additive
+/// toggles" behavior while grid Solo mode is armed.
 pub fn apply_card_click(
     current: &ListenSelection,
     channel: u32,
@@ -265,6 +422,75 @@ pub fn apply_card_click(
     }
 }
 
+/// Applies one grid-card click while Solo mode is armed (spec/05 §5.2 rev.
+/// 2026-07-17, M3.16): the *first* click after arming replaces the whole
+/// listen selection with just that channel — exclusive, discarding whatever
+/// the selection held before arming (e.g. left over from a previous solo
+/// session, since the selection persists across mode changes) — rather than
+/// folding into it. Every click after that first one is an additive toggle:
+/// [`apply_card_click`]'s `multi_modifier = true` path, which adds a
+/// not-yet-listened channel to a multi-listen mix or drops an already-
+/// listened one back out. Callers track `is_first_click_since_armed`
+/// themselves (set on the armed transition, cleared after the first card
+/// click), since that's UI-session state this pure function has no business
+/// owning.
+pub fn apply_solo_mode_click(
+    current: &ListenSelection,
+    channel: u32,
+    is_first_click_since_armed: bool,
+) -> ListenSelection {
+    if is_first_click_since_armed {
+        ListenSelection::solo(channel)
+    } else {
+        apply_card_click(current, channel, true)
+    }
+}
+
+/// Undoes an armed [`apply_solo_mode_click`] toggle when the click that ran
+/// it turns out to be the first half of a double-click (spec/05 §5.2's
+/// double-click "escape hatch", M3.16 review fix): egui has no click delay,
+/// so the plain-click toggle above already ran and mutated the selection one
+/// frame before `double_clicked()` fires and opens the Timeline Window —
+/// without this, that mutation (up to and including an exclusive replace of
+/// a whole leftover multi-listen selection) would survive the double-click
+/// irrecoverably.
+///
+/// `pending` is `(channel, prior_selection, prior_awaiting_first_click,
+/// clicked_at)` — what the plain-click toggle overwrote, plus the
+/// (`ui.input(|i| i.time)`) timestamp it was captured at, right before the
+/// toggle ran (`app.rs`'s `PendingSoloClick`) — and `double_clicked_channel`
+/// is the card `double_clicked()` just fired on. Returns `Some((selection,
+/// awaiting_first_click))` to restore when `pending` belongs to that same
+/// card *and* is still fresh enough to plausibly be this double-click's first
+/// half, `None` otherwise (no pending click, pending click on a different
+/// card, or a pending click too old to be it).
+///
+/// A channel match alone is **not** sufficient (round-1 review finding,
+/// M3.16 review round 2): `pending_solo_click` is cleared on every mode
+/// disarm and on every disarmed-branch click (see `app.rs`), but it can still
+/// survive across an intervening disarmed click on a *different* card or
+/// simply go stale if the operator never double-clicks at all — and egui's
+/// `double_clicked()` is a pointer-global time+distance check (300 ms /
+/// ~6 pt by default; see `egui::input_state::InputOptions`), not a
+/// per-widget one, so it can fire for a card whose own most recent click
+/// wasn't the one that wrote `pending`. `now - clicked_at <=
+/// max_double_click_delay` bounds the record to (approximately) the same
+/// window egui itself uses to decide a double-click occurred at all, closing
+/// both the "stale armed click, much later disarm, much later still
+/// double-click" case and the "stale pending on X, later click near X,
+/// fresh click on X" pointer-global case in one check.
+pub fn resolve_double_click_revert(
+    pending: Option<(u32, ListenSelection, bool, f64)>,
+    double_clicked_channel: u32,
+    now: f64,
+    max_double_click_delay: f64,
+) -> Option<(ListenSelection, bool)> {
+    let (pending_channel, prior_selection, prior_awaiting_first_click, clicked_at) = pending?;
+    let fresh = (now - clicked_at) <= max_double_click_delay;
+    (fresh && pending_channel == double_clicked_channel)
+        .then_some((prior_selection, prior_awaiting_first_click))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -282,12 +508,17 @@ mod tests {
         ]
     }
 
+    fn no_tints() -> HashMap<u32, AlertTint> {
+        HashMap::new()
+    }
+
     #[test]
     fn card_reads_silence_when_no_meter_frame_present() {
-        let cards = build_channel_cards(&channels(), &[], &ListenSelection::None);
+        let cards = build_channel_cards(&channels(), &[], &ListenSelection::None, &no_tints());
         assert_eq!(cards.len(), 2);
         assert_eq!(cards[0].rms_db, FLOOR_DB);
         assert_eq!(cards[0].listen, ListenState::None);
+        assert_eq!(cards[0].alert_tint, None);
     }
 
     #[test]
@@ -298,7 +529,7 @@ mod tests {
             peak_db: -6.1,
             clip: true,
         }];
-        let cards = build_channel_cards(&channels(), &meters, &ListenSelection::None);
+        let cards = build_channel_cards(&channels(), &meters, &ListenSelection::None, &no_tints());
         assert_eq!(cards[1].rms_db, -18.2);
         assert_eq!(cards[1].peak_db, -6.1);
         assert!(cards[1].clip);
@@ -308,14 +539,23 @@ mod tests {
 
     #[test]
     fn card_listen_state_reflects_selection() {
-        let cards = build_channel_cards(&channels(), &[], &ListenSelection::solo(2));
+        let cards = build_channel_cards(&channels(), &[], &ListenSelection::solo(2), &no_tints());
         assert_eq!(cards[0].listen, ListenState::None);
         assert_eq!(cards[1].listen, ListenState::Soloed);
 
         let multi = ListenSelection::multi([(1, 1.0)]);
-        let cards = build_channel_cards(&channels(), &[], &multi);
+        let cards = build_channel_cards(&channels(), &[], &multi, &no_tints());
         assert_eq!(cards[0].listen, ListenState::Multi);
         assert_eq!(cards[1].listen, ListenState::None);
+    }
+
+    #[test]
+    fn card_carries_its_channels_alert_tint() {
+        let mut tints = HashMap::new();
+        tints.insert(2, AlertTint::Scp);
+        let cards = build_channel_cards(&channels(), &[], &ListenSelection::None, &tints);
+        assert_eq!(cards[0].alert_tint, None);
+        assert_eq!(cards[1].alert_tint, Some(AlertTint::Scp));
     }
 
     #[test]
@@ -556,6 +796,230 @@ mod tests {
             export_range(snap(TransportState::Live, live_edge), RATE, WINDOW_SECS),
             live_edge - WINDOW..live_edge
         );
+    }
+
+    #[test]
+    fn drag_select_range_sorts_regardless_of_drag_direction() {
+        let live_edge = 2 * WINDOW;
+        let forward = drag_select_range(0.25, 0.75, live_edge, RATE, WINDOW_SECS);
+        let backward = drag_select_range(0.75, 0.25, live_edge, RATE, WINDOW_SECS);
+        assert_eq!(forward, backward);
+        assert!(forward.start < forward.end);
+    }
+
+    #[test]
+    fn drag_select_range_collapses_to_empty_when_both_edges_match() {
+        let live_edge = 2 * WINDOW;
+        let range = drag_select_range(0.5, 0.5, live_edge, RATE, WINDOW_SECS);
+        assert_eq!(range.start, range.end);
+    }
+
+    #[test]
+    fn marker_fraction_matches_cursor_fraction_for_the_same_instant() {
+        // marker_fraction generalizes cursor_fraction to an arbitrary `at` —
+        // feeding it the replay cursor's own sample time must reproduce the
+        // exact fraction `build_transport_strip` already computed for it.
+        let live_edge = 2 * WINDOW;
+        let behind = (151.4 * f64::from(RATE)) as u64;
+        let cursor = live_edge - behind;
+        let state = TransportState::Replay {
+            cursor,
+            playing: true,
+        };
+        let vm = build_transport_strip(snap(state, live_edge), RATE, WINDOW_SECS);
+        let marker = marker_fraction(cursor, live_edge, RATE, WINDOW_SECS);
+        assert!((marker - vm.cursor_fraction).abs() < 1e-4);
+    }
+
+    #[test]
+    fn marker_fraction_clamps_older_than_window_events_to_the_left_edge() {
+        assert_eq!(marker_fraction(0, 3 * WINDOW, RATE, WINDOW_SECS), 0.0);
+    }
+
+    #[test]
+    fn marker_fraction_pins_a_just_now_event_to_the_right_edge() {
+        let live_edge = 2 * WINDOW;
+        assert_eq!(
+            marker_fraction(live_edge, live_edge, RATE, WINDOW_SECS),
+            1.0
+        );
+    }
+
+    fn point(scp_score: f32) -> TimelinePoint {
+        TimelinePoint {
+            rms_db: -20.0,
+            peak_db: -10.0,
+            scp_score,
+        }
+    }
+
+    #[test]
+    fn scp_amplitudes_redecimation_keeps_the_bucket_max_so_a_spike_survives() {
+        // 6 points → 3 px: each pixel takes the worst (highest) score of its
+        // two points, mirroring `card_waveform_amplitudes`'s own bucket-max
+        // test — a brief fault must survive shrinking to card width.
+        let points = [
+            point(5.0),
+            point(87.0), // spike lands in px 0
+            point(0.0),
+            point(12.0),
+            point(30.0),
+            point(4.0),
+        ];
+        let mut out = Vec::new();
+        scp_amplitudes(&points, 3, &mut out);
+        assert_eq!(out, vec![87.0, 12.0, 30.0]);
+    }
+
+    #[test]
+    fn scp_amplitudes_wider_than_points_spans_each_point_over_pixels() {
+        let points = [point(10.0), point(70.0)];
+        let mut out = Vec::new();
+        scp_amplitudes(&points, 4, &mut out);
+        assert_eq!(out, vec![10.0, 10.0, 70.0, 70.0]);
+    }
+
+    #[test]
+    fn scp_amplitudes_empty_input_reads_flat_zero() {
+        let mut out = vec![9.9]; // stale contents must be cleared
+        scp_amplitudes(&[], 5, &mut out);
+        assert_eq!(out, vec![0.0; 5]);
+
+        scp_amplitudes(&[point(0.0)], 0, &mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn scp_score_fraction_spans_the_0_to_100_scale() {
+        assert_eq!(scp_score_fraction(0), 0.0);
+        assert_eq!(scp_score_fraction(100), 1.0);
+        assert_eq!(scp_score_fraction(60), 0.6);
+    }
+
+    #[test]
+    fn scp_score_fraction_clamps_past_100() {
+        assert_eq!(scp_score_fraction(200), 1.0);
+    }
+
+    #[test]
+    fn amplitude_to_db_floors_silence_and_matches_known_values() {
+        assert_eq!(amplitude_to_db(0.0), FLOOR_DB);
+        // 0 dBFS at full scale.
+        assert!((amplitude_to_db(1.0) - 0.0).abs() < 1e-4);
+        // -6 dBFS at half scale.
+        assert!((amplitude_to_db(0.5) - (-6.0206)).abs() < 1e-2);
+    }
+
+    #[test]
+    fn crosshair_at_reports_time_and_level_from_the_hovered_column() {
+        let columns = [column(-0.9, 0.2), column(-0.1, 0.1), column(-0.1, 0.5)];
+        let scp_points = [point(12.0), point(40.0), point(90.0)];
+        let live_edge = 2 * WINDOW;
+        let readout = crosshair_at(0.0, &columns, &scp_points, live_edge, RATE, WINDOW_SECS);
+        assert_eq!(readout.time_label, "-05:00.0"); // left edge = WINDOW_SECS ago
+        assert_eq!(readout.level_db, Some(amplitude_to_db(0.9)));
+        assert_eq!(readout.scp_score, Some(12.0));
+
+        // Right edge (fraction 1.0) must clamp into the last column/point,
+        // not read one past the end.
+        let readout = crosshair_at(1.0, &columns, &scp_points, live_edge, RATE, WINDOW_SECS);
+        assert_eq!(readout.time_label, "-00:00.0");
+        assert_eq!(readout.level_db, Some(amplitude_to_db(0.5)));
+        assert_eq!(readout.scp_score, Some(90.0));
+    }
+
+    #[test]
+    fn crosshair_at_reports_no_level_or_score_with_empty_series() {
+        let readout = crosshair_at(0.5, &[], &[], 2 * WINDOW, RATE, WINDOW_SECS);
+        assert_eq!(readout.level_db, None);
+        assert_eq!(readout.scp_score, None);
+    }
+
+    #[test]
+    fn solo_mode_first_click_exclusively_replaces_any_leftover_selection() {
+        // Arming Solo mode with an existing multi-listen selection left over
+        // from a previous session must not fold the new click into it — the
+        // first click after arming is exclusive (spec/05 §5.2).
+        let leftover = ListenSelection::multi([(1, 1.0), (2, 1.0)]);
+        let selection = apply_solo_mode_click(&leftover, 5, true);
+        assert_eq!(selection, ListenSelection::Solo(5));
+    }
+
+    #[test]
+    fn solo_mode_subsequent_clicks_are_additive_toggles() {
+        // First click (armed) is exclusive; every click after that builds a
+        // multi-listen sum, and clicking an already-listened channel drops
+        // it back out — same additive-toggle behavior a ⌘-click already had.
+        let selection = apply_solo_mode_click(&ListenSelection::None, 3, true);
+        assert_eq!(selection, ListenSelection::Solo(3));
+
+        let selection = apply_solo_mode_click(&selection, 7, false);
+        let ListenSelection::Multi(trims) = &selection else {
+            panic!("expected Multi, got {selection:?}");
+        };
+        assert_eq!(trims.len(), 2);
+        assert!(trims.contains_key(&3));
+        assert!(trims.contains_key(&7));
+
+        // Clicking a solo'd/listened card again (still not the first click)
+        // drops it back out, per spec/05 §5.2's "clicking a solo'd card
+        // drops it back out." (Stays a single-entry `Multi`, not collapsed
+        // back to `Solo` — `apply_card_click`'s own multi-toggle path never
+        // does that collapse either, see `cmd_click_builds_and_toggles_
+        // multi_listen`.)
+        let selection = apply_solo_mode_click(&selection, 3, false);
+        let ListenSelection::Multi(trims) = &selection else {
+            panic!("expected Multi, got {selection:?}");
+        };
+        assert_eq!(trims.len(), 1);
+        assert!(trims.contains_key(&7));
+    }
+
+    #[test]
+    fn double_click_revert_restores_the_matching_channels_pending_click() {
+        // The exact live-show scenario from the M3.16 review finding: armed,
+        // listening to {3, 7}, double-clicking card 9 to inspect it must not
+        // leave card 9 exclusively soloed once the Timeline Window opens.
+        let leftover = ListenSelection::multi([(3, 1.0), (7, 1.0)]);
+        let restore =
+            resolve_double_click_revert(Some((9, leftover.clone(), false, 10.0)), 9, 10.2, 0.3);
+        assert_eq!(restore, Some((leftover, false)));
+    }
+
+    #[test]
+    fn double_click_revert_is_a_noop_with_no_pending_click() {
+        assert_eq!(resolve_double_click_revert(None, 9, 10.0, 0.3), None);
+    }
+
+    #[test]
+    fn double_click_revert_ignores_a_pending_click_on_a_different_channel() {
+        // Guards against a `double_clicked()` on card 9 incorrectly
+        // reverting a plain click that actually landed on a different card.
+        let selection = ListenSelection::solo(3);
+        let restore = resolve_double_click_revert(Some((3, selection, false, 10.0)), 9, 10.1, 0.3);
+        assert_eq!(restore, None);
+    }
+
+    #[test]
+    fn double_click_revert_ignores_a_stale_pending_click_even_on_the_same_channel() {
+        // Round-2 review finding: a `pending_solo_click` that survived from
+        // minutes ago (e.g. armed click, then disarm, then an unrelated much
+        // later double-click on the same card) must not be resurrected just
+        // because the channel happens to match.
+        let leftover = ListenSelection::multi([(3, 1.0), (7, 1.0)]);
+        let restore = resolve_double_click_revert(Some((9, leftover, false, 10.0)), 9, 400.0, 0.3);
+        assert_eq!(restore, None);
+    }
+
+    #[test]
+    fn double_click_revert_accepts_a_pending_click_comfortably_within_the_delay() {
+        // Well inside the window egui itself would recognize as a
+        // double-click — not right at the boundary, since f64 subtraction
+        // there is one ULP shy of exact and not what this test cares about.
+        let leftover = ListenSelection::solo(9);
+        let restore =
+            resolve_double_click_revert(Some((9, leftover.clone(), false, 10.0)), 9, 10.2, 0.3);
+        assert_eq!(restore, Some((leftover, false)));
     }
 
     #[test]

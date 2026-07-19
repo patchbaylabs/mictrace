@@ -428,6 +428,24 @@ negative context _inside_ a positive file is part of the test.
   ([04-data-model.md](04-data-model.md) §4.8) is already a region annotator. A dev
   flag (`--fixture-capture <dir>`) writes replay export + marks directly in corpus
   layout. Bench sessions become: flex the cable, mark what you hear, export.
+- **Phase 3 (mining existing recordings — `cargo xtask mine <dir>`):** point the
+  real SCP detector at a library of already-recorded multitrack shows (per-track
+  mono WAVs) to surface fault _candidates_ without hours of manual listening.
+  Reuses the fixture gate's real-tick-path sweep (consumer #1 below) — same block
+  size, same code as live audio — and emits one Audacity-style label track per
+  track, candidates ranked by score, as a human review aid. The label track is a
+  sidecar loaded next to the show in a DAW; **it never enters the corpus, and
+  neither does the show**. A human auditions the markers, keeps only real faults,
+  and `--extract`s a short excerpt (with the §8.9 clean lead-in/lead-out) into
+  `faults/<class>/…`, its region rebased to the clip's timebase. Rights-gated per
+  §8.6: the tool is local/offline (no network, per the no-WAN promise) and the
+  only corpus artifacts are hand-picked, rights-cleared excerpts — that clearance
+  is a per-show human decision, never automated. Non-fault look-alikes it surfaces
+  (applause, plosives, lav kisses) seed the `clean/` gauntlet rather than being
+  discarded. Runs on the shipped `scp_defaults.rs` (or placeholder constants
+  before one exists) — it deliberately over-fires and the human filters; the loop
+  mine → curate → `calibrate` → sharper detector → re-mine bootstraps the corpus
+  from real audio.
 - **Contributed bundles**: `cargo xtask fixture import <file.mtfixture>` converts a
   §8.6 bundle into the same layout — its manifest already carries class and verdict.
 

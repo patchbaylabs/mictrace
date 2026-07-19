@@ -1,0 +1,725 @@
+//! Alerts panel (spec/05-desktop-ui.md §5.8, TODO M3.12): sidebar rows,
+//! badge count, ack/dismiss, replay jump, per-kind sound — plus the pure
+//! helpers behind the grid card's alert tint (§5.2). Pure view-model,
+//! chime-synthesis, and tint logic live here so they're testable without an
+//! egui context (mirrors `viewmodel.rs`'s split); `show()` is the one
+//! function that actually paints, following `patch_editor.rs`/`settings.rs`'s
+//! precedent of a self-contained `show(ui, ...)` for a screen with its own
+//! nontrivial state.
+//!
+//! Scope cuts, both noted in TODO M3.12's completion entry:
+//! - The alert *detail* view (rule-table diagnosis text + [Contribute…],
+//!   spec/05 §5.8's second paragraph) is out of scope here — it needs
+//!   `mictrace_core::diagnosis` fed a `FaultClass` guess, which nothing
+//!   classifies automatically yet (only `MarkedEvent`, M3.10, carries one,
+//!   supplied by a human at mark time), and the fixture-export dialog it
+//!   offers is M5.14. TODO M3.12's own task line lists rows/badge/ack-
+//!   dismiss/replay/sound/tinting, not the detail view.
+//! - `AlertKind::Scp` never actually appears here yet: the live tick source
+//!   only has a `MeterFrame` per channel (SCP fusion isn't wired into
+//!   `tick.rs`'s per-channel pipeline — same M3.5/M3.6/M3.7 scope cut noted
+//!   in TODO.md), so `app.rs`'s per-frame `ChannelReading` always leaves
+//!   `scp_score: None`. The kind is still fully handled everywhere in this
+//!   module (labels, colors, sound, tint) — it'll just start actually firing
+//!   the moment a later task feeds it a live score.
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use mictrace_core::alerts::{AlertEvent, AlertKind, AlertStatus, LikelyCause, SampleTime};
+use mictrace_core::project::ChannelEntry;
+use serde::{Deserialize, Serialize};
+
+/// Local-operator placeholder for `Acked`/`Dismissed`'s `by` field, pending
+/// M4's `ClientName` — mirrors `mictrace_core::alerts`' own documented scope
+/// cut for that field (it's a plain `String` there too).
+pub const LOCAL_OPERATOR: &str = "local";
+
+/// spec/05 §5.8: "Alert sound configurable per kind (off / soft / loud)".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SoundLevel {
+    Off,
+    Soft,
+    Loud,
+}
+
+impl SoundLevel {
+    pub fn label(self) -> &'static str {
+        match self {
+            SoundLevel::Off => "Off",
+            SoundLevel::Soft => "Soft",
+            SoundLevel::Loud => "Loud",
+        }
+    }
+
+    /// Cycles Off -> Soft -> Loud -> Off: one click-to-cycle control per
+    /// kind rather than a 3-way radio group, so each row stays a single
+    /// ≥32px hit target (booth-friendly, spec/05's "techs wear gloves").
+    pub fn cycle(self) -> Self {
+        match self {
+            SoundLevel::Off => SoundLevel::Soft,
+            SoundLevel::Soft => SoundLevel::Loud,
+            SoundLevel::Loud => SoundLevel::Off,
+        }
+    }
+
+    /// Chime peak amplitude. Free constants pending real-world tuning —
+    /// same "placeholder, documented" precedent
+    /// `mictrace_core::alerts`' hysteresis clear-margins already set.
+    fn amplitude(self) -> f32 {
+        match self {
+            SoundLevel::Off => 0.0,
+            SoundLevel::Soft => 0.12,
+            SoundLevel::Loud => 0.45,
+        }
+    }
+}
+
+/// Per-kind sound preference (spec/05 §5.8). Only the three kinds the alert
+/// engine actually evaluates today (M3.9's scope cut: `Battery`/`LowRf` need
+/// `TelemetrySample`, which lands in M5.1) get a control — those two always
+/// read `Off` and are never consulted.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct AlertSoundSettings {
+    pub peak: SoundLevel,
+    pub scp: SoundLevel,
+    pub silence: SoundLevel,
+}
+
+impl Default for AlertSoundSettings {
+    fn default() -> Self {
+        // Peak defaults Loud since it's the safety-critical clip/overload
+        // case; the other two default to a less intrusive Soft. Arbitrary,
+        // documented placeholders — not spec-mandated defaults.
+        Self {
+            peak: SoundLevel::Loud,
+            scp: SoundLevel::Soft,
+            silence: SoundLevel::Soft,
+        }
+    }
+}
+
+impl AlertSoundSettings {
+    pub fn level_for(self, kind: AlertKind) -> SoundLevel {
+        match kind {
+            AlertKind::Peak => self.peak,
+            AlertKind::Scp => self.scp,
+            AlertKind::Silence => self.silence,
+            AlertKind::Battery | AlertKind::LowRf => SoundLevel::Off,
+        }
+    }
+
+    pub fn set_level_for(&mut self, kind: AlertKind, level: SoundLevel) {
+        match kind {
+            AlertKind::Peak => self.peak = level,
+            AlertKind::Scp => self.scp = level,
+            AlertKind::Silence => self.silence = level,
+            AlertKind::Battery | AlertKind::LowRf => {}
+        }
+    }
+}
+
+/// Distinct base tone per kind so an operator can tell alerts apart by ear
+/// without looking — Peak highest, Silence lowest.
+fn base_frequency_hz(kind: AlertKind) -> f32 {
+    match kind {
+        AlertKind::Peak => 880.0,
+        AlertKind::Scp => 660.0,
+        AlertKind::Silence => 440.0,
+        AlertKind::Battery | AlertKind::LowRf => 550.0,
+    }
+}
+
+const CHIME_DURATION_S: f32 = 0.18;
+/// Silence gap separating Peak's double-beep (its extra urgency) from a
+/// single continuous tone.
+const CHIME_GAP_S: f32 = 0.06;
+
+fn seconds_to_samples(secs: f32, sample_rate: u32) -> usize {
+    (secs * sample_rate as f32).round().max(0.0) as usize
+}
+
+/// One sine tone with a short linear fade-in/out (avoids an audible click at
+/// the buffer edges — this gets spliced directly into the live output mix by
+/// the engine tick thread, `PendingImpulse::take_next`).
+fn tone(freq_hz: f32, duration_s: f32, amplitude: f32, sample_rate: u32) -> Vec<f32> {
+    let n = seconds_to_samples(duration_s, sample_rate);
+    let fade_n = (n / 8).max(1);
+    (0..n)
+        .map(|i| {
+            let t = i as f32 / sample_rate as f32;
+            let envelope = if i < fade_n {
+                i as f32 / fade_n as f32
+            } else if i + fade_n >= n {
+                (n - i) as f32 / fade_n as f32
+            } else {
+                1.0
+            };
+            amplitude * envelope * (2.0 * std::f32::consts::PI * freq_hz * t).sin()
+        })
+        .collect()
+}
+
+/// Synthesizes a short local chime for a newly-fired alert (spec/05 §5.8:
+/// "sounds play locally on each location so the booth can be loud while the
+/// mix position stays silent" — each running instance decides its own cue
+/// independently). `SoundLevel::Off` (or a zero sample rate) returns an
+/// empty buffer; callers should skip queuing entirely on an empty result
+/// rather than queue silence, so an in-flight chime never gets cut short by
+/// a same-tick `Off`-configured kind.
+pub fn chime_samples(kind: AlertKind, level: SoundLevel, sample_rate: u32) -> Vec<f32> {
+    let amplitude = level.amplitude();
+    if amplitude <= 0.0 || sample_rate == 0 {
+        return Vec::new();
+    }
+    let freq = base_frequency_hz(kind);
+    let mut samples = tone(freq, CHIME_DURATION_S, amplitude, sample_rate);
+    if kind == AlertKind::Peak {
+        samples.resize(
+            samples.len() + seconds_to_samples(CHIME_GAP_S, sample_rate),
+            0.0,
+        );
+        samples.extend(tone(freq, CHIME_DURATION_S, amplitude, sample_rate));
+    }
+    samples
+}
+
+/// This frame's sound cues for newly-fired alerts: one `(kind, level)` per
+/// fired event whose configured level isn't `Off`, in firing order. Kinds
+/// configured `Off` are filtered out here so a caller can just queue
+/// whatever this returns without rechecking the setting itself.
+pub fn sounds_for_newly_fired<'a>(
+    fired: impl Iterator<Item = &'a AlertEvent>,
+    settings: AlertSoundSettings,
+) -> Vec<(AlertKind, SoundLevel)> {
+    fired
+        .map(|e| (e.kind, settings.level_for(e.kind)))
+        .filter(|(_, level)| *level != SoundLevel::Off)
+        .collect()
+}
+
+/// spec/05 §5.2: "peak = red flash, SCP = amber, silence = blue-grey".
+/// `Battery`/`LowRf` get "badge icons" instead (spec) — and aren't evaluated
+/// yet anyway (M5.1) — so they have no tint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlertTint {
+    Peak,
+    Scp,
+    Silence,
+}
+
+impl AlertTint {
+    fn for_kind(kind: AlertKind) -> Option<Self> {
+        match kind {
+            AlertKind::Peak => Some(AlertTint::Peak),
+            AlertKind::Scp => Some(AlertTint::Scp),
+            AlertKind::Silence => Some(AlertTint::Silence),
+            AlertKind::Battery | AlertKind::LowRf => None,
+        }
+    }
+
+    /// Severity order used to pick one tint when a channel has more than one
+    /// open kind at once (spec's card diagram tints "the whole card", i.e.
+    /// one state, not a stack): an unresolved clip/overload is more urgent
+    /// than a possible fingerprint drift, which is in turn more actionable
+    /// than plain silence (could just be between cues).
+    fn severity(self) -> u8 {
+        match self {
+            AlertTint::Peak => 2,
+            AlertTint::Scp => 1,
+            AlertTint::Silence => 0,
+        }
+    }
+
+    /// Base RGB for this tint — plain data (no `egui::Color32` dependency),
+    /// same "colors chosen by the painting code" split `viewmodel.rs`'s
+    /// `ListenState` uses, kept here instead since `show()` below already
+    /// needs the mapping too and duplicating it would drift.
+    pub fn rgb(self) -> (u8, u8, u8) {
+        match self {
+            AlertTint::Peak => (214, 64, 64),
+            AlertTint::Scp => (224, 168, 48),
+            AlertTint::Silence => (108, 128, 150),
+        }
+    }
+}
+
+/// Every channel's card tint (spec/05 §5.2), one O(open alerts) pass rather
+/// than an O(channels × alerts) scan per card. spec/04 §4.3 is explicit:
+/// "Active alerts tint the channel strip" — so only `AlertStatus::Active`
+/// events tint (mirrors `badge_count`'s filter below). `Acked`/`Dismissed`
+/// events are deliberately excluded even though the underlying condition
+/// hasn't cleared: spec defines Dismiss as "not a real fault", and an
+/// operator who's already Acked a fault has seen and handled it — neither
+/// should keep flashing a card red/blue-grey until hysteresis eventually
+/// clears it, which for a dismissed false-positive on a spare/muted channel
+/// could be the rest of the show.
+pub fn card_tints<'a>(
+    open_events: impl Iterator<Item = &'a AlertEvent>,
+) -> HashMap<u32, AlertTint> {
+    let mut best: HashMap<u32, AlertTint> = HashMap::new();
+    for event in open_events.filter(|e| matches!(e.status, AlertStatus::Active)) {
+        let Some(tint) = AlertTint::for_kind(event.kind) else {
+            continue;
+        };
+        let channel = u32::from(event.channel);
+        best.entry(channel)
+            .and_modify(|current| {
+                if tint.severity() > current.severity() {
+                    *current = tint;
+                }
+            })
+            .or_insert(tint);
+    }
+    best
+}
+
+/// Sidebar badge count (spec/05 §5.8: "Sidebar tab with badge count") —
+/// alerts still needing operator attention, i.e. `Active` only. An `Acked`
+/// alert has already been seen and handled and a `Dismissed` one was
+/// explicitly waved off, so counting either back into the badge would mean
+/// acking an alert never actually shrinks the number a tech is chasing.
+pub fn badge_count<'a>(open_events: impl Iterator<Item = &'a AlertEvent>) -> usize {
+    open_events
+        .filter(|e| matches!(e.status, AlertStatus::Active))
+        .count()
+}
+
+pub fn kind_label(kind: AlertKind) -> &'static str {
+    match kind {
+        AlertKind::Peak => "PEAK",
+        AlertKind::Scp => "SCP",
+        AlertKind::Silence => "SILENCE",
+        AlertKind::Battery => "BATT",
+        AlertKind::LowRf => "RF",
+    }
+}
+
+/// spec/04 §4.3: "peak value" — the metric that crossed the threshold.
+fn value_label(kind: AlertKind, value: f32) -> String {
+    match kind {
+        AlertKind::Peak | AlertKind::Silence => format!("{value:.1} dBFS"),
+        AlertKind::Scp => format!("{value:.0}"),
+        AlertKind::Battery => format!("{value:.0}%"),
+        AlertKind::LowRf => format!("{value:.0} dBm"),
+    }
+}
+
+fn likely_cause_label(cause: LikelyCause) -> &'static str {
+    match cause {
+        LikelyCause::Unknown => "Unknown",
+        LikelyCause::RfLink => "RF link",
+        LikelyCause::Hardware => "Hardware",
+    }
+}
+
+fn status_label(status: &AlertStatus) -> &'static str {
+    match status {
+        AlertStatus::Active => "Active",
+        AlertStatus::Acked { .. } => "Acked",
+        AlertStatus::Dismissed { .. } => "Dismissed",
+        AlertStatus::Cleared => "Cleared",
+    }
+}
+
+/// "how long ago" for the row's age column: `Xs`, `MmSSs`, or `HhMMm`.
+pub fn format_age(age: Duration) -> String {
+    let total = age.as_secs();
+    if total >= 3600 {
+        format!("{}h{:02}m", total / 3600, (total % 3600) / 60)
+    } else if total >= 60 {
+        format!("{}m{:02}s", total / 60, total % 60)
+    } else {
+        format!("{total}s")
+    }
+}
+
+/// One alerts-panel row (spec/05 §5.8: "kind icon, channel, age, peak value,
+/// `likely_cause` badge, [▶ replay] [ack]").
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlertRowVm {
+    pub id: u64,
+    pub kind_label: &'static str,
+    pub tint: Option<AlertTint>,
+    pub channel: u32,
+    pub channel_label: String,
+    pub age: Duration,
+    pub value_label: String,
+    pub likely_cause_label: &'static str,
+    pub status_label: &'static str,
+    /// Ack/Dismiss are only legal from `Active` (`mictrace_core::alerts`'
+    /// lifecycle) — rows for an already-Acked/Dismissed alert hide those
+    /// buttons rather than let a click land on `AlertError::NotActive`.
+    pub ackable: bool,
+    /// Sample-time to seek to for the "▶ replay" jump: the alert's own
+    /// auto-linked replay range start (`at - 10s`, spec/04 §4.3), not `at`
+    /// itself — lands the listener just before the moment, not on top of it.
+    pub replay_at: SampleTime,
+}
+
+/// Builds the panel's rows from the engine's open (non-`Cleared`) events,
+/// newest-first (an id is assigned in firing order, so higher = later).
+/// `now` is the current absolute sample-time (the tick thread's live edge);
+/// age is `now - event.at` converted via `sample_rate`, saturating at zero
+/// rather than underflowing if `now` is briefly stale relative to `at`.
+pub fn build_alert_rows<'a>(
+    open_events: impl Iterator<Item = &'a AlertEvent>,
+    channels: &[ChannelEntry],
+    now: SampleTime,
+    sample_rate: u32,
+) -> Vec<AlertRowVm> {
+    let mut rows: Vec<AlertRowVm> = open_events
+        .map(|event| {
+            let channel_label = channels
+                .iter()
+                .find(|c| c.id == event.channel)
+                .map(|c| format!("Ch {} — {}", c.id + 1, c.name))
+                .unwrap_or_else(|| format!("Ch {}", event.channel + 1));
+            let age_samples = now.saturating_sub(event.at);
+            let age = Duration::from_secs_f64(age_samples as f64 / f64::from(sample_rate.max(1)));
+            AlertRowVm {
+                id: event.id,
+                kind_label: kind_label(event.kind),
+                tint: AlertTint::for_kind(event.kind),
+                channel: u32::from(event.channel),
+                channel_label,
+                age,
+                value_label: value_label(event.kind, event.value),
+                likely_cause_label: likely_cause_label(event.likely_cause),
+                status_label: status_label(&event.status),
+                ackable: matches!(event.status, AlertStatus::Active),
+                replay_at: event.replay_range.start,
+            }
+        })
+        .collect();
+    rows.sort_by_key(|r| std::cmp::Reverse(r.id));
+    rows
+}
+
+/// User actions the panel produces this frame — `show()` collects clicks
+/// into this rather than mutating anything itself, so it stays a pure
+/// render of the `rows` snapshot it was given (spec/05 §5.10's ViewModel
+/// split); `app.rs` applies these against the live `AlertEngine`/transport.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AlertAction {
+    Ack(u64),
+    Dismiss(u64),
+    AckAll(Vec<u64>),
+    ReplayJump { channel: u32, at: SampleTime },
+    Close,
+}
+
+fn tint_color(tint: Option<AlertTint>) -> egui::Color32 {
+    match tint {
+        Some(t) => {
+            let (r, g, b) = t.rgb();
+            egui::Color32::from_rgb(r, g, b)
+        }
+        None => egui::Color32::GRAY,
+    }
+}
+
+/// Renders the alerts panel body (spec/05 §5.8) into `ui`: "Ack all" (with
+/// an inline confirm, `ack_all_confirm` tracks whether that confirm is
+/// currently showing) and one row per open alert. Per-kind sound is
+/// configured from Settings→Alerts (`settings::show_alerts`) instead of here
+/// — see that function's doc comment for why it moved. Returns whatever
+/// actions were clicked this frame; never mutates `rows` or the engine
+/// directly.
+pub fn show(
+    ui: &mut egui::Ui,
+    rows: &[AlertRowVm],
+    ack_all_confirm: &mut bool,
+) -> Vec<AlertAction> {
+    let mut actions = Vec::new();
+    ui.horizontal(|ui| {
+        ui.heading("Alerts");
+        if ui.small_button("✕").on_hover_text("Close").clicked() {
+            actions.push(AlertAction::Close);
+        }
+    });
+
+    if rows.is_empty() {
+        ui.label("No alerts.");
+        return actions;
+    }
+
+    ui.horizontal(|ui| {
+        if *ack_all_confirm {
+            ui.label("Ack all open alerts?");
+            if ui.button("Yes").clicked() {
+                actions.push(AlertAction::AckAll(
+                    rows.iter().filter(|r| r.ackable).map(|r| r.id).collect(),
+                ));
+                *ack_all_confirm = false;
+            }
+            if ui.button("Cancel").clicked() {
+                *ack_all_confirm = false;
+            }
+        } else if ui
+            .add_enabled(rows.iter().any(|r| r.ackable), egui::Button::new("Ack all"))
+            .clicked()
+        {
+            *ack_all_confirm = true;
+        }
+    });
+
+    egui::ScrollArea::vertical()
+        .id_salt("alerts-rows")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            for row in rows {
+                ui.group(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.colored_label(tint_color(row.tint), row.kind_label);
+                        ui.label(&row.channel_label);
+                        ui.small(format_age(row.age));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(&row.value_label);
+                        ui.small(format!("cause: {}", row.likely_cause_label));
+                        ui.small(row.status_label);
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.button("▶ replay").clicked() {
+                            actions.push(AlertAction::ReplayJump {
+                                channel: row.channel,
+                                at: row.replay_at,
+                            });
+                        }
+                        if row.ackable {
+                            if ui.button("ack").clicked() {
+                                actions.push(AlertAction::Ack(row.id));
+                            }
+                            if ui.button("dismiss").clicked() {
+                                actions.push(AlertAction::Dismiss(row.id));
+                            }
+                        }
+                    });
+                });
+            }
+        });
+
+    actions
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mictrace_core::alerts::AlertStatus;
+
+    fn event(id: u64, kind: AlertKind, channel: u16, at: u64, value: f32) -> AlertEvent {
+        AlertEvent {
+            id,
+            kind,
+            channel,
+            at,
+            value,
+            replay_range: at.saturating_sub(480_000)..at + 240_000,
+            likely_cause: LikelyCause::Unknown,
+            status: AlertStatus::Active,
+        }
+    }
+
+    #[test]
+    fn sound_level_cycles_off_soft_loud_off() {
+        assert_eq!(SoundLevel::Off.cycle(), SoundLevel::Soft);
+        assert_eq!(SoundLevel::Soft.cycle(), SoundLevel::Loud);
+        assert_eq!(SoundLevel::Loud.cycle(), SoundLevel::Off);
+    }
+
+    #[test]
+    fn sound_settings_level_for_routes_by_kind_and_battery_lowrf_are_always_off() {
+        let mut settings = AlertSoundSettings {
+            peak: SoundLevel::Loud,
+            scp: SoundLevel::Off,
+            silence: SoundLevel::Soft,
+        };
+        assert_eq!(settings.level_for(AlertKind::Peak), SoundLevel::Loud);
+        assert_eq!(settings.level_for(AlertKind::Scp), SoundLevel::Off);
+        assert_eq!(settings.level_for(AlertKind::Silence), SoundLevel::Soft);
+        assert_eq!(settings.level_for(AlertKind::Battery), SoundLevel::Off);
+        assert_eq!(settings.level_for(AlertKind::LowRf), SoundLevel::Off);
+
+        settings.set_level_for(AlertKind::Scp, SoundLevel::Loud);
+        assert_eq!(settings.level_for(AlertKind::Scp), SoundLevel::Loud);
+        // Battery/LowRf have no backing field -- setting them is a silent no-op.
+        settings.set_level_for(AlertKind::Battery, SoundLevel::Loud);
+        assert_eq!(settings.level_for(AlertKind::Battery), SoundLevel::Off);
+    }
+
+    #[test]
+    fn chime_samples_empty_when_off_or_zero_sample_rate() {
+        assert!(chime_samples(AlertKind::Peak, SoundLevel::Off, 48_000).is_empty());
+        assert!(chime_samples(AlertKind::Peak, SoundLevel::Loud, 0).is_empty());
+    }
+
+    #[test]
+    fn chime_samples_nonempty_and_louder_for_loud_than_soft() {
+        let soft = chime_samples(AlertKind::Silence, SoundLevel::Soft, 48_000);
+        let loud = chime_samples(AlertKind::Silence, SoundLevel::Loud, 48_000);
+        assert!(!soft.is_empty());
+        assert!(!loud.is_empty());
+        let soft_peak = soft.iter().cloned().fold(0.0_f32, f32::max);
+        let loud_peak = loud.iter().cloned().fold(0.0_f32, f32::max);
+        assert!(loud_peak > soft_peak);
+    }
+
+    #[test]
+    fn chime_samples_peak_kind_is_a_longer_double_beep() {
+        let peak_kind = chime_samples(AlertKind::Peak, SoundLevel::Loud, 48_000);
+        let other_kind = chime_samples(AlertKind::Silence, SoundLevel::Loud, 48_000);
+        assert!(
+            peak_kind.len() > other_kind.len() * 3 / 2,
+            "Peak's double-beep should be noticeably longer than a single tone"
+        );
+    }
+
+    #[test]
+    fn sounds_for_newly_fired_drops_off_configured_kinds() {
+        let settings = AlertSoundSettings {
+            peak: SoundLevel::Loud,
+            scp: SoundLevel::Off,
+            silence: SoundLevel::Soft,
+        };
+        let fired = [
+            event(0, AlertKind::Peak, 1, 0, -0.5),
+            event(1, AlertKind::Scp, 2, 0, 75.0),
+            event(2, AlertKind::Silence, 3, 0, -70.0),
+        ];
+        let sounds = sounds_for_newly_fired(fired.iter(), settings);
+        assert_eq!(
+            sounds,
+            vec![
+                (AlertKind::Peak, SoundLevel::Loud),
+                (AlertKind::Silence, SoundLevel::Soft),
+            ]
+        );
+    }
+
+    #[test]
+    fn card_tints_picks_highest_severity_kind_per_channel() {
+        let events = [
+            event(0, AlertKind::Silence, 5, 0, -70.0),
+            event(1, AlertKind::Peak, 5, 0, -0.2),
+            event(2, AlertKind::Scp, 7, 0, 75.0),
+        ];
+        let tints = card_tints(events.iter());
+        assert_eq!(tints.get(&5), Some(&AlertTint::Peak));
+        assert_eq!(tints.get(&7), Some(&AlertTint::Scp));
+        assert_eq!(tints.get(&9), None);
+    }
+
+    #[test]
+    fn card_tints_ignores_battery_and_lowrf_kinds() {
+        let events = [event(0, AlertKind::Battery, 1, 0, 15.0)];
+        let tints = card_tints(events.iter());
+        assert!(tints.is_empty());
+    }
+
+    /// spec/04 §4.3: "Active alerts tint the channel strip". An Acked or
+    /// Dismissed alert has been seen/handled or waved off as not-real, so it
+    /// must not keep tinting the card even though it's still `open` (not yet
+    /// `Cleared`) — regression test for the card-tints-everything-open bug.
+    #[test]
+    fn card_tints_excludes_acked_and_dismissed_only_active_tints() {
+        let mut acked = event(0, AlertKind::Peak, 1, 0, -0.2);
+        acked.status = AlertStatus::Acked {
+            by: "x".to_string(),
+        };
+        let mut dismissed = event(1, AlertKind::Silence, 2, 0, -70.0);
+        dismissed.status = AlertStatus::Dismissed {
+            by: "x".to_string(),
+        };
+        let active = event(2, AlertKind::Scp, 3, 0, 75.0);
+        let events = [acked, dismissed, active];
+        let tints = card_tints(events.iter());
+        assert_eq!(tints.get(&1), None);
+        assert_eq!(tints.get(&2), None);
+        assert_eq!(tints.get(&3), Some(&AlertTint::Scp));
+    }
+
+    #[test]
+    fn badge_count_counts_only_active_not_acked_or_dismissed() {
+        let mut acked = event(0, AlertKind::Peak, 1, 0, -0.2);
+        acked.status = AlertStatus::Acked {
+            by: "x".to_string(),
+        };
+        let mut dismissed = event(1, AlertKind::Silence, 2, 0, -70.0);
+        dismissed.status = AlertStatus::Dismissed {
+            by: "x".to_string(),
+        };
+        let active = event(2, AlertKind::Scp, 3, 0, 75.0);
+        let events = [acked, dismissed, active];
+        assert_eq!(badge_count(events.iter()), 1);
+    }
+
+    fn channels() -> Vec<ChannelEntry> {
+        vec![
+            ChannelEntry {
+                id: 1,
+                name: "Anna".into(),
+            },
+            ChannelEntry {
+                id: 2,
+                name: "Ben".into(),
+            },
+        ]
+    }
+
+    #[test]
+    fn build_alert_rows_joins_channel_name_and_computes_age() {
+        let events = [event(0, AlertKind::Peak, 1, 480_000, -0.2)];
+        // now = at + 2s worth of samples at 48kHz.
+        let rows = build_alert_rows(events.iter(), &channels(), 480_000 + 96_000, 48_000);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].channel_label, "Ch 2 — Anna");
+        assert_eq!(rows[0].age, Duration::from_secs(2));
+        assert_eq!(rows[0].value_label, "-0.2 dBFS");
+        assert!(rows[0].ackable);
+        assert_eq!(rows[0].replay_at, events[0].replay_range.start);
+    }
+
+    #[test]
+    fn build_alert_rows_falls_back_to_bare_channel_number_when_unmatched() {
+        let events = [event(0, AlertKind::Scp, 99, 0, 75.0)];
+        let rows = build_alert_rows(events.iter(), &channels(), 0, 48_000);
+        assert_eq!(rows[0].channel_label, "Ch 100");
+    }
+
+    #[test]
+    fn build_alert_rows_age_saturates_at_zero_when_now_precedes_at() {
+        let events = [event(0, AlertKind::Peak, 1, 480_000, -0.2)];
+        let rows = build_alert_rows(events.iter(), &channels(), 0, 48_000);
+        assert_eq!(rows[0].age, Duration::ZERO);
+    }
+
+    #[test]
+    fn build_alert_rows_sorts_newest_first() {
+        let events = [
+            event(0, AlertKind::Peak, 1, 0, -0.2),
+            event(1, AlertKind::Silence, 2, 100, -70.0),
+            event(2, AlertKind::Scp, 1, 200, 75.0),
+        ];
+        let rows = build_alert_rows(events.iter(), &channels(), 1_000, 48_000);
+        assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), vec![2, 1, 0]);
+    }
+
+    #[test]
+    fn build_alert_rows_non_active_status_is_not_ackable() {
+        let mut acked = event(0, AlertKind::Peak, 1, 0, -0.2);
+        acked.status = AlertStatus::Acked {
+            by: "x".to_string(),
+        };
+        let rows = build_alert_rows(std::iter::once(&acked), &channels(), 0, 48_000);
+        assert!(!rows[0].ackable);
+        assert_eq!(rows[0].status_label, "Acked");
+    }
+
+    #[test]
+    fn format_age_formats_seconds_minutes_and_hours() {
+        assert_eq!(format_age(Duration::from_secs(45)), "45s");
+        assert_eq!(format_age(Duration::from_secs(134)), "2m14s");
+        assert_eq!(format_age(Duration::from_secs(3723)), "1h02m");
+    }
+}

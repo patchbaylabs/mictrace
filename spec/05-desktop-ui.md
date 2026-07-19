@@ -149,7 +149,8 @@ style, distinguishable from human notes. Search box filters live.
 Sidebar tab with badge count. Rows: kind icon, channel, age, peak value,
 `likely_cause` badge, [▶ replay] [ack]. "Ack all" with confirm. Alert sound
 configurable per kind (off / soft / loud) — sounds play locally on each location so
-the booth can be loud while the mix position stays silent.
+the booth can be loud while the mix position stays silent — is set from
+Settings→Alerts (§5.9), not from this panel.
 
 Alert detail view shows the rule-table diagnosis text and offers **[Contribute…]**,
 which opens the consent-gated fixture-export dialog (feature-only by default,
@@ -169,7 +170,8 @@ listen-through + rights affirmation to include audio) — see
   ("map 1:1", "shift by N").
 - **Network**: server name, port, paired clients list with permission toggles +
   revoke, pairing-code display.
-- **Alerts**: global thresholds with per-group override matrix.
+- **Alerts**: per-kind alert sound (off / soft / loud — §5.8); global thresholds
+  with per-group override matrix.
 - **Telemetry**: add/edit receiver sources (type, IP), binding table, live probe.
 
 ## 5.10 egui implementation notes

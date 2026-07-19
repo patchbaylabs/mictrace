@@ -1,15 +1,22 @@
 //! Minimal patch editor (spec/05-desktop-ui.md §5.9, TODO M1.9): two-column
 //! device-input ↔ channel mapping with a "map 1:1" bulk tool. Drag reordering
 //! and "shift by N" are v2/later-M1 niceties; this is the functional subset.
+//!
+//! Channel naming (pulled forward from its later-milestone home, see
+//! `TODO.md`'s cross-cutting entry) lives here too rather than as a separate
+//! screen: renaming is something an operator does while patching, not a
+//! standalone task, and the two-column grid already has a natural spot for
+//! it in the "Channel" column.
 
 use mictrace_core::patch::Patch;
 use mictrace_core::project::ChannelEntry;
 
-/// Renders the patch editor body into `ui`, mutating `patch` directly.
+/// Renders the patch editor body into `ui`, mutating `patch` and `channels`
+/// (names only — `id`/order are fixed) directly.
 pub fn show(
     ui: &mut egui::Ui,
     patch: &mut Patch,
-    channels: &[ChannelEntry],
+    channels: &mut [ChannelEntry],
     device_input_count: u16,
 ) {
     ui.horizontal(|ui| {
@@ -32,8 +39,12 @@ pub fn show(
             ui.strong("Device input");
             ui.end_row();
 
-            for channel in channels {
-                ui.label(&channel.name);
+            for channel in channels.iter_mut() {
+                ui.add(
+                    egui::TextEdit::singleline(&mut channel.name)
+                        .desired_width(140.0)
+                        .id_salt(("patch-channel-name", channel.id)),
+                );
                 let current = patch.input_for_channel(channel.id);
                 // `input` stays 0-indexed everywhere it touches `Patch`
                 // (matching the engine's device-ring indexing) — only the

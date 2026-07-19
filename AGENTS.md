@@ -74,7 +74,10 @@ telemetry ← server
   - `cargo xtask fixture new <class> <slug>` — scaffold a new fixture (stub)
   - `cargo xtask fixture import <file>` — import a `*.mtfixture` bundle (stub)
   - `cargo xtask fixture-gen` — synthesize fixtures at test time (stub)
-  - `cargo xtask calibrate` — sweep + generate `scp_defaults.rs` (stub)
+  - `cargo xtask calibrate [--check]` — sweep the synced corpus, per-class ROC, write
+    `crates/mictrace-engine/src/scp_defaults.rs` with corpus-hash provenance; `--check`
+    verifies it's reproducible (CI mode) without writing. Skips with a warning (exit 0)
+    instead of failing when the corpus isn't configured/synced.
 
 ## Testing Instructions
 
