@@ -72,6 +72,26 @@ impl Patch {
         }));
     }
 
+    /// Fills in a straight-through `device_input i -> channel i` mapping for
+    /// any `i` in `0..count` where *both* sides are still free, leaving
+    /// every existing entry (including any deliberate non-1:1 remapping)
+    /// untouched. Meant to be called whenever the exposed channel count
+    /// grows — a bigger input device selected, or Settings→Audio's Active
+    /// Input Channels cap raised — so newly-exposed channels get a sane
+    /// default instead of sitting unpatched (and reading silence) forever;
+    /// unlike `map_one_to_one` this never resets a patch the operator has
+    /// already hand-edited.
+    pub fn ensure_default_mapping(&mut self, count: u16) {
+        for i in 0..count {
+            if self.channel_for_input(i).is_none() && self.input_for_channel(i).is_none() {
+                self.entries.push(PatchEntry {
+                    device_input: i,
+                    channel: i,
+                });
+            }
+        }
+    }
+
     /// The lowest-numbered device input in `0..device_input_count` with no
     /// channel patched to it, if any — used to pick a spare input for the
     /// latency loopback test (TODO M1.10/M1.12) so it doesn't read from a
@@ -135,6 +155,47 @@ mod tests {
             assert_eq!(patch.channel_for_input(i), Some(i));
         }
         assert_eq!(patch.channel_for_input(99), None);
+    }
+
+    #[test]
+    fn ensure_default_mapping_fills_gaps_without_touching_existing_entries() {
+        // Started life as a 2-channel device (channels 0-1 mapped 1:1), then
+        // the operator switched to a bigger interface — channels 2..5 must
+        // pick up a straight-through default rather than staying silent.
+        let mut patch = Patch::new();
+        patch.map_one_to_one(2);
+        patch.ensure_default_mapping(6);
+        assert_eq!(patch.entries().len(), 6);
+        for i in 0..6 {
+            assert_eq!(patch.channel_for_input(i), Some(i));
+        }
+    }
+
+    #[test]
+    fn ensure_default_mapping_preserves_a_deliberate_non_1to1_remap() {
+        let mut patch = Patch::new();
+        patch.set(37, 0); // channel 0 deliberately fed by input 37, not 0
+        patch.ensure_default_mapping(4);
+        assert_eq!(
+            patch.input_for_channel(0),
+            Some(37),
+            "must not clobber an existing custom mapping"
+        );
+        // input 0 is free and channel 0 is already spoken for, so it stays
+        // unpatched rather than being force-assigned to channel 0.
+        assert_eq!(patch.channel_for_input(0), None);
+        for i in 1..4 {
+            assert_eq!(patch.channel_for_input(i), Some(i));
+        }
+    }
+
+    #[test]
+    fn ensure_default_mapping_is_idempotent() {
+        let mut patch = Patch::new();
+        patch.ensure_default_mapping(4);
+        let first = patch.clone();
+        patch.ensure_default_mapping(4);
+        assert_eq!(patch, first);
     }
 
     #[test]

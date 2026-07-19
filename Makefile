@@ -30,8 +30,11 @@ help:
 	@echo "  fixtures-import import a *.mtfixture bundle (FILE=...)"
 	@echo "  fixtures-gen    synthesize fixtures at test time"
 	@echo "  calibrate       sweep + generate scp_defaults.rs"
-	@echo "  mine            sweep per-track WAVs under DIR=... with the real SCP detector,"
-	@echo "                  writing an Audacity label-track sidecar per track"
+	@echo "  mine            sweep per-track WAVs under DIR=... (default: mineable/) with the"
+	@echo "                  real SCP detector, writing an Audacity label-track sidecar per"
+	@echo "                  track (THRESHOLD=... to override the mining-tuned default score,"
+	@echo "                  e.g. THRESHOLD=1 to over-fire more, or higher on a noisy show;"
+	@echo "                  MIN_DURATION=... to override the 0.3s candidate-length floor)"
 	@echo "  mine-extract    slice TRACK=... START=... END=... CLASS=... SLUG=... into a ready"
 	@echo "                  faults/<class>/NNN-slug/ fixture (ARGS=... for extra mine flags,"
 	@echo "                  e.g. ARGS=\"--labels labels.txt --lead-in 2\")"
@@ -152,8 +155,11 @@ fixtures-gen:
 calibrate:
 	cargo run -p xtask -- calibrate
 
+DIR ?= mineable
+
 mine:
-	cargo run -p xtask -- mine $(DIR)
+	cargo run -p xtask -- mine $(DIR) $(if $(THRESHOLD),--threshold $(THRESHOLD)) \
+		$(if $(MIN_DURATION),--min-duration $(MIN_DURATION))
 
 mine-extract:
 	cargo run -p xtask -- mine extract $(TRACK) $(START) $(END) $(CLASS) $(SLUG) $(ARGS)

@@ -5,7 +5,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use mictrace_core::alerts::{AlertConfig, AlertEngine, AlertEvent, ChannelReading};
+use mictrace_core::alerts::{
+    AlertConfig, AlertEngine, AlertEvent, AlertThresholds, ChannelReading,
+};
 use mictrace_core::diagnostics::LogRing;
 use mictrace_core::marked_events::{FeatureSlice, MarkedEvent};
 use mictrace_core::patch::Patch;
@@ -820,10 +822,26 @@ pub struct MictraceApp {
     /// (plain `&mut self` access, no `Arc<Mutex<>>` cross-closure relay
     /// needed) and toggled the same way those are.
     show_alerts_panel: bool,
-    /// Per-kind sound preference (spec/05 §5.8). Process-scoped only, same
-    /// caveat as `audio_settings` — no project/settings file to persist it
-    /// in yet.
-    alert_sound_settings: AlertSoundSettings,
+    /// Per-kind sound preference (spec/05 §5.8), edited from Settings→Alerts
+    /// (`settings::show_alerts`). `Arc<Mutex<>>` for the same reason
+    /// `audio_settings` is: the Settings deferred viewport's closure can't
+    /// call `&mut self` methods, so it mutates through this lock instead.
+    /// Process-scoped only, same caveat as `audio_settings` — no project/
+    /// settings file to persist it in yet.
+    alert_sound_settings: Arc<Mutex<AlertSoundSettings>>,
+    /// Global alert threshold overrides (spec/04 §4.3's `AlertThresholds`),
+    /// edited from Settings→Alerts (`settings::show_alerts`) -- today just
+    /// `scp_score` and the `Silence` pair (`silence_dbfs`/`silence_hold_s`);
+    /// `peak_dbfs`/`battery_min`/`rf_min_dbm` stay at
+    /// `AlertThresholds::default()` (no UI for those yet). `scp_score`'s
+    /// default (60) is a placeholder pending real calibration (M3.7,
+    /// spec/08 §8.8) -- with the shipped placeholder fusion weights, no
+    /// single isolated fault can cross 60 alone, so a session never sees a
+    /// live SCP alert unless an operator lowers this. Synced into
+    /// `session.alert_engine`'s live `AlertConfig` every `evaluate_alerts()`
+    /// call, same `Arc<Mutex<>>` cross-closure relay as
+    /// `alert_sound_settings`, same process-scoped-only caveat.
+    alert_thresholds: Arc<Mutex<AlertThresholds>>,
     /// Whether the panel's "Ack all" confirm ("Ack all open alerts?") is
     /// currently showing.
     alert_ack_all_confirm: bool,
@@ -881,6 +899,18 @@ fn resize_channels_for_device(
     }
 }
 
+/// Applies Settings→Audio's "Active input channels" cap (`AudioSettings::
+/// active_input_channels`) to the device's actual opened channel count,
+/// before that count reaches `resize_channels_for_device`. `None` (the
+/// default) passes the device count through unchanged — today's behavior of
+/// exposing every channel the device reports. Clamped to `1..=
+/// device_channel_count` so a stale setting from a previously-larger device
+/// can't ask for more channels than are actually open, and never down to 0
+/// (an empty grid).
+fn active_channel_count(device_channel_count: u16, active_input_channels: Option<u16>) -> u16 {
+    active_input_channels.map_or(device_channel_count, |n| n.clamp(1, device_channel_count))
+}
+
 impl MictraceApp {
     pub fn new(devices: Vec<DeviceInfo>, log_ring: LogRing, options: CliOptions) -> Self {
         let channel_count = devices
@@ -936,7 +966,8 @@ impl MictraceApp {
             pending_marked_events: Arc::new(Mutex::new(Vec::new())),
             window_sizes: Arc::new(Mutex::new(WindowSizes::default())),
             show_alerts_panel: false,
-            alert_sound_settings: AlertSoundSettings::default(),
+            alert_sound_settings: Arc::new(Mutex::new(AlertSoundSettings::default())),
+            alert_thresholds: Arc::new(Mutex::new(AlertThresholds::default())),
             alert_ack_all_confirm: false,
             show_big_ltc: false,
             big_ltc_always_on_top: Arc::new(AtomicBool::new(false)),
@@ -998,11 +1029,30 @@ impl MictraceApp {
                 // otherwise never touched again after `new()`).
                 let device_channel_count =
                     (host.input_rings().len() as u16).clamp(1, MAX_CHANNEL_COUNT);
+                // Settings→Audio's active-channel cap, if the operator set
+                // one — keeps unused Dante/interface inputs from ever
+                // getting a patch slot (and so a Silence alert) in the
+                // first place, rather than requiring them to be flipped to
+                // "Unpatched" one by one in the Patch Editor.
+                let capped_channel_count =
+                    active_channel_count(device_channel_count, settings.active_input_channels);
                 resize_channels_for_device(
                     &mut self.channels,
                     &mut self.focused_index,
-                    device_channel_count,
+                    capped_channel_count,
                 );
+                // `map_one_to_one` only ever runs once, at `new()`, sized to
+                // whatever device was the OS default at app launch —
+                // switching to a bigger device (or raising the Active Input
+                // Channels cap) afterward left every newly-exposed channel
+                // with no patch entry at all, so it read silence forever no
+                // matter what got selected. Backfilling here, rather than a
+                // full `map_one_to_one` reset, leaves any patch the operator
+                // already hand-edited alone.
+                self.patch
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .ensure_default_mapping(capped_channel_count);
                 let channel_count = self.channels.len();
 
                 // Low-memory guard (spec/01 §memory budget, M2.8): warn —
@@ -1362,6 +1412,15 @@ impl MictraceApp {
         let Some(session) = &mut self.audio else {
             return;
         };
+        // Re-synced every call (cheap: one struct copy) rather than only on
+        // change, matching `sound_settings`'s snapshot-read-each-time
+        // pattern below -- the settings viewport's closure can't call back
+        // into `session.alert_engine.config_mut()` directly, so this is the
+        // one place that relay actually lands.
+        session.alert_engine.config_mut().global = *self
+            .alert_thresholds
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let now = Instant::now();
         let dt_s = now.duration_since(session.alert_last_eval).as_secs_f32();
         session.alert_last_eval = now;
@@ -1403,7 +1462,11 @@ impl MictraceApp {
         // louder/later one is an acceptable simplification (every alert
         // still shows up in the panel and tints its card regardless of
         // whether its sound won the race).
-        let sounds = alerts_panel::sounds_for_newly_fired(fired.iter(), self.alert_sound_settings);
+        let sound_settings = *self
+            .alert_sound_settings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let sounds = alerts_panel::sounds_for_newly_fired(fired.iter(), sound_settings);
         if let Some(&(kind, level)) = sounds.last() {
             let samples = alerts_panel::chime_samples(kind, level, sample_rate);
             if !samples.is_empty() {
@@ -1442,12 +1505,7 @@ impl MictraceApp {
             .resizable(true)
             .default_size(340.0)
             .show(ui, |ui| {
-                actions = alerts_panel::show(
-                    ui,
-                    &rows,
-                    &mut self.alert_sound_settings,
-                    &mut self.alert_ack_all_confirm,
-                );
+                actions = alerts_panel::show(ui, &rows, &mut self.alert_ack_all_confirm);
             });
         for action in actions {
             self.apply_alert_action(action);
@@ -1489,6 +1547,9 @@ impl MictraceApp {
             alerts_panel::AlertAction::ReplayJump { channel, at } => {
                 self.handle_command(UiCommand::SoloChannel(channel));
                 self.handle_command(UiCommand::TransportSeek(at));
+            }
+            alerts_panel::AlertAction::Close => {
+                self.show_alerts_panel = false;
             }
         }
     }
@@ -3286,6 +3347,8 @@ impl eframe::App for MictraceApp {
         if self.show_settings {
             let devices = self.devices.clone();
             let audio_settings = self.audio_settings.clone();
+            let alert_sound_settings = self.alert_sound_settings.clone();
+            let alert_thresholds = self.alert_thresholds.clone();
             let audio_running = self.audio.is_some();
             let pending = self.pending_ui_commands.clone();
             let window_sizes = self.window_sizes.clone();
@@ -3323,8 +3386,21 @@ impl eframe::App for MictraceApp {
                         ctx.request_repaint_of(egui::ViewportId::ROOT);
                     }
                     egui::CentralPanel::default().show(ui, |ui| {
-                        let mut guard = audio_settings.lock().unwrap_or_else(|p| p.into_inner());
-                        settings::show(ui, &devices, &mut guard, audio_running);
+                        egui::ScrollArea::vertical()
+                            .id_salt("settings-scroll")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                let mut guard =
+                                    audio_settings.lock().unwrap_or_else(|p| p.into_inner());
+                                settings::show(ui, &devices, &mut guard, audio_running);
+                                ui.separator();
+                                let mut sound_guard = alert_sound_settings
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner());
+                                let mut thresholds_guard =
+                                    alert_thresholds.lock().unwrap_or_else(|p| p.into_inner());
+                                settings::show_alerts(ui, &mut sound_guard, &mut thresholds_guard);
+                            });
                     });
                 },
             );
@@ -3920,6 +3996,29 @@ mod tests {
         resize_channels_for_device(&mut channels, &mut focused_index, 2);
         assert_eq!(channels.len(), 2);
         assert_eq!(focused_index, 1, "focus must land inside the shrunk grid");
+    }
+
+    #[test]
+    fn active_channel_count_passes_the_device_count_through_when_unset() {
+        assert_eq!(active_channel_count(48, None), 48);
+    }
+
+    #[test]
+    fn active_channel_count_caps_to_the_operator_chosen_limit() {
+        assert_eq!(active_channel_count(48, Some(8)), 8);
+    }
+
+    #[test]
+    fn active_channel_count_clamps_a_stale_cap_from_a_bigger_device() {
+        // e.g. the operator set "8 of 48" on a Dante device, then switched to
+        // a 2-channel interface — the cap must not ask for more channels
+        // than are actually open.
+        assert_eq!(active_channel_count(2, Some(8)), 2);
+    }
+
+    #[test]
+    fn active_channel_count_never_caps_to_zero() {
+        assert_eq!(active_channel_count(48, Some(0)), 1);
     }
 
     #[test]

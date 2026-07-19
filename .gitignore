@@ -2,3 +2,5 @@
 target/
 .fixtures/
 *.mictrace.bak
+mineable/*.txt
+mineable/*.wav
