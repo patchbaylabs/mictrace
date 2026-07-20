@@ -12,7 +12,7 @@ or jump to the document you need:
 | ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------ |
 | [00-overview.md](00-overview.md)                 | Vision, feature list, goals/non-goals, glossary                                                              |
 | [01-architecture.md](01-architecture.md)         | Tech stack, workspace layout, threading model, latency budget                                                |
-| [02-audio-engine.md](02-audio-engine.md)         | Capture, ring buffers, instant replay, meters, SCP detector, LTC decode                                      |
+| [02-audio-engine.md](02-audio-engine.md)         | Capture, ring buffers, instant replay, meters, FD detector, LTC decode                                      |
 | [03-network-protocol.md](03-network-protocol.md) | Server/client model, discovery, control protocol, audio streaming                                            |
 | [04-data-model.md](04-data-model.md)             | Channels, groups, snapshots, actor profiles, notebook, alerts, persistence                                   |
 | [05-desktop-ui.md](05-desktop-ui.md)             | Windows and views: channel grid, timeline, LTC window, mic check, notebook                                   |
@@ -31,12 +31,12 @@ or jump to the document you need:
 - [ ] Mic Check mode (mark channels checked / unchecked)
 - [ ] Notebook mode (notes per mic / actor / performer)
 - [ ] LTC display on a channel + dedicated big LTC window
-- [x] SCP fault detector for broken mics and cables (clicks, dropouts, microphonics, moisture)
-- [ ] RF-aware fault classification (RF-link vs. hardware cause on SCP alerts)
+- [x] FD fault detector for broken mics and cables (clicks, dropouts, microphonics, moisture)
+- [ ] RF-aware fault classification (RF-link vs. hardware cause on FD alerts)
 - [ ] Mic inventory with per-asset health trends (capsule aging, drift → maintenance advisories)
 - [x] Freely configurable channel I/O and input patch
 - [ ] Timeline window: 5-minute history of level, quality, both RF antennas; actor profile with photo and notes
-- [ ] Alerts: peak, SCP, silence, receiver battery, low RF — adjustable thresholds
+- [ ] Alerts: peak, FD, silence, receiver battery, low RF — adjustable thresholds
 - [ ] Snapshots for channel-group members
 - [ ] Channel groups with adjustable colors
 

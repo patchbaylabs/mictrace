@@ -9,17 +9,17 @@
 //! and this module owns the state that geometry produces plus what it's for.
 //!
 //! Scope cuts (spec is normative):
-//! - The SCP lane (spec/05 §5.3 item 2) now plots a real per-channel score
-//!   series (TODO M3.15 wired SCP fusion into `engine_thread.rs`'s tick
+//! - The FD lane (spec/05 §5.3 item 2) now plots a real per-channel score
+//!   series (TODO M3.15 wired FD fusion into `engine_thread.rs`'s tick
 //!   loop and published it through `LatestTimeline`) — `app.rs` paints it
-//!   with `crate::viewmodel::scp_amplitudes`/`scp_score_fraction`, closing
+//!   with `crate::viewmodel::fd_amplitudes`/`fd_score_fraction`, closing
 //!   the M3.5-M3.7/M3.9-M3.13 "no live score series yet" cut those tasks'
 //!   own doc comments carried.
 //! - The RF A/RF B lane (spec/05 §5.3 item 3) needs telemetry (spec/04 §4.5,
 //!   M5.1) that doesn't exist anywhere in this codebase yet; TODO M3.13's own
-//!   task line only asks for the level + SCP lanes, so this is in line with
+//!   task line only asks for the level + FD lanes, so this is in line with
 //!   scope, not a cut made unilaterally here.
-//! - `FeatureSample`'s SCP-derived fields (`scp_score`, `moisture`,
+//! - `FeatureSample`'s FD-derived fields (`fd_score`, `moisture`,
 //!   `click_rate`, `hf_ratio`, `dropout`, `dc_offset`, `mute_stuck`,
 //!   `lf_thump`, `click_low`, `rattle`, `env_ceiling`) still sample as
 //!   neutral placeholders (`0.0`/`false`) in [`feature_samples_from_pcm`] —
@@ -28,7 +28,7 @@
 //!   *raw replay PCM*, which doesn't line up with the decimator's own
 //!   absolute 1-second point boundaries unless the range happens to start
 //!   exactly on one; joining the two is a distinct alignment problem this
-//!   task's own scope ("the 1 Hz timeline series + card SCP sparkline")
+//!   task's own scope ("the 1 Hz timeline series + card FD sparkline")
 //!   doesn't cover, so it stays cut. Only `rms_db`/`peak_db` (spec/02 §2.7's
 //!   decimator-owned level series) are real, computed straight from the
 //!   replay ring's own samples with the identical RMS/peak math
@@ -156,7 +156,7 @@ pub fn fault_class_options() -> impl Iterator<Item = Option<FaultClass>> {
 /// time — the caller's job to reject before offering "Create mark", but this
 /// stays total rather than panicking either way).
 ///
-/// SCP-derived fields sample as neutral placeholders — see this module's doc
+/// FD-derived fields sample as neutral placeholders — see this module's doc
 /// comment for why (a live 1 Hz score series exists as of TODO M3.15, but
 /// this function samples raw replay PCM, not that series, and joining the
 /// two is a distinct alignment problem left uncut here).
@@ -181,7 +181,7 @@ pub fn feature_samples_from_pcm(
             at: chunk_start,
             rms_db: amplitude_to_db(rms),
             peak_db: amplitude_to_db(peak),
-            scp_score: 0.0,
+            fd_score: 0.0,
             moisture: false,
             click_rate: 0.0,
             hf_ratio: 0.0,
@@ -255,10 +255,10 @@ mod tests {
     }
 
     #[test]
-    fn feature_samples_from_pcm_defaults_scp_fields_as_neutral_placeholders() {
+    fn feature_samples_from_pcm_defaults_fd_fields_as_neutral_placeholders() {
         let pcm = samples(&[0.5; 4]);
         let out = feature_samples_from_pcm(&pcm, 0, 4);
-        assert_eq!(out[0].scp_score, 0.0);
+        assert_eq!(out[0].fd_score, 0.0);
         assert!(!out[0].moisture);
         assert!(!out[0].dropout);
         assert!(!out[0].mute_stuck);

@@ -38,7 +38,7 @@ Full card contents:
 │ ▐▐▐▐▐▐▐▍  -18.2   ▲ -6.1   │ ← live RMS bar, value, peak-hold
 │ ▁▂▄▆▄▂▁▁▁▃▅▂▁▁▁▂▄▂▁▁▄▆▄▂▁  │ ← half-waveform: last ~60 s, flat when silent
 │ RF A ▂▄▆  B ▂▃▁   Q ●●●●○  │ ← live receiver telemetry: antennas + quality
-│ 🔋 74%   SCP ▁▁▂▁▆▁        │ ← battery, SCP sparkline
+│ 🔋 74%   FD ▁▁▂▁▆▁        │ ← battery, FD sparkline
 └────────────────────────────┘
 ```
 
@@ -63,7 +63,7 @@ Full card contents:
   a mirrored waveform at card size. Window ≈ last 60 s, re-decimated UI-side to the
   card's pixel width.
 - Colors: group color on the edge + name chip; alert states tint the whole card
-  (peak = red flash, SCP = amber, silence = blue-grey, battery/RF = badge icons).
+  (peak = red flash, FD = amber, silence = blue-grey, battery/RF = badge icons).
 - **Card clicks are moded by a global Solo toggle** (lives in the transport strip,
   keyboard `S`) — there is no per-card solo button:
   - **Solo mode armed**: a single click on a card toggles that channel in the
@@ -101,7 +101,7 @@ any open advisories.
 Body: stacked, time-aligned lanes over the last **5 minutes**, right edge = now:
 
 1. **Audio level** — min/max waveform from decimated series, alert markers pinned.
-2. **SCP score** — 0–100 area chart with the threshold line.
+2. **FD score** — 0–100 area chart with the threshold line.
 3. **RF A / RF B** — two overlaid lines (dBm) + quality as a background heat strip.
 
 Interactions: hover = crosshair with values at that instant; click = set replay cursor
@@ -151,6 +151,13 @@ Sidebar tab with badge count. Rows: kind icon, channel, age, peak value,
 configurable per kind (off / soft / loud) — sounds play locally on each location so
 the booth can be loud while the mix position stays silent — is set from
 Settings→Alerts (§5.9), not from this panel.
+
+An `AlertKind::Fd` row additionally shows its event capture buffer's status
+("capture 12.3 s" / "capture 65 s ⏹ truncated") and **[Export WAV]** / **[Discard
+capture]** actions for as long as a capture is open for it — including a `Cleared`
+row, which keeps its row for exactly this reason instead of disappearing the moment
+the alert clears (see [08-fault-detection.md](08-fault-detection.md) §8.10 for the
+buffer's lifecycle and bound).
 
 Alert detail view shows the rule-table diagnosis text and offers **[Contribute…]**,
 which opens the consent-gated fixture-export dialog (feature-only by default,

@@ -4,7 +4,7 @@
 //! [`crate::fixture_gate`] (shared with the fixture gate, M3.2); defaults-file
 //! codegen and provenance hashing are `xtask`'s job (repo automation, not an
 //! engine-crate concern per AGENTS.md's dependency direction) -- but the sweep
-//! itself needs [`crate::scp::ScpChannel`]/[`crate::scp::ScpFusion`], so it lives
+//! itself needs [`crate::fd::FdChannel`]/[`crate::fd::FdFusion`], so it lives
 //! here, next to them, and gets exercised by this module's own unit tests against
 //! in-memory fixtures (no `.fixtures/` corpus needed to prove the *mechanism*
 //! works -- `cargo xtask calibrate` still refuses to select real defaults from
@@ -14,15 +14,15 @@
 //! ## What's swept, and what isn't
 //!
 //! spec/08 §8.8's "what remains" free after physics-derived and self-normalizing
-//! baselines are excluded is exactly [`crate::scp::ScpConfig`]'s field list: `k`
+//! baselines are excluded is exactly [`crate::fd::FdConfig`]'s field list: `k`
 //! (`click_mad_k`, `click_low_envelope_k`), the feature-fusion weights, the
 //! default score threshold, and attack/release hysteresis. A full joint sweep
-//! over all fourteen `ScpConfig` fields is a combinatorial (and, for the nine
+//! over all fourteen `FdConfig` fields is a combinatorial (and, for the nine
 //! weights, continuous-simplex) optimization problem outside a v1 grid search's
 //! reach. [`default_candidate_grid`] sweeps the three parameters a fixture corpus
 //! can most directly falsify class-by-class -- `alert_threshold`, `click_mad_k`,
 //! `click_low_envelope_k` -- and holds the fusion weights/hysteresis at
-//! [`crate::scp::ScpConfig::default`]'s spec-documented placeholders. [`sweep`]
+//! [`crate::fd::FdConfig::default`]'s spec-documented placeholders. [`sweep`]
 //! itself is generic over *any* candidate list, though: extending the grid (or
 //! wiring in a proper multi-dimensional optimizer once a real corpus exists to
 //! justify the wall-clock cost) is a follow-up that doesn't need to touch it.
@@ -30,11 +30,11 @@
 //! ## Operating-point selection
 //!
 //! Per §8.8: "computes ROC curves per fault class, selects operating points that
-//! satisfy the acceptance gate (precision ≥ 0.9 / recall ≥ 0.8)". v1 SCP fuses
+//! satisfy the acceptance gate (precision ≥ 0.9 / recall ≥ 0.8)". v1 FD fuses
 //! every feature into one score with one global threshold (spec/02 §2.5) rather
 //! than a per-class classifier, so -- matching `fixture_gate.rs`'s own precedent
 //! for "per-class precision/recall" from a single shared detector -- "the
-//! operating point" here means one [`crate::scp::ScpConfig`] (including its
+//! operating point" here means one [`crate::fd::FdConfig`] (including its
 //! shared `alert_threshold`) that satisfies the gate *simultaneously* for every
 //! class the corpus has fixtures for. [`sweep`] scores every point on the grid
 //! against the whole corpus (that's the ROC: sweeping thresholds/`k`s and reading
@@ -43,23 +43,23 @@
 //! minimums -- the most robust point, not just the first one found -- ties broken
 //! deterministically toward the earlier candidate in the (fixed, ordered) grid.
 
+use crate::fd::{FdChannel, FdConfig, FdFusion};
 use crate::fixture_gate::{score_events, stream_events, ClassReport, LoadedFixture, RegionScore};
 use crate::meters::ChannelMeter;
-use crate::scp::{ScpChannel, ScpConfig, ScpFusion};
 use std::collections::BTreeMap;
 
-/// Builds a fresh per-fixture detector (`ChannelMeter` + `ScpChannel` +
-/// `ScpFusion`, all wired to `config` and `sample_rate`) that turns one raw
+/// Builds a fresh per-fixture detector (`ChannelMeter` + `FdChannel` +
+/// `FdFusion`, all wired to `config` and `sample_rate`) that turns one raw
 /// block into "did the fused score cross `config.alert_threshold`" -- the same
 /// three-stage pipeline `tick.rs` will eventually wire live (M3.9), just driven
 /// by [`crate::fixture_gate::stream_events`] instead of the engine's ring
 /// buffer. `rms_db` is read off `ChannelMeter` (spec/02 §2.4's windowed RMS),
-/// matching `scp.rs`'s own doc note that `moisture`'s RMS input is "the block
+/// matching `fd.rs`'s own doc note that `moisture`'s RMS input is "the block
 /// RMS the host already meters", not a second RMS computed ad hoc.
-fn detector_for(sample_rate: u32, config: ScpConfig) -> impl FnMut(&[f32]) -> bool {
+fn detector_for(sample_rate: u32, config: FdConfig) -> impl FnMut(&[f32]) -> bool {
     let mut meter = ChannelMeter::new(0, sample_rate);
-    let mut channel = ScpChannel::with_config(0, sample_rate, config);
-    let mut fusion = ScpFusion::with_config(0, config);
+    let mut channel = FdChannel::with_config(0, sample_rate, config);
+    let mut fusion = FdFusion::with_config(0, config);
     move |block: &[f32]| {
         let rms_db = meter.process_block(block).rms_db;
         let features = channel.process_block(block, None);
@@ -72,12 +72,12 @@ fn detector_for(sample_rate: u32, config: ScpConfig) -> impl FnMut(&[f32]) -> bo
     }
 }
 
-/// One candidate [`ScpConfig`] evaluated against the corpus: its per-class
+/// One candidate [`FdConfig`] evaluated against the corpus: its per-class
 /// reports and whether it clears the §8.8 acceptance gate for *every* class
 /// that has fixtures.
 #[derive(Debug, Clone)]
 pub struct CandidateOutcome {
-    pub config: ScpConfig,
+    pub config: FdConfig,
     pub reports: Vec<ClassReport>,
     /// `true` iff `reports` is non-empty and every class in it meets the
     /// gate -- a corpus with zero labeled fault classes can never produce a
@@ -103,7 +103,7 @@ pub fn evaluate_candidate(
     tolerance_s: f64,
     min_precision: f64,
     min_recall: f64,
-    config: ScpConfig,
+    config: FdConfig,
 ) -> CandidateOutcome {
     let mut by_class: BTreeMap<String, RegionScore> = BTreeMap::new();
     let mut clean_false_positives = 0u32;
@@ -159,9 +159,9 @@ pub struct SweepOutcome {
 }
 
 impl SweepOutcome {
-    /// The chosen candidate's [`ScpConfig`], if the sweep found one that
+    /// The chosen candidate's [`FdConfig`], if the sweep found one that
     /// clears the acceptance gate for every class.
-    pub fn chosen_config(&self) -> Option<&ScpConfig> {
+    pub fn chosen_config(&self) -> Option<&FdConfig> {
         self.chosen.map(|i| &self.evaluated[i].config)
     }
 }
@@ -179,7 +179,7 @@ pub fn sweep(
     tolerance_s: f64,
     min_precision: f64,
     min_recall: f64,
-    candidates: &[ScpConfig],
+    candidates: &[FdConfig],
 ) -> SweepOutcome {
     let evaluated: Vec<CandidateOutcome> = candidates
         .iter()
@@ -221,22 +221,22 @@ fn choose_best(evaluated: &[CandidateOutcome]) -> Option<usize> {
 /// The default grid [`sweep`] runs (see the module doc's "What's swept, and
 /// what isn't"): every combination of a handful of alert thresholds and the
 /// two free `k` multipliers, weights/hysteresis held at
-/// [`ScpConfig::default`]. Ordered ascending by threshold-then-`click_mad_k`-
+/// [`FdConfig::default`]. Ordered ascending by threshold-then-`click_mad_k`-
 /// then-`click_low_envelope_k` so [`sweep`]'s tie-break (earlier candidate
 /// wins) prefers the lowest threshold, then the lowest `k`s, among equally
 /// robust points -- the most sensitive operating point that's still
 /// equally-well-supported by the corpus.
-pub fn default_candidate_grid() -> Vec<ScpConfig> {
+pub fn default_candidate_grid() -> Vec<FdConfig> {
     const THRESHOLDS: [f32; 7] = [20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0];
     const CLICK_MAD_KS: [f32; 3] = [6.0, 8.0, 10.0];
     const CLICK_LOW_KS: [f32; 3] = [4.0, 6.0, 8.0];
 
-    let base = ScpConfig::default();
+    let base = FdConfig::default();
     let mut out = Vec::with_capacity(THRESHOLDS.len() * CLICK_MAD_KS.len() * CLICK_LOW_KS.len());
     for &threshold in &THRESHOLDS {
         for &click_mad_k in &CLICK_MAD_KS {
             for &click_low_envelope_k in &CLICK_LOW_KS {
-                out.push(ScpConfig {
+                out.push(FdConfig {
                     alert_threshold: threshold,
                     click_mad_k,
                     click_low_envelope_k,
@@ -394,9 +394,9 @@ mod tests {
     fn debug_max_score() {
         let fixtures = small_corpus();
         for threshold in [0.5f32, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 5.0, 8.0] {
-            let config = ScpConfig {
+            let config = FdConfig {
                 alert_threshold: threshold,
-                ..ScpConfig::default()
+                ..FdConfig::default()
             };
             let outcome = evaluate_candidate(
                 &fixtures,
@@ -428,9 +428,9 @@ mod tests {
         // recalled (verified against `debug_max_score`'s sweep below: recall
         // is 1.0 through threshold 2.5 and only degrades from 3.0 up as the
         // hysteresis-smoothed score decays between the two dropouts).
-        let config = ScpConfig {
+        let config = FdConfig {
             alert_threshold: 2.0,
-            ..ScpConfig::default()
+            ..FdConfig::default()
         };
         let outcome = evaluate_candidate(
             &fixtures,
@@ -458,9 +458,9 @@ mod tests {
         // must fail (a detector that never fires can never satisfy recall
         // >= 0.8).
         let fixtures = small_corpus();
-        let config = ScpConfig {
+        let config = FdConfig {
             alert_threshold: 1000.0,
-            ..ScpConfig::default()
+            ..FdConfig::default()
         };
         let outcome = evaluate_candidate(
             &fixtures,
@@ -484,7 +484,7 @@ mod tests {
             0.25,
             ACCEPTANCE_MIN_PRECISION,
             ACCEPTANCE_MIN_RECALL,
-            ScpConfig::default(),
+            FdConfig::default(),
         );
         assert!(
             !outcome.meets_gate,
@@ -502,17 +502,17 @@ mod tests {
         // strictly larger. `unreachable` clearly can't. Exact margins
         // verified empirically (see `satisfiable_corpus`'s doc comment);
         // asserted unconditionally here, not guarded behind `if let`.
-        let permissive = ScpConfig {
+        let permissive = FdConfig {
             alert_threshold: 1.0,
-            ..ScpConfig::default()
+            ..FdConfig::default()
         };
-        let moderate = ScpConfig {
+        let moderate = FdConfig {
             alert_threshold: 3.0,
-            ..ScpConfig::default()
+            ..FdConfig::default()
         };
-        let unreachable = ScpConfig {
+        let unreachable = FdConfig {
             alert_threshold: 1000.0,
-            ..ScpConfig::default()
+            ..FdConfig::default()
         };
         let candidates = [permissive, moderate, unreachable];
 
@@ -562,13 +562,13 @@ mod tests {
         // matching one, not the second, proving the tie-break is
         // deterministic rather than "whichever happened to be found last".
         let fixtures = satisfiable_corpus();
-        let config = ScpConfig {
+        let config = FdConfig {
             alert_threshold: 1.0,
-            ..ScpConfig::default()
+            ..FdConfig::default()
         };
-        let unreachable = ScpConfig {
+        let unreachable = FdConfig {
             alert_threshold: 1000.0,
-            ..ScpConfig::default()
+            ..FdConfig::default()
         };
         let candidates = [config, unreachable, config];
 
@@ -603,9 +603,9 @@ mod tests {
     /// particular margin spread.
     fn outcome_with(threshold: f32, meets_gate: bool, margin: f64) -> CandidateOutcome {
         CandidateOutcome {
-            config: ScpConfig {
+            config: FdConfig {
                 alert_threshold: threshold,
-                ..ScpConfig::default()
+                ..FdConfig::default()
             },
             reports: vec![],
             meets_gate,
@@ -660,13 +660,13 @@ mod tests {
     fn sweep_returns_none_when_no_candidate_meets_the_gate() {
         let fixtures = small_corpus();
         let candidates = [
-            ScpConfig {
+            FdConfig {
                 alert_threshold: 1000.0,
-                ..ScpConfig::default()
+                ..FdConfig::default()
             },
-            ScpConfig {
+            FdConfig {
                 alert_threshold: 2000.0,
-                ..ScpConfig::default()
+                ..FdConfig::default()
             },
         ];
         let outcome = sweep(
@@ -692,7 +692,7 @@ mod tests {
         assert_eq!(a.len(), 7 * 3 * 3);
         // Every candidate keeps the default fusion weights/hysteresis --
         // only threshold/k vary in v1's grid (see the module doc).
-        let default_config = ScpConfig::default();
+        let default_config = FdConfig::default();
         for candidate in &a {
             assert_eq!(
                 candidate.weight_click_rate,

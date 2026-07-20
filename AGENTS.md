@@ -33,7 +33,7 @@ crates/
   mictrace-desktop/    # egui/eframe app; runs as Server or Client. Bin: `mictrace`.
   mictrace-ffi/        # UniFFI bindings for iOS (wraps mictrace-core + client net).
 xtask/                 # `cargo xtask` repo automation: fixture sync/scaffold/import,
-                       # SCP calibration, synthetic fixture generation.
+                       # FD calibration, synthetic fixture generation.
 apps/ios/              # Xcode project, links mictrace-ffi via XCFramework (not yet built).
 spec/                  # Normative design specification — read this first.
 fixtures.lock          # Pins the separate mictrace-fixtures corpus repo (revision + hash).
@@ -75,7 +75,7 @@ telemetry ← server
   - `cargo xtask fixture import <file>` — import a `*.mtfixture` bundle (stub)
   - `cargo xtask fixture-gen` — synthesize fixtures at test time (stub)
   - `cargo xtask calibrate [--check]` — sweep the synced corpus, per-class ROC, write
-    `crates/mictrace-engine/src/scp_defaults.rs` with corpus-hash provenance; `--check`
+    `crates/mictrace-engine/src/fd_defaults.rs` with corpus-hash provenance; `--check`
     verifies it's reproducible (CI mode) without writing. Skips with a warning (exit 0)
     instead of failing when the corpus isn't configured/synced.
 

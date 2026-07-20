@@ -172,7 +172,7 @@ mod tests {
                 at: 48_000,
                 rms_db: -18.0,
                 peak_db: -9.0,
-                scp_score: 72.0,
+                fd_score: 72.0,
                 moisture: true,
                 click_rate: 1.5,
                 hf_ratio: 0.2,

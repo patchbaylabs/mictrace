@@ -216,7 +216,7 @@ pub fn show(
 }
 
 /// Renders the Settings→Alerts body into `ui`, grouped by [`AlertKind`]
-/// (Peak / SCP / Silence) rather than by control type -- each kind's sound
+/// (Peak / FD / Silence) rather than by control type -- each kind's sound
 /// preference (spec/05 §5.8's "Alert sound configurable per kind (off /
 /// soft / loud)") sits next to its own threshold sliders, so tuning one
 /// kind's behavior stays in one place instead of split across a "Sound"
@@ -240,14 +240,14 @@ pub fn show_alerts(
     sound_row(ui, sound_settings, AlertKind::Peak);
 
     ui.separator();
-    ui.label("SCP");
-    sound_row(ui, sound_settings, AlertKind::Scp);
-    ui.add(egui::Slider::new(&mut thresholds.scp_score, 0..=100).text("threshold (score)"));
+    ui.label("FD");
+    sound_row(ui, sound_settings, AlertKind::Fd);
+    ui.add(egui::Slider::new(&mut thresholds.fd_score, 0..=100).text("threshold (score)"));
     ui.label(
         "The shipped default (60) is a placeholder pending real calibration against a \
          fault corpus (spec/08 §8.8) -- with the placeholder fusion weights, no single \
-         isolated fault can cross it alone, so SCP alerts effectively never fire at 60. \
-         Lower this to see live SCP activity before calibration lands; expect more false \
+         isolated fault can cross it alone, so FD alerts effectively never fire at 60. \
+         Lower this to see live FD activity before calibration lands; expect more false \
          positives the lower it goes (cargo xtask mine's own mining-tuned default is 1.5, \
          deliberately over-firing so nothing gets missed for a human to curate).",
     );
