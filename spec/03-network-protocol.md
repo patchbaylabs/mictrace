@@ -62,6 +62,19 @@ advertises its own version in mDNS so the client can warn before connecting. All
 `#[non_exhaustive]`; unknown-variant tolerance via postcard's forward-compat pattern
 (wrap deltas in tagged bytes).
 
+Wire details (v1, `mictrace-proto`):
+
+- Control frames: 4-byte little-endian `u32` length prefix + postcard bytes; 16 MiB
+  frame cap (a corrupt/hostile length prefix drops the connection, it can't resync).
+- Datagram header: postcard-encoded `{ seq: u32, clock: u64 }` (varint on the wire)
+  directly followed by the payload — no length prefix, QUIC datagrams self-frame.
+- `StateDelta` is a tagged envelope `{ kind: u16, payload: bytes }` — the envelope
+  always decodes; an unrecognized `kind` surfaces as a skippable `Unknown`, so old
+  receivers survive new delta kinds without a stream error.
+- `StateSnapshot` v1 carries what exists today: channels (id/name/mic-check), patch
+  entries, open alerts, marked events. Groups/snapshots/mic inventory/notebook join
+  the struct (`#[non_exhaustive]`) as their M5.x tasks land.
+
 ## 3.4 Audio streaming (server → client)
 
 - Encoder: **Opus**, 48 kHz, mono (dual-mono selections downmix), **20 ms frames**,

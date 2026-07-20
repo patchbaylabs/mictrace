@@ -1,0 +1,622 @@
+//! Shared wire types (spec/03-network-protocol.md §3.3).
+//!
+//! `mictrace-proto` is a leaf crate (AGENTS.md's dependency direction:
+//! `proto ← core`, never the reverse) so it cannot import
+//! `mictrace_engine`/`mictrace_core` types directly — every type below is
+//! this crate's own, wire-friendly mirror of a domain type that lives in
+//! one of those crates. Each doc comment names exactly what it mirrors and
+//! any deliberate scope cut versus the live entity; wiring these back to
+//! the real types (`From`/`TryFrom` conversions) is M4.5's job, not this
+//! one's.
+//!
+//! A few of the entities spec/04 describes (`Group`, `Notebook`,
+//! `MicAsset`, the full `Channel`) don't exist in `mictrace-core` yet —
+//! `mictrace_core::alerts`/`marked_events` already established the
+//! convention of a plain integer-id placeholder type for these (`GroupId`,
+//! `MicAssetId`, `NotebookEntryId`); the same placeholders are repeated
+//! here so the wire shapes those modules already commit to don't have to
+//! change twice.
+//!
+//! ## `#[non_exhaustive]`
+//! Every public enum here is `#[non_exhaustive]` (spec/03 §3.3's own
+//! literal instruction). For structs it's applied selectively: types that
+//! mirror an entity likely to grow new fields as the corresponding
+//! `mictrace-core`/`mictrace-engine` model fills in ([`AlertEvent`],
+//! [`ChannelPatch`], [`ChannelSnapshot`], [`StateSnapshot`],
+//! [`MarkedEvent`], [`MeterBatch`], [`TimelineBatch`], [`LtcFrame`]) carry
+//! it, each with a `new()` constructor since `#[non_exhaustive]` blocks
+//! external struct-literal construction; small, already-finished
+//! coordinate-like records that mirror a stable, already-frozen engine
+//! struct ([`TimeRange`], [`crate::framing::DatagramHeader`],
+//! [`PatchEntry`], [`MeterFrame`], [`TimelineChannelPoint`],
+//! [`LtcTimecode`], [`FeatureSample`] — see its own doc comment) don't,
+//! since plain construction ergonomics matter more than forward-compat for
+//! those and a real shape change there is a `PROTO_VER` bump either way.
+
+use std::ops::Range;
+
+use serde::{Deserialize, Serialize};
+
+/// `mictrace_core::patch::ChannelId`.
+pub type ChannelId = u16;
+
+/// `mictrace_core::alerts::SampleTime` — samples since engine start, the
+/// universal timestamp (spec/03 §3.5).
+pub type SampleTime = u64;
+
+/// `mictrace_core::alerts::AlertEvent::id`.
+pub type AlertId = u64;
+
+/// Placeholder for `mictrace_core::marked_events::MicAssetId` (spec/04
+/// §4.7's `MicAsset` entity lands M5.7).
+pub type MicAssetId = u32;
+
+/// Placeholder for `mictrace_core::marked_events::NotebookEntryId` (spec/04
+/// §4.1's `Notebook` lands M5.11).
+pub type NotebookEntryId = u64;
+
+/// `mictrace_core::marked_events::MarkedEventId`.
+pub type MarkedEventId = u64;
+
+/// Placeholder for spec/04 §4.4's group-scoped `Snapshot` id — `Group`
+/// (spec/04 §4.1) doesn't exist in `mictrace-core` yet (lands M5.9,
+/// matching `mictrace_core::alerts::GroupId`'s identical placeholder
+/// deviation).
+pub type SnapshotId = u32;
+
+/// Placeholder id for spec/04 §4.1's `ActorProfile`, referenced by
+/// [`NoteTarget::Actor`]. `ActorProfile` doesn't exist as a `mictrace-core`
+/// entity yet (lands alongside the full `Channel`, M5.x).
+pub type ActorId = u32;
+
+/// Absolute sample-time span (start, exclusive end), the wire form of
+/// `std::ops::Range<SampleTime>` (`mictrace_core::marked_events::SampleRange`,
+/// `AlertEvent::replay_range`). A dedicated struct rather than `Range`
+/// itself: postcard/serde can encode `Range` fine, but a fixed two-field
+/// struct is a stable, explicit wire shape that doesn't ride on serde's own
+/// (unrelated-to-us) choices for a std type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimeRange {
+    pub start: SampleTime,
+    pub end: SampleTime,
+}
+
+impl TimeRange {
+    pub fn new(start: SampleTime, end: SampleTime) -> Self {
+        Self { start, end }
+    }
+}
+
+impl From<Range<SampleTime>> for TimeRange {
+    fn from(r: Range<SampleTime>) -> Self {
+        Self {
+            start: r.start,
+            end: r.end,
+        }
+    }
+}
+
+impl From<TimeRange> for Range<SampleTime> {
+    fn from(t: TimeRange) -> Self {
+        t.start..t.end
+    }
+}
+
+/// A display name a client identifies itself/its operator by. Placeholder
+/// for spec/04's `ClientName` — that type doesn't exist anywhere in the
+/// codebase yet (`mictrace_core::alerts::AlertStatus::Acked::by` and
+/// `mictrace_core::marked_events::MarkedEvent::author` both use plain
+/// `String` today with a doc comment noting `ClientName` "is introduced
+/// with M4's network/proto layer"). This *is* that introduction; wiring
+/// `mictrace-core`'s `String` fields to this alias is M4.5.
+pub type ClientName = String;
+
+/// spec/03 §3.3's `Command::Hello { ..., kind }`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum ClientKind {
+    Desktop,
+    Ios,
+}
+
+/// spec/04 §4.2's mic-check lifecycle: `Unchecked -> Checked { by, at }`,
+/// plus `Attention` ("checked but has an issue"). `mictrace-core` doesn't
+/// track per-channel mic-check state yet (no task lands it before M4), so
+/// every [`ChannelSnapshot::mic_check`] this crate's callers can currently
+/// produce reads `Unchecked` — the type exists now so the wire shape is
+/// stable once that tracking is added.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum CheckState {
+    Unchecked,
+    Checked { by: ClientName, at: SampleTime },
+    Attention,
+}
+
+/// spec/04 §4.1's Notebook entry `target: Channel | Actor | Show`. `Notebook`
+/// itself doesn't exist in `mictrace-core` yet (lands M5.11) — see this
+/// module's doc comment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum NoteTarget {
+    Channel(ChannelId),
+    Actor(ActorId),
+    Show,
+}
+
+/// `mictrace_core::marked_events::FaultClass` — spec/08 §8.1's 14-row
+/// taxonomy, table order, mirrored variant-for-variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum FaultClass {
+    SolderIntermittent,
+    CableStrain,
+    ConnectorOxidation,
+    LavMicrophonics,
+    LooseCapsule,
+    Moisture,
+    Condensation,
+    RfCompander,
+    RfHit,
+    TxLimiter,
+    SquelchMute,
+    CapsuleAging,
+    DiaphragmFatigue,
+    ResonanceDrift,
+}
+
+/// `mictrace_core::alerts::AlertKind`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum AlertKind {
+    Peak,
+    Fd,
+    Silence,
+    Battery,
+    LowRf,
+}
+
+/// `mictrace_core::alerts::LikelyCause`. "No telemetry bound -> `Unknown`"
+/// is spec's own v1 default (`mictrace_core::alerts` doc comment), mirrored
+/// here as `#[default]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum LikelyCause {
+    #[default]
+    Unknown,
+    RfLink,
+    Hardware,
+}
+
+/// `mictrace_core::alerts::AlertStatus` — spec/04 §4.3's
+/// `Active -> Acked { by } | Dismissed { by } -> Cleared` lifecycle.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum AlertStatus {
+    Active,
+    Acked { by: ClientName },
+    Dismissed { by: ClientName },
+    Cleared,
+}
+
+/// `mictrace_core::alerts::AlertEvent`, field-for-field.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct AlertEvent {
+    pub id: AlertId,
+    pub kind: AlertKind,
+    pub channel: ChannelId,
+    pub at: SampleTime,
+    /// The metric that crossed the threshold: peak dBFS for `Peak`, RMS
+    /// dBFS for `Silence`, the 0..=100 FD score for `Fd`.
+    pub value: f32,
+    pub replay_range: TimeRange,
+    pub likely_cause: LikelyCause,
+    pub status: AlertStatus,
+}
+
+impl AlertEvent {
+    /// `#[non_exhaustive]` blocks struct-literal construction from outside
+    /// this crate (new fields may be added without a breaking change), so
+    /// downstream construction (M4.5's `mictrace-core` glue, and this
+    /// crate's own integration tests) goes through this constructor.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        id: AlertId,
+        kind: AlertKind,
+        channel: ChannelId,
+        at: SampleTime,
+        value: f32,
+        replay_range: TimeRange,
+        likely_cause: LikelyCause,
+        status: AlertStatus,
+    ) -> Self {
+        Self {
+            id,
+            kind,
+            channel,
+            at,
+            value,
+            replay_range,
+            likely_cause,
+            status,
+        }
+    }
+}
+
+/// `mictrace_engine::mixbus::ListenSelection`. Engine channel indices are
+/// `u32` (an internal implementation choice, kept general); the wire form
+/// follows `mictrace-core`'s client-facing [`ChannelId`] (`u16`) instead,
+/// matching every other wire type here — 128 channels always fits, so the
+/// narrowing is lossless in practice. `Multi`'s trim map is a `Vec` of
+/// pairs rather than the engine's `HashMap`: `HashMap` iteration order is
+/// unspecified, which would make wire bytes (and golden-byte tests)
+/// non-deterministic for no benefit here.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum ListenSelection {
+    #[default]
+    None,
+    Solo(ChannelId),
+    Multi(Vec<(ChannelId, f32)>),
+}
+
+impl ListenSelection {
+    pub fn solo(channel: ChannelId) -> Self {
+        Self::Solo(channel)
+    }
+
+    pub fn multi(trims: impl IntoIterator<Item = (ChannelId, f32)>) -> Self {
+        Self::Multi(trims.into_iter().collect())
+    }
+}
+
+/// `mictrace_core::patch::PatchEntry`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatchEntry {
+    pub device_input: u16,
+    pub channel: ChannelId,
+}
+
+/// `Command::EditChannel`'s payload. `mictrace_core::project::ChannelEntry`
+/// only has `{ id, name }` today — the full `Channel` entity (actor,
+/// receiver_link, mic_link, ltc_source, alert_overrides, color; spec/04
+/// §4.1) lands with later M5.x tasks. Only `name` is edit-able over the
+/// wire for now; every field here is `Option` so new ones can be added
+/// without a breaking change once the entity grows.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ChannelPatch {
+    pub name: Option<String>,
+}
+
+impl ChannelPatch {
+    pub fn new(name: Option<String>) -> Self {
+        Self { name }
+    }
+}
+
+/// One channel's client-visible state inside a [`StateSnapshot`]/
+/// [`crate::delta::DeltaPayload::ChannelUpdated`] — the wire mirror of
+/// `mictrace_core::project::ChannelEntry` plus a mic-check placeholder (see
+/// [`CheckState`]'s doc comment).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ChannelSnapshot {
+    pub id: ChannelId,
+    pub name: String,
+    pub mic_check: CheckState,
+}
+
+impl ChannelSnapshot {
+    pub fn new(id: ChannelId, name: String, mic_check: CheckState) -> Self {
+        Self {
+            id,
+            name,
+            mic_check,
+        }
+    }
+}
+
+/// One 1 Hz sample of `mictrace_core::marked_events::FeatureSample`,
+/// field-for-field. Not `#[non_exhaustive]`: unlike this crate's other wire
+/// structs, this one mirrors an already-stable `mictrace-core` type that
+/// itself isn't `#[non_exhaustive]`, and its 13-field shape is exactly
+/// spec/08 §8.2's fixed feature vector — a `new()` taking 13 positional
+/// arguments would be worse ergonomics than plain struct-literal
+/// construction (available to every crate, not just this one, precisely
+/// because it isn't marked non-exhaustive).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct FeatureSample {
+    pub at: SampleTime,
+    pub rms_db: f32,
+    pub peak_db: f32,
+    pub fd_score: f32,
+    pub moisture: bool,
+    pub click_rate: f32,
+    pub hf_ratio: f32,
+    pub dropout: bool,
+    pub dc_offset: f32,
+    pub mute_stuck: bool,
+    pub lf_thump: f32,
+    pub click_low: f32,
+    pub rattle: f32,
+    pub env_ceiling: bool,
+}
+
+/// `mictrace_core::marked_events::MarkedEvent`. `features` flattens
+/// `FeatureSlice { samples: Vec<FeatureSample> }` to a plain
+/// `Vec<FeatureSample>` — that wrapper struct exists in `mictrace-core` only
+/// to give the series a named type for `impl`s (`FromIterator`, etc.); on
+/// the wire it carries no information a bare `Vec` doesn't.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct MarkedEvent {
+    pub id: MarkedEventId,
+    pub channel: ChannelId,
+    pub mic: Option<MicAssetId>,
+    pub range: TimeRange,
+    pub class: Option<FaultClass>,
+    pub features: Vec<FeatureSample>,
+    pub author: ClientName,
+    pub at: SampleTime,
+    pub note: Option<NotebookEntryId>,
+}
+
+impl MarkedEvent {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        id: MarkedEventId,
+        channel: ChannelId,
+        mic: Option<MicAssetId>,
+        range: TimeRange,
+        class: Option<FaultClass>,
+        features: Vec<FeatureSample>,
+        author: ClientName,
+        at: SampleTime,
+        note: Option<NotebookEntryId>,
+    ) -> Self {
+        Self {
+            id,
+            channel,
+            mic,
+            range,
+            class,
+            features,
+            author,
+            at,
+            note,
+        }
+    }
+}
+
+/// One channel's reading inside a [`MeterBatch`] datagram —
+/// `mictrace_engine::meters::MeterFrame`, with `channel` narrowed from the
+/// engine's `u32` index to the wire's [`ChannelId`] (see
+/// [`ListenSelection`]'s doc comment for why that's lossless here).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MeterFrame {
+    pub channel: ChannelId,
+    pub rms_db: f32,
+    pub peak_db: f32,
+    pub clip: bool,
+}
+
+/// spec/03 §3.2's 30 Hz meters datagram payload. Sits after a
+/// [`crate::framing::DatagramHeader`] on the wire (the header, not this
+/// struct, carries the timestamp/sequence — see `framing`'s module doc).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct MeterBatch {
+    pub frames: Vec<MeterFrame>,
+}
+
+impl MeterBatch {
+    pub fn new(frames: Vec<MeterFrame>) -> Self {
+        Self { frames }
+    }
+}
+
+/// One channel's 1 Hz point inside a [`TimelineBatch`] —
+/// `mictrace_engine::decimate::TimelinePoint`'s three fields plus the
+/// channel id the engine's per-channel decimator instance doesn't need to
+/// carry itself.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TimelineChannelPoint {
+    pub channel: ChannelId,
+    pub rms_db: f32,
+    pub peak_db: f32,
+    pub fd_score: f32,
+}
+
+/// spec/03 §3.2's 1 Hz timeline datagram payload: every channel's point for
+/// one absolute 1 Hz index
+/// (`mictrace_engine::decimate::ChannelDecimator`'s `points_end`-style
+/// absolute indexing, spec/02 §2.7).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct TimelineBatch {
+    pub index: u64,
+    pub points: Vec<TimelineChannelPoint>,
+}
+
+impl TimelineBatch {
+    pub fn new(index: u64, points: Vec<TimelineChannelPoint>) -> Self {
+        Self { index, points }
+    }
+}
+
+/// `mictrace_engine::ltc::LtcTimecode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct LtcTimecode {
+    pub hours: u8,
+    pub minutes: u8,
+    pub seconds: u8,
+    pub frames: u8,
+}
+
+/// `mictrace_engine::ltc::Fps`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum Fps {
+    Fps24,
+    Fps25,
+    /// 30000/1001 fps, drop-frame numbering.
+    Fps2997Df,
+    Fps30,
+}
+
+/// `mictrace_engine::ltc::LtcFrame`, field-for-field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct LtcFrame {
+    pub hms_f: LtcTimecode,
+    pub fps: Fps,
+    pub drop_frame: bool,
+    pub locked: bool,
+    pub user_bits: u32,
+    pub age_frames: u32,
+}
+
+impl LtcFrame {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        hms_f: LtcTimecode,
+        fps: Fps,
+        drop_frame: bool,
+        locked: bool,
+        user_bits: u32,
+        age_frames: u32,
+    ) -> Self {
+        Self {
+            hms_f,
+            fps,
+            drop_frame,
+            locked,
+            user_bits,
+            age_frames,
+        }
+    }
+}
+
+/// `Event::Welcome`'s payload — the v1 slice of spec/04's `Project` a
+/// client can actually render today. Scoped to what exists in
+/// `mictrace-core` right now (channels/patch entries, alerts, marked
+/// events); `Group`, `Snapshot`, `MicInventory`, and `Notebook` (spec/04
+/// §4.1) aren't in this snapshot because none of them are `mictrace-core`
+/// entities yet — each lands with its own later M5.x task and joins this
+/// struct non-breaking (it's `#[non_exhaustive]`) when it does.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct StateSnapshot {
+    pub channels: Vec<ChannelSnapshot>,
+    pub patch: Vec<PatchEntry>,
+    /// Not-yet-`Cleared` alerts (`mictrace_core::alerts::AlertEngine::open_events`)
+    /// — what the alerts panel shows (spec/05 §5.8); full history isn't
+    /// snapshot state a fresh client needs to render.
+    pub alerts: Vec<AlertEvent>,
+    pub marked_events: Vec<MarkedEvent>,
+}
+
+impl StateSnapshot {
+    pub fn new(
+        channels: Vec<ChannelSnapshot>,
+        patch: Vec<PatchEntry>,
+        alerts: Vec<AlertEvent>,
+        marked_events: Vec<MarkedEvent>,
+    ) -> Self {
+        Self {
+            channels,
+            patch,
+            alerts,
+            marked_events,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn round_trip<T>(value: &T) -> T
+    where
+        T: Serialize + for<'de> Deserialize<'de>,
+    {
+        let bytes = postcard::to_allocvec(value).expect("encode");
+        postcard::from_bytes(&bytes).expect("decode")
+    }
+
+    #[test]
+    fn time_range_round_trips_and_converts_from_std_range() {
+        let range: TimeRange = (10u64..20u64).into();
+        assert_eq!(range, TimeRange::new(10, 20));
+        assert_eq!(round_trip(&range), range);
+        let std_range: Range<SampleTime> = range.into();
+        assert_eq!(std_range, 10..20);
+    }
+
+    #[test]
+    fn listen_selection_default_is_none() {
+        assert_eq!(ListenSelection::default(), ListenSelection::None);
+    }
+
+    #[test]
+    fn likely_cause_default_is_unknown() {
+        assert_eq!(LikelyCause::default(), LikelyCause::Unknown);
+    }
+
+    #[test]
+    fn state_snapshot_round_trips_with_nested_alert_and_marked_event() {
+        let snapshot = StateSnapshot {
+            channels: vec![ChannelSnapshot {
+                id: 3,
+                name: "Lav 12".into(),
+                mic_check: CheckState::Checked {
+                    by: "Cole".into(),
+                    at: 480_000,
+                },
+            }],
+            patch: vec![PatchEntry {
+                device_input: 37,
+                channel: 3,
+            }],
+            alerts: vec![AlertEvent {
+                id: 1,
+                kind: AlertKind::Fd,
+                channel: 3,
+                at: 480_000,
+                value: 72.5,
+                replay_range: TimeRange::new(430_000, 720_000),
+                likely_cause: LikelyCause::Hardware,
+                status: AlertStatus::Acked { by: "Dana".into() },
+            }],
+            marked_events: vec![MarkedEvent {
+                id: 9,
+                channel: 3,
+                mic: Some(7),
+                range: TimeRange::new(48_000, 96_000),
+                class: Some(FaultClass::Moisture),
+                features: vec![FeatureSample {
+                    at: 48_000,
+                    rms_db: -18.0,
+                    peak_db: -9.0,
+                    fd_score: 72.0,
+                    moisture: true,
+                    click_rate: 1.5,
+                    hf_ratio: 0.2,
+                    dropout: false,
+                    dc_offset: 0.0,
+                    mute_stuck: false,
+                    lf_thump: 0.0,
+                    click_low: 0.0,
+                    rattle: 0.0,
+                    env_ceiling: false,
+                }],
+                author: "tech2".into(),
+                at: 60_000,
+                note: Some(123),
+            }],
+        };
+        assert_eq!(round_trip(&snapshot), snapshot);
+    }
+}

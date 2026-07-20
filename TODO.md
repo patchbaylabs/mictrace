@@ -900,8 +900,40 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
 
 ## M4 — Network: server + desktop clients (spec/07 §M4, spec/03)
 
-- [ ] **M4.1** `proto`: `Command`/`Event` enums (03 §3.3 incl. `AckAlert` verdict +
+- [x] (2026-07-20) **M4.1** `proto`: `Command`/`Event` enums (03 §3.3 incl. `AckAlert` verdict +
       `MarkFault`), postcard codecs, `proto_ver`, round-trip + backward-compat tests
+      _(New modules `error`/`framing`/`types`/`delta`/`command`/`event` in
+      `mictrace-proto`; deps stay serde + postcard + thiserror only (dep tree
+      verified clean). Because proto is a leaf, `types.rs` defines wire mirrors of
+      the engine/core domain types rather than importing them — each doc comment
+      names exactly what it mirrors (`ChannelId = u16`, `SampleTime`/`AlertId` =
+      u64, all matching core; `ListenSelection::Multi` is `Vec<(ChannelId, f32)>`
+      instead of the engine's `HashMap<u32, f32>` for deterministic wire bytes;
+      engine's `u32` channel indices narrow to the wire `u16`, lossless at ≤128
+      ch); `From`/`TryFrom` glue to the real types is deliberately M4.5's job.
+      Placeholder ids (`SnapshotId`, `ActorId`, `MicAssetId`, `NotebookEntryId`,
+      `ClientName = String`) follow `mictrace_core::alerts`/`marked_events`'s
+      established convention for entities that land M5.x. `PROTO_VER: u16 = 1`.
+      Every public enum `#[non_exhaustive]`; growth-prone wire structs too (each
+      with a `new()` since the attribute blocks external struct literals).
+      Framing per 03 §3.2: 4-byte LE u32 length prefix + `FrameDecoder`
+      tolerating arbitrary chunk boundaries, 16 MiB cap rejected before
+      allocation; datagrams are a postcard `DatagramHeader{seq, clock}` +
+      payload, with wrapping serial-number `is_stale` (full jitter policy is
+      M4.6). `StateDelta` is a tagged envelope `{kind: u16, payload: Vec<u8>}` —
+      postcard isn't self-describing, so the envelope always decodes and an
+      unrecognized `kind` surfaces as skippable `DeltaPayload::Unknown` instead
+      of a stream-killing error (spec/03's "wrap deltas in tagged bytes").
+      `StateSnapshot` v1 scoped to what core has today (channels/patch/open
+      alerts/marked events), each absence documented with the M5.x task that
+      lands it. spec/03 §3.3 gained a "Wire details (v1)" block documenting the
+      concretized framing/envelope/snapshot scope (X.5). 43 proto tests:
+      per-variant round-trips, framing split/partial/oversize cases, wraparound
+      staleness, unknown-delta-kind tolerance, and frozen golden-byte tests for
+      representative Command/Event encodings (a diff there = wire break =
+      `PROTO_VER` bump). Unused pre-staged `serde_json` dev-dep dropped.
+      Implemented by a Sonnet 5 subagent; wire-mirror claims verified against
+      the real engine/core types at review.)_
 - [ ] **M4.2** QUIC server (quinn): control streams + unreliable datagrams, one port
       (03); TLS self-signed + TOFU
 - [ ] **M4.3** Pairing: 6-digit code display, client TOFU store, paired-clients list +
