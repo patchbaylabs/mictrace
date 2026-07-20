@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
-# Repo automation: SCP calibration, fixture sync/scaffold/import, synthetic
+# Repo automation: FD calibration, fixture sync/scaffold/import, synthetic
 # fixture-gen (spec/08-fault-detection.md §8.8-8.9).
 [dependencies]
 anyhow = { workspace = true }

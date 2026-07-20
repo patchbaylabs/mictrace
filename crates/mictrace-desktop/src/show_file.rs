@@ -130,7 +130,7 @@ mod tests {
             name: "Lav 12".into(),
         });
         show.audio_settings.input_device = Some("Scarlett 18i20".into());
-        show.alert_thresholds.scp_score = 42;
+        show.alert_thresholds.fd_score = 42;
         show.alert_sound_settings.peak = crate::alerts_panel::SoundLevel::Off;
 
         show.save(&path).expect("save");
@@ -150,6 +150,73 @@ mod tests {
         assert_eq!(loaded.audio_settings, AudioSettings::default());
         assert_eq!(loaded.alert_thresholds, AlertThresholds::default());
         assert_eq!(loaded.alert_sound_settings, AlertSoundSettings::default());
+        let _ = fs::remove_file(&path);
+    }
+
+    /// End-to-end back-compat: a full show file written by a pre-rename
+    /// build, exercising the old `scp`/`scp_score` names across every field
+    /// and struct in the object graph at once (`AlertThresholds.scp_score`,
+    /// `AlertSoundSettings.scp`, and a `marked_events` entry's embedded
+    /// `FeatureSample.scp_score`) — the individual per-struct alias tests in
+    /// `mictrace_core::alerts`/`marked_events` each cover one struct in
+    /// isolation and would not have caught the `AlertSoundSettings.scp` gap
+    /// this test was added to guard against, since a real show file nests
+    /// all of these together.
+    #[test]
+    fn full_pre_rename_show_file_loads_with_old_names_mapped() {
+        let path = temp_path("full-pre-rename.mictrace");
+        let json = r#"{
+            "patch": {"entries": []},
+            "channels": [{"id": 1, "name": "Lav 12"}],
+            "marked_events": [{
+                "id": 1,
+                "channel": 1,
+                "mic": null,
+                "range": {"start": 0, "end": 100},
+                "class": null,
+                "features": {"samples": [{
+                    "at": 50,
+                    "rms_db": -20.0,
+                    "peak_db": -12.0,
+                    "scp_score": 42.5,
+                    "moisture": false,
+                    "click_rate": 0.0,
+                    "hf_ratio": 0.5,
+                    "dropout": false,
+                    "dc_offset": 0.0,
+                    "mute_stuck": false,
+                    "lf_thump": 0.0,
+                    "click_low": 0.0,
+                    "rattle": 0.0,
+                    "env_ceiling": false
+                }]},
+                "author": "tech1",
+                "at": 50,
+                "note": null
+            }],
+            "alert_thresholds": {
+                "peak_dbfs": -1.0,
+                "scp_score": 42,
+                "silence_dbfs": -60.0,
+                "silence_hold_s": 10,
+                "battery_min": 20,
+                "rf_min_dbm": -85
+            },
+            "alert_sound_settings": {"peak": "Loud", "scp": "Soft", "silence": "Soft"}
+        }"#;
+        fs::write(&path, json).expect("write pre-rename json");
+
+        let loaded = ShowFile::load(&path).expect("a full pre-rename show file must still load");
+        assert_eq!(loaded.alert_thresholds.fd_score, 42);
+        assert_eq!(
+            loaded.alert_sound_settings.fd,
+            crate::alerts_panel::SoundLevel::Soft
+        );
+        assert_eq!(
+            loaded.project.marked_events[0].features.samples[0].fd_score,
+            42.5
+        );
+
         let _ = fs::remove_file(&path);
     }
 }

@@ -5,6 +5,7 @@
 
 pub mod calibrate;
 pub mod decimate;
+pub mod fd;
 pub mod fixture;
 pub mod fixture_gate;
 pub mod fixture_gen;
@@ -14,7 +15,6 @@ pub mod mine;
 pub mod mixbus;
 pub mod replay;
 pub mod ring;
-pub mod scp;
 pub mod tick;
 pub mod transport;
 
