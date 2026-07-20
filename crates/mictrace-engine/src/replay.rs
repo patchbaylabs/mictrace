@@ -39,7 +39,11 @@ use std::sync::Arc;
 /// Rolling window length (spec/02 §2.3: "Rolling 300 s per channel").
 pub const REPLAY_SECONDS: u64 = 300;
 
-const BYTES_PER_SAMPLE: usize = 2;
+/// `pub(crate)`: [`crate::fd_capture`]'s `FdCapture::export_wav` reuses this
+/// (and the WAV-writing helpers below it) verbatim rather than duplicating
+/// the mono-16-bit-PCM format, so the two capture kinds' exported files are
+/// byte-for-byte the same shape.
+pub(crate) const BYTES_PER_SAMPLE: usize = 2;
 
 /// Bytes one channel's ring occupies for `window_secs` at `sample_rate`
 /// (spec/01 §memory budget: "48 000 Hz × 2 B × 300 s = 28.8 MB per
@@ -62,7 +66,7 @@ pub fn i16_to_f32(sample: i16) -> f32 {
     f32::from(sample) / 32767.0
 }
 
-fn invalid_input(msg: String) -> io::Error {
+pub(crate) fn invalid_input(msg: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg)
 }
 
@@ -148,15 +152,19 @@ impl ReplayHandle {
 
 /// A canonical PCM WAV header is exactly 44 bytes: `RIFF` chunk header +
 /// `fmt ` chunk (16-byte PCM layout) + `data` chunk header.
-const WAV_HEADER_BYTES: usize = 44;
+pub(crate) const WAV_HEADER_BYTES: usize = 44;
 /// RIFF chunk size excludes the 8-byte `RIFF`+size prefix, so it is the
 /// remaining 36 header bytes plus the data payload.
-const WAV_RIFF_OVERHEAD: u32 = WAV_HEADER_BYTES as u32 - 8;
+pub(crate) const WAV_RIFF_OVERHEAD: u32 = WAV_HEADER_BYTES as u32 - 8;
 
 /// Canonical 44-byte header for a mono 16-bit PCM WAV stream. `byte_rate`
 /// is `sample_rate * BYTES_PER_SAMPLE`, pre-computed (checked) by the
 /// caller so this stays infallible.
-fn wav_header(sample_rate: u32, byte_rate: u32, data_bytes: u32) -> [u8; WAV_HEADER_BYTES] {
+pub(crate) fn wav_header(
+    sample_rate: u32,
+    byte_rate: u32,
+    data_bytes: u32,
+) -> [u8; WAV_HEADER_BYTES] {
     let mut header = [0u8; WAV_HEADER_BYTES];
     header[0..4].copy_from_slice(b"RIFF");
     header[4..8].copy_from_slice(&(WAV_RIFF_OVERHEAD + data_bytes).to_le_bytes());
@@ -177,7 +185,7 @@ fn wav_header(sample_rate: u32, byte_rate: u32, data_bytes: u32) -> [u8; WAV_HEA
 /// Staging path for an atomic WAV export: a hidden sibling of `path` (same
 /// directory, so the final `rename` never crosses a filesystem), made unique
 /// by pid plus a process-wide counter so concurrent exports never collide.
-fn wav_staging_path(path: &Path) -> io::Result<PathBuf> {
+pub(crate) fn wav_staging_path(path: &Path) -> io::Result<PathBuf> {
     static EXPORT_SEQ: AtomicU64 = AtomicU64::new(0);
     let name = path.file_name().ok_or_else(|| {
         invalid_input(format!(
@@ -199,7 +207,11 @@ fn wav_staging_path(path: &Path) -> io::Result<PathBuf> {
 /// — the write-new-then-rename idiom, so `path` itself is only ever touched
 /// by the final atomic rename. Split out so `export_wav` can clean up
 /// `staging` on any error with a single `inspect_err`.
-fn write_staged_then_rename(staging: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_staged_then_rename(
+    staging: &Path,
+    path: &Path,
+    bytes: &[u8],
+) -> io::Result<()> {
     let mut file = File::create(staging)?;
     file.write_all(bytes)?;
     // Contents reach disk before the rename publishes them, so a power cut
@@ -351,7 +363,12 @@ impl ReplayWriter {
 /// appends as they land, and [`read_at`](Self::read_at) re-validates against
 /// the reserve cursor after copying, so a read the writer overwrote
 /// mid-copy is discarded (returns 0) instead of surfacing torn samples.
-#[derive(Debug)]
+/// `Clone`: cheap (an `Arc` clone plus two `Copy` fields) — callers that
+/// need to hold onto a reader alongside other per-consumer state (rather
+/// than re-`open`ing from a handle every time) can just keep an owned clone,
+/// e.g. `mictrace-desktop`'s FD capture store, which pairs one reader with
+/// each open [`crate::fd_capture::FdCapture`] it polls.
+#[derive(Debug, Clone)]
 pub struct ReplayReader {
     ring: Arc<ReplayRing>,
     capacity_samples: u64,

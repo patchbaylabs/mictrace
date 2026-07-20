@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use mictrace_core::alerts::{
-    AlertConfig, AlertEngine, AlertEvent, AlertThresholds, ChannelReading,
+    AlertConfig, AlertEngine, AlertEvent, AlertKind, AlertThresholds, ChannelReading,
 };
 use mictrace_core::diagnostics::LogRing;
 use mictrace_core::marked_events::{FeatureSlice, MarkedEvent};
@@ -117,6 +117,13 @@ struct AudioSession {
     /// `waveforms`: a fresh session starts with a clean alert history rather
     /// than carrying stale events across a Stop/Start.
     alert_engine: AlertEngine,
+    /// FD event capture buffers (spec/08 §8.10 "FD event capture buffer", TODO
+    /// M3.17): one per open `AlertKind::Fd` event, independent of `replay`
+    /// above — filled starting 5 s before the alert fired so a technician
+    /// can inspect the onset even after `replay`'s rolling window has
+    /// overwritten it. Session-scoped like `alert_engine`/`replay`: frees
+    /// itself when the session drops.
+    fd_captures: crate::fd_capture_store::FdCaptureStore,
     /// Wall-clock time of the last `evaluate_alerts` call, driving the
     /// `ChannelReading::dt_s` the hysteresis dwell timers integrate against
     /// (the UI's evaluation cadence isn't fixed — see that field's doc
@@ -1415,6 +1422,7 @@ impl MictraceApp {
             replay_ram_bytes,
             replay_low_memory,
             alert_engine: AlertEngine::new(sample_rate, AlertConfig::default()),
+            fd_captures: crate::fd_capture_store::FdCaptureStore::default(),
             alert_last_eval: Instant::now(),
             marked_events: Vec::new(),
             next_marked_event_id: 1,
@@ -1669,6 +1677,30 @@ impl MictraceApp {
             fired.extend(session.alert_engine.evaluate(&reading));
         }
         drop(channels_guard);
+
+        // FD event capture buffers (spec/08 §8.10 "FD event capture buffer", TODO
+        // M3.17): a rising-edge Fd alert starts one from that channel's
+        // replay ring (skipped, with a warning, when the channel has none —
+        // low-memory mode, spec/02 §2.3/M2.8); every open capture then gets
+        // polled (or frozen, once its alert clears) on this same
+        // evaluate-alerts cadence, matching `alert_engine.evaluate` above.
+        // This runs regardless of whether anything newly fired *this* call
+        // -- captures already open still need polling on an otherwise-quiet
+        // frame.
+        for event in fired.iter().filter(|e| e.kind == AlertKind::Fd) {
+            match session.replay.open_reader(u32::from(event.channel)) {
+                Ok(reader) => session.fd_captures.begin(event.id, &reader, event.at),
+                Err(err) => {
+                    tracing::warn!(
+                        "no FD capture for alert {} on channel {}: {err}",
+                        event.id,
+                        event.channel
+                    );
+                }
+            }
+        }
+        session.fd_captures.advance(&session.alert_engine);
+
         if fired.is_empty() {
             return;
         }
@@ -1696,15 +1728,36 @@ impl MictraceApp {
 
     /// Renders the alerts sidebar (spec/05 §5.1's "Sidebar: Groups / Alerts
     /// / Notebook", spec/05 §5.8) when open, and always returns this frame's
-    /// open (non-`Cleared`) alert events regardless of whether the panel is
-    /// showing — the grid's card tinting (spec/05 §5.2) needs them whether
-    /// or not the sidebar is open. Called before the central grid panel so
-    /// the docked panel claims its slice of `ui` first.
+    /// alert events regardless of whether the panel is showing — the grid's
+    /// card tinting (spec/05 §5.2) needs them whether or not the sidebar is
+    /// open. Mostly `AlertEngine::open_events()` (non-`Cleared`), plus any
+    /// `Cleared` FD event that still has an open capture (spec/08 §8.10:
+    /// "the technician hasn't necessarily looked at it yet") — otherwise a
+    /// frozen capture's row would vanish the instant its alert clears,
+    /// leaving it with no Export/Discard surface at all. The join is against
+    /// `fd_captures.info()`, capped at `FdCaptureStore::FD_CAPTURE_MAX_EVENTS`
+    /// (16), rather than `AlertEngine::all_events()` — cheap regardless of
+    /// how many alerts a long show has raised. `card_tints`/`badge_count`
+    /// both only count `Active` events anyway, so folding these extra
+    /// `Cleared` rows in here doesn't change either of those. Called before
+    /// the central grid panel so the docked panel claims its slice of `ui`
+    /// first.
     fn render_alerts_panel(&mut self, ui: &mut egui::Ui) -> Vec<AlertEvent> {
         let events: Vec<AlertEvent> = self
             .audio
             .as_ref()
-            .map(|session| session.alert_engine.open_events().cloned().collect())
+            .map(|session| {
+                let mut events: Vec<AlertEvent> =
+                    session.alert_engine.open_events().cloned().collect();
+                for (id, ..) in session.fd_captures.info() {
+                    if !events.iter().any(|e| e.id == id) {
+                        if let Some(event) = session.alert_engine.event(id) {
+                            events.push(event.clone());
+                        }
+                    }
+                }
+                events
+            })
             .unwrap_or_default();
         if !self.show_alerts_panel {
             return events;
@@ -1712,11 +1765,25 @@ impl MictraceApp {
 
         let channels_guard = self.channels.lock().unwrap_or_else(|p| p.into_inner());
         let rows = self.audio.as_ref().map_or_else(Vec::new, |session| {
+            let fd_captures: HashMap<u64, alerts_panel::FdCaptureVm> = session
+                .fd_captures
+                .info()
+                .map(|(id, duration_secs, truncated)| {
+                    (
+                        id,
+                        alerts_panel::FdCaptureVm {
+                            duration_secs,
+                            truncated,
+                        },
+                    )
+                })
+                .collect();
             alerts_panel::build_alert_rows(
                 events.iter(),
                 &channels_guard,
                 session.transport_view.snapshot().live_edge,
                 session.capture.sample_rate(),
+                &fd_captures,
             )
         });
         drop(channels_guard);
@@ -1752,6 +1819,12 @@ impl MictraceApp {
                     let _ = session
                         .alert_engine
                         .dismiss(id, alerts_panel::LOCAL_OPERATOR);
+                    // spec/08 §8.10 "FD event capture buffer": Dismiss is the
+                    // technician's "not a real fault" verdict (§8.5's own
+                    // ack/dismiss labeling), so any FD capture open for this
+                    // alert is freed right away rather than waiting for the
+                    // session to end.
+                    session.fd_captures.remove(id);
                 }
             }
             alerts_panel::AlertAction::AckAll(ids) => {
@@ -1772,7 +1845,56 @@ impl MictraceApp {
             alerts_panel::AlertAction::Close => {
                 self.show_alerts_panel = false;
             }
+            alerts_panel::AlertAction::ExportFdCapture(id) => {
+                self.export_fd_capture(id);
+            }
+            alerts_panel::AlertAction::FreeCapture(id) => {
+                if let Some(session) = &mut self.audio {
+                    session.fd_captures.remove(id);
+                }
+            }
         }
+    }
+
+    /// The alerts panel's per-FD-row "Export WAV" button (spec/08 §"FD event
+    /// capture buffer"): pops a native Save-As dialog (blocking, same
+    /// click-handler-thread convention `export_channel_to`'s own callers
+    /// use for the scrub window's Export button) and writes the exact bytes
+    /// [`mictrace_engine::fd_capture::FdCapture::export_wav`] produces on a
+    /// background thread, same as every other export path in this file.
+    /// Silently does nothing if the capture was already freed (e.g. a
+    /// double-click racing a Dismiss) — there is nothing left to export.
+    fn export_fd_capture(&mut self, id: u64) {
+        let Some(session) = &self.audio else {
+            return;
+        };
+        let Some(capture) = session.fd_captures.get(id).cloned() else {
+            self.set_export_status("No FD capture available for that alert");
+            return;
+        };
+        let channel = session
+            .alert_engine
+            .event(id)
+            .map(|e| u32::from(e.channel))
+            .unwrap_or(0);
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Export FD capture audio")
+            .set_directory(export_output_dir())
+            .set_file_name(format!("mictrace-fd-ch{:03}-alert{id}.wav", channel + 1))
+            .add_filter("WAV audio", &["wav"])
+            .save_file()
+        else {
+            return;
+        };
+        self.set_export_status("Exporting FD capture…");
+        let status = self.export_status.clone();
+        std::thread::spawn(move || {
+            let message = match capture.export_wav(&path) {
+                Ok(()) => format!("Exported to {}", path.display()),
+                Err(err) => format!("Export failed: {err}"),
+            };
+            *status.lock().unwrap_or_else(|p| p.into_inner()) = Some(message);
+        });
     }
 
     fn handle_command(&mut self, cmd: UiCommand) {

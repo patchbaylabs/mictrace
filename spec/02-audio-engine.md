@@ -64,6 +64,10 @@ Rolling **300 s** per channel, always recording, playback while recording contin
 - Safety: replay is transient — gone when the app exits. Anything worth keeping is
   exported to WAV ("pin" = export); nothing replay-related is ever written to disk
   otherwise.
+- A second, independent buffer — the **FD event capture buffer** (`fd_capture.rs`,
+  [08-fault-detection.md](08-fault-detection.md) §8.10) — copies a channel's audio out
+  of this ring starting 5 s before an FD alert fires, so the fault onset survives even
+  after this 300 s ring has rolled past it.
 
 ## 2.4 Meters (`meters.rs`)
 

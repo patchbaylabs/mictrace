@@ -152,6 +152,13 @@ configurable per kind (off / soft / loud) — sounds play locally on each locati
 the booth can be loud while the mix position stays silent — is set from
 Settings→Alerts (§5.9), not from this panel.
 
+An `AlertKind::Fd` row additionally shows its event capture buffer's status
+("capture 12.3 s" / "capture 65 s ⏹ truncated") and **[Export WAV]** / **[Discard
+capture]** actions for as long as a capture is open for it — including a `Cleared`
+row, which keeps its row for exactly this reason instead of disappearing the moment
+the alert clears (see [08-fault-detection.md](08-fault-detection.md) §8.10 for the
+buffer's lifecycle and bound).
+
 Alert detail view shows the rule-table diagnosis text and offers **[Contribute…]**,
 which opens the consent-gated fixture-export dialog (feature-only by default,
 listen-through + rights affirmation to include audio) — see
