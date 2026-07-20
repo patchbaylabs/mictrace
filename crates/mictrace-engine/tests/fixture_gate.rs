@@ -6,7 +6,7 @@
 //! precision/recall against the §8.8 acceptance gate (precision ≥ 0.9,
 //! recall ≥ 0.8).
 //!
-//! `scp.rs` -- the real detector -- doesn't exist yet (lands in M3.5), and
+//! `fd.rs` -- the real detector -- doesn't exist yet (lands in M3.5), and
 //! `fixtures.lock` today pins a scaffold-only revision of the corpus with no
 //! audio in it yet (M3.4 is the human task that records the seed corpus). So
 //! in *this* repo state the corpus reads as unsynced/empty either way, and
@@ -16,7 +16,7 @@
 //! cover the harness's actual scoring behavior against a synthetic in-memory
 //! corpus, since that doesn't depend on `mictrace-fixtures` existing at all.
 //!
-//! Once M3.5 lands `scp.rs` and M3.4 lands real recordings, swap
+//! Once M3.5 lands `fd.rs` and M3.4 lands real recordings, swap
 //! `placeholder_detector` below for the real fused-score threshold crossing.
 
 use mictrace_engine::fixture_gate::{
@@ -40,9 +40,9 @@ fn fixture_gate_runs_against_the_synced_corpus_or_skips_with_a_warning() {
         DEFAULT_BLOCK_LEN,
         DEFAULT_OVERLAP_TOLERANCE_S,
         || {
-            // Placeholder until M3.5's scp.rs lands: never fires. Real per-class
+            // Placeholder until M3.5's fd.rs lands: never fires. Real per-class
             // precision/recall assertions only matter once this is the real
-            // fused SCP score crossing its threshold.
+            // fused FD score crossing its threshold.
             |_block: &[f32]| false
         },
     )
@@ -52,7 +52,7 @@ fn fixture_gate_runs_against_the_synced_corpus_or_skips_with_a_warning() {
         GateOutcome::Skipped { reason } => {
             eprintln!(
                 "WARNING: fixture gate skipped -- {reason}\n\
-                 (expected until M3.4 lands real recordings and M3.5 lands scp.rs)"
+                 (expected until M3.4 lands real recordings and M3.5 lands fd.rs)"
             );
         }
         GateOutcome::Complete { reports } => {

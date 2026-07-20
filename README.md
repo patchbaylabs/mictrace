@@ -31,7 +31,7 @@ mictrace is built for exactly that job.
 - **Instant Replay** — rolling 5-minute buffer per channel; scrub and replay while
   recording continues
 - **Metering** — RMS + peak per channel, peak-hold, clip detection
-- **SCP detector** — continuous per-channel fault scoring for crackles, dropouts,
+- **FD detector** — continuous per-channel fault scoring for crackles, dropouts,
   handling noise, and moisture ingress, cross-checked against RF telemetry to tell
   mic-side faults from RF-link problems
 - **Mic health tracking** — per-asset fingerprints across shows surface slow failures
@@ -42,7 +42,7 @@ mictrace is built for exactly that job.
   actor photo and notes
 - **Receiver telemetry** — battery, RF A/B, level, and quality from Shure and
   Sennheiser wireless receivers (pluggable)
-- **Alerts** — peak, SCP, silence, low battery, low RF, with adjustable thresholds per
+- **Alerts** — peak, FD, silence, low battery, low RF, with adjustable thresholds per
   channel or group
 - **Mic Check mode, Notebook, channel groups, snapshots, input patch** — the rest of
   the day-to-day A2 toolkit
@@ -84,7 +84,7 @@ telemetry ← server
 | `mictrace-telemetry`  | Wireless receiver integrations (Shure, Sennheiser), pluggable.                                 |
 | `mictrace-desktop`    | `egui`/`eframe` app; runs as Server or Client. Binary: `mictrace`.                              |
 | `mictrace-ffi`        | UniFFI bindings for iOS (wraps `mictrace-core` + client networking).                            |
-| `xtask`               | Repo automation: fixture sync/scaffold/import, SCP calibration, synthetic fixture generation.  |
+| `xtask`               | Repo automation: fixture sync/scaffold/import, FD calibration, synthetic fixture generation.  |
 
 `mictrace-engine` and `mictrace-proto` never transitively depend on heavy crates
 (`cpal`, `eframe`, `egui`, `tokio`, `quinn`, `opus`, `mdns-sd`, `rusqlite`, `reqwest`,
@@ -120,7 +120,7 @@ cargo run -p mictrace-desktop
 
 ### Audio fixtures (optional)
 
-Fixture-driven tests (SCP detector, LTC decode) pull audio from a separate,
+Fixture-driven tests (FD detector, LTC decode) pull audio from a separate,
 gitignored corpus pinned by [`fixtures.lock`](fixtures.lock):
 
 ```bash
@@ -171,7 +171,7 @@ RUSTFLAGS="--cfg loom" cargo test --release -p mictrace-engine
 | --------------------------------------------------- | ------------------------------------------------------------------------- |
 | [`spec/00-overview.md`](spec/00-overview.md)         | Vision, feature list, goals/non-goals, glossary                       |
 | [`spec/01-architecture.md`](spec/01-architecture.md) | Tech stack, workspace layout, threading model, latency budget          |
-| [`spec/02-audio-engine.md`](spec/02-audio-engine.md) | Capture, ring buffers, instant replay, meters, SCP detector, LTC decode |
+| [`spec/02-audio-engine.md`](spec/02-audio-engine.md) | Capture, ring buffers, instant replay, meters, FD detector, LTC decode |
 | [`spec/03-network-protocol.md`](spec/03-network-protocol.md) | Server/client model, discovery, control protocol, audio streaming |
 | [`spec/04-data-model.md`](spec/04-data-model.md)     | Channels, groups, snapshots, actor profiles, notebook, alerts, persistence |
 | [`spec/05-desktop-ui.md`](spec/05-desktop-ui.md)     | Windows and views: channel grid, timeline, LTC window, mic check, notebook |
