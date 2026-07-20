@@ -1,0 +1,185 @@
+//! `Command`: client → server messages (spec/03-network-protocol.md §3.3).
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::ProtoError;
+use crate::types::{
+    ChannelId, ChannelPatch, CheckState, ClientKind, FaultClass, ListenSelection, NoteTarget,
+    SnapshotId, TimeRange,
+};
+use crate::AlertId;
+
+/// spec/03 §3.3: `AckAlert { alert, verdict: Ack | Dismiss }` — both
+/// outcomes persist as labeled events (spec/04 §4.3's
+/// `Active -> Acked | Dismissed -> Cleared`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum AckVerdict {
+    Ack,
+    Dismiss,
+}
+
+/// Client → server (spec/03 §3.3).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum Command {
+    /// Handshake: `proto_ver` lets the server refuse clients older than its
+    /// minimum (spec/03 §3.3's versioning paragraph).
+    Hello {
+        proto_ver: u16,
+        name: String,
+        kind: ClientKind,
+    },
+    Listen(ListenSelection),
+    SetMicCheck {
+        channel: ChannelId,
+        state: CheckState,
+    },
+    AddNote {
+        target: NoteTarget,
+        text: String,
+    },
+    AckAlert {
+        alert: AlertId,
+        verdict: AckVerdict,
+    },
+    /// Manual fault label from the timeline (`mark` permission, spec/03
+    /// §3.6, spec/04 §4.8).
+    MarkFault {
+        channel: ChannelId,
+        range: TimeRange,
+        class: Option<FaultClass>,
+        note: Option<String>,
+    },
+    RecallSnapshot {
+        snapshot: SnapshotId,
+    },
+    /// Permission-gated (`edit`, spec/03 §3.6).
+    EditChannel {
+        channel: ChannelId,
+        patch: ChannelPatch,
+    },
+    RequestReplay {
+        channel: ChannelId,
+        range: TimeRange,
+    },
+    Ping {
+        t: u64,
+    },
+}
+
+impl Command {
+    pub fn encode(&self) -> Result<Vec<u8>, ProtoError> {
+        Ok(postcard::to_allocvec(self)?)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        Ok(postcard::from_bytes(bytes)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::ListenSelection;
+
+    fn assert_round_trips(command: &Command) {
+        let bytes = command.encode().expect("encode");
+        let decoded = Command::decode(&bytes).expect("decode");
+        assert_eq!(&decoded, command);
+    }
+
+    #[test]
+    fn hello_round_trips() {
+        assert_round_trips(&Command::Hello {
+            proto_ver: 1,
+            name: "FOH iPad".into(),
+            kind: ClientKind::Ios,
+        });
+    }
+
+    #[test]
+    fn listen_round_trips_every_selection_shape() {
+        assert_round_trips(&Command::Listen(ListenSelection::None));
+        assert_round_trips(&Command::Listen(ListenSelection::solo(12)));
+        assert_round_trips(&Command::Listen(ListenSelection::multi([
+            (1, 1.0),
+            (2, 0.5),
+        ])));
+    }
+
+    #[test]
+    fn set_mic_check_round_trips() {
+        assert_round_trips(&Command::SetMicCheck {
+            channel: 4,
+            state: CheckState::Checked {
+                by: "Cole".into(),
+                at: 480_000,
+            },
+        });
+    }
+
+    #[test]
+    fn add_note_round_trips() {
+        assert_round_trips(&Command::AddNote {
+            target: NoteTarget::Channel(4),
+            text: "buzzing on cue 12".into(),
+        });
+    }
+
+    #[test]
+    fn ack_alert_round_trips_both_verdicts() {
+        assert_round_trips(&Command::AckAlert {
+            alert: 42,
+            verdict: AckVerdict::Ack,
+        });
+        assert_round_trips(&Command::AckAlert {
+            alert: 43,
+            verdict: AckVerdict::Dismiss,
+        });
+    }
+
+    #[test]
+    fn mark_fault_round_trips_with_and_without_optional_fields() {
+        assert_round_trips(&Command::MarkFault {
+            channel: 7,
+            range: TimeRange::new(48_000, 96_000),
+            class: Some(FaultClass::Moisture),
+            note: Some("smells damp".into()),
+        });
+        assert_round_trips(&Command::MarkFault {
+            channel: 7,
+            range: TimeRange::new(48_000, 96_000),
+            class: None,
+            note: None,
+        });
+    }
+
+    #[test]
+    fn recall_snapshot_round_trips() {
+        assert_round_trips(&Command::RecallSnapshot { snapshot: 3 });
+    }
+
+    #[test]
+    fn edit_channel_round_trips() {
+        assert_round_trips(&Command::EditChannel {
+            channel: 2,
+            patch: ChannelPatch {
+                name: Some("Lav 12".into()),
+            },
+        });
+    }
+
+    #[test]
+    fn request_replay_round_trips() {
+        assert_round_trips(&Command::RequestReplay {
+            channel: 9,
+            range: TimeRange::new(0, 48_000),
+        });
+    }
+
+    #[test]
+    fn ping_round_trips() {
+        assert_round_trips(&Command::Ping { t: 123_456_789 });
+    }
+}
