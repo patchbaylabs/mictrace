@@ -9,30 +9,57 @@
 //! ## Layout
 //! - [`identity`] — the persisted self-signed TLS identity
 //!   ([`ServerIdentity`]) and its SPKI fingerprint.
+//! - [`tls_identity`] — the load/generate/persist mechanism
+//!   `identity::ServerIdentity` and `client::ClientIdentity` both wrap
+//!   (crate-private; not part of this module's public surface).
+//! - [`peer_cert`] — parses an arbitrary DER certificate (a connecting
+//!   peer's, not this process's own) into its SHA-256 SPKI fingerprint.
+//! - [`pairing`] — the durable paired-clients store
+//!   ([`pairing::PairedClientsStore`]) and the ephemeral pending-pairing
+//!   table ([`pairing::PendingPairings`]) — spec/03 §3.1/§3.6, TODO M4.3.
+//! - [`client`] / [`tofu`] — client-side connection helper and TOFU
+//!   server-pinning store (TODO M4.3); consumed today only by this crate's
+//!   own loopback tests, see `client`'s module doc comment.
 //! - [`registry`] — connected-client bookkeeping ([`ClientRegistry`]),
 //!   readable from outside the runtime, plus the datagram send path.
-//! - [`connection`] — per-connection task: handshake, `Ping`/`Pong`,
-//!   command dispatch stub.
+//! - [`connection`] — per-connection task: handshake, pairing gate,
+//!   `Ping`/`Pong`, command dispatch stub.
 //!
-//! ## M4.2 scope
-//! - Handshake (`Hello` → `Welcome`), `Ping`/`Pong`, the client registry,
-//!   and a datagram send path all work end-to-end and are tested over a
-//!   real loopback QUIC connection (`tests/network.rs`).
-//! - Every other [`mictrace_proto::Command`] decodes and logs but isn't
-//!   dispatched (state mutation, permission checks) — that's M4.5/M4.9.
-//! - Pairing (six-digit code, client TOFU) doesn't gate connections yet:
-//!   every version-valid `Hello` is accepted. See
-//!   `connection::handle_connection`'s doc comment for the exact insertion
-//!   point M4.3 lands its gate at.
-//! - `Welcome`'s `sample_rate`/`clock` and `Pong`'s `server_clock` come from
-//!   a caller-supplied [`ClockSource`] rather than the real engine tick
-//!   clock — M4.7 ("Clock sync: Ping/Pong EWMA offset") is what wires the
-//!   real one in; see that trait's doc comment.
+//! ## M4.3 scope
+//! - Pairing gates every connection between the `proto_ver` check and
+//!   `Welcome`: an unrecognized client TLS-certificate fingerprint is
+//!   prompted with a six-digit code (`Event::PairRequired` /
+//!   `Command::Pair`) instead of being let straight through — see
+//!   `connection::handle_connection`'s doc comment and `pairing`'s module
+//!   doc comment for the full flow.
+//! - Permissions (`listen`/`mark`/`edit`, spec/03 §3.6) are stored and
+//!   editable (Settings→Network) but not yet **enforced** against incoming
+//!   commands — that's M4.9's job (TODO.md); nothing in `net` gates a
+//!   `Command` on them yet beyond the pairing gate itself.
+//! - Revocation takes effect at a revoked client's *next* connect attempt;
+//!   an already-open connection is also proactively closed when the
+//!   revoke happens while a session is running
+//!   (`registry::ClientRegistry::close_by_fingerprint`) but is not,
+//!   itself, guaranteed atomic with the store edit (a connection that
+//!   finishes its own handshake in the same instant could theoretically
+//!   slip through) — acceptable v1 behavior for a LAN tool with at most 4
+//!   clients, doc-noted rather than engineered around.
+//! - Every other [`mictrace_proto::Command`] still just decodes and logs
+//!   (M4.5/M4.9's job to dispatch), matching M4.2's original scope cut.
+//! - `Welcome`'s `sample_rate`/`clock` and `Pong`'s `server_clock` still
+//!   come from a caller-supplied [`ClockSource`] rather than the real
+//!   engine tick clock — M4.7's job, see that trait's doc comment.
 
+pub mod client;
 pub mod connection;
 pub mod error;
 pub mod identity;
+pub mod pairing;
+pub(crate) mod peer_cert;
+pub(crate) mod persist;
 pub mod registry;
+pub(crate) mod tls_identity;
+pub mod tofu;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -40,6 +67,7 @@ use std::time::Duration;
 
 pub use error::NetworkError;
 pub use identity::{IdentityError, ServerIdentity};
+pub use pairing::PairedClientsStore;
 pub use registry::{ClientId, ClientInfo, ClientRegistry};
 
 /// spec/03-network-protocol.md's default QUIC port.
@@ -121,6 +149,7 @@ pub struct NetworkServer {
     runtime: tokio::runtime::Runtime,
     endpoint: quinn::Endpoint,
     registry: ClientRegistry,
+    pending_pairings: pairing::PendingPairings,
     local_addr: SocketAddr,
 }
 
@@ -132,12 +161,17 @@ impl NetworkServer {
     /// a surfaced error, never a panic").
     ///
     /// `sample_rate`/`clock` feed every connection's `Welcome`/`Pong` (see
-    /// [`ClockSource`]'s doc comment).
+    /// [`ClockSource`]'s doc comment). `paired` is a clone of the
+    /// caller's long-lived [`PairedClientsStore`] handle (loaded once at
+    /// app startup, like `identity` — see that store's doc comment for
+    /// why it outlives any one session) that every connection task on this
+    /// server consults for the M4.3 pairing gate.
     pub fn spawn(
         config: NetworkConfig,
         identity: &ServerIdentity,
         sample_rate: u32,
         clock: Arc<dyn ClockSource>,
+        paired: PairedClientsStore,
     ) -> Result<Self, NetworkError> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -171,7 +205,13 @@ impl NetworkServer {
         })?;
 
         let registry = ClientRegistry::default();
-        let ctx = Arc::new(connection::ConnectionContext { sample_rate, clock });
+        let pending_pairings = pairing::PendingPairings::default();
+        let ctx = Arc::new(connection::ConnectionContext {
+            sample_rate,
+            clock,
+            paired,
+            pending: pending_pairings.clone(),
+        });
 
         runtime.spawn(accept_loop(endpoint.clone(), registry.clone(), ctx));
 
@@ -180,6 +220,7 @@ impl NetworkServer {
             runtime,
             endpoint,
             registry,
+            pending_pairings,
             local_addr,
         })
     }
@@ -195,6 +236,14 @@ impl NetworkServer {
     /// runtime, e.g. `mictrace-desktop`'s Diagnostics window.
     pub fn registry(&self) -> ClientRegistry {
         self.registry.clone()
+    }
+
+    /// A cloneable handle to this session's in-progress pairing requests
+    /// (spec/03 §3.1, TODO M4.3) — Settings→Network's "Pending pairing
+    /// requests" list reads this every frame the window is open, same
+    /// read-outside-the-runtime convention as [`registry`](Self::registry).
+    pub fn pending_pairings(&self) -> pairing::PendingPairings {
+        self.pending_pairings.clone()
     }
 
     /// Closes the endpoint (every connected client sees a clean

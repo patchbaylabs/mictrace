@@ -35,6 +35,14 @@ pub enum Event {
         t: u64,
         server_clock: u64,
     },
+    /// Sent instead of `Welcome` when the connecting client's TLS
+    /// certificate fingerprint isn't in the server's paired-clients store
+    /// (spec/03 §3.1, TODO M4.3): "this client isn't paired; show the code
+    /// prompt." The client replies with [`crate::Command::Pair`]. Appended
+    /// at the end of the enum for the same in-place-v1-amendment reason
+    /// [`crate::Command::Pair`]'s doc comment explains — no `PROTO_VER`
+    /// bump, existing variant discriminants and golden bytes are untouched.
+    PairRequired,
 }
 
 impl Event {
@@ -168,5 +176,10 @@ mod tests {
             t: 111,
             server_clock: 222,
         });
+    }
+
+    #[test]
+    fn pair_required_round_trips() {
+        assert_round_trips(&Event::PairRequired);
     }
 }

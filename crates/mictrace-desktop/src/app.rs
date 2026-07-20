@@ -31,6 +31,7 @@ use crate::alerts_panel::{self, AlertSoundSettings};
 use crate::cli::CliOptions;
 use crate::keymap::{command_for_key, UiCommand};
 use crate::ltc_window::{build_ltc_readout, digit_segments, LtcReadoutState, SEGMENT_ENDPOINTS};
+use crate::network_settings;
 use crate::patch_editor;
 use crate::settings::{self, AudioSettings};
 use crate::show_file::{self, ShowFile};
@@ -922,6 +923,19 @@ pub struct MictraceApp {
     /// "Bind failure = a surfaced error ... never a panic," scoped here to
     /// mean "never blocks audio," not "silently ignored").
     network_error: Option<String>,
+    /// The durable paired-clients list (spec/03 §3.1/§3.6, TODO M4.3) —
+    /// loaded once at startup like `network_identity`, so Settings→Network
+    /// can show/edit it whether or not a session (and therefore a live
+    /// `NetworkServer`) is currently running. A clone is handed to every
+    /// session's `NetworkServer::spawn` call for the pairing gate to
+    /// consult; edits from Settings→Network (`apply_pending_network_actions`)
+    /// go straight through this handle, session or no session.
+    paired_clients: mictrace_server::net::pairing::PairedClientsStore,
+    /// Settings→Network's queued Revoke/permission-edit/Cancel-pending
+    /// clicks (`network_settings::NetworkAction`) — same "deferred viewport
+    /// can't call `&mut self`, so queue and apply next frame" shape as
+    /// `pending_marked_events`/`pending_range_export`.
+    pending_network_actions: Arc<Mutex<Vec<crate::network_settings::NetworkAction>>>,
 }
 
 /// Ids are 0-indexed to match `Patch`/`EngineTick`/`MeterFrame`, which all
@@ -1044,6 +1058,14 @@ impl MictraceApp {
                     (None, Some(err.to_string()))
                 }
             };
+        // Loaded once, independent of `network_enabled`/session state —
+        // same rationale as `network_identity` just above (Settings→Network
+        // must be able to show/edit this list even with no session
+        // running). A missing/corrupt persisted file just starts empty
+        // (`PairedClientsStore::load_or_default`'s own doc comment covers
+        // why that's an acceptable, self-healing failure mode here, unlike
+        // the TLS identity's hard error).
+        let paired_clients = mictrace_server::net::pairing::PairedClientsStore::load_or_default();
 
         Self {
             devices,
@@ -1054,6 +1076,8 @@ impl MictraceApp {
             network_port: options.network_port,
             network_enabled: options.network_enabled,
             network_error: None,
+            paired_clients,
+            pending_network_actions: Arc::new(Mutex::new(Vec::new())),
             show_diagnostics: false,
             show_patch_editor: false,
             show_settings: false,
@@ -1475,6 +1499,7 @@ impl MictraceApp {
                         identity,
                         sample_rate,
                         clock,
+                        self.paired_clients.clone(),
                     ) {
                         Ok(server) => Some(server),
                         Err(err) => {
@@ -2210,6 +2235,55 @@ impl MictraceApp {
             event.id = session.next_marked_event_id;
             session.next_marked_event_id += 1;
             session.marked_events.push(event);
+        }
+    }
+
+    /// Drains `pending_network_actions` (Settings→Network's Revoke/
+    /// permission-edit/Cancel-pending clicks, `network_settings::show`'s
+    /// doc comment) and applies each against `paired_clients` — and, for
+    /// `Revoke`, also against the live session's registry if one is
+    /// running, so a just-revoked client doesn't linger connected
+    /// (`ClientRegistry::close_by_fingerprint`'s doc comment). Runs every
+    /// frame regardless of whether Settings is even open, same
+    /// unconditional-drain shape as `apply_pending_marks` — an action
+    /// queued the instant before the operator closed the window must still
+    /// land.
+    fn apply_pending_network_actions(&mut self) {
+        let actions: Vec<crate::network_settings::NetworkAction> = std::mem::take(
+            &mut *self
+                .pending_network_actions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()),
+        );
+        if actions.is_empty() {
+            return;
+        }
+        for action in actions {
+            match action {
+                crate::network_settings::NetworkAction::Revoke(fingerprint_hex) => {
+                    self.paired_clients.revoke(&fingerprint_hex);
+                    if let Some(server) = self.audio.as_ref().and_then(|s| s.network.as_ref()) {
+                        server.registry().close_by_fingerprint(
+                            &fingerprint_hex,
+                            mictrace_server::net::connection::close_code::REVOKED,
+                            b"revoked",
+                        );
+                    }
+                }
+                crate::network_settings::NetworkAction::SetPermissions {
+                    fingerprint_hex,
+                    mark,
+                    edit,
+                } => {
+                    self.paired_clients
+                        .set_permissions(&fingerprint_hex, mark, edit);
+                }
+                crate::network_settings::NetworkAction::CancelPending(id) => {
+                    if let Some(server) = self.audio.as_ref().and_then(|s| s.network.as_ref()) {
+                        server.pending_pairings().cancel(id);
+                    }
+                }
+            }
         }
     }
 
@@ -3602,6 +3676,9 @@ impl eframe::App for MictraceApp {
         // Marks a Timeline window's "Create mark" button finished building
         // this frame (see `pending_marked_events`'s doc comment).
         self.apply_pending_marks();
+        // Settings→Network's Revoke/permission-edit/Cancel-pending clicks
+        // (see `pending_network_actions`'s doc comment).
+        self.apply_pending_network_actions();
         self.poll_latency_test();
         if self.latency_test_requested.swap(false, Ordering::Relaxed) {
             self.run_latency_test();
@@ -3856,6 +3933,24 @@ impl eframe::App for MictraceApp {
             let alert_thresholds = self.alert_thresholds.clone();
             let audio_running = self.audio.is_some();
             let pending = self.pending_ui_commands.clone();
+            // Settings→Network's three data sources (spec/05 §5.9,
+            // TODO M4.3): the durable paired list is always available;
+            // pending pairing requests only exist while a session's
+            // `NetworkServer` is actually running (an empty list otherwise,
+            // not an error — there's nothing to be pending without a
+            // listening server).
+            let network_paired = self.paired_clients.snapshot();
+            let network_pending = self
+                .audio
+                .as_ref()
+                .and_then(|session| session.network.as_ref())
+                .map(|server| server.pending_pairings().snapshot())
+                .unwrap_or_default();
+            let network_server_fingerprint = self
+                .network_identity
+                .as_ref()
+                .map(|identity| identity.fingerprint_hex());
+            let pending_network_actions = self.pending_network_actions.clone();
             let window_sizes = self.window_sizes.clone();
             let initial_size = window_sizes
                 .lock()
@@ -3905,6 +4000,33 @@ impl eframe::App for MictraceApp {
                                 let mut thresholds_guard =
                                     alert_thresholds.lock().unwrap_or_else(|p| p.into_inner());
                                 settings::show_alerts(ui, &mut sound_guard, &mut thresholds_guard);
+                                ui.separator();
+                                let now_unix_s = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_secs())
+                                    .unwrap_or(0);
+                                let actions = network_settings::show(
+                                    ui,
+                                    &network_pending,
+                                    &network_paired,
+                                    network_server_fingerprint.as_deref(),
+                                    now_unix_s,
+                                );
+                                if !actions.is_empty() {
+                                    pending_network_actions
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .extend(actions);
+                                    // Applied next `ui()` pass
+                                    // (`apply_pending_network_actions`) — a
+                                    // root repaint gets that pass running
+                                    // promptly instead of waiting on
+                                    // whatever unrelated input next wakes
+                                    // the main window, same convention as
+                                    // every other deferred-viewport click
+                                    // queued here.
+                                    ctx.request_repaint_of(egui::ViewportId::ROOT);
+                                }
                             });
                     });
                 },

@@ -66,6 +66,17 @@ pub enum Command {
     Ping {
         t: u64,
     },
+    /// The operator-typed six-digit pairing code, sent in reply to
+    /// [`crate::Event::PairRequired`] (spec/03 §3.1, TODO M4.3). Appended at
+    /// the end of the enum rather than inserted near `Hello` — v1 has never
+    /// shipped (M4 is this repo's first networking milestone, still
+    /// unmerged), so this is an in-place amendment of the unreleased wire
+    /// format rather than a version bump: every existing variant keeps its
+    /// discriminant, so `PROTO_VER` stays `1` and the golden-byte tests in
+    /// `tests/wire_compat.rs` decode unmodified.
+    Pair {
+        code: String,
+    },
 }
 
 impl Command {
@@ -181,5 +192,12 @@ mod tests {
     #[test]
     fn ping_round_trips() {
         assert_round_trips(&Command::Ping { t: 123_456_789 });
+    }
+
+    #[test]
+    fn pair_round_trips() {
+        assert_round_trips(&Command::Pair {
+            code: "042917".into(),
+        });
     }
 }

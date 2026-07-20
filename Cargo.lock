@@ -2688,6 +2688,7 @@ dependencies = [
  "image",
  "mictrace-core",
  "mictrace-engine",
+ "mictrace-proto",
  "mictrace-server",
  "muda",
  "rfd",
@@ -2736,14 +2737,18 @@ dependencies = [
  "mictrace-proto",
  "mictrace-telemetry",
  "quinn",
+ "rand",
  "rcgen",
  "rustls",
+ "serde",
+ "serde_json",
  "sha2",
  "sysinfo",
  "thiserror 2.0.19",
  "thread-priority",
  "tokio",
  "tracing",
+ "x509-parser",
 ]
 
 [[package]]

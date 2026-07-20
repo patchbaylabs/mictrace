@@ -973,8 +973,56 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       stability/uniqueness/corruption, registry edges, clock). Implemented by
       a Sonnet 5 subagent; review added the 0600 key-file permission
       hardening and a clippy manual_map fix.)_
-- [ ] **M4.3** Pairing: 6-digit code display, client TOFU store, paired-clients list +
+- [x] (2026-07-20) **M4.3** Pairing: 6-digit code display, client TOFU store, paired-clients list +
       revoke + per-client permissions (listen/mark/edit) in Settings (03, 05 §5.9)
+      _(Design decision the spec left open, made at review: **client identity is a
+      client-side TLS certificate** (mutual self-signed TLS) — `Hello{proto_ver,
+      name, kind}` deliberately carries no identifier and a name string is
+      spoofable, so the revocable paired-clients list is keyed by the SHA-256
+      SPKI fingerprint of the client's cert, reusing M4.2's exact
+      restart-stable-keypair mechanism (factored into a shared
+      `net/tls_identity.rs`; client side is `net/client.rs::ClientIdentity`,
+      `client_identity.pem`). The server's TLS layer accepts *any* client cert
+      (dangerous-verifier pattern, doc-marked as the design, not an oversight);
+      trust is decided at the application layer against the store. Wire:
+      `Command::Pair{code}` + `Event::PairRequired` appended at the END of their
+      enums — v1 is unreleased (one branch, never shipped) so this is an
+      in-place amendment, PROTO_VER stays 1, and M4.1's frozen golden-byte
+      tests pass UNMODIFIED (all prior variant indices untouched); rationale
+      recorded in spec/03's wire-details block. Pairing gate (connection.rs, at
+      M4.2's doc-marked insertion point): known fingerprint → `touch`
+      (name/kind/last-seen refreshed, operator permission edits preserved) →
+      silent Welcome; unknown → 6-digit code (`rand::random_range`, zero-padded)
+      + `PendingPairing` published for the UI + parked wait — 60 s timeout, 3
+      attempts, `oneshot` operator-cancel — then `pair()` + Welcome or close
+      `PAIRING_FAILED=3`; pending entry removed on every exit path. Revocation
+      effective at next connect AND proactively closes a live revoked client
+      (`ClientRegistry::close_by_fingerprint`, close code `REVOKED=4`; the
+      non-atomic revoke/handshake race is doc-noted as acceptable v1). Stores:
+      `net/pairing.rs` (`paired_clients.json`) + `net/tofu.rs`
+      (`tofu_servers.json`) over a shared `net/persist.rs` atomic temp+rename
+      JSON helper, `#[serde(default)]` forward-tolerant; `Permissions{mark,
+      edit}` — listen is not even a stored field, `listen()` returns
+      `const true` (nothing, including a hand-edited file, can flip it).
+      `TofuVerifier` pins the server SPKI on reconnect (mismatch = hard TLS
+      failure before any app data; real signature verification retained, so a
+      MITM can't claim a pinned SPKI without the key) or trust-on-first-use
+      for a first connect, with `observed_fingerprint_hex` persisted only
+      after successful *pairing*, never after a mere handshake. Desktop:
+      new `network_settings.rs` (alerts_panel-style pure view-model +
+      `Vec<NetworkAction>` return) rendering pending requests (code in large
+      monospace + Cancel), paired rows (fingerprint prefix, last-seen,
+      listen-disabled-checked/mark/edit, Revoke), and the server's own
+      fingerprint; store loaded once at app startup so the list works with no
+      session running. Permission ENFORCEMENT deliberately not wired — M4.9.
+      spec/03 §3.1/§3.3 + spec/05 §5.9 updated in the same PR (X.5). 39 new
+      tests (proto round-trips, persist/pairing/tofu/peer-cert/client units,
+      5 loopback integration: pair-success, wrong-code×3, pre-seeded silent
+      welcome, revoked re-prompt, TOFU-mismatch handshake failure, 6 desktop
+      view-model); M4.2's 6 loopback tests updated for require-client-cert.
+      Implemented by a Sonnet 5 subagent (resumed once after a mid-task
+      connection drop); security-path review (gate exit paths, verifier
+      signature checks, TOFU-persist timing) by Fable.)_
 - [ ] **M4.4** mDNS announce (`_mictrace._udp.local`) + client-side browse/connect UI
 - [ ] **M4.5** State sync: `Welcome{StateSnapshot}` + `StateDelta` broadcast; server's
       own UI uses the identical command path (04 §4.6); state-hash desync check
