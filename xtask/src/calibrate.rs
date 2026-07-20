@@ -1,22 +1,22 @@
 //! `cargo xtask calibrate` (spec/08-fault-detection.md §8.8, TODO.md M3.7).
 //!
-//! The sweep mechanism itself -- "evaluate one `ScpConfig` against the whole
+//! The sweep mechanism itself -- "evaluate one `FdConfig` against the whole
 //! corpus", "pick the highest-margin candidate that clears the §8.8
 //! acceptance gate for every class" -- lives in
 //! `mictrace_engine::calibrate` (M3.7's engine half): it's pure, file-I/O-
 //! free, and exercised by its own unit tests against in-memory fixtures.
 //! This module is the repo-automation half: read `fixtures.lock` + the
 //! synced corpus cache, run that sweep, and turn the result into the
-//! checked-in `scp_defaults.rs` -- codegen and provenance hashing are
+//! checked-in `fd_defaults.rs` -- codegen and provenance hashing are
 //! xtask's job, not an engine-crate concern (AGENTS.md's dependency
 //! direction; `mictrace-engine` has no business writing Rust source files).
 //!
 //! Two modes:
 //! - `cargo xtask calibrate` sweeps the corpus and **writes**
-//!   `crates/mictrace-engine/src/scp_defaults.rs`.
+//!   `crates/mictrace-engine/src/fd_defaults.rs`.
 //! - `cargo xtask calibrate --check` re-runs the same sweep and compares the
 //!   result against what's already checked in, **without writing** --
-//!   `scp_defaults.rs` is a reproducible build artifact (spec/08 §8.8:
+//!   `fd_defaults.rs` is a reproducible build artifact (spec/08 §8.8:
 //!   "Hand-edited constants are rejected in review"), and this is how CI
 //!   proves nobody hand-edited it since the last real regeneration.
 //!
@@ -29,7 +29,7 @@
 //! unconfigured or unsynced corpus is a loud skip, not a failure, in either
 //! mode -- exactly the precedent `fixture_gate.rs`'s `GateOutcome::Skipped`
 //! and its integration test already set for M3.2. Consequently no
-//! `scp_defaults.rs` is checked in by this commit: one can't be honestly
+//! `fd_defaults.rs` is checked in by this commit: one can't be honestly
 //! generated -- with genuine corpus-hash provenance -- without a real
 //! corpus to sweep. The first real run of `cargo xtask calibrate`, once
 //! M3.4 lands, both creates that file and gives `--check` something to
@@ -37,17 +37,17 @@
 
 use crate::fixtures_lock::FixturesLock;
 use mictrace_engine::calibrate::{default_candidate_grid, sweep, CandidateOutcome};
+use mictrace_engine::fd::FdConfig;
 use mictrace_engine::fixture_gate::{
     is_corpus_synced, load_corpus, ACCEPTANCE_MIN_PRECISION, ACCEPTANCE_MIN_RECALL,
     DEFAULT_BLOCK_LEN, DEFAULT_OVERLAP_TOLERANCE_S,
 };
-use mictrace_engine::scp::ScpConfig;
 use std::fmt::Write as _;
 use std::path::Path;
 
 const USAGE: &str = "usage: cargo xtask calibrate [--check]\n\
-    \x20 (no flags)  sweep the synced corpus and write crates/mictrace-engine/src/scp_defaults.rs\n\
-    \x20 --check     CI mode: verify scp_defaults.rs is reproducible from the pinned corpus, without writing";
+    \x20 (no flags)  sweep the synced corpus and write crates/mictrace-engine/src/fd_defaults.rs\n\
+    \x20 --check     CI mode: verify fd_defaults.rs is reproducible from the pinned corpus, without writing";
 
 /// Where `fixtures.lock` lives, relative to the repo root (xtask is always
 /// invoked from there via `cargo xtask`, same assumption `fixture.rs` makes
@@ -57,7 +57,7 @@ const LOCK_PATH: &str = "fixtures.lock";
 /// root.
 const CORPUS_ROOT: &str = ".fixtures";
 /// Where the generated defaults file lives, relative to the repo root.
-const DEFAULTS_PATH: &str = "crates/mictrace-engine/src/scp_defaults.rs";
+const DEFAULTS_PATH: &str = "crates/mictrace-engine/src/fd_defaults.rs";
 
 pub fn run(args: &[String]) -> anyhow::Result<()> {
     let check = parse_args(args)?;
@@ -86,7 +86,7 @@ fn calibrate(
     lock_path: &Path,
     corpus_root: &Path,
     defaults_path: &Path,
-    candidates: &[ScpConfig],
+    candidates: &[FdConfig],
     check: bool,
 ) -> anyhow::Result<()> {
     let lock = FixturesLock::load(lock_path)?;
@@ -205,9 +205,9 @@ fn strip_generated_line(source: &str) -> String {
         .join("\n")
 }
 
-/// Renders the checked-in `scp_defaults.rs`: a provenance header (corpus
+/// Renders the checked-in `fd_defaults.rs`: a provenance header (corpus
 /// pin, chosen operating point's per-class scores) followed by a `const
-/// DEFAULTS: ScpConfig` with the sweep's chosen field values.
+/// DEFAULTS: FdConfig` with the sweep's chosen field values.
 fn generate_source(lock: &FixturesLock, chosen: &CandidateOutcome) -> String {
     let mut out = String::new();
     let config = chosen.config;
@@ -219,7 +219,7 @@ fn generate_source(lock: &FixturesLock, chosen: &CandidateOutcome) -> String {
     let _ = writeln!(out, "//");
     let _ = writeln!(
         out,
-        "// Produced by `cargo xtask calibrate`: a sweep of candidate `ScpConfig`s"
+        "// Produced by `cargo xtask calibrate`: a sweep of candidate `FdConfig`s"
     );
     let _ = writeln!(
         out,
@@ -263,13 +263,13 @@ fn generate_source(lock: &FixturesLock, chosen: &CandidateOutcome) -> String {
         );
     }
     let _ = writeln!(out);
-    let _ = writeln!(out, "use crate::scp::ScpConfig;");
+    let _ = writeln!(out, "use crate::fd::FdConfig;");
     let _ = writeln!(out);
     let _ = writeln!(
         out,
         "/// The calibrated defaults chosen by the sweep described in this file's header."
     );
-    let _ = writeln!(out, "pub const DEFAULTS: ScpConfig = ScpConfig {{");
+    let _ = writeln!(out, "pub const DEFAULTS: FdConfig = FdConfig {{");
     let _ = writeln!(out, "    click_mad_k: {:?},", config.click_mad_k);
     let _ = writeln!(
         out,
@@ -442,15 +442,15 @@ mod tests {
         );
     }
 
-    fn permissive_candidates() -> Vec<ScpConfig> {
+    fn permissive_candidates() -> Vec<FdConfig> {
         vec![
-            ScpConfig {
+            FdConfig {
                 alert_threshold: 1000.0,
-                ..ScpConfig::default()
+                ..FdConfig::default()
             },
-            ScpConfig {
+            FdConfig {
                 alert_threshold: 1.0,
-                ..ScpConfig::default()
+                ..FdConfig::default()
             },
         ]
     }
@@ -487,7 +487,7 @@ mod tests {
     fn calibrate_skips_cleanly_when_the_lock_is_unconfigured() {
         let dir = temp_dir("unconfigured-lock");
         let lock_path = write_lock(&dir, "TBD");
-        let defaults_path = dir.join("scp_defaults.rs");
+        let defaults_path = dir.join("fd_defaults.rs");
 
         calibrate(
             &lock_path,
@@ -504,7 +504,7 @@ mod tests {
     fn calibrate_skips_cleanly_when_the_corpus_is_unsynced() {
         let dir = temp_dir("unsynced-corpus");
         let lock_path = write_lock(&dir, "git@example.com:org/mictrace-fixtures.git");
-        let defaults_path = dir.join("scp_defaults.rs");
+        let defaults_path = dir.join("fd_defaults.rs");
 
         calibrate(
             &lock_path,
@@ -533,11 +533,11 @@ mod tests {
         let lock_path = write_lock(&dir, "git@example.com:org/mictrace-fixtures.git");
         let corpus_root = dir.join(".fixtures");
         small_corpus_dir(&corpus_root);
-        let defaults_path = dir.join("scp_defaults.rs");
+        let defaults_path = dir.join("fd_defaults.rs");
 
-        let unreachable = vec![ScpConfig {
+        let unreachable = vec![FdConfig {
             alert_threshold: 100_000.0,
-            ..ScpConfig::default()
+            ..FdConfig::default()
         }];
         let err = calibrate(
             &lock_path,
@@ -557,7 +557,7 @@ mod tests {
         let lock_path = write_lock(&dir, "git@example.com:org/mictrace-fixtures.git");
         let corpus_root = dir.join(".fixtures");
         small_corpus_dir(&corpus_root);
-        let defaults_path = dir.join("scp_defaults.rs");
+        let defaults_path = dir.join("fd_defaults.rs");
         let candidates = permissive_candidates();
 
         calibrate(&lock_path, &corpus_root, &defaults_path, &candidates, false)
@@ -566,7 +566,7 @@ mod tests {
         let written = std::fs::read_to_string(&defaults_path).unwrap();
         assert!(written.contains("GENERATED FILE"));
         assert!(written.contains("corpus_hash: sha256:abc123"));
-        assert!(written.contains("pub const DEFAULTS: ScpConfig"));
+        assert!(written.contains("pub const DEFAULTS: FdConfig"));
         assert!(written.contains("alert_threshold: 1.0"));
 
         calibrate(&lock_path, &corpus_root, &defaults_path, &candidates, true)
@@ -579,7 +579,7 @@ mod tests {
         let lock_path = write_lock(&dir, "git@example.com:org/mictrace-fixtures.git");
         let corpus_root = dir.join(".fixtures");
         small_corpus_dir(&corpus_root);
-        let defaults_path = dir.join("scp_defaults.rs");
+        let defaults_path = dir.join("fd_defaults.rs");
         let candidates = permissive_candidates();
 
         calibrate(&lock_path, &corpus_root, &defaults_path, &candidates, false).unwrap();
@@ -600,7 +600,7 @@ mod tests {
         let lock_path = write_lock(&dir, "git@example.com:org/mictrace-fixtures.git");
         let corpus_root = dir.join(".fixtures");
         small_corpus_dir(&corpus_root);
-        let defaults_path = dir.join("scp_defaults.rs"); // never written
+        let defaults_path = dir.join("fd_defaults.rs"); // never written
 
         let err = calibrate(
             &lock_path,

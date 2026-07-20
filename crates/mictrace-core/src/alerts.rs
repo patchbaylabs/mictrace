@@ -4,16 +4,16 @@
 //!
 //! Runs host-side (spec calls it "the alert engine on T3"), not in
 //! `mictrace-engine`'s per-tick hot path: it's fed already-computed
-//! [`MeterFrame`]s and SCP scores once per evaluation cadence (the host
+//! [`MeterFrame`]s and FD scores once per evaluation cadence (the host
 //! decides that cadence — nothing here assumes a fixed tick rate beyond the
 //! `dt_s` each [`ChannelReading`] carries), and does ordinary allocation
 //! (`Vec`/`HashMap`) freely; the `mictrace-engine` no-alloc/no-unwrap rules
 //! are specific to the audio callback path and don't apply to this crate.
 //!
-//! Scope cuts (spec is normative; TODO M3.9 covers "peak/SCP/silence kinds"
+//! Scope cuts (spec is normative; TODO M3.9 covers "peak/FD/silence kinds"
 //! specifically):
 //! - `AlertKind` includes `Battery`/`LowRf` per spec/04 §4.3's enum, but this
-//!   module only *evaluates* Peak/Scp/Silence — Battery/LowRf need
+//!   module only *evaluates* Peak/Fd/Silence — Battery/LowRf need
 //!   `TelemetrySample` (spec/04 §4.5), which doesn't land until M5.1. The
 //!   variants exist now so `AlertThresholds`/wire shapes don't need a
 //!   breaking change later, matching the "don't need a release to accept a
@@ -56,7 +56,9 @@ pub type SampleTime = u64;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AlertKind {
     Peak,
-    Scp,
+    /// (formerly `Scp`)
+    #[serde(alias = "Scp")]
+    Fd,
     Silence,
     Battery,
     LowRf,
@@ -66,7 +68,9 @@ pub enum AlertKind {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct AlertThresholds {
     pub peak_dbfs: f32,
-    pub scp_score: u8,
+    /// (formerly `scp_score`)
+    #[serde(alias = "scp_score")]
+    pub fd_score: u8,
     pub silence_dbfs: f32,
     pub silence_hold_s: u16,
     pub battery_min: u8,
@@ -77,7 +81,7 @@ impl Default for AlertThresholds {
     fn default() -> Self {
         Self {
             peak_dbfs: -1.0,
-            scp_score: 60,
+            fd_score: 60,
             silence_dbfs: -60.0,
             silence_hold_s: 10,
             battery_min: 20,
@@ -119,8 +123,8 @@ pub struct AlertEvent {
     /// Sample-time the alert first fired (post-hysteresis).
     pub at: SampleTime,
     /// Spec's "peak value" — the metric that crossed the threshold: peak
-    /// dBFS for `Peak`, RMS dBFS for `Silence`, the 0..=100 SCP score for
-    /// `Scp`.
+    /// dBFS for `Peak`, RMS dBFS for `Silence`, the 0..=100 FD score for
+    /// `Fd`.
     pub value: f32,
     /// `at - 10s .. at + 5s` (spec/04 §4.3), in samples.
     pub replay_range: Range<SampleTime>,
@@ -172,9 +176,9 @@ pub enum AlertError {
 }
 
 /// One evaluation cycle's input for one channel: whatever the host has
-/// freshly computed this call (a live `MeterFrame`, an SCP score, or both —
+/// freshly computed this call (a live `MeterFrame`, an FD score, or both —
 /// either may be `None` if that signal isn't available for this channel,
-/// e.g. no SCP fusion running yet, per M3.6's own scope cut).
+/// e.g. no FD fusion running yet, per M3.6's own scope cut).
 #[derive(Debug, Clone, Copy)]
 pub struct ChannelReading {
     pub channel: ChannelId,
@@ -186,8 +190,8 @@ pub struct ChannelReading {
     /// be fixed; this is measured, not assumed.
     pub dt_s: f32,
     pub meter: Option<MeterFrame>,
-    /// SCP fused score, `0.0..=100.0` (`mictrace_engine::scp::ScpScore::score`).
-    pub scp_score: Option<f32>,
+    /// FD fused score, `0.0..=100.0` (`mictrace_engine::fd::FdScore::score`).
+    pub fd_score: Option<f32>,
 }
 
 /// `at - 10s .. at + 5s` (spec/04 §4.3), clamped to `0` so an alert in the
@@ -252,13 +256,13 @@ impl Hysteresis {
 }
 
 // Clear-side hysteresis margins/dwell. No trigger-side dwell is defined by
-// spec for Peak/Scp (only `silence_hold_s` is spec'd, for Silence); these
+// spec for Peak/Fd (only `silence_hold_s` is spec'd, for Silence); these
 // are free constants pending calibration, matching the precedent already
-// set for placeholder constants in `mictrace_engine::scp` (M3.5/M3.6/M3.7).
+// set for placeholder constants in `mictrace_engine::fd` (M3.5/M3.6/M3.7).
 const PEAK_CLEAR_MARGIN_DB: f32 = 1.0;
 const PEAK_CLEAR_HOLD_S: f32 = 2.0;
-const SCP_CLEAR_MARGIN: f32 = 5.0;
-const SCP_CLEAR_HOLD_S: f32 = 2.0;
+const FD_CLEAR_MARGIN: f32 = 5.0;
+const FD_CLEAR_HOLD_S: f32 = 2.0;
 const SILENCE_CLEAR_MARGIN_DB: f32 = 3.0;
 const SILENCE_CLEAR_HOLD_S: f32 = 1.0;
 
@@ -312,7 +316,7 @@ impl AlertEngine {
             .filter(|e| !matches!(e.status, AlertStatus::Cleared))
     }
 
-    /// Feeds one channel's fresh reading through Peak/Scp/Silence threshold
+    /// Feeds one channel's fresh reading through Peak/Fd/Silence threshold
     /// and hysteresis evaluation, returning any alerts that newly fired this
     /// call (rising edges only — clears and later Ack/Dismiss transitions
     /// are visible via [`Self::event`]/[`Self::open_events`], not this
@@ -352,18 +356,18 @@ impl AlertEngine {
             }
         }
 
-        if let Some(score) = reading.scp_score {
-            let threshold = f32::from(thresholds.scp_score);
+        if let Some(score) = reading.fd_score {
+            let threshold = f32::from(thresholds.fd_score);
             if let Some(e) = self.step_kind(
                 reading.channel,
-                AlertKind::Scp,
+                AlertKind::Fd,
                 reading.at,
                 reading.dt_s,
                 score,
                 score >= threshold,
-                score < threshold - SCP_CLEAR_MARGIN,
+                score < threshold - FD_CLEAR_MARGIN,
                 0.0,
-                SCP_CLEAR_HOLD_S,
+                FD_CLEAR_HOLD_S,
             ) {
                 fired.push(e);
             }
@@ -464,7 +468,7 @@ mod tests {
             at,
             dt_s,
             meter: Some(meter),
-            scp_score: None,
+            fd_score: None,
         }
     }
 
@@ -472,11 +476,27 @@ mod tests {
     fn thresholds_default_matches_spec() {
         let t = AlertThresholds::default();
         assert_eq!(t.peak_dbfs, -1.0);
-        assert_eq!(t.scp_score, 60);
+        assert_eq!(t.fd_score, 60);
         assert_eq!(t.silence_dbfs, -60.0);
         assert_eq!(t.silence_hold_s, 10);
         assert_eq!(t.battery_min, 20);
         assert_eq!(t.rf_min_dbm, -85);
+    }
+
+    /// Show files / project files written before the SCP -> FD rename used
+    /// the old field/variant names on disk. `#[serde(alias = ...)]` must
+    /// keep those old names loadable indefinitely.
+    #[test]
+    fn deserializes_pre_rename_scp_field_and_variant_names() {
+        let thresholds: AlertThresholds = serde_json::from_str(
+            r#"{"peak_dbfs":-1.0,"scp_score":60,"silence_dbfs":-60.0,"silence_hold_s":10,"battery_min":20,"rf_min_dbm":-85}"#,
+        )
+        .expect("old-name AlertThresholds JSON must still deserialize");
+        assert_eq!(thresholds.fd_score, 60);
+
+        let kind: AlertKind = serde_json::from_str(r#""Scp""#)
+            .expect("old-name AlertKind JSON must still deserialize");
+        assert_eq!(kind, AlertKind::Fd);
     }
 
     #[test]
@@ -614,25 +634,25 @@ mod tests {
     }
 
     #[test]
-    fn scp_alert_fires_on_threshold_and_clears_past_margin() {
+    fn fd_alert_fires_on_threshold_and_clears_past_margin() {
         let mut engine = AlertEngine::new(48_000, AlertConfig::default());
         let mut r = reading(1, 0, 0.1, meter(-20.0, -20.0));
-        r.scp_score = Some(75.0); // default threshold is 60
+        r.fd_score = Some(75.0); // default threshold is 60
         let fired = engine.evaluate(&r);
         assert_eq!(fired.len(), 1);
-        assert_eq!(fired[0].kind, AlertKind::Scp);
+        assert_eq!(fired[0].kind, AlertKind::Fd);
         assert_eq!(fired[0].value, 75.0);
         let id = fired[0].id;
 
-        // Below 60 - 5 margin (55), held for SCP_CLEAR_HOLD_S.
+        // Below 60 - 5 margin (55), held for FD_CLEAR_HOLD_S.
         let mut clear = reading(1, 48_000, 3.0, meter(-20.0, -20.0));
-        clear.scp_score = Some(10.0);
+        clear.fd_score = Some(10.0);
         engine.evaluate(&clear);
         assert_eq!(engine.event(id).unwrap().status, AlertStatus::Cleared);
     }
 
     #[test]
-    fn evaluate_without_meter_or_scp_produces_no_alerts() {
+    fn evaluate_without_meter_or_fd_produces_no_alerts() {
         let mut engine = AlertEngine::new(48_000, AlertConfig::default());
         let r = ChannelReading {
             channel: 1,
@@ -640,7 +660,7 @@ mod tests {
             at: 0,
             dt_s: 0.1,
             meter: None,
-            scp_score: None,
+            fd_score: None,
         };
         assert!(engine.evaluate(&r).is_empty());
     }

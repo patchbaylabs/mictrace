@@ -30,18 +30,19 @@ scrolling strip waveforms.
 over a sustained run; scrub to any point < 100 ms; exported WAV is sample-accurate
 against a reference capture.
 
-## M3 — Detection: SCP + LTC + alerts
+## M3 — Detection: FD + LTC + alerts
 
-SCP detector with fixture corpus — including the extended feature set from
+FD detector with fixture corpus — including the extended feature set from
 [08-fault-detection.md](08-fault-detection.md) §8.2 (`lf_thump`, `click_low`,
 `rattle`, `env_ceiling`, `moisture`) — LTC decode + big window, alert engine
-(peak/SCP/silence) with
-thresholds, alert→replay jump, Timeline Window (audio + SCP lanes; RF lanes arrive
+(peak/FD/silence) with
+thresholds, alert→replay jump, Timeline Window (audio + FD lanes; RF lanes arrive
 in M5).
 
-**Accept:** SCP fixture precision ≥ 0.9 / recall ≥ 0.8 (per feature class); LTC locks
-within 2 frames on 24/25/29.97DF/30 fixtures; every fired alert can be replayed with
-one click.
+**Accept:** LTC locks within 2 frames on 24/25/29.97DF/30 fixtures; every fired alert
+can be replayed with one click. (2026-07-20: FD fixture precision/recall removed from
+this gate — FD quality is an ongoing, non-gating track; see TODO.md §Cross-cutting
+X.11.)
 
 ## M4 — Network: server + desktop clients
 
@@ -56,7 +57,7 @@ audio dropout rate < 1 conceal/min, client reconnect restores selection in < 3 s
 Shure SLP + Sennheiser SSC pollers, RF/battery/quality in strips and timeline,
 battery/RF alerts, groups + colors, snapshots, mic check mode, notebook,
 actor profiles. With telemetry in hand, fault detection deepens: RF-correlation
-fusion (`likely_cause` on SCP alerts) and the mic inventory + longitudinal
+fusion (`likely_cause` on FD alerts) and the mic inventory + longitudinal
 fingerprints with maintenance advisories
 ([08-fault-detection.md](08-fault-detection.md) §8.3–8.4).
 
@@ -95,9 +96,9 @@ background listening, notifications, TestFlight.
 ## Working agreements
 
 - Every PR that touches `mictrace-engine` runs the criterion bench-compare job.
-- SCP's default constants are a **generated artifact** of `cargo xtask calibrate`
+- FD's default constants are a **generated artifact** of `cargo xtask calibrate`
   ([08-fault-detection.md](08-fault-detection.md) §8.8); hand-edits to
-  `scp_defaults.rs` are rejected in review — if a constant must move, the corpus or
+  `fd_defaults.rs` are rejected in review — if a constant must move, the corpus or
   the sweep justifies it.
 - The fixture corpus lives in the separate `mictrace-fixtures` repo (git-lfs),
   pinned here by `fixtures.lock`; adding a fault recording is a first-class

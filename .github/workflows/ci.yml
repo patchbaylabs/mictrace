@@ -147,7 +147,7 @@ jobs:
           fi
 
   calibrate-check:
-    name: scp_defaults.rs reproducibility (spec/08 §8.8)
+    name: fd_defaults.rs reproducibility (spec/08 §8.8)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -161,7 +161,7 @@ jobs:
 
       # M3.7: `cargo xtask calibrate --check` re-sweeps the corpus
       # `fixtures.lock` pins and verifies `crates/mictrace-engine/src/
-      # scp_defaults.rs` is reproducible from it -- the CI half of spec/08
+      # fd_defaults.rs` is reproducible from it -- the CI half of spec/08
       # §8.8's "reproducible build artifact; hand-edited constants are
       # rejected in review". No corpus sync step here (none of this repo's
       # jobs sync `.fixtures/` yet -- that infra, keyed on
@@ -170,7 +170,7 @@ jobs:
       # stays unconfigured/unsynced -- true today, since M3.4's real bench
       # recordings are a ⛔ HUMAN task not done yet (AGENTS.md: tests and CI
       # must stay green without the corpus). Once a real corpus and a
-      # checked-in `scp_defaults.rs` both exist, this starts actually
+      # checked-in `fd_defaults.rs` both exist, this starts actually
       # verifying them.
       - name: cargo xtask calibrate --check
         run: cargo run -p xtask -- calibrate --check
@@ -196,6 +196,6 @@ jobs:
         env:
           # ring.rs is the only file in this workspace with hand-rolled
           # atomics.  Run only its tests (module path ::ring) under Miri
-          # so CI doesn't burn hours interpreting SCP / LTC / fixture-gate
+          # so CI doesn't burn hours interpreting FD / LTC / fixture-gate
           # workloads through the MIR-level UB detector.
           MIRIFLAGS: -Zmiri-strict-provenance

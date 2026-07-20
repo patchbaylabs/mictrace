@@ -1,11 +1,11 @@
 //! `cargo xtask mine` (spec/08-fault-detection.md §8.8/§8.9, TODO.md X.9):
-//! offline SCP candidate-mining over existing multitrack show recordings, to
+//! offline FD candidate-mining over existing multitrack show recordings, to
 //! bootstrap the seed corpus from real audio without hours of manual
 //! listening.
 //!
 //! Two modes:
 //! - `cargo xtask mine <dir>` -- walks `<dir>` for per-track mono WAVs,
-//!   streams each through the real SCP detector
+//!   streams each through the real FD detector
 //!   ([`mictrace_engine::mine::mine_channel`]), and writes an
 //!   Audacity-format label-track sidecar next to each source WAV: a review
 //!   aid a human loads next to the show in a DAW to jump marker-to-marker,
@@ -42,11 +42,11 @@
 //! `mictrace-engine`.
 
 use mictrace_core::marked_events::FaultClass;
+use mictrace_engine::fd::FdConfig;
 use mictrace_engine::fixture::{Fixture, Region, Source, SCHEMA_VER};
 use mictrace_engine::fixture_gate::{read_mono_wav, DEFAULT_BLOCK_LEN};
 use mictrace_engine::mine::{mine_channel, Candidate, DominantFeature};
 use mictrace_engine::replay::{ReplayReader, ReplayWriter};
-use mictrace_engine::scp::ScpConfig;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -58,7 +58,7 @@ const USAGE: &str = "usage: cargo xtask mine <dir> [--threshold <score>] [--min-
     [--method <str>] [--chain <str>] [--source bench|contributed] [--license <str>]";
 
 /// Mining-appropriate default alert threshold -- deliberately far below
-/// [`ScpConfig::default`]'s `alert_threshold` (60), which is a placeholder
+/// [`FdConfig::default`]'s `alert_threshold` (60), which is a placeholder
 /// for the *calibrated* production threshold (spec/02 §2.5, pending M3.7),
 /// not a mining one. A single fusion weight's *nominal* cap (e.g. `dropout`
 /// at 0.20 -> 20) already overstates what a real, briefly-held fault
@@ -148,9 +148,9 @@ fn sweep(dir: &Path, alert_threshold: f32, min_duration_s: f64) -> anyhow::Resul
         return Ok(());
     }
 
-    let config = ScpConfig {
+    let config = FdConfig {
         alert_threshold,
-        ..ScpConfig::default()
+        ..FdConfig::default()
     };
 
     // Bytes on disk, not decoded duration, both because summing real
@@ -165,9 +165,9 @@ fn sweep(dir: &Path, alert_threshold: f32, min_duration_s: f64) -> anyhow::Resul
     let total_bytes: u64 = sizes.iter().sum();
 
     println!(
-        "cargo xtask mine -- sweeping {} track(s) ({}) under {} with the real SCP detector \
+        "cargo xtask mine -- sweeping {} track(s) ({}) under {} with the real FD detector \
          at alert_threshold={alert_threshold:.1}, min_duration={min_duration_s:.2}s \
-         (placeholder weights until M3.7's scp_defaults.rs lands; --threshold/--min-duration \
+         (placeholder weights until M3.7's fd_defaults.rs lands; --threshold/--min-duration \
          to override)",
         wavs.len(),
         human_bytes(total_bytes),
@@ -352,7 +352,7 @@ fn format_label_track(candidates: &[Candidate]) -> String {
             .map(|class| format!(" (~{}?)", class.slug()))
             .unwrap_or_default();
         out.push_str(&format!(
-            "{:.3}\t{:.3}\tscp={:.0} {}{hint}\n",
+            "{:.3}\t{:.3}\tfd={:.0} {}{hint}\n",
             c.start_s,
             c.end_s,
             c.peak_score,
@@ -1120,7 +1120,7 @@ mod tests {
 
     #[test]
     fn sweep_at_the_mining_default_threshold_finds_a_real_candidate() {
-        // Regression: ScpConfig::default()'s production alert_threshold (60)
+        // Regression: FdConfig::default()'s production alert_threshold (60)
         // can never fire on a single isolated fault (largest fusion weight,
         // dropout, caps a lone fault at 20) -- this is exactly what a real
         // user hit mining a real show. MINE_DEFAULT_ALERT_THRESHOLD must

@@ -15,11 +15,11 @@
 //!   supplied by a human at mark time), and the fixture-export dialog it
 //!   offers is M5.14. TODO M3.12's own task line lists rows/badge/ack-
 //!   dismiss/replay/sound/tinting, not the detail view.
-//! - `AlertKind::Scp` never actually appears here yet: the live tick source
-//!   only has a `MeterFrame` per channel (SCP fusion isn't wired into
+//! - `AlertKind::Fd` never actually appears here yet: the live tick source
+//!   only has a `MeterFrame` per channel (FD fusion isn't wired into
 //!   `tick.rs`'s per-channel pipeline — same M3.5/M3.6/M3.7 scope cut noted
 //!   in TODO.md), so `app.rs`'s per-frame `ChannelReading` always leaves
-//!   `scp_score: None`. The kind is still fully handled everywhere in this
+//!   `fd_score: None`. The kind is still fully handled everywhere in this
 //!   module (labels, colors, sound, tint) — it'll just start actually firing
 //!   the moment a later task feeds it a live score.
 
@@ -82,7 +82,9 @@ impl SoundLevel {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct AlertSoundSettings {
     pub peak: SoundLevel,
-    pub scp: SoundLevel,
+    /// (formerly `scp`)
+    #[serde(alias = "scp")]
+    pub fd: SoundLevel,
     pub silence: SoundLevel,
 }
 
@@ -93,7 +95,7 @@ impl Default for AlertSoundSettings {
         // documented placeholders — not spec-mandated defaults.
         Self {
             peak: SoundLevel::Loud,
-            scp: SoundLevel::Soft,
+            fd: SoundLevel::Soft,
             silence: SoundLevel::Soft,
         }
     }
@@ -103,7 +105,7 @@ impl AlertSoundSettings {
     pub fn level_for(self, kind: AlertKind) -> SoundLevel {
         match kind {
             AlertKind::Peak => self.peak,
-            AlertKind::Scp => self.scp,
+            AlertKind::Fd => self.fd,
             AlertKind::Silence => self.silence,
             AlertKind::Battery | AlertKind::LowRf => SoundLevel::Off,
         }
@@ -112,7 +114,7 @@ impl AlertSoundSettings {
     pub fn set_level_for(&mut self, kind: AlertKind, level: SoundLevel) {
         match kind {
             AlertKind::Peak => self.peak = level,
-            AlertKind::Scp => self.scp = level,
+            AlertKind::Fd => self.fd = level,
             AlertKind::Silence => self.silence = level,
             AlertKind::Battery | AlertKind::LowRf => {}
         }
@@ -124,7 +126,7 @@ impl AlertSoundSettings {
 fn base_frequency_hz(kind: AlertKind) -> f32 {
     match kind {
         AlertKind::Peak => 880.0,
-        AlertKind::Scp => 660.0,
+        AlertKind::Fd => 660.0,
         AlertKind::Silence => 440.0,
         AlertKind::Battery | AlertKind::LowRf => 550.0,
     }
@@ -198,13 +200,13 @@ pub fn sounds_for_newly_fired<'a>(
         .collect()
 }
 
-/// spec/05 §5.2: "peak = red flash, SCP = amber, silence = blue-grey".
+/// spec/05 §5.2: "peak = red flash, FD = amber, silence = blue-grey".
 /// `Battery`/`LowRf` get "badge icons" instead (spec) — and aren't evaluated
 /// yet anyway (M5.1) — so they have no tint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AlertTint {
     Peak,
-    Scp,
+    Fd,
     Silence,
 }
 
@@ -212,7 +214,7 @@ impl AlertTint {
     fn for_kind(kind: AlertKind) -> Option<Self> {
         match kind {
             AlertKind::Peak => Some(AlertTint::Peak),
-            AlertKind::Scp => Some(AlertTint::Scp),
+            AlertKind::Fd => Some(AlertTint::Fd),
             AlertKind::Silence => Some(AlertTint::Silence),
             AlertKind::Battery | AlertKind::LowRf => None,
         }
@@ -226,7 +228,7 @@ impl AlertTint {
     fn severity(self) -> u8 {
         match self {
             AlertTint::Peak => 2,
-            AlertTint::Scp => 1,
+            AlertTint::Fd => 1,
             AlertTint::Silence => 0,
         }
     }
@@ -238,7 +240,7 @@ impl AlertTint {
     pub fn rgb(self) -> (u8, u8, u8) {
         match self {
             AlertTint::Peak => (214, 64, 64),
-            AlertTint::Scp => (224, 168, 48),
+            AlertTint::Fd => (224, 168, 48),
             AlertTint::Silence => (108, 128, 150),
         }
     }
@@ -288,7 +290,7 @@ pub fn badge_count<'a>(open_events: impl Iterator<Item = &'a AlertEvent>) -> usi
 pub fn kind_label(kind: AlertKind) -> &'static str {
     match kind {
         AlertKind::Peak => "PEAK",
-        AlertKind::Scp => "SCP",
+        AlertKind::Fd => "FD",
         AlertKind::Silence => "SILENCE",
         AlertKind::Battery => "BATT",
         AlertKind::LowRf => "RF",
@@ -299,7 +301,7 @@ pub fn kind_label(kind: AlertKind) -> &'static str {
 fn value_label(kind: AlertKind, value: f32) -> String {
     match kind {
         AlertKind::Peak | AlertKind::Silence => format!("{value:.1} dBFS"),
-        AlertKind::Scp => format!("{value:.0}"),
+        AlertKind::Fd => format!("{value:.0}"),
         AlertKind::Battery => format!("{value:.0}%"),
         AlertKind::LowRf => format!("{value:.0} dBm"),
     }
@@ -532,20 +534,33 @@ mod tests {
     fn sound_settings_level_for_routes_by_kind_and_battery_lowrf_are_always_off() {
         let mut settings = AlertSoundSettings {
             peak: SoundLevel::Loud,
-            scp: SoundLevel::Off,
+            fd: SoundLevel::Off,
             silence: SoundLevel::Soft,
         };
         assert_eq!(settings.level_for(AlertKind::Peak), SoundLevel::Loud);
-        assert_eq!(settings.level_for(AlertKind::Scp), SoundLevel::Off);
+        assert_eq!(settings.level_for(AlertKind::Fd), SoundLevel::Off);
         assert_eq!(settings.level_for(AlertKind::Silence), SoundLevel::Soft);
         assert_eq!(settings.level_for(AlertKind::Battery), SoundLevel::Off);
         assert_eq!(settings.level_for(AlertKind::LowRf), SoundLevel::Off);
 
-        settings.set_level_for(AlertKind::Scp, SoundLevel::Loud);
-        assert_eq!(settings.level_for(AlertKind::Scp), SoundLevel::Loud);
+        settings.set_level_for(AlertKind::Fd, SoundLevel::Loud);
+        assert_eq!(settings.level_for(AlertKind::Fd), SoundLevel::Loud);
         // Battery/LowRf have no backing field -- setting them is a silent no-op.
         settings.set_level_for(AlertKind::Battery, SoundLevel::Loud);
         assert_eq!(settings.level_for(AlertKind::Battery), SoundLevel::Off);
+    }
+
+    /// Show files saved before the SCP -> FD rename persisted this struct
+    /// with the old `scp` field name (`ShowFile.alert_sound_settings`,
+    /// `show_file.rs`). `#[serde(alias = "scp")]` must keep that name
+    /// loadable indefinitely, mirroring `mictrace_core::alerts`'
+    /// `deserializes_pre_rename_scp_field_and_variant_names`.
+    #[test]
+    fn deserializes_pre_rename_scp_field_name() {
+        let settings: AlertSoundSettings =
+            serde_json::from_str(r#"{"peak":"Loud","scp":"Soft","silence":"Soft"}"#)
+                .expect("old-name AlertSoundSettings JSON must still deserialize");
+        assert_eq!(settings.fd, SoundLevel::Soft);
     }
 
     #[test]
@@ -579,12 +594,12 @@ mod tests {
     fn sounds_for_newly_fired_drops_off_configured_kinds() {
         let settings = AlertSoundSettings {
             peak: SoundLevel::Loud,
-            scp: SoundLevel::Off,
+            fd: SoundLevel::Off,
             silence: SoundLevel::Soft,
         };
         let fired = [
             event(0, AlertKind::Peak, 1, 0, -0.5),
-            event(1, AlertKind::Scp, 2, 0, 75.0),
+            event(1, AlertKind::Fd, 2, 0, 75.0),
             event(2, AlertKind::Silence, 3, 0, -70.0),
         ];
         let sounds = sounds_for_newly_fired(fired.iter(), settings);
@@ -602,11 +617,11 @@ mod tests {
         let events = [
             event(0, AlertKind::Silence, 5, 0, -70.0),
             event(1, AlertKind::Peak, 5, 0, -0.2),
-            event(2, AlertKind::Scp, 7, 0, 75.0),
+            event(2, AlertKind::Fd, 7, 0, 75.0),
         ];
         let tints = card_tints(events.iter());
         assert_eq!(tints.get(&5), Some(&AlertTint::Peak));
-        assert_eq!(tints.get(&7), Some(&AlertTint::Scp));
+        assert_eq!(tints.get(&7), Some(&AlertTint::Fd));
         assert_eq!(tints.get(&9), None);
     }
 
@@ -631,12 +646,12 @@ mod tests {
         dismissed.status = AlertStatus::Dismissed {
             by: "x".to_string(),
         };
-        let active = event(2, AlertKind::Scp, 3, 0, 75.0);
+        let active = event(2, AlertKind::Fd, 3, 0, 75.0);
         let events = [acked, dismissed, active];
         let tints = card_tints(events.iter());
         assert_eq!(tints.get(&1), None);
         assert_eq!(tints.get(&2), None);
-        assert_eq!(tints.get(&3), Some(&AlertTint::Scp));
+        assert_eq!(tints.get(&3), Some(&AlertTint::Fd));
     }
 
     #[test]
@@ -649,7 +664,7 @@ mod tests {
         dismissed.status = AlertStatus::Dismissed {
             by: "x".to_string(),
         };
-        let active = event(2, AlertKind::Scp, 3, 0, 75.0);
+        let active = event(2, AlertKind::Fd, 3, 0, 75.0);
         let events = [acked, dismissed, active];
         assert_eq!(badge_count(events.iter()), 1);
     }
@@ -682,7 +697,7 @@ mod tests {
 
     #[test]
     fn build_alert_rows_falls_back_to_bare_channel_number_when_unmatched() {
-        let events = [event(0, AlertKind::Scp, 99, 0, 75.0)];
+        let events = [event(0, AlertKind::Fd, 99, 0, 75.0)];
         let rows = build_alert_rows(events.iter(), &channels(), 0, 48_000);
         assert_eq!(rows[0].channel_label, "Ch 100");
     }
@@ -699,7 +714,7 @@ mod tests {
         let events = [
             event(0, AlertKind::Peak, 1, 0, -0.2),
             event(1, AlertKind::Silence, 2, 100, -70.0),
-            event(2, AlertKind::Scp, 1, 200, 75.0),
+            event(2, AlertKind::Fd, 1, 200, 75.0),
         ];
         let rows = build_alert_rows(events.iter(), &channels(), 1_000, 48_000);
         assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), vec![2, 1, 0]);

@@ -38,7 +38,7 @@ Full card contents:
 │ ▐▐▐▐▐▐▐▍  -18.2   ▲ -6.1   │ ← live RMS bar, value, peak-hold
 │ ▁▂▄▆▄▂▁▁▁▃▅▂▁▁▁▂▄▂▁▁▄▆▄▂▁  │ ← half-waveform: last ~60 s, flat when silent
 │ RF A ▂▄▆  B ▂▃▁   Q ●●●●○  │ ← live receiver telemetry: antennas + quality
-│ 🔋 74%   SCP ▁▁▂▁▆▁        │ ← battery, SCP sparkline
+│ 🔋 74%   FD ▁▁▂▁▆▁        │ ← battery, FD sparkline
 └────────────────────────────┘
 ```
 
@@ -63,7 +63,7 @@ Full card contents:
   a mirrored waveform at card size. Window ≈ last 60 s, re-decimated UI-side to the
   card's pixel width.
 - Colors: group color on the edge + name chip; alert states tint the whole card
-  (peak = red flash, SCP = amber, silence = blue-grey, battery/RF = badge icons).
+  (peak = red flash, FD = amber, silence = blue-grey, battery/RF = badge icons).
 - **Card clicks are moded by a global Solo toggle** (lives in the transport strip,
   keyboard `S`) — there is no per-card solo button:
   - **Solo mode armed**: a single click on a card toggles that channel in the
@@ -101,7 +101,7 @@ any open advisories.
 Body: stacked, time-aligned lanes over the last **5 minutes**, right edge = now:
 
 1. **Audio level** — min/max waveform from decimated series, alert markers pinned.
-2. **SCP score** — 0–100 area chart with the threshold line.
+2. **FD score** — 0–100 area chart with the threshold line.
 3. **RF A / RF B** — two overlaid lines (dBm) + quality as a background heat strip.
 
 Interactions: hover = crosshair with values at that instant; click = set replay cursor

@@ -11,7 +11,7 @@ device input (interleaved f32, N ch)
   └─[RT callback]─► deinterleave → per-channel SPSC ring (f32, 8192 frames)
         └─[engine tick, ~5 ms]─► for each channel:
               ├─ meters      (RMS window + true-peak + peak-hold)
-              ├─ SCP         (feature extraction + fault score)
+              ├─ FD         (feature extraction + fault score)
               ├─ LTC decode  (only on the designated LTC channel)
               ├─ decimator   (min/max pairs for waveform + timeline)
               ├─ replay ring (f32 → i16, write to in-RAM ring)
@@ -77,7 +77,7 @@ Per channel, per tick:
 - Output: `MeterFrame { channel, rms_db, peak_db, clip }` at UI rate (30 Hz is enough;
   decouple from tick rate).
 
-## 2.5 SCP — fault detector (`scp.rs`)
+## 2.5 FD — fault detector (`fd.rs`) (formerly SCP)
 
 Goal: flag the acoustic signatures of hardware failure — connector crackle,
 intermittent shorts, dropouts, capsule rubbing — while ignoring normal program audio
@@ -106,7 +106,7 @@ per-channel features and scores from samples.
 
 Fusion: exponentially-weighted score per feature → combined **fault score 0–100** with
 hysteresis (attack fast ~250 ms, release slow ~5 s so momentary hits stay visible).
-Score > threshold (default 60, adjustable) ⇒ SCP alert; the score history is a timeline
+Score > threshold (default 60, adjustable) ⇒ FD alert; the score history is a timeline
 series so the tech can see _when_ it happened and replay it.
 
 Tuning strategy: ship with fixture recordings (the `mictrace-fixtures` corpus, pinned
@@ -131,7 +131,7 @@ Two consumers, one pass:
 
 1. **Live waveform** — min/max pairs per channel at ~60 columns/s for the scrolling
    channel-strip waveform.
-2. **Timeline series** — 1 value/s per channel of: RMS dB, peak dB, SCP score. RF A/B,
+2. **Timeline series** — 1 value/s per channel of: RMS dB, peak dB, FD score. RF A/B,
    quality, and battery join the same series from telemetry (not this crate). 300 s
    window ⇒ 300 points per series; trivially small.
 
@@ -151,7 +151,7 @@ Each _listener_ (local operator, each network client) owns a `ListenSelection`:
 
 - Unit tests with synthetic signals (sine, impulses, shaped noise) for meters, LTC
   (encode-then-decode round-trip), decimator, rings (loom for the atomics if hand-rolled).
-- **The SCP fixture gate**: a `cargo test` harness walks the synced fixture corpus
+- **The FD fixture gate**: a `cargo test` harness walks the synced fixture corpus
   (separate `mictrace-fixtures` repo, pinned by `fixtures.lock`), streams each WAV
   through the real engine tick path (same block size as live audio), scores fired
   events against the labeled fault regions (± ~250 ms tolerance), and asserts
@@ -159,9 +159,9 @@ Each _listener_ (local operator, each network client) owns a `ListenSelection`:
   isn't synced (`cargo xtask fixture sync`); CI restores it from a hash-keyed cache.
   Corpus format and recording workflow:
   [08-fault-detection.md](08-fault-detection.md) §8.9.
-- SCP's free constants (`k`, fusion weights, thresholds, hysteresis) are **generated**
-  by `cargo xtask calibrate` from the same corpus into a checked-in `scp_defaults.rs`
+- FD's free constants (`k`, fusion weights, thresholds, hysteresis) are **generated**
+  by `cargo xtask calibrate` from the same corpus into a checked-in `fd_defaults.rs`
   with corpus-hash provenance — never hand-edited
   ([08-fault-detection.md](08-fault-detection.md) §8.8).
-- Criterion benches: full 128-ch tick, SCP per-channel cost, replay write throughput —
+- Criterion benches: full 128-ch tick, FD per-channel cost, replay write throughput —
   run against fixture audio for realistic load. CI compares against stored baselines.

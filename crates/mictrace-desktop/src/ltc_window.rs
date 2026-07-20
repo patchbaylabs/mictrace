@@ -8,7 +8,7 @@
 //!
 //! Scope cut (spec is normative — matching this branch's own precedent for
 //! "the detector/decoder module exists but nothing feeds it a live reading
-//! yet", set by M3.13's SCP lane and M3.9-M3.12's `scp_score` field):
+//! yet", set by M3.13's FD lane and M3.9-M3.12's `fd_score` field):
 //! `mictrace_engine::ltc::LtcDecoder` (M3.8) is a standalone module, not
 //! wired into `tick.rs`'s per-channel pipeline, and `ltc_source: bool`
 //! (spec/04 §4.1, "this channel carries LTC") lives on the full `Channel`

@@ -53,7 +53,7 @@ interface RemoteSession {
    desktop's double-click-for-Timeline). There is deliberately no armed/disarmed
    solo mode on iOS — long-press already covers "inspect", so tap can always mean
    "listen".
-3. **Channel sheet** — big meter, actor photo/notes, SCP sparkline, RF history
+3. **Channel sheet** — big meter, actor photo/notes, FD sparkline, RF history
    (compact 5-min timeline), mic-check buttons, [Replay last 30 s].
 4. **Mic Check** — full-screen tap-to-check list with progress; optimized for walking
    the stage one-handed.

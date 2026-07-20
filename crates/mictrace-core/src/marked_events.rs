@@ -19,8 +19,8 @@
 //!   `crate::alerts`' identical `Acked`/`Dismissed`'s `by: String`
 //!   deviation note verbatim.
 //! - [`FeatureSlice`] is its own persisted snapshot shape here
-//!   (field-for-field matching `mictrace_engine::scp::ScpFeatures` +
-//!   `ScpScore`, spec/02 §2.5, spec/08 §8.2, *plus* the decimator's 1 Hz
+//!   (field-for-field matching `mictrace_engine::fd::FdFeatures` +
+//!   `FdScore`, spec/02 §2.5, spec/08 §8.2, *plus* the decimator's 1 Hz
 //!   level series — `rms_db`/`peak_db` from
 //!   `mictrace_engine::decimate::TimelinePoint`, spec/02 §2.7 and spec/08
 //!   §8.6's `features.json` series list) rather than reusing those engine
@@ -131,14 +131,14 @@ impl FaultClass {
 }
 
 /// One 1 Hz sample embedded in a [`FeatureSlice`] — field-for-field the
-/// same values `mictrace_engine::scp::ScpFeatures` + `ScpScore` compute per
+/// same values `mictrace_engine::fd::FdFeatures` + `FdScore` compute per
 /// channel (spec/02 §2.5, spec/08 §8.2), plus the decimator's 1 Hz level
 /// series (`mictrace_engine::decimate::TimelinePoint`, spec/02 §2.7: "1
-/// value/s per channel of: RMS dB, peak dB, SCP score"), snapshotted at 1 Hz
+/// value/s per channel of: RMS dB, peak dB, FD score"), snapshotted at 1 Hz
 /// across a marked range. Both RMS and peak are included — spec/08 §8.6's
-/// `*.mtfixture` `features.json` is described as "1 Hz feature + SCP-score
+/// `*.mtfixture` `features.json` is described as "1 Hz feature + FD-score
 /// series", and spec/02 §2.7 spells that series out as RMS dB + peak dB +
-/// SCP score, so trimming peak would silently drop a spec-listed member.
+/// FD score, so trimming peak would silently drop a spec-listed member.
 /// Telemetry (spec/04 §4.5) isn't foldable in yet — see this module's doc
 /// comment.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -148,27 +148,29 @@ pub struct FeatureSample {
     pub rms_db: f32,
     /// `mictrace_engine::decimate::TimelinePoint::peak_db`.
     pub peak_db: f32,
-    /// `mictrace_engine::scp::ScpScore::score`, `0.0..=100.0`.
-    pub scp_score: f32,
-    /// `mictrace_engine::scp::ScpScore::moisture`.
+    /// `mictrace_engine::fd::FdScore::score`, `0.0..=100.0`.
+    /// (formerly `scp_score`)
+    #[serde(alias = "scp_score")]
+    pub fd_score: f32,
+    /// `mictrace_engine::fd::FdScore::moisture`.
     pub moisture: bool,
-    /// `mictrace_engine::scp::ScpFeatures::click_rate`.
+    /// `mictrace_engine::fd::FdFeatures::click_rate`.
     pub click_rate: f32,
-    /// `mictrace_engine::scp::ScpFeatures::hf_ratio`.
+    /// `mictrace_engine::fd::FdFeatures::hf_ratio`.
     pub hf_ratio: f32,
-    /// `mictrace_engine::scp::ScpFeatures::dropout`.
+    /// `mictrace_engine::fd::FdFeatures::dropout`.
     pub dropout: bool,
-    /// `mictrace_engine::scp::ScpFeatures::dc_offset`.
+    /// `mictrace_engine::fd::FdFeatures::dc_offset`.
     pub dc_offset: f32,
-    /// `mictrace_engine::scp::ScpFeatures::mute_stuck`.
+    /// `mictrace_engine::fd::FdFeatures::mute_stuck`.
     pub mute_stuck: bool,
-    /// `mictrace_engine::scp::ScpFeatures::lf_thump`.
+    /// `mictrace_engine::fd::FdFeatures::lf_thump`.
     pub lf_thump: f32,
-    /// `mictrace_engine::scp::ScpFeatures::click_low`.
+    /// `mictrace_engine::fd::FdFeatures::click_low`.
     pub click_low: f32,
-    /// `mictrace_engine::scp::ScpFeatures::rattle`.
+    /// `mictrace_engine::fd::FdFeatures::rattle`.
     pub rattle: f32,
-    /// `mictrace_engine::scp::ScpFeatures::env_ceiling`.
+    /// `mictrace_engine::fd::FdFeatures::env_ceiling`.
     pub env_ceiling: bool,
 }
 
@@ -251,12 +253,12 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
 
-    fn sample(at: SampleTime, scp_score: f32) -> FeatureSample {
+    fn sample(at: SampleTime, fd_score: f32) -> FeatureSample {
         FeatureSample {
             at,
             rms_db: -20.0,
             peak_db: -12.0,
-            scp_score,
+            fd_score,
             moisture: false,
             click_rate: 0.0,
             hf_ratio: 0.5,
@@ -268,6 +270,19 @@ mod tests {
             rattle: 0.0,
             env_ceiling: false,
         }
+    }
+
+    /// Marked events reach disk via show files; pre-rename ones used
+    /// `scp_score` on the wire, so that name must keep deserializing.
+    #[test]
+    fn feature_sample_deserializes_pre_rename_scp_score_field() {
+        let json = r#"{"at":1000,"rms_db":-20.0,"peak_db":-12.0,"scp_score":42.5,
+            "moisture":false,"click_rate":0.0,"hf_ratio":0.5,"dropout":false,
+            "dc_offset":0.0,"mute_stuck":false,"lf_thump":0.0,"click_low":0.0,
+            "rattle":0.0,"env_ceiling":false}"#;
+        let sample: FeatureSample =
+            serde_json::from_str(json).expect("old-name scp_score JSON must still deserialize");
+        assert_eq!(sample.fd_score, 42.5);
     }
 
     #[test]

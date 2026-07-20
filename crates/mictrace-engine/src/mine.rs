@@ -1,7 +1,7 @@
-//! Offline SCP candidate-mining over existing multitrack show recordings
+//! Offline FD candidate-mining over existing multitrack show recordings
 //! (`cargo xtask mine <dir>`, spec/08-fault-detection.md §8.8/§8.9, TODO.md
 //! X.9): bootstraps the seed corpus from real audio instead of hours of
-//! manual listening, by pointing the *real* SCP detector at per-track mono
+//! manual listening, by pointing the *real* FD detector at per-track mono
 //! WAVs and surfacing scored candidates for a human to audition and curate.
 //!
 //! This module owns the pure, file-I/O-free half -- the actual sweep, run
@@ -14,24 +14,24 @@
 //! walking, WAV decode, and writing the Audacity-format label track this
 //! module's [`Candidate`]s become.
 //!
-//! Runs one block at a time through [`crate::scp::ScpChannel`] +
-//! [`crate::scp::ScpFusion`] -- the same feature-extraction-then-fusion
+//! Runs one block at a time through [`crate::fd::FdChannel`] +
+//! [`crate::fd::FdFusion`] -- the same feature-extraction-then-fusion
 //! pipeline the live tick path uses -- computing `rms_db` the same way
-//! `moisture` documents it should (`scp.rs`'s module doc: "the block RMS the
+//! `moisture` documents it should (`fd.rs`'s module doc: "the block RMS the
 //! host already meters", here computed directly with
 //! [`crate::meters::linear_to_db`] rather than pulled through
 //! [`crate::meters::ChannelMeter`], since mining has no other use for a
 //! meter's peak/clip/hold state). `linear_to_db` is `pub(crate)`, reachable
 //! only from inside this crate -- one reason this module lives in
-//! `mictrace-engine` rather than `xtask` (the other: it needs `ScpChannel`/
-//! `ScpFusion` directly, matching the `calibrate` engine-pure / xtask-I/O
+//! `mictrace-engine` rather than `xtask` (the other: it needs `FdChannel`/
+//! `FdFusion` directly, matching the `calibrate` engine-pure / xtask-I/O
 //! split `crate::calibrate` already established).
 
+use crate::fd::{FdChannel, FdConfig, FdFusion};
 use crate::meters::linear_to_db;
-use crate::scp::{ScpChannel, ScpConfig, ScpFusion};
 
 /// Which fused-score contribution was largest at a candidate run's peak tick
-/// (see [`crate::scp::ScpFusion::dominant_feature`]) -- a friendlier label
+/// (see [`crate::fd::FdFusion::dominant_feature`]) -- a friendlier label
 /// than the raw score for a human skimming a label track.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DominantFeature {
@@ -64,7 +64,7 @@ impl DominantFeature {
     }
 }
 
-/// One mined candidate: a contiguous run of [`crate::scp::ScpScore::alert`]
+/// One mined candidate: a contiguous run of [`crate::fd::FdScore::alert`]
 /// ticks (same run definition as [`crate::fixture_gate::stream_events`]'s
 /// events -- one rising/falling edge is one candidate, not one per tick),
 /// carrying the run's peak fused score and the feature that drove it at that
@@ -73,9 +73,9 @@ impl DominantFeature {
 pub struct Candidate {
     pub start_s: f64,
     pub end_s: f64,
-    /// Max [`crate::scp::ScpScore::score`] seen anywhere in the run.
+    /// Max [`crate::fd::FdScore::score`] seen anywhere in the run.
     pub peak_score: f32,
-    /// [`crate::scp::ScpFusion::dominant_feature`], sampled at the run's
+    /// [`crate::fd::FdFusion::dominant_feature`], sampled at the run's
     /// peak-score tick (not, say, the rising-edge tick -- hysteresis means
     /// the driving feature can shift over a run's lifetime).
     pub dominant: DominantFeature,
@@ -84,7 +84,7 @@ pub struct Candidate {
 /// [`mine_channel`]'s full result: the mined candidates, plus the peak fused
 /// score seen anywhere in the stream regardless of whether it ever crossed
 /// `config.alert_threshold`. The latter matters because
-/// [`crate::scp::ScpConfig::default`]'s `alert_threshold` (60) is a
+/// [`crate::fd::FdConfig::default`]'s `alert_threshold` (60) is a
 /// placeholder for the *calibrated* production threshold (spec/02 §2.5),
 /// not a mining-appropriate one -- with the shipped default weights, no
 /// single isolated fault mechanism can cross it alone (the largest weight,
@@ -101,8 +101,8 @@ pub struct MineReport {
 
 /// Chunks `samples` into `block_len`-sample blocks -- the same per-channel
 /// path live audio runs (one call per tick) -- through a fresh
-/// [`ScpChannel`] + [`ScpFusion`] pair built from `config`, and emits one
-/// [`Candidate`] per contiguous run of fired (`ScpScore::alert`) ticks.
+/// [`FdChannel`] + [`FdFusion`] pair built from `config`, and emits one
+/// [`Candidate`] per contiguous run of fired (`FdScore::alert`) ticks.
 /// `carrier_present` is always `None` (mining has no telemetry to bind), so
 /// `mute_stuck` never contributes here -- consistent with §8.3's "no
 /// telemetry bound -> Unknown" default, not a mining-specific carve-out.
@@ -113,12 +113,12 @@ pub fn mine_channel(
     samples: &[f32],
     sample_rate: u32,
     block_len: usize,
-    config: ScpConfig,
+    config: FdConfig,
 ) -> MineReport {
     let block_len = block_len.max(1);
     let sample_rate_f = f64::from(sample_rate.max(1));
-    let mut channel = ScpChannel::with_config(0, sample_rate, config);
-    let mut fusion = ScpFusion::with_config(0, config);
+    let mut channel = FdChannel::with_config(0, sample_rate, config);
+    let mut fusion = FdFusion::with_config(0, config);
 
     let mut candidates: Vec<Candidate> = Vec::new();
     let mut peak_score_seen = f32::MIN;
@@ -132,7 +132,7 @@ pub fn mine_channel(
         // Actual chunk length (the final chunk may be shorter than
         // `block_len`), not the nominal block length -- keeps `dt_s` (and so
         // the fusion hysteresis it drives) consistent with the `dt` a
-        // same-length `ScpChannel::process_block` call derives internally
+        // same-length `FdChannel::process_block` call derives internally
         // from `chunk.len()`.
         let dt_s = if sample_rate > 0 {
             chunk.len() as f32 / sample_rate as f32
@@ -217,9 +217,9 @@ mod tests {
             &gen.samples,
             gen.fixture.rate,
             DEFAULT_BLOCK_LEN,
-            ScpConfig {
+            FdConfig {
                 alert_threshold: 2.0,
-                ..ScpConfig::default()
+                ..FdConfig::default()
             },
         );
         let candidates = report.candidates;
@@ -228,7 +228,7 @@ mod tests {
             "an impulse train must mine at least one candidate"
         );
         // `click_rate`/`click_low`/`rattle` share one 2nd-order-difference
-        // outlier scan (scp.rs's own module doc), differing only in where
+        // outlier scan (fd.rs's own module doc), differing only in where
         // the trigger threshold comes from -- click_low's slow-envelope
         // threshold also picks up this generator's between-impulse dither,
         // so which of the three ends up with the largest *weighted* fused
@@ -264,9 +264,9 @@ mod tests {
             &gen.samples,
             gen.fixture.rate,
             DEFAULT_BLOCK_LEN,
-            ScpConfig {
+            FdConfig {
                 alert_threshold: 2.0,
-                ..ScpConfig::default()
+                ..FdConfig::default()
             },
         )
         .candidates;
@@ -290,9 +290,9 @@ mod tests {
             &gen.samples,
             gen.fixture.rate,
             DEFAULT_BLOCK_LEN,
-            ScpConfig {
+            FdConfig {
                 alert_threshold: 2.0,
-                ..ScpConfig::default()
+                ..FdConfig::default()
             },
         )
         .candidates;
@@ -327,9 +327,9 @@ mod tests {
             &gen.samples,
             gen.fixture.rate,
             DEFAULT_BLOCK_LEN,
-            ScpConfig {
+            FdConfig {
                 alert_threshold: 0.5,
-                ..ScpConfig::default()
+                ..FdConfig::default()
             },
         )
         .candidates;
@@ -346,7 +346,7 @@ mod tests {
     #[test]
     fn no_candidates_on_clean_silence() {
         let samples = vec![0.0f32; 48_000 * 2];
-        let report = mine_channel(&samples, 48_000, DEFAULT_BLOCK_LEN, ScpConfig::default());
+        let report = mine_channel(&samples, 48_000, DEFAULT_BLOCK_LEN, FdConfig::default());
         assert!(report.candidates.is_empty());
         assert_eq!(report.peak_score_seen, 0.0);
     }
@@ -357,9 +357,9 @@ mod tests {
             &vec![0.9f32; 600],
             48_000,
             240,
-            ScpConfig {
+            FdConfig {
                 alert_threshold: 0.0,
-                ..ScpConfig::default()
+                ..FdConfig::default()
             },
         );
         // Threshold 0.0 means the very first nonzero score alerts -- just
@@ -371,7 +371,7 @@ mod tests {
     #[test]
     fn peak_score_seen_is_reported_even_with_zero_candidates() {
         // A real single-mechanism fault (one dropout) whose peak score never
-        // reaches an unrealistically high threshold -- `ScpConfig::default`'s
+        // reaches an unrealistically high threshold -- `FdConfig::default`'s
         // alert_threshold (60) is exactly this case, since the largest single
         // fusion weight (dropout, 0.20) caps a lone dropout's contribution at
         // 20. Zero candidates must still come back with the real peak score,
@@ -389,7 +389,7 @@ mod tests {
             &gen.samples,
             gen.fixture.rate,
             DEFAULT_BLOCK_LEN,
-            ScpConfig::default(),
+            FdConfig::default(),
         );
         assert!(
             report.candidates.is_empty(),
