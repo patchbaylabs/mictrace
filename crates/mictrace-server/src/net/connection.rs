@@ -1,7 +1,7 @@
 //! Per-connection handling (spec/03-network-protocol.md §3.2 "Control:
-//! bidi stream 0", §3.3's handshake, §3.7's failure behavior). Runs
-//! entirely on `net`'s dedicated tokio runtime (spec/01-architecture.md's
-//! [T3]) — one task per connected client.
+//! bidi stream 0", §3.3's handshake, §3.7's failure behavior, §3.1's
+//! pairing gate). Runs entirely on `net`'s dedicated tokio runtime
+//! (spec/01-architecture.md's [T3]) — one task per connected client.
 //!
 //! Every failure in here is scoped to the one connection that produced it:
 //! a malformed frame, a version mismatch, a dropped stream, all just end
@@ -12,10 +12,14 @@
 //! to its caller as anything but a log line.
 
 use std::sync::Arc;
+use std::time::Duration;
 
-use mictrace_proto::{encode_frame, Command, Event, FrameDecoder, StateSnapshot};
+use mictrace_proto::{encode_frame, ClientKind, Command, Event, FrameDecoder, StateSnapshot};
+use rustls::pki_types::CertificateDer;
 use thiserror::Error;
 
+use crate::net::pairing::{PairedClientsStore, PendingPairings};
+use crate::net::peer_cert::spki_fingerprint_hex;
 use crate::net::registry::ClientRegistry;
 use crate::net::ClockSource;
 
@@ -24,11 +28,21 @@ use crate::net::ClockSource;
 /// plus the one it closes the whole endpoint with at shutdown
 /// (`net::NetworkServer::shutdown`). Not meaningful to anything but this
 /// codebase — no registry/IANA scheme to match, just distinct small
-/// integers so a packet capture can tell them apart.
-pub(crate) mod close_code {
+/// integers so a packet capture can tell them apart. `pub` (not
+/// `pub(crate)`): `REVOKED` is also `mictrace-desktop`'s Settings→Network
+/// Revoke button's close code
+/// (`ClientRegistry::close_by_fingerprint`'s caller).
+pub mod close_code {
     pub const SERVER_SHUTDOWN: u32 = 0;
     pub const VERSION_TOO_OLD: u32 = 1;
     pub const PROTOCOL_VIOLATION: u32 = 2;
+    /// Wrong pairing code three times, the pairing wait timed out, or the
+    /// operator canceled the pending request from Settings→Network
+    /// (spec/03 §3.1, TODO M4.3).
+    pub const PAIRING_FAILED: u32 = 3;
+    /// The operator revoked this client from Settings→Network while it was
+    /// still connected (`registry::ClientRegistry::close_by_fingerprint`).
+    pub const REVOKED: u32 = 4;
 }
 
 /// Read buffer size for draining a client's control stream into the
@@ -38,13 +52,32 @@ pub(crate) mod close_code {
 /// up to 4 clients.
 const READ_BUF_SIZE: usize = 8 * 1024;
 
+/// How long a connection may sit parked waiting for the operator to read a
+/// six-digit code and the far end's operator to type it in (spec/03 §3.1,
+/// TODO M4.3's "generous timeout") — long enough that a tech walking across
+/// a venue to read a projector/monitor the code is on isn't a real
+/// constraint, short enough that a connection that's never going to pair
+/// doesn't park a slot indefinitely.
+const PAIRING_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Three wrong codes and the connection is refused (spec/03 §3.1's implied
+/// "generous timeout," not "unlimited guesses") — a six-digit code has a
+/// million possible values, so this is about giving a fumbling human a
+/// couple of retries, not meaningfully resisting a brute-force attempt (an
+/// attacker on the LAN already has to win the race against the timeout
+/// too).
+const MAX_PAIR_ATTEMPTS: u8 = 3;
+
 /// What `Welcome`/`Pong`'s clock/sample-rate fields come from for this
 /// connection's lifetime. A trait object (`ClockSource`) rather than a
 /// concrete tick-thread handle: see `net`'s module doc for why this module
-/// deliberately doesn't depend on `engine_thread`.
+/// deliberately doesn't depend on `engine_thread`. `paired`/`pending` back
+/// the M4.3 pairing gate below.
 pub(crate) struct ConnectionContext {
     pub sample_rate: u32,
     pub clock: Arc<dyn ClockSource>,
+    pub paired: PairedClientsStore,
+    pub pending: PendingPairings,
 }
 
 /// Internal-only: never escapes this module as a real error value (see the
@@ -62,16 +95,26 @@ enum ConnectionTaskError {
     Frame(#[from] mictrace_proto::ProtoError),
 }
 
+/// The outcome of a connection's pairing wait (this module's `pair_gate`
+/// helper) — private to this module, just a cleaner match target than
+/// threading a `bool`/`Option` combination back through several call sites.
+enum PairingOutcome {
+    /// Correct code typed within the attempt/timeout budget.
+    Success,
+    /// `MAX_PAIR_ATTEMPTS` wrong codes in a row.
+    WrongCodeExhausted,
+    /// Nothing resolved the pairing within `PAIRING_TIMEOUT`.
+    TimedOut,
+    /// The operator hit Cancel on Settings→Network's pending-request row.
+    Canceled,
+    /// The peer closed the control stream itself before pairing resolved.
+    PeerClosed,
+}
+
 /// Handles one client end to end: accepts the connection, reads its control
-/// stream's first frame as the handshake, then (if accepted) loops replying
-/// to `Ping`/logging every other `Command` until the connection ends.
-///
-/// **M4.3 pairing insertion point**: the six-digit-code pairing gate and
-/// client TOFU check belong right after the `proto_ver` check below and
-/// before `Welcome` is sent — an unpaired/unrecognized client should be
-/// parked or refused there instead of falling through to acceptance. M4.2
-/// deliberately accepts every version-valid `Hello` unconditionally; look
-/// for the doc comment marking that exact spot inline below.
+/// stream's first frame as the handshake, gates on pairing (spec/03 §3.1),
+/// then (if accepted) loops replying to `Ping`/logging every other
+/// `Command` until the connection ends.
 pub(crate) async fn handle_connection(
     incoming: quinn::Incoming,
     registry: ClientRegistry,
@@ -141,14 +184,85 @@ async fn handle_connection_inner(
         return Ok(());
     }
 
-    // --- M4.3 pairing insertion point ---
-    // Every version-valid `Hello` is accepted unconditionally in M4.2. Once
-    // M4.3 lands, this is where it belongs: check the client's cert
-    // fingerprint against the server's paired-clients store; if unpaired,
-    // display the six-digit code and either wait here for the operator to
-    // confirm it (parking this task) or refuse the connection outright if
-    // pairing mode isn't active. Only a paired (or freshly-paired) client
-    // should ever reach the `Welcome` below.
+    // --- M4.3 pairing gate (spec/03 §3.1) ---
+    // The client cert's SPKI fingerprint (`net::identity::ServerIdentity::
+    // quinn_server_config`'s doc comment covers why the TLS layer accepts
+    // any cert and trust is decided here instead) is this codebase's
+    // stable, unspoofable per-client identifier — `Hello`'s `name` is
+    // trivially spoofable, so pairing/permissions are never keyed on it.
+    let Some(peer_certs) = connection
+        .peer_identity()
+        .and_then(|identity| identity.downcast::<Vec<CertificateDer<'static>>>().ok())
+    else {
+        tracing::warn!(%remote_addr, "connection completed with no client certificate; refusing");
+        connection.close(
+            close_code::PROTOCOL_VIOLATION.into(),
+            b"missing client certificate",
+        );
+        return Ok(());
+    };
+    let Some(cert) = peer_certs.first() else {
+        tracing::warn!(%remote_addr, "client presented an empty certificate chain; refusing");
+        connection.close(
+            close_code::PROTOCOL_VIOLATION.into(),
+            b"empty client certificate chain",
+        );
+        return Ok(());
+    };
+    let fingerprint_hex = match spki_fingerprint_hex(cert) {
+        Ok(hex) => hex,
+        Err(err) => {
+            tracing::warn!(%remote_addr, error = %err, "failed to parse client certificate; refusing");
+            connection.close(
+                close_code::PROTOCOL_VIOLATION.into(),
+                b"unparseable client certificate",
+            );
+            return Ok(());
+        }
+    };
+
+    if ctx.paired.is_paired(&fingerprint_hex) {
+        // Silent reconnect (spec/03 §3.1) — refresh the stored name/kind
+        // (an operator's permission edits are untouched, see
+        // `PairedClientsStore::touch`'s doc comment) and fall straight
+        // through to `Welcome` below.
+        ctx.paired.touch(&fingerprint_hex, name.clone(), kind);
+        tracing::debug!(%remote_addr, client = %name, "known client reconnected; silent pairing");
+    } else {
+        let outcome = pair_gate(
+            &mut send,
+            &mut recv,
+            &mut decoder,
+            &ctx,
+            &name,
+            kind,
+            remote_addr,
+        )
+        .await?;
+        match outcome {
+            PairingOutcome::Success => {
+                ctx.paired.pair(fingerprint_hex.clone(), name.clone(), kind);
+                tracing::info!(%remote_addr, client = %name, "client paired");
+            }
+            PairingOutcome::PeerClosed => {
+                tracing::debug!(%remote_addr, "control stream closed during pairing");
+                return Ok(());
+            }
+            PairingOutcome::WrongCodeExhausted
+            | PairingOutcome::TimedOut
+            | PairingOutcome::Canceled => {
+                let reason: &[u8] = match outcome {
+                    PairingOutcome::WrongCodeExhausted => b"wrong pairing code too many times",
+                    PairingOutcome::TimedOut => b"pairing timed out",
+                    PairingOutcome::Canceled => b"pairing canceled by operator",
+                    PairingOutcome::Success | PairingOutcome::PeerClosed => unreachable!(),
+                };
+                tracing::info!(%remote_addr, client = %name, reason = %String::from_utf8_lossy(reason), "pairing failed; refusing");
+                connection.close(close_code::PAIRING_FAILED.into(), reason);
+                return Ok(());
+            }
+        }
+    }
 
     let welcome = Event::Welcome {
         // M4.5's job to populate for real (spec/03 §3.3: "full StateSnapshot
@@ -161,7 +275,13 @@ async fn handle_connection_inner(
     };
     send_frame(&mut send, &welcome).await?;
 
-    let id = registry.insert(name.clone(), kind, remote_addr, connection.clone());
+    let id = registry.insert(
+        name.clone(),
+        kind,
+        remote_addr,
+        fingerprint_hex,
+        connection.clone(),
+    );
     tracing::info!(client = %name, %remote_addr, ?kind, "client connected");
 
     let result = control_loop(&mut send, &mut recv, &mut decoder, &connection, &name, &ctx).await;
@@ -170,6 +290,81 @@ async fn handle_connection_inner(
     tracing::info!(client = %name, %remote_addr, "client disconnected");
 
     result
+}
+
+/// Runs the pairing dialog for an unrecognized client (spec/03 §3.1): sends
+/// `Event::PairRequired`, then waits up to `PAIRING_TIMEOUT` for either the
+/// right `Command::Pair { code }` (up to `MAX_PAIR_ATTEMPTS` wrong guesses
+/// tolerated along the way), an operator-side cancel from Settings→Network,
+/// or the peer giving up and closing the stream itself. Registers/
+/// unregisters the pending entry in `ctx.pending` around the wait so
+/// Settings→Network can render it live — removed on *every* exit path,
+/// matching `PendingPairings::remove`'s doc comment.
+#[allow(clippy::too_many_arguments)]
+async fn pair_gate(
+    send: &mut quinn::SendStream,
+    recv: &mut quinn::RecvStream,
+    decoder: &mut FrameDecoder,
+    ctx: &ConnectionContext,
+    name: &str,
+    kind: ClientKind,
+    remote_addr: std::net::SocketAddr,
+) -> Result<PairingOutcome, ConnectionTaskError> {
+    let code = generate_pairing_code();
+    let (pending_id, mut cancel_rx) =
+        ctx.pending
+            .insert(name.to_string(), kind, remote_addr, code.clone());
+    tracing::info!(%remote_addr, client = %name, code = %code, "new client requires pairing");
+
+    send_frame(send, &Event::PairRequired).await?;
+
+    let wait = async {
+        let mut attempts: u8 = 0;
+        loop {
+            tokio::select! {
+                frame = read_frame(recv, decoder) => {
+                    let Some(bytes) = frame? else {
+                        return Ok(PairingOutcome::PeerClosed);
+                    };
+                    match Command::decode(&bytes) {
+                        Ok(Command::Pair { code: typed }) => {
+                            if typed == code {
+                                return Ok(PairingOutcome::Success);
+                            }
+                            attempts += 1;
+                            tracing::info!(%remote_addr, client = %name, attempts, "wrong pairing code");
+                            if attempts >= MAX_PAIR_ATTEMPTS {
+                                return Ok(PairingOutcome::WrongCodeExhausted);
+                            }
+                        }
+                        Ok(other) => {
+                            tracing::debug!(%remote_addr, client = %name, command = ?other, "ignoring non-Pair command while pairing");
+                        }
+                        Err(err) => return Err(ConnectionTaskError::from(err)),
+                    }
+                }
+                _ = &mut cancel_rx => {
+                    return Ok(PairingOutcome::Canceled);
+                }
+            }
+        }
+    };
+
+    let outcome = match tokio::time::timeout(PAIRING_TIMEOUT, wait).await {
+        Ok(result) => result,
+        Err(_elapsed) => Ok(PairingOutcome::TimedOut),
+    };
+    ctx.pending.remove(pending_id);
+    outcome
+}
+
+/// Zero-padded six digits (spec/03 §3.1: "first connection shows a
+/// six-digit code on the server"). `rand::random_range` rather than a
+/// hand-rolled `% 1_000_000` — sidesteps the classic modulo-bias footgun,
+/// immaterial at this range but this is the one obviously-correct way to
+/// write it anyway.
+fn generate_pairing_code() -> String {
+    format!("{:06}", rand::random_range(0..1_000_000u32))
 }
 
 /// Runs after a successful handshake: replies to `Ping`, logs (but doesn't

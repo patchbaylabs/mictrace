@@ -175,8 +175,12 @@ listen-through + rights affirmation to include audio) — see
   round-trip display, clock-slip counter.
 - **Patch editor**: two-column drag mapping (device inputs ↔ channels), bulk tools
   ("map 1:1", "shift by N").
-- **Network**: server name, port, paired clients list with permission toggles +
-  revoke, pairing-code display.
+- **Network**: server name, port, paired clients list (name, kind, fingerprint
+  prefix, last seen) with permission toggles (`listen` shown always-on/disabled, 03
+  §3.6) + revoke, pending pairing requests with the live 6-digit code + operator-side
+  Cancel, and the server's own SPKI fingerprint (small, selectable — so a tech can
+  cross-check a client's pin, 03 §3.1). Server name/port editing lands with mDNS
+  announce (M4.4); until then the port is the `--port` CLI flag.
 - **Alerts**: per-kind alert sound (off / soft / loud — §5.8); global thresholds
   with per-group override matrix.
 - **Telemetry**: add/edit receiver sources (type, IP), binding table, live probe.

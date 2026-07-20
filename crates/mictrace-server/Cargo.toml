@@ -12,6 +12,7 @@ mictrace-engine.workspace = true
 mictrace-proto.workspace = true
 mictrace-telemetry.workspace = true
 cpal.workspace = true
+serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 thread-priority.workspace = true
@@ -23,8 +24,12 @@ rcgen.workspace = true
 directories.workspace = true
 bytes.workspace = true
 sha2.workspace = true
+serde_json.workspace = true
+rand.workspace = true
+x509-parser.workspace = true
 
 [dev-dependencies]
 quinn.workspace = true
 rustls.workspace = true
+rcgen.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

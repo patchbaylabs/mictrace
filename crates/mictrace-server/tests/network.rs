@@ -1,16 +1,24 @@
-//! Loopback integration tests for `mictrace_server::net` (TODO.md M4.2,
+//! Loopback integration tests for `mictrace_server::net` (TODO.md M4.2/M4.3,
 //! spec/03-network-protocol.md). Exercises a real QUIC connection over
 //! loopback end to end: bind on an ephemeral port, connect a `quinn`
-//! client, handshake, ping, datagram, disconnect.
+//! client, handshake, pair, ping, datagram, disconnect.
 //!
-//! The client side here uses [`SkipServerVerification`] — a certificate
-//! verifier that accepts anything — instead of real TOFU pinning. That's
-//! **test-only**: M4.3 is what builds the real client-side TOFU store
-//! (persisted trust-on-first-use against a server's SPKI fingerprint,
-//! spec/03 §3.1). These tests only care that the server side of the wire
-//! protocol behaves correctly; they deliberately don't exercise (and don't
-//! need to, since it doesn't exist yet) the pairing gate M4.3 inserts
-//! before `Welcome`.
+//! Every test client here presents a real mutual-TLS certificate via
+//! [`mictrace_server::net::client::ClientIdentity`] — the server has
+//! required one since M4.3 (`identity::ServerIdentity::quinn_server_config`'s
+//! doc comment). Server-cert trust uses
+//! [`mictrace_server::net::tofu::TofuVerifier::trust_on_first_use`] rather
+//! than a pinned fingerprint for most tests (these tests spin up a fresh
+//! server identity every case, so there's nothing to have pre-paired a pin
+//! against) — [`tofu_pin_mismatch_fails_the_client_side_handshake`] is the
+//! one test that deliberately pins, to exercise the mismatch-is-a-hard-error
+//! half of the TOFU promise.
+//!
+//! Tests that don't care about the pairing flow itself pre-seed the test
+//! client's fingerprint into a [`PairedClientsStore`] before connecting
+//! (`paired_client_identity`), so they see the same immediate-`Welcome`
+//! behavior M4.2's tests originally asserted. The pairing-specific tests
+//! below exercise the six-digit-code dialog end to end instead.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -20,11 +28,12 @@ use mictrace_proto::{
     decode_datagram, encode_frame, ClientKind, Command, DatagramHeader, Event, FrameDecoder,
     PROTO_VER,
 };
+use mictrace_server::net::client::{self, ClientIdentity};
+use mictrace_server::net::pairing::PairedClientsStore;
+use mictrace_server::net::tofu::TofuVerifier;
 use mictrace_server::net::{
     ClockSource, IdentityError, NetworkConfig, NetworkServer, PlaceholderClock, ServerIdentity,
 };
-use quinn::crypto::rustls::QuicClientConfig;
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 
 /// Generous relative to a loopback round trip; only ever hit if something
 /// is actually broken (a missing reply, a connection that never closes),
@@ -36,82 +45,36 @@ fn fresh_identity() -> Result<ServerIdentity, IdentityError> {
     ServerIdentity::from_key_pair(rcgen::KeyPair::generate().expect("generate test keypair"))
 }
 
+fn fresh_client_identity() -> ClientIdentity {
+    ClientIdentity::from_key_pair(rcgen::KeyPair::generate().expect("generate test client key"))
+        .expect("build test client identity")
+}
+
 /// Starts a server bound to an ephemeral port (`port: 0`) so parallel test
-/// runs never collide, with a fixed sample rate and a `PlaceholderClock`
-/// (the real engine clock is M4.7's job, see `net::ClockSource`'s doc
-/// comment).
-fn start_test_server() -> NetworkServer {
+/// runs never collide, with a fixed sample rate, a `PlaceholderClock` (the
+/// real engine clock is M4.7's job, see `net::ClockSource`'s doc comment),
+/// and `paired` as its paired-clients store (in-memory only — tests pass
+/// `PairedClientsStore::load_or_default_at(None)` unless they need to
+/// pre-seed or later inspect entries).
+fn start_test_server(paired: PairedClientsStore) -> NetworkServer {
     let identity = fresh_identity().expect("build test identity");
     let clock: Arc<dyn ClockSource> = Arc::new(PlaceholderClock::default());
-    NetworkServer::spawn(NetworkConfig { port: 0 }, &identity, 48_000, clock)
+    NetworkServer::spawn(NetworkConfig { port: 0 }, &identity, 48_000, clock, paired)
         .expect("server must bind on an OS-chosen ephemeral port")
 }
 
-/// Dummy certificate verifier that accepts any certificate — see this
-/// file's module doc comment for why that's fine here. Lifted from
-/// `quinn`'s own `insecure_connection` example.
-#[derive(Debug)]
-struct SkipServerVerification(Arc<rustls::crypto::CryptoProvider>);
-
-impl SkipServerVerification {
-    fn new() -> Arc<Self> {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        Arc::new(Self(Arc::new(rustls::crypto::ring::default_provider())))
-    }
-}
-
-impl rustls::client::danger::ServerCertVerifier for SkipServerVerification {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp: &[u8],
-        _now: UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &self.0.signature_verification_algorithms,
-        )
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &self.0.signature_verification_algorithms,
-        )
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.0.signature_verification_algorithms.supported_schemes()
-    }
-}
-
-fn insecure_client_config() -> quinn::ClientConfig {
-    let crypto = rustls::ClientConfig::builder()
-        .dangerous()
-        .with_custom_certificate_verifier(SkipServerVerification::new())
-        .with_no_client_auth();
-    let quic_crypto = QuicClientConfig::try_from(crypto).expect("build test QuicClientConfig");
-    quinn::ClientConfig::new(Arc::new(quic_crypto))
+/// Generates a fresh client identity, pre-pairs it into `store` with kind-
+/// default permissions, and returns the identity — connecting with it
+/// reaches an immediate silent `Welcome` (spec/03 §3.1), the same behavior
+/// M4.2's original tests (written before pairing existed) assumed.
+fn paired_client_identity(
+    store: &PairedClientsStore,
+    name: &str,
+    kind: ClientKind,
+) -> ClientIdentity {
+    let identity = fresh_client_identity();
+    store.pair(identity.fingerprint_hex(), name.to_string(), kind);
+    identity
 }
 
 /// `NetworkServer::spawn` binds `0.0.0.0` (every interface) — a valid bind
@@ -122,12 +85,26 @@ fn loopback_addr(server: &NetworkServer) -> SocketAddr {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), server.local_addr().port())
 }
 
-/// Connects a throwaway client endpoint to `addr`, trusting any cert (see
-/// this file's module doc comment).
-async fn connect(addr: SocketAddr) -> (quinn::Endpoint, quinn::Connection) {
+/// Connects a throwaway client endpoint to `addr`, presenting `identity`'s
+/// certificate and trusting whatever server fingerprint it first sees
+/// (trust-on-first-use — real pin verification is exercised separately by
+/// [`tofu_pin_mismatch_fails_the_client_side_handshake`]).
+async fn connect(
+    addr: SocketAddr,
+    identity: &ClientIdentity,
+) -> (quinn::Endpoint, quinn::Connection) {
+    connect_with_tofu(addr, identity, TofuVerifier::trust_on_first_use()).await
+}
+
+async fn connect_with_tofu(
+    addr: SocketAddr,
+    identity: &ClientIdentity,
+    tofu: TofuVerifier,
+) -> (quinn::Endpoint, quinn::Connection) {
+    let client_cfg = client::client_config(identity, tofu).expect("build test client config");
     let unspecified = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
     let mut endpoint = quinn::Endpoint::client(unspecified).expect("bind client endpoint");
-    endpoint.set_default_client_config(insecure_client_config());
+    endpoint.set_default_client_config(client_cfg);
     let connection = tokio::time::timeout(TEST_TIMEOUT, async {
         endpoint
             .connect(addr, "localhost")
@@ -168,8 +145,10 @@ async fn recv_event(recv: &mut quinn::RecvStream, decoder: &mut FrameDecoder) ->
 
 #[tokio::test]
 async fn hello_handshake_receives_welcome() {
-    let server = start_test_server();
-    let (endpoint, connection) = connect(loopback_addr(&server)).await;
+    let store = PairedClientsStore::load_or_default_at(None);
+    let server = start_test_server(store.clone());
+    let identity = paired_client_identity(&store, "Test Desktop", ClientKind::Desktop);
+    let (endpoint, connection) = connect(loopback_addr(&server), &identity).await;
     let (mut send, mut recv) = connection.open_bi().await.expect("open control stream");
 
     send_command(
@@ -207,8 +186,10 @@ async fn hello_handshake_receives_welcome() {
 
 #[tokio::test]
 async fn hello_with_too_old_proto_ver_is_refused() {
-    let server = start_test_server();
-    let (endpoint, connection) = connect(loopback_addr(&server)).await;
+    let store = PairedClientsStore::load_or_default_at(None);
+    let server = start_test_server(store.clone());
+    let identity = paired_client_identity(&store, "Ancient Client", ClientKind::Desktop);
+    let (endpoint, connection) = connect(loopback_addr(&server), &identity).await;
     let (mut send, _recv) = connection.open_bi().await.expect("open control stream");
 
     send_command(
@@ -239,8 +220,10 @@ async fn hello_with_too_old_proto_ver_is_refused() {
 
 #[tokio::test]
 async fn non_hello_first_message_is_refused() {
-    let server = start_test_server();
-    let (endpoint, connection) = connect(loopback_addr(&server)).await;
+    let store = PairedClientsStore::load_or_default_at(None);
+    let server = start_test_server(store.clone());
+    let identity = fresh_client_identity();
+    let (endpoint, connection) = connect(loopback_addr(&server), &identity).await;
     let (mut send, _recv) = connection.open_bi().await.expect("open control stream");
 
     // Ping before Hello: violates spec/03 §3.3's handshake contract
@@ -265,8 +248,10 @@ async fn non_hello_first_message_is_refused() {
 
 #[tokio::test]
 async fn ping_receives_pong_with_the_same_t() {
-    let server = start_test_server();
-    let (endpoint, connection) = connect(loopback_addr(&server)).await;
+    let store = PairedClientsStore::load_or_default_at(None);
+    let server = start_test_server(store.clone());
+    let identity = paired_client_identity(&store, "Ping Tester", ClientKind::Ios);
+    let (endpoint, connection) = connect(loopback_addr(&server), &identity).await;
     let (mut send, mut recv) = connection.open_bi().await.expect("open control stream");
     let mut decoder = FrameDecoder::new();
 
@@ -300,8 +285,10 @@ async fn ping_receives_pong_with_the_same_t() {
 
 #[tokio::test]
 async fn server_can_send_a_datagram_the_client_decodes() {
-    let server = start_test_server();
-    let (endpoint, connection) = connect(loopback_addr(&server)).await;
+    let store = PairedClientsStore::load_or_default_at(None);
+    let server = start_test_server(store.clone());
+    let identity = paired_client_identity(&store, "Datagram Tester", ClientKind::Desktop);
+    let (endpoint, connection) = connect(loopback_addr(&server), &identity).await;
     let (mut send, mut recv) = connection.open_bi().await.expect("open control stream");
     let mut decoder = FrameDecoder::new();
 
@@ -341,8 +328,10 @@ async fn server_can_send_a_datagram_the_client_decodes() {
 
 #[tokio::test]
 async fn disconnecting_client_is_removed_from_the_registry() {
-    let server = start_test_server();
-    let (endpoint, connection) = connect(loopback_addr(&server)).await;
+    let store = PairedClientsStore::load_or_default_at(None);
+    let server = start_test_server(store.clone());
+    let identity = paired_client_identity(&store, "Disconnecting Client", ClientKind::Desktop);
+    let (endpoint, connection) = connect(loopback_addr(&server), &identity).await;
     let (mut send, mut recv) = connection.open_bi().await.expect("open control stream");
     let mut decoder = FrameDecoder::new();
 
@@ -372,6 +361,235 @@ async fn disconnecting_client_is_removed_from_the_registry() {
         .expect("shutdown must not panic");
 }
 
+/// The core M4.3 flow: an unrecognized client's `Hello` gets
+/// `Event::PairRequired` instead of `Welcome`; reading the six-digit code
+/// off the server's pending-pairing list (what Settings→Network renders)
+/// and replying with the matching `Command::Pair` completes pairing —
+/// `Welcome` follows, and the store now contains the client's fingerprint.
+#[tokio::test]
+async fn unpaired_client_pairs_with_the_correct_code_and_reaches_welcome() {
+    let store = PairedClientsStore::load_or_default_at(None);
+    let server = start_test_server(store.clone());
+    let identity = fresh_client_identity();
+    let (endpoint, connection) = connect(loopback_addr(&server), &identity).await;
+    let (mut send, mut recv) = connection.open_bi().await.expect("open control stream");
+    let mut decoder = FrameDecoder::new();
+
+    send_command(
+        &mut send,
+        &Command::Hello {
+            proto_ver: PROTO_VER,
+            name: "New iPad".into(),
+            kind: ClientKind::Ios,
+        },
+    )
+    .await;
+
+    let pair_required = recv_event(&mut recv, &mut decoder).await;
+    assert!(
+        matches!(pair_required, Some(Event::PairRequired)),
+        "unpaired client must be asked to pair, got {pair_required:?}"
+    );
+
+    let code = wait_for_pending_code(&server).await;
+    send_command(&mut send, &Command::Pair { code }).await;
+
+    let welcome = recv_event(&mut recv, &mut decoder).await;
+    assert!(
+        matches!(welcome, Some(Event::Welcome { .. })),
+        "correct code must be followed by Welcome, got {welcome:?}"
+    );
+    assert!(
+        store.is_paired(&identity.fingerprint_hex()),
+        "a successful pairing must persist the client's fingerprint"
+    );
+    assert!(
+        server.pending_pairings().snapshot().is_empty(),
+        "the pending entry must be cleared once pairing resolves"
+    );
+
+    drop((send, recv));
+    endpoint.close(0u32.into(), b"test done");
+    tokio::task::spawn_blocking(move || server.shutdown())
+        .await
+        .expect("shutdown must not panic");
+}
+
+/// Three wrong codes in a row and the server refuses the connection with
+/// the `PAIRING_FAILED` close code, matching `VERSION_TOO_OLD`/
+/// `PROTOCOL_VIOLATION`'s established "distinct small integer" convention
+/// (`net::connection::close_code`, not itself public — this test hardcodes
+/// `3`, mirroring how `hello_with_too_old_proto_ver_is_refused` and
+/// `non_hello_first_message_is_refused` already hardcode `1`/`2`).
+#[tokio::test]
+async fn three_wrong_pairing_codes_closes_with_pairing_failed() {
+    let store = PairedClientsStore::load_or_default_at(None);
+    let server = start_test_server(store.clone());
+    let identity = fresh_client_identity();
+    let (endpoint, connection) = connect(loopback_addr(&server), &identity).await;
+    let (mut send, mut recv) = connection.open_bi().await.expect("open control stream");
+    let mut decoder = FrameDecoder::new();
+
+    send_command(
+        &mut send,
+        &Command::Hello {
+            proto_ver: PROTO_VER,
+            name: "Fumbling Client".into(),
+            kind: ClientKind::Desktop,
+        },
+    )
+    .await;
+    let pair_required = recv_event(&mut recv, &mut decoder).await;
+    assert!(matches!(pair_required, Some(Event::PairRequired)));
+
+    let correct_code = wait_for_pending_code(&server).await;
+    for _ in 0..3 {
+        let wrong_code = if correct_code == "000000" {
+            "111111"
+        } else {
+            "000000"
+        };
+        send_command(
+            &mut send,
+            &Command::Pair {
+                code: wrong_code.to_string(),
+            },
+        )
+        .await;
+    }
+
+    let closed = tokio::time::timeout(TEST_TIMEOUT, connection.closed())
+        .await
+        .expect("server must close the connection, not hang");
+    match closed {
+        quinn::ConnectionError::ApplicationClosed(close) => {
+            assert_eq!(close.error_code, quinn::VarInt::from_u32(3));
+        }
+        other => panic!("expected a pairing-failed refusal close, got {other:?}"),
+    }
+    assert!(!store.is_paired(&identity.fingerprint_hex()));
+
+    endpoint.close(0u32.into(), b"test done");
+    tokio::task::spawn_blocking(move || server.shutdown())
+        .await
+        .expect("shutdown must not panic");
+}
+
+/// A fingerprint the store already knows about reconnects silently — no
+/// `PairRequired` prompt (spec/03 §3.1's "subsequent connections are
+/// silent").
+#[tokio::test]
+async fn preseeded_paired_fingerprint_reconnects_silently() {
+    let store = PairedClientsStore::load_or_default_at(None);
+    let server = start_test_server(store.clone());
+    let identity = paired_client_identity(&store, "Known iPad", ClientKind::Ios);
+    let (endpoint, connection) = connect(loopback_addr(&server), &identity).await;
+    let (mut send, mut recv) = connection.open_bi().await.expect("open control stream");
+    let mut decoder = FrameDecoder::new();
+
+    send_command(
+        &mut send,
+        &Command::Hello {
+            proto_ver: PROTO_VER,
+            name: "Known iPad".into(),
+            kind: ClientKind::Ios,
+        },
+    )
+    .await;
+
+    let event = recv_event(&mut recv, &mut decoder).await;
+    assert!(
+        matches!(event, Some(Event::Welcome { .. })),
+        "a pre-paired fingerprint must go straight to Welcome, got {event:?}"
+    );
+
+    drop((send, recv));
+    endpoint.close(0u32.into(), b"test done");
+    tokio::task::spawn_blocking(move || server.shutdown())
+        .await
+        .expect("shutdown must not panic");
+}
+
+/// Revoking a client (Settings→Network's Revoke button, backed by
+/// `PairedClientsStore::revoke`) makes its *next* connection attempt see
+/// `PairRequired` again — revocation isn't just cosmetic in the UI list.
+#[tokio::test]
+async fn revoked_fingerprint_is_prompted_to_pair_again() {
+    let store = PairedClientsStore::load_or_default_at(None);
+    let server = start_test_server(store.clone());
+    let identity = paired_client_identity(&store, "Revoked Client", ClientKind::Desktop);
+    assert!(store.is_paired(&identity.fingerprint_hex()));
+
+    assert!(store.revoke(&identity.fingerprint_hex()));
+    assert!(!store.is_paired(&identity.fingerprint_hex()));
+
+    let (endpoint, connection) = connect(loopback_addr(&server), &identity).await;
+    let (mut send, mut recv) = connection.open_bi().await.expect("open control stream");
+    let mut decoder = FrameDecoder::new();
+
+    send_command(
+        &mut send,
+        &Command::Hello {
+            proto_ver: PROTO_VER,
+            name: "Revoked Client".into(),
+            kind: ClientKind::Desktop,
+        },
+    )
+    .await;
+
+    let event = recv_event(&mut recv, &mut decoder).await;
+    assert!(
+        matches!(event, Some(Event::PairRequired)),
+        "a revoked fingerprint must be re-prompted to pair, got {event:?}"
+    );
+
+    drop((send, recv));
+    endpoint.close(0u32.into(), b"test done");
+    tokio::task::spawn_blocking(move || server.shutdown())
+        .await
+        .expect("shutdown must not panic");
+}
+
+/// The other half of the TOFU promise (spec/03 §3.1): once a client has
+/// pinned a server's fingerprint, a *different* server presenting a
+/// different cert must fail the TLS handshake outright, before any
+/// application data (let alone a pairing prompt) is exchanged.
+#[tokio::test]
+async fn tofu_pin_mismatch_fails_the_client_side_handshake() {
+    let store = PairedClientsStore::load_or_default_at(None);
+    let server = start_test_server(store);
+    let identity = fresh_client_identity();
+
+    // A pin for a fingerprint that is not this server's — as if the client
+    // had paired with a different server earlier and a spoofed/different
+    // device answered on this address instead.
+    let wrong_pin = "0".repeat(64);
+    let client_cfg = client::client_config(&identity, TofuVerifier::pinned(wrong_pin))
+        .expect("build pinned client config");
+    let unspecified = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+    let mut endpoint = quinn::Endpoint::client(unspecified).expect("bind client endpoint");
+    endpoint.set_default_client_config(client_cfg);
+
+    let result = tokio::time::timeout(
+        TEST_TIMEOUT,
+        endpoint
+            .connect(loopback_addr(&server), "localhost")
+            .expect("start connecting"),
+    )
+    .await
+    .expect("connect attempt must not hang");
+
+    assert!(
+        result.is_err(),
+        "a pinned fingerprint mismatch must fail the handshake, not silently connect"
+    );
+
+    endpoint.close(0u32.into(), b"test done");
+    tokio::task::spawn_blocking(move || server.shutdown())
+        .await
+        .expect("shutdown must not panic");
+}
+
 /// Polls `server`'s registry until it has at least one client, returning
 /// that client's id. There's no event to `.await` for "the server finished
 /// processing Hello and updated its registry" short of this poll — bounded
@@ -390,6 +608,22 @@ async fn wait_for_registered_client(server: &NetworkServer) -> mictrace_server::
     })
     .await
     .expect("client must appear in the registry")
+}
+
+/// Polls `server`'s pending-pairings list until an entry appears, returning
+/// its six-digit code — same "no event to await, so poll with a failsafe
+/// timeout" rationale as `wait_for_registered_client`.
+async fn wait_for_pending_code(server: &NetworkServer) -> String {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        loop {
+            if let Some(pending) = server.pending_pairings().snapshot().into_iter().next() {
+                return pending.code;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("a pending pairing entry must appear")
 }
 
 async fn wait_until<F: Fn() -> bool>(timeout: Duration, cond: F) {

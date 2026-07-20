@@ -13,6 +13,27 @@ pairing-code trust (see § Security).
 - **Pairing**: first connection shows a 6-digit code on the server; client operator
   types it. Client then stores the server's cert fingerprint (TOFU). Subsequent
   connections are silent. Server keeps a revocable list of paired clients.
+- **Client identity is a client-side TLS certificate** (mutual self-signed TLS).
+  `Hello{proto_ver, name, kind}` deliberately carries no identifier — a name string is
+  spoofable — so the revocable paired-clients list is keyed by the SHA-256 **SPKI
+  fingerprint** of the client's cert. Each side persists only its keypair
+  (`server_identity.pem` / `client_identity.pem`, platform config dir) and mints a
+  fresh self-signed cert per start; the SPKI fingerprint is stable across restarts by
+  construction. The server's TLS layer accepts *any* client cert (dangerous-verifier
+  pattern) — trust is decided at the application layer against the paired store. The
+  client's verifier pins the server's SPKI fingerprint once known (TOFU); a mismatch
+  is a hard handshake failure before any application data.
+- **Pairing exchange** (control stream, after the `proto_ver` check, before
+  `Welcome`): unknown fingerprint ⇒ server sends `Event::PairRequired`, shows the
+  6-digit code (Settings→Network), and parks the connection; client replies
+  `Command::Pair{code}`. Correct code ⇒ persist to the paired store (name, kind,
+  fingerprint, default permissions per §3.6, timestamps) ⇒ `Welcome`. 3 wrong
+  attempts, a 60 s timeout, or operator-side cancel ⇒ close `PAIRING_FAILED` (3).
+  Known fingerprint ⇒ straight to `Welcome` (silent reconnect; last-seen name/kind
+  refreshed, permissions untouched).
+- **Revocation** takes effect at next connect; the server also proactively closes a
+  revoked client's live connection (close code `REVOKED` = 4) when a session is
+  running.
 
 ## 3.2 Streams & datagrams
 
@@ -44,6 +65,7 @@ enum Command {                       // client → server
     EditChannel { channel: ChannelId, patch: ChannelPatch },          // permission-gated
     RequestReplay { channel: ChannelId, range: TimeRange },
     Ping { t: u64 },
+    Pair { code: String },           // operator-typed 6-digit pairing code (§3.1)
 }
 
 enum Event {                         // server → client
@@ -54,6 +76,7 @@ enum Event {                         // server → client
     Ltc(LtcFrame),
     Alert(AlertEvent),
     Pong { t: u64, server_clock: u64 },
+    PairRequired,                    // unpaired client: show the code prompt (§3.1)
 }
 ```
 
@@ -74,6 +97,12 @@ Wire details (v1, `mictrace-proto`):
 - `StateSnapshot` v1 carries what exists today: channels (id/name/mic-check), patch
   entries, open alerts, marked events. Groups/snapshots/mic inventory/notebook join
   the struct (`#[non_exhaustive]`) as their M5.x tasks land.
+- `Pair`/`PairRequired` were appended to the ends of their enums while v1 was still
+  unreleased (M4, one branch, never shipped) — an in-place amendment, not a
+  compatible-evolution event: all prior variant indices (and their golden-byte tests)
+  are untouched, so `proto_ver` stays 1.
+- QUIC application close codes (server → refused client): 0 shutdown, 1 version too
+  old, 2 protocol violation, 3 pairing failed, 4 revoked.
 
 ## 3.4 Audio streaming (server → client)
 

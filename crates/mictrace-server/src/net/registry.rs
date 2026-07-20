@@ -37,6 +37,11 @@ pub struct ClientInfo {
     pub kind: ClientKind,
     pub remote_addr: SocketAddr,
     pub connected_at: Instant,
+    /// This client's TLS-certificate SPKI fingerprint (spec/03 §3.1,
+    /// TODO M4.3) — what [`ClientRegistry::close_by_fingerprint`] matches
+    /// against to proactively disconnect a client the operator just
+    /// revoked from Settings→Network.
+    pub fingerprint_hex: String,
 }
 
 struct Entry {
@@ -64,6 +69,7 @@ impl ClientRegistry {
         name: String,
         kind: ClientKind,
         remote_addr: SocketAddr,
+        fingerprint_hex: String,
         connection: quinn::Connection,
     ) -> ClientId {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -73,6 +79,7 @@ impl ClientRegistry {
             kind,
             remote_addr,
             connected_at: Instant::now(),
+            fingerprint_hex,
         };
         self.inner
             .lock()
@@ -165,6 +172,31 @@ impl ClientRegistry {
             }
         }
         Ok(())
+    }
+
+    /// Proactively closes every currently connected client whose paired
+    /// fingerprint matches `fingerprint_hex` — `mictrace-desktop`'s
+    /// Settings→Network Revoke button calls this right after
+    /// `PairedClientsStore::revoke` when a session is running, so a
+    /// just-revoked client doesn't linger connected until it happens to
+    /// disconnect on its own (`net::pairing::PairedClientsStore::revoke`'s
+    /// doc comment covers why that's still acceptable v1 behavior if this
+    /// call is skipped, e.g. no session running). In practice at most one
+    /// entry ever matches (a fingerprint is only ever bound to the one
+    /// connection that presented it), but this closes every match rather
+    /// than assuming that.
+    pub fn close_by_fingerprint(&self, fingerprint_hex: &str, code: u32, reason: &[u8]) {
+        let connections: Vec<quinn::Connection> = {
+            let table = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            table
+                .values()
+                .filter(|entry| entry.info.fingerprint_hex == fingerprint_hex)
+                .map(|entry| entry.connection.clone())
+                .collect()
+        };
+        for connection in connections {
+            connection.close(code.into(), reason);
+        }
     }
 }
 
