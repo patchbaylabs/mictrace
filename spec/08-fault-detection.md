@@ -6,7 +6,7 @@ so the fix (swap element, reseat connector, check antenna) starts before the aud
 hears anything.
 
 Detection runs in three tiers with very different timescales and mechanisms. Tier 1 is
-real-time DSP heuristics (v1, extends the SCP detector in
+real-time DSP heuristics (v1, extends the FD detector (formerly SCP) in
 [02-audio-engine.md](02-audio-engine.md) §2.5). Tier 2 is longitudinal per-mic
 statistics (v1, ships with telemetry in M5). Tier 3 is a small learned classifier
 (post-v1, once training data exists). **No tier uses an LLM for detection** — this is
@@ -27,7 +27,7 @@ that catches them:
 | Loose capsule housing          | ms, level-correlated | rattle / transient distortion that appears **only on loud passages**         | T1: `rattle`                                                      |
 | Moisture ingress ("sweat-out") | minutes              | gradual HF collapse **and** rising crackle **and** sensitivity drop, jointly | T1: `moisture` joint signature                                    |
 | Condensation                   | s–min                | sudden-onset dense sustained crackle ("frying bacon"), HF still intact       | T1: `click_rate` density + onset profile                          |
-| RF compander artifacts         | s                    | pumping/breathing coincident with an RF dip                                  | T1: SCP × telemetry fusion (§8.3)                                 |
+| RF compander artifacts         | s                    | pumping/breathing coincident with an RF dip                                  | T1: FD × telemetry fusion (§8.3)                                 |
 | RF hits                        | ms                   | full-band impulsive "splat" coincident with an RF dip                        | T1: `click_rate` × telemetry fusion (§8.3)                        |
 | TX limiter artifacts           | s                    | crest-factor collapse at a consistent ceiling _below_ 0 dBFS                 | T1: `env_ceiling` (usually a gain warning, not a fault)           |
 | Pilot-tone loss → squelch mute | s                    | abrupt full mute while the carrier is still present                          | T1: `mute_stuck` + fusion                                         |
@@ -45,9 +45,9 @@ Two consequences worth stating plainly:
   which is why fusion lives where both signals meet (T3 alert engine), not in the
   audio engine.
 
-## 8.2 Tier 1 — real-time heuristics (extends SCP, M3)
+## 8.2 Tier 1 — real-time heuristics (extends FD, M3)
 
-Five features join the SCP feature table in [02-audio-engine.md](02-audio-engine.md)
+Five features join the FD feature table in [02-audio-engine.md](02-audio-engine.md)
 §2.5; same rules apply (per-tick, allocation-free, no FFT):
 
 | Feature       | Detects                                  | Method                                                                                                                                                                                                  |
@@ -68,7 +68,7 @@ Two disambiguations handled at the score/diagnosis layer rather than as new feat
   as a _sudden-onset, dense, sustained_ `click_rate` ("frying bacon") with `hf_ratio`
   still normal, while sweat-out is the gradual joint pattern above. The onset/density
   profile of `click_rate` — already a 1 Hz timeline series — separates them for the
-  diagnosis text; both raise the same SCP alert either way.
+  diagnosis text; both raise the same FD alert either way.
 - **Pilot-tone loss / squelch mute**: the receiver mutes its audio output abruptly
   while RF telemetry still shows a carrier — exactly the `mute_stuck` condition, with
   an _abrupt_ transition to silence distinguishing it from a talent who stopped
@@ -83,7 +83,7 @@ receiver telemetry on the same sample clock as the audio.
 
 - Lives in the **alert engine on T3** (`mictrace-core`), _not_ in `mictrace-engine` —
   the engine stays telemetry-blind and pure.
-- Rule: when an SCP event (dropout, click burst, pumping) fires on a channel with a
+- Rule: when an FD event (dropout, click burst, pumping) fires on a channel with a
   bound receiver, look up RF A/B and quality over the surrounding ±2 s:
   - **RF dip coincident** (either antenna below `rf_min_dbm` or quality drop) →
     classify as `RfLink` — compander artifacts, fade, antenna problem. Point the tech
@@ -105,7 +105,7 @@ inventory** ([04-data-model.md](04-data-model.md) §4.7): channels link to a `Mi
 and health statistics accrue to the asset, not the channel.
 
 Per show, per linked mic asset, accumulate a **fingerprint** — but only during
-qualified audio (RMS above the noise floor, receiver carrier present, no active SCP
+qualified audio (RMS above the noise floor, receiver carrier present, no active FD
 event), so silence and faults don't pollute the baseline:
 
 - spectral tilt (ratio of the existing 2-band split, long-averaged)
@@ -139,11 +139,11 @@ both crackle) but separate well in joint feature space.
 
 Design constraints, in priority order:
 
-1. **Gated, never streaming.** Inference runs only when the SCP score is elevated (or
+1. **Gated, never streaming.** Inference runs only when the FD score is elevated (or
    on explicit user request from the timeline). It never enters the per-tick loop; the
    RT-safety and CPU budgets in [01-architecture.md](01-architecture.md) are untouched.
 2. **Tiny and local.** A small CNN or gradient-boosted trees over ~3 s of log-mel
-   spectrogram + the SCP feature vector + RF context. Order 10⁵–10⁶ parameters,
+   spectrogram + the FD feature vector + RF context. Order 10⁵–10⁶ parameters,
    CPU inference via `tract` or `ort` in a few ms on T3. No GPU, no cloud, no network —
    consistent with the no-WAN principle in [00-overview.md](00-overview.md).
 3. **Data before model.** The scarce resource is labeled fault recordings, not
@@ -180,7 +180,7 @@ Design constraints, in priority order:
    threshold), the alert simply keeps its fusion-level `likely_cause`.
 
 Acceptance gate for ever shipping it: per-class precision ≥ 0.9 on the held-out real
-fixture set (never on synthetic data), evaluated in CI like every other SCP change.
+fixture set (never on synthetic data), evaluated in CI like every other FD change.
 
 ## 8.6 Contribution pipeline (how fixtures reach the corpus)
 
@@ -204,7 +204,7 @@ easy to do accidentally. So contributions split into two streams:
   "fault drives" — shops recording their junk drawer before it ships out for repair —
   are the intended growth engine.
 - **Stream B — feature-only bundles**, safe from live shows. The 1 Hz feature series
-  (click rate, HF ratio, RMS, SCP score), RF/telemetry context, and the tech's
+  (click rate, HF ratio, RMS, FD score), RF/telemetry context, and the tech's
   verdict — **no raw audio**. This cannot reconstruct speech and carries no
   performance content. It can't train the spectrogram half of the Tier 3 classifier,
   but it tunes thresholds, validates fusion rules, and trains a feature-space
@@ -220,7 +220,7 @@ manifest.json    schema_ver, app_ver, stream: A|B,
                  source: alert (kind + ack/dismiss verdict) | manual mark,
                  fault class, mic kind (free text, e.g. "DPA 4061"), sample rate,
                  license grant (CC0 | CC-BY-4.0), contributor handle (optional)
-features.json    1 Hz feature + SCP-score series, alert time ± 60 s
+features.json    1 Hz feature + FD-score series, alert time ± 60 s
 telemetry.json   RF A/B, quality, battery, carrier over the same window (if bound)
 audio.wav        Stream A only: the alert's replay range (i16, native rate)
 ```
@@ -347,7 +347,7 @@ the fusion weights must get right, so it is explicitly in the clean set.
 - `cargo xtask calibrate` sweeps the free constants over the corpus, computes ROC
   curves per fault class, selects operating points that satisfy the acceptance gate
   (precision ≥ 0.9 / recall ≥ 0.8), and **writes the result as a generated,
-  checked-in defaults file** (`scp_defaults.rs`) with a provenance header: corpus
+  checked-in defaults file** (`fd_defaults.rs`) with a provenance header: corpus
   content hash (matching the `fixtures.lock` pin, §8.9), date, chosen operating
   points.
 - Shipped baselines are therefore a **reproducible build artifact** — re-derived
@@ -429,7 +429,7 @@ negative context _inside_ a positive file is part of the test.
   flag (`--fixture-capture <dir>`) writes replay export + marks directly in corpus
   layout. Bench sessions become: flex the cable, mark what you hear, export.
 - **Phase 3 (mining existing recordings — `cargo xtask mine <dir>`):** point the
-  real SCP detector at a library of already-recorded multitrack shows (per-track
+  real FD detector at a library of already-recorded multitrack shows (per-track
   mono WAVs) to surface fault _candidates_ without hours of manual listening.
   Reuses the fixture gate's real-tick-path sweep (consumer #1 below) — same block
   size, same code as live audio — and emits one Audacity-style label track per
@@ -442,7 +442,7 @@ negative context _inside_ a positive file is part of the test.
   only corpus artifacts are hand-picked, rights-cleared excerpts — that clearance
   is a per-show human decision, never automated. Non-fault look-alikes it surfaces
   (applause, plosives, lav kisses) seed the `clean/` gauntlet rather than being
-  discarded. Runs on the shipped `scp_defaults.rs` (or placeholder constants
+  discarded. Runs on the shipped `fd_defaults.rs` (or placeholder constants
   before one exists) — it deliberately over-fires and the human filters; the loop
   mine → curate → `calibrate` → sharper detector → re-mine bootstraps the corpus
   from real audio.
@@ -453,7 +453,7 @@ negative context _inside_ a positive file is part of the test.
 
 1. **The fixture gate** (`cargo test`, in `mictrace-engine`). A harness walks the
    synced corpus cache, streams each WAV through the _real_ engine tick path — same
-   block size, same code as live audio — and collects fired SCP events. Scoring: a
+   block size, same code as live audio — and collects fired FD events. Scoring: a
    detection overlapping a labeled region (± ~250 ms tolerance) is a true positive;
    firing anywhere in clean territory is a false positive; an untouched region is a
    miss. Per-class precision/recall is asserted against the acceptance gate. The
@@ -474,13 +474,62 @@ corpus feeds testing, calibration, and benchmarking.
 
 One ordering consequence of the separate repo: a detector change and the new fixture
 that motivates it land as **two PRs** — the fixture merges in `mictrace-fixtures`
-first, then the engine PR bumps `fixtures.lock` (and regenerates `scp_defaults.rs`
+first, then the engine PR bumps `fixtures.lock` (and regenerates `fd_defaults.rs`
 if calibration moved). The lock bump keeps the pairing auditable.
 
-## 8.10 Testing
+## 8.10 FD event capture buffer
+
+The instant-replay ring ([02-audio-engine.md](02-audio-engine.md) §2.3) only ever holds
+the trailing 300 s — fine for "what just happened", useless for an alert a tech finally
+gets around to a couple of minutes into a busy show, whose onset has already rolled off
+the back of the ring by then. The FD event capture buffer exists to fix exactly that
+gap: a **second, independent in-RAM buffer**, one per open `AlertKind::Fd` event, that
+is filled once at fire time and then kept for as long as the alert stays open.
+
+- **Purpose**: preserve the fault's onset — the moment it started, not just "now" —
+  past the point the 300 s replay ring would otherwise have overwritten it.
+- **Pre-roll**: starts 5 s before the alert's trigger sample-time, copied out of the
+  channel's replay ring (clamped to whatever the ring still actually holds — a channel
+  whose ring already rolled past the requested window starts at the oldest sample it
+  has, rather than underflowing or padding with silence).
+- **Cap**: 65 s total (5 s pre-roll + 60 s post-roll), matching §8.9's own "alert time ±
+  60 s" convention for a `*.mtfixture` bundle's `features.json` window. Past the cap the
+  capture permanently stops growing — the still-live 300 s replay ring covers "now" for
+  as long as the alert stays open; this buffer's job is only the onset. A capture also
+  stops growing (and is flagged the same way) if the poll cadence ever falls far enough
+  behind that the 300 s replay ring wraps past its high-water mark before that stretch of
+  audio is copied out — the ring's own trailing window covers "now" regardless, so this
+  only ever costs onset detail on a badly-stalled poller, never a gap spliced into
+  otherwise-contiguous audio.
+- **Lifecycle**: **fire** (rising-edge `AlertKind::Fd`, back-fill the pre-roll) → **poll**
+  (every alert-evaluation cycle while the alert is open, append newly recorded audio) →
+  **freeze on clear** (`AlertStatus::Cleared` stops polling, but the capture itself is
+  kept — the technician hasn't necessarily looked at it yet; the alerts panel keeps a row
+  for a `Cleared` alert for exactly as long as its capture stays open, §5.8, rather than
+  dropping it the instant the alert clears) → **freed** when the technician dismisses the
+  alert (only legal while it's still `Active`) or explicitly discards its capture (the
+  only way to free a `Cleared` row's capture, and also available on an `Active` row) in
+  the alerts panel (§5.8), or when the session ends.
+- **Bound**: at most 16 concurrent captures (≈6 MB each at 48 kHz) — a channel stuck
+  flapping an FD alert must not grow this without limit. Past the bound, the oldest
+  *frozen* capture (its alert already cleared) is evicted first; if every open capture
+  is still actively polling, the new one is simply refused. A frozen capture also
+  releases its unused `FD_CAPTURE_MAX_SECS` reservation and its replay-ring reader
+  immediately (rather than holding both for the rest of the session) since it's never
+  polled again.
+- **Independent of §2.3's replay ring**: its own allocation, filled by copying already-
+  committed samples off the replay ring's read path (not a view into it), so it survives
+  that ring wrapping around the very audio it was built from. Not on the real-time tick
+  path — filled by the host's alert-evaluation loop, mirroring how playback/scrub/export
+  already read the replay ring off the tick thread.
+- Export: the whole capture → WAV (i16) via `export_wav(path)`, same header/atomic-write
+  convention as replay's own `export_wav` — the alerts panel's per-row "Export WAV"
+  action.
+
+## 8.11 Testing
 
 - Every Tier 1 feature: synthetic-signal unit tests + fixture precision/recall gates,
-  same regime as SCP (§2.5 tuning strategy).
+  same regime as FD (§2.5 tuning strategy).
 - Fusion: mock telemetry scripts an RF dip against fixture dropouts; assert
   `likely_cause` on the emitted alerts. Both directions (dip → `RfLink`,
   solid → `Hardware`).

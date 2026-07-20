@@ -43,18 +43,18 @@ fn print_usage() {
          \x20                            pumping); --preview writes audio.wav + fixture.json\n\
          \x20                            per class under <dir> for manual listening\n\
          \x20 calibrate [--check]         sweep the synced corpus, per-class ROC, write\n\
-         \x20                            crates/mictrace-engine/src/scp_defaults.rs with\n\
+         \x20                            crates/mictrace-engine/src/fd_defaults.rs with\n\
          \x20                            corpus-hash provenance; --check verifies it's\n\
          \x20                            reproducible (CI mode) without writing; skips\n\
          \x20                            with a warning if the corpus isn't synced\n\
          \x20 mine <dir> [--threshold <score>] [--min-duration <s>]\n\
          \x20                            sweep per-track mono WAVs under <dir> through the\n\
-         \x20                            real SCP detector, writing an Audacity label-track\n\
+         \x20                            real FD detector, writing an Audacity label-track\n\
          \x20                            sidecar per track (review aid; the show is never\n\
          \x20                            written anywhere) -- spec/08-fault-detection.md\n\
          \x20                            §8.9's mining bootstrap path. --threshold overrides\n\
          \x20                            the mining-tuned default alert score (well below\n\
-         \x20                            ScpConfig::default()'s production placeholder of 60,\n\
+         \x20                            FdConfig::default()'s production placeholder of 60,\n\
          \x20                            which no single isolated fault can cross pre-M3.7\n\
          \x20                            calibration) -- lower it further, or raise it on a\n\
          \x20                            noisy show that over-fires. --min-duration (default\n\

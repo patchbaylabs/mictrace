@@ -1,6 +1,7 @@
 mod alerts_panel;
 mod app;
 mod cli;
+mod fd_capture_store;
 mod keymap;
 mod ltc_window;
 #[cfg(target_os = "macos")]

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use mictrace_core::alerts::{
-    AlertConfig, AlertEngine, AlertEvent, AlertThresholds, ChannelReading,
+    AlertConfig, AlertEngine, AlertEvent, AlertKind, AlertThresholds, ChannelReading,
 };
 use mictrace_core::diagnostics::LogRing;
 use mictrace_core::marked_events::{FeatureSlice, MarkedEvent};
@@ -21,7 +21,7 @@ use mictrace_engine::transport::TransportCommand;
 use mictrace_server::capture::{self, CaptureHost};
 use mictrace_server::device::{self, DeviceInfo, DeviceKind};
 use mictrace_server::engine_thread::{
-    self, EngineThreadHandle, LatestMeters, LatestScp, LatestTimeline, LatestTransport,
+    self, EngineThreadHandle, LatestFd, LatestMeters, LatestTimeline, LatestTransport,
     LatestWaveforms, PendingImpulse, SharedSelection, TickLoad, TransportControl,
     CARD_WAVEFORM_COLUMNS,
 };
@@ -39,8 +39,8 @@ use crate::timeline_window::{
 };
 use crate::viewmodel::{
     apply_card_click, apply_solo_mode_click, build_channel_cards, build_transport_strip,
-    card_waveform_amplitudes, crosshair_at, drag_select_range, export_range, marker_fraction,
-    resolve_double_click_revert, scp_amplitudes, scp_score_fraction, scrub_seek_sample,
+    card_waveform_amplitudes, crosshair_at, drag_select_range, export_range, fd_amplitudes,
+    fd_score_fraction, marker_fraction, resolve_double_click_revert, scrub_seek_sample,
     scrub_window_amplitudes, ChannelCardVm, ListenState,
 };
 
@@ -89,14 +89,14 @@ struct AudioSession {
     /// Latest-wins per-channel card waveform windows (spec/05 §5.2, M2.6),
     /// snapshotted per card each frame like `meters`.
     waveforms: LatestWaveforms,
-    /// Latest-wins per-channel fused SCP score (spec/02 §2.5, TODO M3.15),
+    /// Latest-wins per-channel fused FD score (spec/02 §2.5, TODO M3.15),
     /// published every tick (unlike `meters`' 30 Hz decoupling — see
-    /// `LatestScp::publish`'s doc comment) — feeds `evaluate_alerts`'
-    /// `ChannelReading::scp_score`.
-    scp: LatestScp,
-    /// Latest-wins per-channel 1 Hz timeline series (RMS/peak + fused SCP
-    /// score, spec/02 §2.7/§2.5, TODO M3.15), snapshotted for the card SCP
-    /// sparkline (spec/05 §5.2) and the Timeline window's SCP lane
+    /// `LatestFd::publish`'s doc comment) — feeds `evaluate_alerts`'
+    /// `ChannelReading::fd_score`.
+    fd: LatestFd,
+    /// Latest-wins per-channel 1 Hz timeline series (RMS/peak + fused FD
+    /// score, spec/02 §2.7/§2.5, TODO M3.15), snapshotted for the card FD
+    /// sparkline (spec/05 §5.2) and the Timeline window's FD lane
     /// (spec/05 §5.3) like `waveforms` is for the level lane.
     timeline: LatestTimeline,
     /// This session's replay rings — RAM-resident and transient (spec/02
@@ -111,12 +111,19 @@ struct AudioSession {
     /// session still starts; per-channel allocation failures (logged
     /// separately) are what actually costs a channel its replay.
     replay_low_memory: bool,
-    /// Peak/SCP/Silence threshold evaluation (spec/04 §4.3, M3.9), fed one
+    /// Peak/FD/Silence threshold evaluation (spec/04 §4.3, M3.9), fed one
     /// `ChannelReading` per channel per UI frame from the latest meters
     /// snapshot (`evaluate_alerts`) — session-scoped like `meters`/
     /// `waveforms`: a fresh session starts with a clean alert history rather
     /// than carrying stale events across a Stop/Start.
     alert_engine: AlertEngine,
+    /// FD event capture buffers (spec/08 §8.10 "FD event capture buffer", TODO
+    /// M3.17): one per open `AlertKind::Fd` event, independent of `replay`
+    /// above — filled starting 5 s before the alert fired so a technician
+    /// can inspect the onset even after `replay`'s rolling window has
+    /// overwritten it. Session-scoped like `alert_engine`/`replay`: frees
+    /// itself when the session drops.
+    fd_captures: crate::fd_capture_store::FdCaptureStore,
     /// Wall-clock time of the last `evaluate_alerts` call, driving the
     /// `ChannelReading::dt_s` the hysteresis dwell timers integrate against
     /// (the UI's evaluation cadence isn't fixed — see that field's doc
@@ -619,7 +626,7 @@ struct WindowSizes {
 impl Default for WindowSizes {
     fn default() -> Self {
         Self {
-            // Taller than M2's 240 px default: M3.13 stacks an SCP lane and
+            // Taller than M2's 240 px default: M3.13 stacks an FD lane and
             // a drag-select toolbar/mark-form under the level lane (spec/05
             // §5.3), which a 240 px window cramped badly. Still just a
             // starting point — the operator's own resize wins from then on.
@@ -781,13 +788,13 @@ pub struct MictraceApp {
     /// allocates nothing for waveforms (§5.10's "keep painting O(columns)").
     waveform_columns: Vec<WaveformColumn>,
     waveform_amps: Vec<f32>,
-    /// Reused scratch for the card SCP sparkline paint path (spec/05 §5.2,
+    /// Reused scratch for the card FD sparkline paint path (spec/05 §5.2,
     /// TODO M3.15) — same allocation-free-once-settled convention as the
     /// waveform scratch pair above.
     timeline_points: Vec<TimelinePoint>,
-    scp_amps: Vec<f32>,
+    fd_amps: Vec<f32>,
     /// Channels with an open per-channel Timeline window (spec/05 §5.3),
-    /// scoped for M2 to just the audio lane; the SCP lane, crosshair, and
+    /// scoped for M2 to just the audio lane; the FD lane, crosshair, and
     /// drag-select (export/mark) land in M3.13. Opened by clicking a card
     /// while Solo mode is off, or double-clicking one in any mode (spec/05
     /// §5.2, M3.16 — see `show_card`); multiple may be open at once
@@ -849,13 +856,13 @@ pub struct MictraceApp {
     alert_sound_settings: Arc<Mutex<AlertSoundSettings>>,
     /// Global alert threshold overrides (spec/04 §4.3's `AlertThresholds`),
     /// edited from Settings→Alerts (`settings::show_alerts`) -- today just
-    /// `scp_score` and the `Silence` pair (`silence_dbfs`/`silence_hold_s`);
+    /// `fd_score` and the `Silence` pair (`silence_dbfs`/`silence_hold_s`);
     /// `peak_dbfs`/`battery_min`/`rf_min_dbm` stay at
-    /// `AlertThresholds::default()` (no UI for those yet). `scp_score`'s
+    /// `AlertThresholds::default()` (no UI for those yet). `fd_score`'s
     /// default (60) is a placeholder pending real calibration (M3.7,
     /// spec/08 §8.8) -- with the shipped placeholder fusion weights, no
     /// single isolated fault can cross 60 alone, so a session never sees a
-    /// live SCP alert unless an operator lowers this. Synced into
+    /// live FD alert unless an operator lowers this. Synced into
     /// `session.alert_engine`'s live `AlertConfig` every `evaluate_alerts()`
     /// call, same `Arc<Mutex<>>` cross-closure relay as
     /// `alert_sound_settings`, same process-scoped-only caveat.
@@ -1032,7 +1039,7 @@ impl MictraceApp {
             waveform_columns: Vec::with_capacity(CARD_WAVEFORM_COLUMNS),
             waveform_amps: Vec::new(),
             timeline_points: Vec::new(),
-            scp_amps: Vec::new(),
+            fd_amps: Vec::new(),
             open_waveform_windows: std::collections::BTreeSet::new(),
             export_status: Arc::new(Mutex::new(None)),
             pending_channel_export: Arc::new(Mutex::new(None)),
@@ -1371,7 +1378,7 @@ impl MictraceApp {
         };
 
         let transport = TransportControl::default();
-        let (engine, meters, tick_load, pending_impulse, transport_view, waveforms, scp, timeline) =
+        let (engine, meters, tick_load, pending_impulse, transport_view, waveforms, fd, timeline) =
             engine_thread::spawn(
                 host.input_rings().to_vec(),
                 self.patch.clone(),
@@ -1409,12 +1416,13 @@ impl MictraceApp {
             transport,
             transport_view,
             waveforms,
-            scp,
+            fd,
             timeline,
             replay,
             replay_ram_bytes,
             replay_low_memory,
             alert_engine: AlertEngine::new(sample_rate, AlertConfig::default()),
+            fd_captures: crate::fd_capture_store::FdCaptureStore::default(),
             alert_last_eval: Instant::now(),
             marked_events: Vec::new(),
             next_marked_event_id: 1,
@@ -1618,11 +1626,11 @@ impl MictraceApp {
     /// per §5.8, sounds only play "locally" while this instance actually has
     /// an output device open.
     ///
-    /// `scp_score` joins from `session.scp`'s live per-tick snapshot as of
-    /// TODO M3.15 (SCP fusion is now wired into the tick pipeline's per-
+    /// `fd_score` joins from `session.fd`'s live per-tick snapshot as of
+    /// TODO M3.15 (FD fusion is now wired into the tick pipeline's per-
     /// channel loop, `mictrace_server::engine_thread::spawn`) — closing the
     /// M3.9/M3.12 "fully wired end-to-end ... for the moment something
-    /// feeds it a score" cut; `AlertKind::Scp` can fire live now. `group` is
+    /// feeds it a score" cut; `AlertKind::Fd` can fire live now. `group` is
     /// always `None` — the real `Group` entity lands in M5.9, matching
     /// `mictrace_core::alerts`' own documented placeholder.
     fn evaluate_alerts(&mut self) {
@@ -1643,7 +1651,7 @@ impl MictraceApp {
         session.alert_last_eval = now;
 
         let meters = session.meters.snapshot();
-        let scp_scores = session.scp.snapshot();
+        let fd_scores = session.fd.snapshot();
         let live_edge = session.transport_view.snapshot().live_edge;
         let sample_rate = session.capture.sample_rate();
 
@@ -1654,7 +1662,7 @@ impl MictraceApp {
                 .iter()
                 .find(|m| m.channel == u32::from(ch.id))
                 .copied();
-            let scp_score = scp_scores
+            let fd_score = fd_scores
                 .iter()
                 .find(|s| s.channel == u32::from(ch.id))
                 .map(|s| s.score);
@@ -1664,11 +1672,35 @@ impl MictraceApp {
                 at: live_edge,
                 dt_s,
                 meter,
-                scp_score,
+                fd_score,
             };
             fired.extend(session.alert_engine.evaluate(&reading));
         }
         drop(channels_guard);
+
+        // FD event capture buffers (spec/08 §8.10 "FD event capture buffer", TODO
+        // M3.17): a rising-edge Fd alert starts one from that channel's
+        // replay ring (skipped, with a warning, when the channel has none —
+        // low-memory mode, spec/02 §2.3/M2.8); every open capture then gets
+        // polled (or frozen, once its alert clears) on this same
+        // evaluate-alerts cadence, matching `alert_engine.evaluate` above.
+        // This runs regardless of whether anything newly fired *this* call
+        // -- captures already open still need polling on an otherwise-quiet
+        // frame.
+        for event in fired.iter().filter(|e| e.kind == AlertKind::Fd) {
+            match session.replay.open_reader(u32::from(event.channel)) {
+                Ok(reader) => session.fd_captures.begin(event.id, &reader, event.at),
+                Err(err) => {
+                    tracing::warn!(
+                        "no FD capture for alert {} on channel {}: {err}",
+                        event.id,
+                        event.channel
+                    );
+                }
+            }
+        }
+        session.fd_captures.advance(&session.alert_engine);
+
         if fired.is_empty() {
             return;
         }
@@ -1696,15 +1728,36 @@ impl MictraceApp {
 
     /// Renders the alerts sidebar (spec/05 §5.1's "Sidebar: Groups / Alerts
     /// / Notebook", spec/05 §5.8) when open, and always returns this frame's
-    /// open (non-`Cleared`) alert events regardless of whether the panel is
-    /// showing — the grid's card tinting (spec/05 §5.2) needs them whether
-    /// or not the sidebar is open. Called before the central grid panel so
-    /// the docked panel claims its slice of `ui` first.
+    /// alert events regardless of whether the panel is showing — the grid's
+    /// card tinting (spec/05 §5.2) needs them whether or not the sidebar is
+    /// open. Mostly `AlertEngine::open_events()` (non-`Cleared`), plus any
+    /// `Cleared` FD event that still has an open capture (spec/08 §8.10:
+    /// "the technician hasn't necessarily looked at it yet") — otherwise a
+    /// frozen capture's row would vanish the instant its alert clears,
+    /// leaving it with no Export/Discard surface at all. The join is against
+    /// `fd_captures.info()`, capped at `FdCaptureStore::FD_CAPTURE_MAX_EVENTS`
+    /// (16), rather than `AlertEngine::all_events()` — cheap regardless of
+    /// how many alerts a long show has raised. `card_tints`/`badge_count`
+    /// both only count `Active` events anyway, so folding these extra
+    /// `Cleared` rows in here doesn't change either of those. Called before
+    /// the central grid panel so the docked panel claims its slice of `ui`
+    /// first.
     fn render_alerts_panel(&mut self, ui: &mut egui::Ui) -> Vec<AlertEvent> {
         let events: Vec<AlertEvent> = self
             .audio
             .as_ref()
-            .map(|session| session.alert_engine.open_events().cloned().collect())
+            .map(|session| {
+                let mut events: Vec<AlertEvent> =
+                    session.alert_engine.open_events().cloned().collect();
+                for (id, ..) in session.fd_captures.info() {
+                    if !events.iter().any(|e| e.id == id) {
+                        if let Some(event) = session.alert_engine.event(id) {
+                            events.push(event.clone());
+                        }
+                    }
+                }
+                events
+            })
             .unwrap_or_default();
         if !self.show_alerts_panel {
             return events;
@@ -1712,11 +1765,25 @@ impl MictraceApp {
 
         let channels_guard = self.channels.lock().unwrap_or_else(|p| p.into_inner());
         let rows = self.audio.as_ref().map_or_else(Vec::new, |session| {
+            let fd_captures: HashMap<u64, alerts_panel::FdCaptureVm> = session
+                .fd_captures
+                .info()
+                .map(|(id, duration_secs, truncated)| {
+                    (
+                        id,
+                        alerts_panel::FdCaptureVm {
+                            duration_secs,
+                            truncated,
+                        },
+                    )
+                })
+                .collect();
             alerts_panel::build_alert_rows(
                 events.iter(),
                 &channels_guard,
                 session.transport_view.snapshot().live_edge,
                 session.capture.sample_rate(),
+                &fd_captures,
             )
         });
         drop(channels_guard);
@@ -1752,6 +1819,12 @@ impl MictraceApp {
                     let _ = session
                         .alert_engine
                         .dismiss(id, alerts_panel::LOCAL_OPERATOR);
+                    // spec/08 §8.10 "FD event capture buffer": Dismiss is the
+                    // technician's "not a real fault" verdict (§8.5's own
+                    // ack/dismiss labeling), so any FD capture open for this
+                    // alert is freed right away rather than waiting for the
+                    // session to end.
+                    session.fd_captures.remove(id);
                 }
             }
             alerts_panel::AlertAction::AckAll(ids) => {
@@ -1772,7 +1845,56 @@ impl MictraceApp {
             alerts_panel::AlertAction::Close => {
                 self.show_alerts_panel = false;
             }
+            alerts_panel::AlertAction::ExportFdCapture(id) => {
+                self.export_fd_capture(id);
+            }
+            alerts_panel::AlertAction::FreeCapture(id) => {
+                if let Some(session) = &mut self.audio {
+                    session.fd_captures.remove(id);
+                }
+            }
         }
+    }
+
+    /// The alerts panel's per-FD-row "Export WAV" button (spec/08 §"FD event
+    /// capture buffer"): pops a native Save-As dialog (blocking, same
+    /// click-handler-thread convention `export_channel_to`'s own callers
+    /// use for the scrub window's Export button) and writes the exact bytes
+    /// [`mictrace_engine::fd_capture::FdCapture::export_wav`] produces on a
+    /// background thread, same as every other export path in this file.
+    /// Silently does nothing if the capture was already freed (e.g. a
+    /// double-click racing a Dismiss) — there is nothing left to export.
+    fn export_fd_capture(&mut self, id: u64) {
+        let Some(session) = &self.audio else {
+            return;
+        };
+        let Some(capture) = session.fd_captures.get(id).cloned() else {
+            self.set_export_status("No FD capture available for that alert");
+            return;
+        };
+        let channel = session
+            .alert_engine
+            .event(id)
+            .map(|e| u32::from(e.channel))
+            .unwrap_or(0);
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Export FD capture audio")
+            .set_directory(export_output_dir())
+            .set_file_name(format!("mictrace-fd-ch{:03}-alert{id}.wav", channel + 1))
+            .add_filter("WAV audio", &["wav"])
+            .save_file()
+        else {
+            return;
+        };
+        self.set_export_status("Exporting FD capture…");
+        let status = self.export_status.clone();
+        std::thread::spawn(move || {
+            let message = match capture.export_wav(&path) {
+                Ok(()) => format!("Exported to {}", path.display()),
+                Err(err) => format!("Export failed: {err}"),
+            };
+            *status.lock().unwrap_or_else(|p| p.into_inner()) = Some(message);
+        });
     }
 
     fn handle_command(&mut self, cmd: UiCommand) {
@@ -2010,7 +2132,7 @@ impl MictraceApp {
         let outer = ui.allocate_ui(egui::vec2(CARD_SIZE, CARD_SIZE), |ui| {
             let mut frame = egui::Frame::group(ui.style()).inner_margin(CARD_MARGIN);
             // Card alert tinting (spec/05 §5.2: "alert states tint the
-            // whole card — peak = red flash, SCP = amber, silence =
+            // whole card — peak = red flash, FD = amber, silence =
             // blue-grey"). Peak additionally pulses (the spec's "flash") via
             // a sine of wall-clock time; the 30 Hz repaint already running
             // whenever audio is live (§5.10) is what actually animates it —
@@ -2059,12 +2181,12 @@ impl MictraceApp {
                         ui.colored_label(egui::Color32::RED, "CLIP");
                     }
 
-                    // Reserved for the SCP sparkline row painted just below
-                    // the half-waveform (spec/05 §5.2's "SCP ▁▁▂▁▆▁",
+                    // Reserved for the FD sparkline row painted just below
+                    // the half-waveform (spec/05 §5.2's "FD ▁▁▂▁▆▁",
                     // TODO M3.15) — subtracted from the waveform's own
                     // height budget up front so both rows fit in the card's
                     // fixed square footprint.
-                    let scp_sparkline_height: f32 = 12.0;
+                    let fd_sparkline_height: f32 = 12.0;
 
                     // Half-waveform (spec/05 §5.2): the last ~60 s as a unipolar
                     // envelope — baseline at the bottom, flat when silent,
@@ -2073,14 +2195,14 @@ impl MictraceApp {
                     // directly with `Painter`, O(pixel columns) per §5.10; both
                     // scratch buffers live on `self`, so steady-state frames
                     // allocate nothing here. Fills the remaining space in the
-                    // card down to the SCP sparkline row, rather than a fixed
+                    // card down to the FD sparkline row, rather than a fixed
                     // height, so the square footprint above holds regardless
                     // of how much text the label/meter/CLIP rows above end up
                     // using. No more reserved button-row height (M3.16
                     // removed the card's 🎧/Scrub buttons) — the waveform
                     // just grows to fill what that row used to take.
                     let waveform_height =
-                        (ui.available_height() - scp_sparkline_height - CARD_SPACING).max(16.0);
+                        (ui.available_height() - fd_sparkline_height - CARD_SPACING).max(16.0);
                     let (rect, _resp) = ui.allocate_exact_size(
                         egui::vec2(content_size, waveform_height),
                         egui::Sense::hover(),
@@ -2116,21 +2238,21 @@ impl MictraceApp {
                         }
                     }
 
-                    // SCP sparkline (spec/05 §5.2: "🔋 74%   SCP ▁▁▂▁▆▁",
+                    // FD sparkline (spec/05 §5.2: "🔋 74%   FD ▁▁▂▁▆▁",
                     // TODO M3.15): a compact bar history of this channel's
-                    // fused SCP score, same re-decimation-to-pixel-width and
+                    // fused FD score, same re-decimation-to-pixel-width and
                     // reused-scratch-buffer discipline as the half-waveform
-                    // above — just unipolar over the fixed 0-100 SCP scale
-                    // (`scp_amplitudes`) instead of dBFS, and amber to match
-                    // the SCP alert tint elsewhere on the card (spec/05
-                    // §5.2's "SCP = amber"). Battery/RF (the rest of that
+                    // above — just unipolar over the fixed 0-100 FD scale
+                    // (`fd_amplitudes`) instead of dBFS, and amber to match
+                    // the FD alert tint elsewhere on the card (spec/05
+                    // §5.2's "FD = amber"). Battery/RF (the rest of that
                     // spec row) stay out — no telemetry entity exists yet in
                     // this codebase (M5.1+), the same cut every other
                     // telemetry-dependent card element has made so far.
                     ui.horizontal(|ui| {
-                        ui.small("SCP");
+                        ui.small("FD");
                         let (rect, _resp) = ui.allocate_exact_size(
-                            egui::vec2(ui.available_width(), scp_sparkline_height),
+                            egui::vec2(ui.available_width(), fd_sparkline_height),
                             egui::Sense::hover(),
                         );
                         ui.painter()
@@ -2140,11 +2262,11 @@ impl MictraceApp {
                                 .timeline
                                 .snapshot_channel(card.channel, &mut self.timeline_points);
                             let width_px = rect.width().round().max(1.0) as usize;
-                            scp_amplitudes(&self.timeline_points, width_px, &mut self.scp_amps);
-                            let count = self.scp_amps.len().max(1) as f32;
+                            fd_amplitudes(&self.timeline_points, width_px, &mut self.fd_amps);
+                            let count = self.fd_amps.len().max(1) as f32;
                             let stroke =
                                 egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(255, 179, 0));
-                            for (i, &amp) in self.scp_amps.iter().enumerate() {
+                            for (i, &amp) in self.fd_amps.iter().enumerate() {
                                 let height = (amp / 100.0).clamp(0.0, 1.0) * (rect.height() - 1.0);
                                 if height <= 0.0 {
                                     continue;
@@ -2284,21 +2406,21 @@ impl MictraceApp {
     /// - **Level** (M2): mirrored min/max waveform, click/drag-to-scrub. A
     ///   plain click solos that channel and seeks there in one motion
     ///   (WaveTool-style — see `UiCommand::SoloChannel`'s doc comment);
-    ///   hovering (not dragging) shows a crosshair with the time/level/SCP
-    ///   score at that instant (M3.13's level readout, SCP score joined as
+    ///   hovering (not dragging) shows a crosshair with the time/level/FD
+    ///   score at that instant (M3.13's level readout, FD score joined as
     ///   of TODO M3.15 — `crate::viewmodel::crosshair_at`) — spec/05 §5.3's
     ///   "hover = crosshair with values at that instant" over the *stacked*
-    ///   lanes, so one label covers both rather than the SCP lane growing
+    ///   lanes, so one label covers both rather than the FD lane growing
     ///   its own separate hover readout. Alert and marked-event markers pin
     ///   along its top/bottom edge (spec/05 §5.3: "alert markers pinned" /
     ///   "Marked events render as their own markers alongside alert
     ///   markers") — visual only; clicking near one scrubs to that instant
     ///   via the same click-anywhere path rather than a dedicated marker
     ///   hit-test (out of scope, see this fn's module).
-    /// - **SCP** (M3.13, area chart real as of TODO M3.15): a 0-100 lane
+    /// - **FD** (M3.13, area chart real as of TODO M3.15): a 0-100 lane
     ///   plotting the channel's live 1 Hz fused-score series
-    ///   (`LatestTimeline`/`crate::viewmodel::scp_amplitudes`) with its
-    ///   configured SCP alert threshold drawn as a line; its value at the
+    ///   (`LatestTimeline`/`crate::viewmodel::fd_amplitudes`) with its
+    ///   configured FD alert threshold drawn as a line; its value at the
     ///   hovered instant appears in the level lane's crosshair label above
     ///   rather than a second crosshair of its own.
     ///
@@ -2415,11 +2537,11 @@ impl MictraceApp {
             // this codebase's established convention (e.g.
             // `viewmodel::build_channel_cards`'s meter join) rather than a
             // narrowing cast the other way.
-            let scp_threshold = session
+            let fd_threshold = session
                 .alert_engine
                 .config()
                 .thresholds_for(channel_id, None)
-                .scp_score;
+                .fd_score;
             let alert_marks: Vec<u64> = session
                 .alert_engine
                 .open_events()
@@ -2742,21 +2864,21 @@ impl MictraceApp {
                         // crate's no-alloc guarantees actually cover.
                         let mut columns = Vec::new();
                         waveforms.snapshot_channel(channel, &mut columns);
-                        // Local scratch for the SCP lane below (same
+                        // Local scratch for the FD lane below (same
                         // rationale as `columns` above — this closure has no
                         // access to `self`). Snapshotted up front, not lazily
-                        // right before the SCP lane paints: the level lane's
-                        // crosshair (below) reads the SCP score at the
+                        // right before the FD lane paints: the level lane's
+                        // crosshair (below) reads the FD score at the
                         // hovered instant too (spec/05 §5.3's crosshair
                         // covers all the stacked lanes, not just level), so
-                        // it needs `scp_points` before that point.
-                        let mut scp_points = Vec::new();
-                        timeline.snapshot_channel(channel, &mut scp_points);
-                        let mut scp_amps = Vec::new();
+                        // it needs `fd_points` before that point.
+                        let mut fd_points = Vec::new();
+                        timeline.snapshot_channel(channel, &mut fd_points);
+                        let mut fd_amps = Vec::new();
                         let total_size = ui.available_size().max(egui::vec2(200.0, 160.0));
-                        let scp_lane_height: f32 = 60.0;
+                        let fd_lane_height: f32 = 60.0;
                         let lane_gap: f32 = 4.0;
-                        let level_height = (total_size.y - scp_lane_height - lane_gap).max(60.0);
+                        let level_height = (total_size.y - fd_lane_height - lane_gap).max(60.0);
                         let (rect, response) = ui.allocate_exact_size(
                             egui::vec2(total_size.x, level_height),
                             egui::Sense::click_and_drag(),
@@ -2900,7 +3022,7 @@ impl MictraceApp {
 
                         // Live in-progress drag band, and the committed
                         // selection band once a drag has finished — painted
-                        // over both lanes (the SCP lane's own copy below)
+                        // over both lanes (the FD lane's own copy below)
                         // so it's visually clear the export/mark it feeds
                         // isn't a level-lane-only concept.
                         if let (Some(start), Some(current)) =
@@ -2939,7 +3061,7 @@ impl MictraceApp {
                         // Crosshair (spec/05 §5.3: "hover = crosshair with
                         // values at that instant" — over the *stacked* lanes,
                         // so this one readout carries both the level lane's
-                        // dBFS and the SCP lane's score rather than the SCP
+                        // dBFS and the FD lane's score rather than the FD
                         // lane growing a second crosshair of its own),
                         // suppressed while a drag is in progress so it
                         // doesn't fight the selection band for the same
@@ -2959,7 +3081,7 @@ impl MictraceApp {
                                 let readout = crosshair_at(
                                     fraction,
                                     &columns,
-                                    &scp_points,
+                                    &fd_points,
                                     live_edge,
                                     sample_rate,
                                     window_secs,
@@ -2968,11 +3090,11 @@ impl MictraceApp {
                                 if let Some(db) = readout.level_db {
                                     label = format!("{label}  {db:.1} dBFS");
                                 }
-                                if let Some(scp) = readout.scp_score {
-                                    label = format!("{label}  SCP {scp:.0}");
+                                if let Some(fd) = readout.fd_score {
+                                    label = format!("{label}  FD {fd:.0}");
                                 }
                                 // Widened from the level-only box (98px) to
-                                // fit the appended "  SCP NNN" segment too.
+                                // fit the appended "  FD NNN" segment too.
                                 let label_width = 160.0_f32;
                                 let label_x = (cross_x + 6.0)
                                     .min(rect.right() - label_width)
@@ -2998,85 +3120,85 @@ impl MictraceApp {
 
                         ui.add_space(lane_gap);
 
-                        // SCP lane (spec/05 §5.3 item 2): 0-100 area chart —
+                        // FD lane (spec/05 §5.3 item 2): 0-100 area chart —
                         // the channel's 1 Hz fused-score timeline series
                         // (TODO M3.15's `LatestTimeline`), re-decimated to
                         // lane pixel width (`crate::viewmodel::
-                        // scp_amplitudes`, same bucket-max/reused-scratch
+                        // fd_amplitudes`, same bucket-max/reused-scratch
                         // convention the level lane's `columns`/`amps`
                         // already use just above) and drawn as per-pixel
                         // vertical bars from the baseline, the same
                         // filled-area approximation the level lane's own
                         // half-waveform-style rendering already uses
                         // elsewhere in this codebase — plus this channel's
-                        // configured SCP alert threshold drawn as a line.
-                        let (scp_rect, _scp_response) = ui.allocate_exact_size(
-                            egui::vec2(total_size.x, scp_lane_height),
+                        // configured FD alert threshold drawn as a line.
+                        let (fd_rect, _fd_response) = ui.allocate_exact_size(
+                            egui::vec2(total_size.x, fd_lane_height),
                             egui::Sense::hover(),
                         );
                         let painter = ui.painter();
-                        painter.rect_filled(scp_rect, 2.0, egui::Color32::from_gray(18));
-                        // `scp_points` was already snapshotted above (before
+                        painter.rect_filled(fd_rect, 2.0, egui::Color32::from_gray(18));
+                        // `fd_points` was already snapshotted above (before
                         // the level lane's crosshair, which reads it too).
-                        let scp_width_px = scp_rect.width().round().max(1.0) as usize;
-                        scp_amplitudes(&scp_points, scp_width_px, &mut scp_amps);
-                        let scp_count = scp_amps.len().max(1) as f32;
-                        let scp_stroke =
+                        let fd_width_px = fd_rect.width().round().max(1.0) as usize;
+                        fd_amplitudes(&fd_points, fd_width_px, &mut fd_amps);
+                        let fd_count = fd_amps.len().max(1) as f32;
+                        let fd_stroke =
                             egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(255, 179, 0));
-                        for (i, &amp) in scp_amps.iter().enumerate() {
-                            let height = (amp / 100.0).clamp(0.0, 1.0) * scp_rect.height();
+                        for (i, &amp) in fd_amps.iter().enumerate() {
+                            let height = (amp / 100.0).clamp(0.0, 1.0) * fd_rect.height();
                             if height <= 0.0 {
                                 continue;
                             }
                             let x =
-                                scp_rect.left() + (i as f32 + 0.5) * scp_rect.width() / scp_count;
+                                fd_rect.left() + (i as f32 + 0.5) * fd_rect.width() / fd_count;
                             painter.line_segment(
                                 [
-                                    egui::pos2(x, scp_rect.bottom()),
-                                    egui::pos2(x, scp_rect.bottom() - height),
+                                    egui::pos2(x, fd_rect.bottom()),
+                                    egui::pos2(x, fd_rect.bottom() - height),
                                 ],
-                                scp_stroke,
+                                fd_stroke,
                             );
                         }
-                        let threshold_y = scp_rect.bottom()
-                            - scp_score_fraction(scp_threshold) * scp_rect.height();
+                        let threshold_y = fd_rect.bottom()
+                            - fd_score_fraction(fd_threshold) * fd_rect.height();
                         painter.line_segment(
                             [
-                                egui::pos2(scp_rect.left(), threshold_y),
-                                egui::pos2(scp_rect.right(), threshold_y),
+                                egui::pos2(fd_rect.left(), threshold_y),
+                                egui::pos2(fd_rect.right(), threshold_y),
                             ],
                             egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(255, 179, 0)),
                         );
                         painter.text(
-                            egui::pos2(scp_rect.left() + 3.0, scp_rect.top() + 2.0),
+                            egui::pos2(fd_rect.left() + 3.0, fd_rect.top() + 2.0),
                             egui::Align2::LEFT_TOP,
                             "100",
                             egui::FontId::monospace(9.0),
                             egui::Color32::from_gray(150),
                         );
                         painter.text(
-                            egui::pos2(scp_rect.left() + 3.0, scp_rect.bottom() - 2.0),
+                            egui::pos2(fd_rect.left() + 3.0, fd_rect.bottom() - 2.0),
                             egui::Align2::LEFT_BOTTOM,
                             "0",
                             egui::FontId::monospace(9.0),
                             egui::Color32::from_gray(150),
                         );
                         painter.text(
-                            egui::pos2(scp_rect.right() - 3.0, threshold_y),
+                            egui::pos2(fd_rect.right() - 3.0, threshold_y),
                             egui::Align2::RIGHT_BOTTOM,
-                            format!("SCP threshold {scp_threshold}"),
+                            format!("FD threshold {fd_threshold}"),
                             egui::FontId::monospace(9.0),
                             egui::Color32::from_rgb(255, 179, 0),
                         );
                         if let (Some(start), Some(current)) =
                             (state.drag_start_frac, state.drag_current_frac)
                         {
-                            let x0 = scp_rect.left() + start.min(current) * scp_rect.width();
-                            let x1 = scp_rect.left() + start.max(current) * scp_rect.width();
+                            let x0 = fd_rect.left() + start.min(current) * fd_rect.width();
+                            let x1 = fd_rect.left() + start.max(current) * fd_rect.width();
                             painter.rect_filled(
                                 egui::Rect::from_min_max(
-                                    egui::pos2(x0, scp_rect.top()),
-                                    egui::pos2(x1, scp_rect.bottom()),
+                                    egui::pos2(x0, fd_rect.top()),
+                                    egui::pos2(x1, fd_rect.bottom()),
                                 ),
                                 0.0,
                                 egui::Color32::from_rgba_unmultiplied(120, 170, 255, 60),
@@ -3094,12 +3216,12 @@ impl MictraceApp {
                             painter.rect_filled(
                                 egui::Rect::from_min_max(
                                     egui::pos2(
-                                        scp_rect.left() + f0 * scp_rect.width(),
-                                        scp_rect.top(),
+                                        fd_rect.left() + f0 * fd_rect.width(),
+                                        fd_rect.top(),
                                     ),
                                     egui::pos2(
-                                        scp_rect.left() + f1 * scp_rect.width(),
-                                        scp_rect.bottom(),
+                                        fd_rect.left() + f1 * fd_rect.width(),
+                                        fd_rect.bottom(),
                                     ),
                                 ),
                                 0.0,
@@ -4428,9 +4550,9 @@ mod tests {
             "got {}",
             slice.samples[0].peak_db
         );
-        // SCP-derived fields are neutral placeholders (see
+        // FD-derived fields are neutral placeholders (see
         // `crate::timeline_window`'s doc comment) — not fabricated data.
-        assert_eq!(slice.samples[0].scp_score, 0.0);
+        assert_eq!(slice.samples[0].fd_score, 0.0);
         assert!(!slice.samples[0].moisture);
     }
 
