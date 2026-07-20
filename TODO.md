@@ -1,3 +1,4 @@
+
 # mictrace — Implementation Backlog
 
 Agent-executable task list derived from `spec/` (normative — when this file and the
@@ -70,7 +71,7 @@ second viewport animates on all three.
       `JoinHandle::is_finished()` for a correctness-critical visibility guarantee it
       doesn't document providing; fixed by only asserting after `join()`. Loom
       coverage lives in `ring::loom_tests`, run via `RUSTFLAGS="--cfg loom" cargo
-      test --release -p mictrace-engine --lib ring::loom_tests`; miri wired into CI
+    test --release -p mictrace-engine --lib ring::loom_tests`; miri wired into CI
       as the `miri` job.)_
 - [x] (2026-07-14) **M1.2** `engine/meters.rs`: 300 ms RMS window, per-tick peak, peak-hold
       1.5 s / 20 dB/s decay, sticky clip flag (02 §2.4). Synthetic-signal unit tests
@@ -322,7 +323,7 @@ program material found it practically imperceptible for this product's actual us
       solos that channel and seeks in one motion (`UiCommand::SoloChannel`)
       — the familiar "click a moment, hear it" — since there is still only one
       shared per-listener replay cursor (§5.4's architecture untouched, just
-      relocated in the UI). The waveform plot now spans the *actual*
+      relocated in the UI). The waveform plot now spans the _actual_
       configured replay window rather than a hardcoded 60 s/300 s slice:
       `ChannelDecimator`, `LatestWaveforms`, and every viewmodel transport/
       scrub function gained an explicit `window_secs` parameter (previously
@@ -437,8 +438,7 @@ updated to match.)
       _(`FdChannel::process_block`, same per-channel/per-tick shape as
       `meters.rs`'s `ChannelMeter`. `click_rate`/`click_low`/`rattle` share one
       2nd-order-difference outlier scan, thresholded three different ways
-      (block MAD, slow envelope, block MAD gated to loud passages) per 02 §2.5
-      + 08 §8.2. `hf_ratio`/`lf_thump`'s band splits use a bilinear-
+      (block MAD, slow envelope, block MAD gated to loud passages) per 02 §2.5 + 08 §8.2. `hf_ratio`/`lf_thump`'s band splits use a bilinear-
       transformed (prewarped) one-pole, not a plain exponential-smoothing
       leaky integrator -- the latter badly under-separates once the cutoff is
       a sizable fraction of the sample rate (8 kHz at 48 kHz), which the
@@ -451,7 +451,7 @@ updated to match.)
       line ("This crate only ever computes per-channel features and scores
       from samples"). Free constants (`k` multipliers, gates, time constants)
       are documented placeholders, not calibrated data -- that's `cargo xtask
-      calibrate` (M3.7) once the seed corpus (M3.4) exists. 22 unit tests
+    calibrate` (M3.7) once the seed corpus (M3.4) exists. 22 unit tests
       with hand-rolled synthetic signals (sine/impulse/noise/clipped/bursty)
       plus two reusing M3.3's `fixture_gen` generators (`gated_dropout`,
       `hf_rolloff_ramp`) for `dropout`/`hf_ratio`.)_
@@ -605,7 +605,7 @@ updated to match.)
       message + suggested action (08 §8.7); unit-tested as a pure function
       _(New `mictrace_core::diagnosis` module — named to avoid colliding with the
       existing unrelated `diagnostics` tracing-ring-buffer module. `diagnose(FaultClass,
-      &DiagnosisEvidence) -> Diagnosis` is pure; `DiagnosisEvidence` reuses
+    &DiagnosisEvidence) -> Diagnosis` is pure; `DiagnosisEvidence` reuses
       `crate::alerts::LikelyCause` rather than a new type. A private per-`FaultClass`
       `Template` table is matched exhaustively over all 14 08 §8.1 taxonomy rows (spec's
       own "~9 classes" undercounts it), honoring `marked_events.rs`'s doc-comment promise
@@ -693,8 +693,8 @@ updated to match.)
       built from `mictrace_engine::ltc::LtcFrame` — matches `viewmodel.rs`'s
       "core logic testable without a UI context" convention — plus a
       standard seven-segment glyph table (`digit_segments`, `SEGMENT_
-      ENDPOINTS`) as plain data so `app.rs` is the only place touching
-      `egui::Painter`. `app.rs` gained: a borderless (`with_decorations
+      ENDPOINTS`) as plain data so `app.rs`is the only place touching
+   `egui::Painter`. `app.rs` gained: a borderless (`with*decorations
       (false)`), resizable deferred viewport ("Big LTC") with its own in-
       frame "✕"/"Always on top" controls (no OS titlebar to rely on;
       `close_requested()` still honored too) painting a giant seven-segment
@@ -824,7 +824,7 @@ updated to match.)
       `ToggleMultiFocused` (Space/⌘-Space on the focused card) were left as-is —
       out of this task's explicitly click-scoped rework. `cargo fmt --all`,
       `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test
-      --workspace` all clean.)_
+    --workspace` all clean.)_
 
 - [x] (2026-07-20) **M3.17** FD event capture buffer: a second, independent in-RAM
       buffer per open `AlertKind::Fd` event, filled starting 5 s before the alert fires
@@ -1014,7 +1014,7 @@ consistent; snapshot round-trip; fusion + drift tests).
       sparkline — no plotting crate pulled in for one widget.)_
 - [ ] **X.8** Input-ring drift/watermark compensation, mirroring the output ring's
       clock-slip compensator (`capture.rs`'s `watermark_action`)
-      _(Root cause behind X.7: `tick.rs::run_with` drains each input ring with a
+      \_(Root cause behind X.7: `tick.rs::run_with` drains each input ring with a
       fixed-size `ring.pop_into(buf)` every tick — exactly one block, never more,
       no matter how much backlog is sitting in the ring. The output ring has an
       explicit watermark-based compensator that actively drops/duplicates frames
@@ -1032,20 +1032,37 @@ consistent; snapshot round-trip; fusion + drift tests).
       on the host) — the reasoning here is inferred from the drain-loop code, not
       yet reproduced in an isolated test.
 
-      Partially corroborated by X.7's occupancy readout post-merge: a session
-      with other apps active showed occupancy climbing steadily (~3% → 6-9%,
-      peak 9%) over 30-40 minutes — a slow monotonic creep, not a jump-and-stick
-      from a single stall. That shape is also consistent with a second,
-      independent mechanism beyond the stall theory above: ordinary clock-rate
-      mismatch between the tick thread's ~5ms timer and the audio device's
-      sample clock (the same "two crystals" problem `capture.rs`'s doc comment
-      names for the output ring, §capture.rs:5-6) — back-of-envelope, the
-      observed climb works out to only ~4-5 ppm of drift, unremarkable for
-      commodity hardware clocks. Both mechanisms point at the same fix (input
-      ring needs the output ring's watermark-style compensation) but a clean,
-      nothing-else-running soak (like M2.10's) is still needed to tell whether
-      pure clock drift alone produces the climb, or whether it's contention-
-      driven and only looks smooth at this sampling resolution.
+  Partially corroborated by X.7's occupancy readout post-merge: a session
+  with other apps active showed occupancy climbing steadily (~3% → 6-9%,
+  peak 9%) over 30-40 minutes — a slow monotonic creep, not a jump-and-stick
+  from a single stall. That shape is also consistent with a second,
+  independent mechanism beyond the stall theory above: ordinary clock-rate
+  mismatch between the tick thread's ~5ms timer and the audio device's
+  sample clock (the same "two crystals" problem `capture.rs`'s doc comment
+  names for the output ring, §capture.rs:5-6) — back-of-envelope, the
+  observed climb works out to only ~4-5 ppm of drift, unremarkable for
+  commodity hardware clocks. Both mechanisms point at the same fix (input
+  ring needs the output ring's watermark-style compensation) but a clean,
+  nothing-else-running soak (like M2.10's) is still needed to tell whether
+  pure clock drift alone produces the climb, or whether it's contention-
+  driven and only looks smooth at this sampling resolution.
+
+  **Design constraint, not a straight port of `watermark_action`:** the
+  output ring's compensator only affects what reaches the speakers/monitor
+  mix — nothing downstream cares. The input ring feeds _everything_
+  (meters, replay writer, decimator, and eventually SCP/LTC detection in
+  M3), all keyed to one shared absolute-sample-time clock (`transport.rs`'s
+  doc comment: "absolute sample times on the engine-start clock shared with
+  meters/timeline/alerts"). Running `watermark_action` independently per
+  channel ring — each of up to 128 crossing its own watermark at a
+  slightly different tick — would let channels drift out of phase with
+  _each other_, which matters more here than a bit of added latency:
+  cross-channel alignment is load-bearing once LTC/SCP land. The fix needs
+  to make one correction decision per tick (e.g. off the worst-case/a
+  reference channel's occupancy) and apply it uniformly to every channel's
+  ring in the same tick, so all channels stay time-aligned with each other
+  while collectively drift-correcting against the audio clock — not 128
+  independent watermark state machines.)\_
 
       **Design constraint, not a straight port of `watermark_action`:** the
       output ring's compensator only affects what reaches the speakers/monitor
@@ -1090,7 +1107,7 @@ consistent; snapshot round-trip; fusion + drift tests).
       - The label-track format is exactly what `xtask/label_track.rs` parses and
         `fixture new --labels` consumes — the loop closes with existing tooling.
 
-      **Gap 1 — score-capturing sweep (lives in `mictrace-engine`, pure, no I/O).**
+     **Gap 1 — score-capturing sweep (lives in `mictrace-engine`, pure, no I/O).**
       `stream_events` returns *boolean* `(start_s, end_s)` intervals — no score, so
       candidates can't be ranked or labeled. Add a sibling that wires FD and keeps
       the peak score + dominant feature per run. Put it in a new module
@@ -1099,6 +1116,7 @@ consistent; snapshot round-trip; fusion + drift tests).
       / xtask-I/O split and because it needs `meters::linear_to_db` (which is
       `pub(crate)`, reachable only from inside the engine) to compute the `rms_db`
       that `FdFusion::process` requires. Target API:
+      
       ```rust
       // crates/mictrace-engine/src/mine.rs
       #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1134,20 +1152,37 @@ consistent; snapshot round-trip; fusion + drift tests).
       `hf_rolloff_ramp` → `HfRatio`) asserting run count, `peak_score` ordering, and
       dominant feature.
 
-      **Gap 2 — `--extract <start_s> <end_s>` clip-cutter (xtask I/O side).** Slices
-      a **short excerpt** (add generous clean lead-in/lead-out per §8.9) out of a
-      show track *and* writes a `fixture.json` region **rebased to the clip's
-      timebase**: `region_in_clip = region_in_show − extract_start` (unit-test this
-      arithmetic — the one correctness-critical bit). Result is a ready
-      `faults/<class>/NNN-slug/{audio.wav,fixture.json}` folder in one command, with
-      no manual math and the whole show never touched. Reuse
-      `mictrace_engine::replay::ReplayWriter` for `audio.wav` (as `fixture-gen
-      --preview` does) and the same `mictrace_engine::fixture::Fixture` schema
-      `fixture new` writes — do not hand-roll either. Any `--labels` fed to `fixture
-      new` must likewise be **clip-relative**, not show-relative — the rebasing is
-      what makes that correct.
+  **xtask wiring (`cargo xtask mine`).** New module `xtask/src/mine.rs` with
+  `pub fn run(args: &[String]) -> anyhow::Result<()>`, mirroring
+  `xtask/src/fixture_gen.rs`'s shape. In `xtask/src/main.rs`: add `mod mine;` and
+  a `Some("mine") => mine::run(&args[1..]),` dispatch arm, and a usage line in
+  `print_usage()`. `run` walks `<dir>` for `*.wav` (per-track monos), decodes
+  each via the engine's mono WAV reader — **promote `fixture_gate::read_mono_wav`
+  to `pub`** (or add a thin public `fn` alongside it) and reuse it rather than
+  writing a second decoder — calls `mine_channel`, and writes one Audacity-format
+  label track per track (`start\tend\tlabel`, e.g. `12.40\t12.95\tscp=87
+    moisture`), candidates sorted by `peak_score` descending. `xtask/Cargo.toml`
+  already depends on `mictrace-engine`; no new dep needed for the core path.
+  (Optional nicety: map `DominantFeature` → likely `FaultClass` via
+  `mictrace-core`'s M3.11 diagnosis rule table for friendlier labels — this is
+  the _only_ part that would add a `mictrace-core` dep to xtask, so keep it
+  behind that clearly-optional line.)
+  **Rights caveat (load-bearing):** live-show recordings are rights-encumbered
+  (§8.6 — copyrighted performance, actors' voices, possibly Equity/SAG). This
+  tool is local/offline (no network — consistent with the no-WAN story), but
+  _what actually gets PR'd to the public corpus stays a per-show human
+  rights-clearance decision_, never automated. Many candidates will be
+  non-fault look-alikes (applause, plosives, kisses near lavs) — still valuable
+  as `clean/` gauntlet negatives, not waste. Runs on placeholder
+  `ScpConfig::default()` until M3.4 + `calibrate` land a real `scp_defaults.rs`
+  — fine for mining (it over-fires, the human filters); nice flywheel: mine →
+  curate first real fixtures → `calibrate` → sharper detector → re-mine.
+  If this lands as a normative capability, add it to spec/08 §8.9 as a fourth
+  "programmatic consumption" consumer / a third seed-corpus acquisition path
+  (alongside §8.9's Phase 1 bench-record and Phase 2 app-is-the-rig) in the
+  same PR — spec wins over this file, so update it there too.
 
-      **xtask wiring (`cargo xtask mine`).** New module `xtask/src/mine.rs` with
+     **xtask wiring (`cargo xtask mine`).** New module `xtask/src/mine.rs` with
       `pub fn run(args: &[String]) -> anyhow::Result<()>`, mirroring
       `xtask/src/fixture_gen.rs`'s shape. In `xtask/src/main.rs`: add `mod mine;` and
       a `Some("mine") => mine::run(&args[1..]),` dispatch arm, and a usage line in
