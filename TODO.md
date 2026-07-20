@@ -934,8 +934,45 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       `PROTO_VER` bump). Unused pre-staged `serde_json` dev-dep dropped.
       Implemented by a Sonnet 5 subagent; wire-mirror claims verified against
       the real engine/core types at review.)_
-- [ ] **M4.2** QUIC server (quinn): control streams + unreliable datagrams, one port
+- [x] (2026-07-20) **M4.2** QUIC server (quinn): control streams + unreliable datagrams, one port
       (03); TLS self-signed + TOFU
+      _(New `mictrace_server::net` module tree (`mod`/`identity`/`registry`/
+      `connection`/`error`): `NetworkServer` owns a dedicated 2-worker tokio
+      runtime (spec/01's [T3]) spawned/shut down as an opaque handle from the
+      UI thread, same convention as `CaptureHost`; binds one UDP port (default
+      48620, `--port=N`/`--no-network` CLI flags), bind failure surfaced, never
+      a panic. `ServerIdentity` persists only the *keypair* (PEM, platform
+      config dir via `directories` — spec/01 §Configuration's documented
+      location, first actual use; owner-only 0600 on unix) and mints a fresh
+      self-signed cert from it each start — the TOFU/mDNS pin is the SHA-256
+      *SPKI* fingerprint (public key alone), stable across restarts by
+      construction; a corrupt persisted key is a hard error, never silently
+      regenerated (that would invalidate every paired client's pin with no
+      signal). Per-connection task: first frame must be Hello, proto_ver
+      gate, refusals via QUIC application close codes (1 = version too old,
+      2 = protocol violation — no new Event variant needed, keeping M4.1's
+      wire frozen); accepted clients get `Welcome` with an empty-but-valid
+      `StateSnapshot::default()` (population is M4.5) + real session
+      sample_rate; Ping→Pong wired through a `ClockSource` trait
+      (`PlaceholderClock` today, real tick-thread sample clock lands M4.7);
+      other commands decode + log, dispatch is M4.5/M4.9; the M4.3 pairing
+      gate's exact insertion point is doc-marked between the proto_ver check
+      and Welcome. A malformed frame from a peer can never panic the server —
+      it logs and drops that one connection. `ClientRegistry`
+      (`Arc<Mutex<HashMap>>`, id-sorted snapshots) feeds X.4's Diagnostics
+      client-list slot live (count + name/kind/addr, or an honest status line
+      for --no-network/identity-failure/bind-failure), and carries the
+      datagram send path (`send_datagram`/`broadcast_datagram` with proto's
+      `DatagramHeader`; broadcast is best-effort per §3.7's "a slow client
+      only hurts itself"). Deps added to workspace/server only: tokio, quinn,
+      rustls(ring), rcgen, directories, bytes, sha2 — engine/proto dep trees
+      verified still clean. 6 loopback integration tests over real QUIC
+      (Hello→Welcome, version refusal, non-Hello refusal, Ping→Pong,
+      datagram round-trip, disconnect-clears-registry; ephemeral ports, no
+      sleeps for correctness) + 12 unit tests (fingerprint
+      stability/uniqueness/corruption, registry edges, clock). Implemented by
+      a Sonnet 5 subagent; review added the 0600 key-file permission
+      hardening and a clippy manual_map fix.)_
 - [ ] **M4.3** Pairing: 6-digit code display, client TOFU store, paired-clients list +
       revoke + per-client permissions (listen/mark/edit) in Settings (03, 05 §5.9)
 - [ ] **M4.4** mDNS announce (`_mictrace._udp.local`) + client-side browse/connect UI

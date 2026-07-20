@@ -145,6 +145,14 @@ struct AudioSession {
     /// `mictrace_core::alerts::AlertEngine`'s identical counter). Starts at 1
     /// each session, alongside `marked_events` itself.
     next_marked_event_id: u64,
+    /// The session's QUIC server (spec/03-network-protocol.md, TODO M4.2) —
+    /// `None` when `--no-network` was passed or binding failed (see
+    /// `MictraceApp::network_error`; a network failure never blocks or
+    /// tears down an otherwise-healthy audio session). Started once
+    /// `sample_rate` is known (`poll_audio_start`, after `capture::start`
+    /// succeeds) since `Event::Welcome` needs it; shut down alongside
+    /// `capture`/`engine` in `stop_audio`.
+    network: Option<mictrace_server::net::NetworkServer>,
 }
 
 /// This session's per-channel replay ring handles (spec/01 §memory budget:
@@ -891,6 +899,29 @@ pub struct MictraceApp {
     /// `None` inlined at each read site) so the one place that eventually
     /// feeds it a decoded reading only has to change here.
     ltc_frame: Option<LtcFrame>,
+    /// The server's persisted TLS identity (spec/03 §3.1, TODO M4.2) —
+    /// loaded once at startup so its SPKI fingerprint stays stable across
+    /// every session Start/Stop in this process run, not just across app
+    /// restarts (`ServerIdentity::load_or_generate`'s own doc comment
+    /// covers restart-stability; this is the "don't reload it every
+    /// session either" half). `None` if the platform config dir couldn't
+    /// be resolved or the persisted key was corrupt — see
+    /// `network_identity_error`; a session still starts, just without
+    /// networking.
+    network_identity: Option<Arc<mictrace_server::net::ServerIdentity>>,
+    /// Set once at startup if `network_identity` failed to load — shown in
+    /// Diagnostics next to the client list so a technician can see *why*
+    /// no clients can ever connect, rather than just "0".
+    network_identity_error: Option<String>,
+    /// `--port`/`--no-network` (`CliOptions`) — read at every `start_audio`
+    /// call so a `--no-network` launch never binds a socket at all.
+    network_port: u16,
+    network_enabled: bool,
+    /// Set when a session's `NetworkServer::spawn` call fails (port in use,
+    /// permission denied) — audio still starts either way (TODO M4.2:
+    /// "Bind failure = a surfaced error ... never a panic," scoped here to
+    /// mean "never blocks audio," not "silently ignored").
+    network_error: Option<String>,
 }
 
 /// Ids are 0-indexed to match `Patch`/`EngineTick`/`MeterFrame`, which all
@@ -1000,10 +1031,29 @@ impl MictraceApp {
             }
         }
 
+        // Loaded once, independent of whether `--no-network` was passed:
+        // the identity's persistence (and any error resolving/reading it)
+        // doesn't depend on whether this run intends to use it — surfacing
+        // the error in Diagnostics either way is more honest than pretending
+        // it succeeded just because networking is off this run.
+        let (network_identity, network_identity_error) =
+            match mictrace_server::net::ServerIdentity::load_or_generate() {
+                Ok(identity) => (Some(Arc::new(identity)), None),
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to load/generate server TLS identity; networking disabled");
+                    (None, Some(err.to_string()))
+                }
+            };
+
         Self {
             devices,
             log_ring,
             replay_window_secs: options.replay_window_secs,
+            network_identity,
+            network_identity_error,
+            network_port: options.network_port,
+            network_enabled: options.network_enabled,
+            network_error: None,
             show_diagnostics: false,
             show_patch_editor: false,
             show_settings: false,
@@ -1407,6 +1457,39 @@ impl MictraceApp {
             return;
         }
 
+        self.network_error = None;
+        let network = if self.network_enabled {
+            match &self.network_identity {
+                Some(identity) => {
+                    let config = mictrace_server::net::NetworkConfig {
+                        port: self.network_port,
+                    };
+                    // M4.7's job to wire the real engine tick sample clock —
+                    // see `net::ClockSource`'s doc comment. `sample_rate` is
+                    // real (this session's negotiated device rate); the
+                    // clock alone is the placeholder.
+                    let clock: Arc<dyn mictrace_server::net::ClockSource> =
+                        Arc::new(mictrace_server::net::PlaceholderClock::default());
+                    match mictrace_server::net::NetworkServer::spawn(
+                        config,
+                        identity,
+                        sample_rate,
+                        clock,
+                    ) {
+                        Ok(server) => Some(server),
+                        Err(err) => {
+                            tracing::warn!(error = %err, "QUIC server failed to start; session continues without networking");
+                            self.network_error = Some(err.to_string());
+                            None
+                        }
+                    }
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+
         self.audio = Some(AudioSession {
             capture: host,
             engine,
@@ -1426,6 +1509,7 @@ impl MictraceApp {
             alert_last_eval: Instant::now(),
             marked_events: Vec::new(),
             next_marked_event_id: 1,
+            network,
         });
     }
 
@@ -1435,6 +1519,7 @@ impl MictraceApp {
                 capture,
                 engine,
                 replay,
+                network,
                 ..
             } = session;
             engine.stop();
@@ -1444,6 +1529,15 @@ impl MictraceApp {
             // frees when `replay` (and any in-flight export worker's clone)
             // drops — nothing to clean up on disk.
             drop(replay);
+            // Graceful QUIC close (every connected client sees a clean
+            // `ApplicationClosed` instead of a bare timeout, spec/03 §3.7) —
+            // blocking, bounded (`NetworkServer::shutdown`'s own doc
+            // comment), same convention as `capture::stop_all_on_this_thread`
+            // just above.
+            if let Some(network) = network {
+                network.shutdown();
+            }
+            self.network_error = None;
         }
         // No live session means no live waveforms to plot — close whatever
         // per-channel scrub windows were open rather than leaving them
@@ -3900,6 +3994,24 @@ impl eframe::App for MictraceApp {
             let log_ring = self.log_ring.clone();
             let process_ram_bytes = self.process_ram_bytes;
             let audio_stats = self.diagnostics_stats;
+            // TODO X.4's leftover "client list" slot (spec/05 §5.1) — a
+            // plain `Vec` snapshot off `ClientRegistry`, same
+            // read-outside-the-runtime convention as every other
+            // Diagnostics readout here (never holds a lock across a paint).
+            let network_clients = self
+                .audio
+                .as_ref()
+                .and_then(|session| session.network.as_ref())
+                .map(|server| server.registry().snapshot());
+            let network_status = if !self.network_enabled {
+                Some("networking disabled (--no-network)".to_string())
+            } else if let Some(err) = &self.network_identity_error {
+                Some(format!("TLS identity unavailable: {err}"))
+            } else {
+                self.network_error
+                    .as_ref()
+                    .map(|err| format!("QUIC server failed to start: {err}"))
+            };
             // Snapshot rather than hand over the live `OccupancyHistory`
             // handle: this closure may repaint on its own timer independent
             // of `update()`'s next `refresh_diagnostics_stats()` call, and a
@@ -4053,7 +4165,23 @@ impl eframe::App for MictraceApp {
                                 ui.label("Audio not running.");
                             }
                         }
-                        ui.label("Network clients: 0 (M4)");
+                        match &network_clients {
+                            Some(clients) => {
+                                ui.label(format!("Network clients: {}", clients.len()));
+                                for client in clients {
+                                    ui.small(format!(
+                                        "  {} ({:?}) — {}",
+                                        client.name, client.kind, client.remote_addr
+                                    ));
+                                }
+                            }
+                            None => {
+                                ui.label("Network clients: — (no session running)");
+                            }
+                        }
+                        if let Some(status) = &network_status {
+                            ui.small(status);
+                        }
                         ui.separator();
 
                         ui.heading("Latency test");
