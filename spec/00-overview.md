@@ -34,12 +34,12 @@ protocol constant — make it a config value.
 | Independent listening | Every location (server + clients) solos/mixes channels independently; PFL never affects other listeners                                                                                                                                      |
 | Instant Replay        | Rolling 5-minute buffer per channel; scrub and replay while recording continues                                                                                                                                                              |
 | Metering              | RMS + peak per channel at UI rate; peak-hold; clip detection                                                                                                                                                                                 |
-| SCP detector          | Continuous per-channel fault scoring that flags crackles, dropouts, handling noise, and moisture ingress typical of failing elements/cables; alerts are cross-checked against RF telemetry to separate mic-side faults from RF-link problems |
+| FD detector          | Continuous per-channel fault scoring that flags crackles, dropouts, handling noise, and moisture ingress typical of failing elements/cables; alerts are cross-checked against RF telemetry to separate mic-side faults from RF-link problems |
 | Mic health tracking   | Physical-mic inventory; per-asset fingerprints across shows surface slow failures (capsule aging, resonance drift) as maintenance advisories                                                                                                 |
 | LTC                   | Decode SMPTE linear timecode from any designated channel; show inline and in a resizable big window                                                                                                                                          |
 | Timeline              | 5-minute scrolling history per channel: audio level, quality score, RF A/B levels; actor photo + notes                                                                                                                                       |
 | Receiver telemetry    | Battery, RF A/B, audio level, quality from wireless receivers over the network (Shure and Sennheiser protocols, pluggable)                                                                                                                   |
-| Alerts                | Peak, SCP, silence, low battery, low RF — each with adjustable threshold, per channel or per group                                                                                                                                           |
+| Alerts                | Peak, FD, silence, low battery, low RF — each with adjustable threshold, per channel or per group                                                                                                                                           |
 | Mic Check mode        | One-tap checked/unchecked state per channel, reset-all, progress indicator                                                                                                                                                                   |
 | Notebook              | Free-text notes attached to channels/actors, timestamped entries                                                                                                                                                                             |
 | Channel groups        | Named, colored groups; snapshots save/recall member state                                                                                                                                                                                    |
@@ -77,7 +77,7 @@ protocol constant — make it a config value.
   local 64/128-ch audio device. mictrace treats it as a normal OS device.
 - **LTC** — Linear Timecode; SMPTE timecode transmitted as an audio signal
   (biphase-mark-coded, 80 bits/frame).
-- **SCP** — Signal Continuity Probe: mictrace's per-channel fault detector that flags
+- **FD** — Fault Detection: mictrace's per-channel fault detector that flags
   crackles, dropouts, and handling noise typical of broken mic elements or cables
   (spec in [02-audio-engine.md](02-audio-engine.md)).
 - **RF A/B** — the two diversity antenna levels reported by a wireless receiver.

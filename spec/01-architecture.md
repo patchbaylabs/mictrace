@@ -27,10 +27,10 @@ mictrace/
         replay.rs            # in-RAM 5-min replay ring per channel
         meters.rs            # RMS, true-peak, peak-hold
         decimate.rs          # waveform min/max decimation for UI + timeline
-        scp.rs               # fault detector (crackle/dropout scoring)
+        fd.rs               # fault detector (crackle/dropout scoring)
         ltc.rs               # SMPTE LTC decoder (biphase-mark)
         mixbus.rs            # per-listener monitor mix (solo/PFL summing)
-      benches/               # criterion benches; scp + decimate must meet budget
+      benches/               # criterion benches; fd + decimate must meet budget
     mictrace-proto/          # wire protocol: message enums, postcard codecs, versioning
     mictrace-core/           # shared app logic: state model, alert engine, session,
                              # patch, groups, snapshots, notebook. Used by server,
@@ -40,8 +40,8 @@ mictrace/
                              # plugin trait `ReceiverSource`
     mictrace-desktop/        # egui/eframe app; runs as Server (embeds mictrace-server) or Client
     mictrace-ffi/            # UniFFI bindings for iOS (wraps mictrace-core + client net)
-  xtask/                     # repo automation (`cargo xtask …`): SCP calibration
-                             # (generates scp_defaults.rs), fixture sync/scaffold/import,
+  xtask/                     # repo automation (`cargo xtask …`): FD calibration
+                             # (generates fd_defaults.rs), fixture sync/scaffold/import,
                              # synthetic fixture-gen — see 08-fault-detection.md §8.8–8.9
   fixtures.lock              # pins the separate mictrace-fixtures corpus repo
                              # (revision + content hash); `cargo xtask fixture sync`
@@ -71,7 +71,7 @@ where practical — they are the crates other projects might reuse.
 │  [RT] cpal input callback ──► SPSC rings (1 per channel) ─┐      │
 │  [RT] cpal output callback ◄─ monitor mix ring ◄──────────┼─-─┐  │
 │                                                           ▼   │  │
-│  [T1] engine tick (~5 ms):  drain rings → meters, SCP,        │  │
+│  [T1] engine tick (~5 ms):  drain rings → meters, FD,        │  │
 │        LTC, decimator, replay writer, local monitor mix ──────┘  │
 │  [T3] tokio runtime: QUIC server, telemetry pollers,             │
 │        alert engine, mDNS announce                               │
@@ -110,7 +110,7 @@ case; do not promise in-ear latency over WiFi.
 
 ## CPU budget (server, worst case 128 ch @ 48 kHz)
 
-Per 5 ms tick, per channel: RMS+peak (~240 samples), SCP feature update, decimator
+Per 5 ms tick, per channel: RMS+peak (~240 samples), FD feature update, decimator
 accumulate, replay memcpy. Rough target: **≤ 25 % of one performance core** for the
 whole 128-ch DSP chain on an M1-class machine. `criterion` benches in
 `mictrace-engine/benches` gate this; a bench regression fails CI.
@@ -125,7 +125,9 @@ Replay is the big consumer. Store int16 at native sample rate, **resident in RAM
   sequentially by the engine tick. Nothing touches disk until the user exports a clip.
 - The UI shows current replay RAM usage; the replay window length is configurable
   so smaller machines can trade duration for memory.
-- RAM also holds: decimated timeline series (trivial) and per-channel DSP state.
+- RAM also holds: decimated timeline series (trivial), per-channel DSP state, and the
+  FD event capture buffers ([08-fault-detection.md](08-fault-detection.md) §8.10) — up
+  to 16 concurrent captures × 65 s × 2 B ≈ 6 MB each at 48 kHz, ~100 MB worst case.
 
 ## Configuration & persistence
 

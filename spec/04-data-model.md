@@ -51,11 +51,11 @@ latest note.
 ## 4.3 Alerts
 
 ```rust
-enum AlertKind { Peak, Scp, Silence, Battery, LowRf }
+enum AlertKind { Peak, Fd, Silence, Battery, LowRf }
 
 struct AlertThresholds {
     peak_dbfs: f32,        // default -1.0
-    scp_score: u8,         // default 60
+    fd_score: u8,         // default 60
     silence_dbfs: f32,     // default -60.0
     silence_hold_s: u16,   // default 10   (silence must persist)
     battery_min: u8,       // default 20 %  (or bars, per receiver scale)
@@ -63,12 +63,12 @@ struct AlertThresholds {
 }
 ```
 
-- Evaluated on the server (alert engine on T3) against meter frames, SCP scores, and
+- Evaluated on the server (alert engine on T3) against meter frames, FD scores, and
   telemetry. Hysteresis on every kind so alerts don't flap.
 - An `AlertEvent` carries kind, channel, sample-time, peak value, and auto-links the
   matching replay range (`at - 10 s .. at + 5 s`) — one tap in any UI jumps to replay.
-- SCP-family alerts also carry `likely_cause: Unknown | RfLink | Hardware`, set by the
-  RF-correlation fusion in the alert engine (an SCP event coincident with an RF dip on
+- FD-family alerts also carry `likely_cause: Unknown | RfLink | Hardware`, set by the
+  RF-correlation fusion in the alert engine (an FD event coincident with an RF dip on
   the bound receiver is an RF problem; the same event with solid RF is a mic-side
   hardware problem — see [08-fault-detection.md](08-fault-detection.md) §8.3). UIs
   render it as a badge.
@@ -155,7 +155,7 @@ struct ShowFingerprint {
 - Channels link via `mic_link: MicAssetId?`; unlinked channels simply accrue no
   fingerprint. Swapping a mic mid-show is a one-field edit (and auto-notes it).
 - Fingerprints accumulate only during **qualified audio**: RMS above the noise floor,
-  carrier present, no active SCP event — so silence and faults don't pollute baselines.
+  carrier present, no active FD event — so silence and faults don't pollute baselines.
 - Drift detection (EWMA + CUSUM per stat) runs on the server at show end / project
   save and raises maintenance advisories (4.3).
 - Marked incidents count too: N `MarkedEvent`s resolving to one asset within a window

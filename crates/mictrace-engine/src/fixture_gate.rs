@@ -9,12 +9,12 @@
 //! same block size as live audio), and region-overlap scoring (§8.9: "a detection
 //! overlapping a labeled region (± ~250 ms tolerance) is a true positive; firing
 //! anywhere in clean territory is a false positive; an untouched region is a
-//! miss"). It does *not* know what a "fault" sounds like -- `scp.rs` (M3.5) is
+//! miss"). It does *not* know what a "fault" sounds like -- `fd.rs` (M3.5) is
 //! the caller, plugged in as a `detector` closure over each tick's audio block.
 //!
 //! ## Per-class scoring, with one shared detector
 //!
-//! v1 SCP fuses every feature into a single per-channel fault score (spec/02
+//! v1 FD fuses every feature into a single per-channel fault score (spec/02
 //! §2.5), not a per-class classifier -- so "per-class precision/recall" (as
 //! [`TODO.md`]'s M3.2 entry asks for) needs a definition for what "the class"
 //! of a fired event is, given the detector itself doesn't tag one. This harness
@@ -226,7 +226,7 @@ impl RegionScore {
 /// the start of the recording, half-open `[start_s, end_s)`) against a
 /// fixture's labeled regions, per §8.9's rule: "a detection overlapping a
 /// labeled region (± ~250 ms tolerance) is a true positive ... an untouched
-/// region is a miss." A fired run is an interval, not a point -- SCP's
+/// region is a miss." A fired run is an interval, not a point -- FD's
 /// spec/02 §2.5 hysteresis (attack ~250 ms, release ~5 s) means one
 /// contiguous fired run can span multiple labeled regions, or start before a
 /// region and hold through its entire duration. So overlap is computed

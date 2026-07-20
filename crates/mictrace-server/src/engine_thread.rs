@@ -6,20 +6,20 @@
 //! mix from either the live tap or the local listener's
 //! replay cursor (spec/02 §2.3, M2.3), writes the mixed block to the output
 //! ring (clock-slip compensation happens inside `OutputRings::push_frame`),
-//! runs each channel's SCP feature extraction + fusion over the same
+//! runs each channel's FD feature extraction + fusion over the same
 //! drained block (spec/02 §2.5, TODO M3.15 — this is the "per-channel
-//! pipeline" `mictrace_engine::scp`'s own module doc, and every M3.9-M3.14
+//! pipeline" `mictrace_engine::fd`'s own module doc, and every M3.9-M3.14
 //! task built on top of it, deferred wiring up until now) and decimator
 //! (spec/02 §2.7, publishing completed waveform columns to
 //! [`LatestWaveforms`] for the card half-waveform (M2.6) and completed 1 Hz
-//! timeline points — now carrying the fused SCP score alongside RMS/peak —
-//! to [`LatestTimeline`] for the card SCP sparkline and Timeline window's
-//! SCP lane), and republishes `MeterFrame`s + the transport state to
+//! timeline points — now carrying the fused FD score alongside RMS/peak —
+//! to [`LatestTimeline`] for the card FD sparkline and Timeline window's
+//! FD lane), and republishes `MeterFrame`s + the transport state to
 //! latest-wins slots at 30 Hz — decoupled from the tick rate so a busy UI
-//! drops frames instead of lagging (spec/05-desktop-ui.md §5.10). SCP scores
-//! themselves publish every tick via [`LatestScp`] (no 30 Hz decoupling —
+//! drops frames instead of lagging (spec/05-desktop-ui.md §5.10). FD scores
+//! themselves publish every tick via [`LatestFd`] (no 30 Hz decoupling —
 //! see its own doc comment), feeding `mictrace-desktop`'s alert evaluation
-//! the live score `AlertKind::Scp` has been "fully wired end-to-end ... for
+//! the live score `AlertKind::Fd` has been "fully wired end-to-end ... for
 //! the moment something feeds it a score" (TODO M3.12) since M3.9.
 
 use std::collections::VecDeque;
@@ -32,11 +32,11 @@ use mictrace_core::patch::Patch;
 use mictrace_engine::decimate::{
     ChannelDecimator, TimelinePoint, WaveformColumn, WAVEFORM_COLUMNS_PER_SEC,
 };
+use mictrace_engine::fd::{FdChannel, FdFusion, FdScore};
 use mictrace_engine::meters::MeterFrame;
 use mictrace_engine::mixbus::ListenSelection;
 use mictrace_engine::replay::{i16_to_f32, ReplayWriter};
 use mictrace_engine::ring::SampleRing;
-use mictrace_engine::scp::{ScpChannel, ScpFusion, ScpScore};
 use mictrace_engine::tick::{EngineTick, MixTap};
 use mictrace_engine::transport::{TapSource, Transport, TransportCommand, TransportState};
 
@@ -71,19 +71,19 @@ impl LatestMeters {
     }
 }
 
-/// Latest-wins snapshot of every channel's most recent fused SCP score
+/// Latest-wins snapshot of every channel's most recent fused FD score
 /// (spec/02 §2.5, TODO M3.15) — same `Arc<Mutex<Vec<_>>>` shape as
 /// [`LatestMeters`], so `mictrace-desktop`'s `evaluate_alerts` can join it
 /// against `LatestMeters`' own snapshot by channel exactly the way it
 /// already joins `MeterFrame`s, closing the "for the moment something feeds
-/// it a score" cut `AlertKind::Scp` has carried since M3.9/M3.12. Published
+/// it a score" cut `AlertKind::Fd` has carried since M3.9/M3.12. Published
 /// every tick (see [`Self::publish`]'s doc comment), unlike
 /// [`LatestMeters`]/[`LatestTransport`] which wait for the 30 Hz meter-emit
 /// gate.
 #[derive(Clone, Default)]
-pub struct LatestScp(Arc<Mutex<Vec<ScpScore>>>);
+pub struct LatestFd(Arc<Mutex<Vec<FdScore>>>);
 
-impl LatestScp {
+impl LatestFd {
     /// Tick-thread side. Every channel's fusion state must advance every
     /// tick regardless of the 30 Hz UI-facing cadence (the hysteresis/
     /// moisture windows are wall-clock-time integrators, not something that
@@ -93,7 +93,7 @@ impl LatestScp {
     /// independently-stale copy. An O(channel_count) `Vec` copy at 200 Hz
     /// (≤128 channels) is the same cost class [`LatestWaveforms::append`]
     /// already pays unconditionally every tick.
-    fn publish(&self, scores: &[ScpScore]) {
+    fn publish(&self, scores: &[FdScore]) {
         let mut slot = self.0.lock().unwrap_or_else(|p| p.into_inner());
         slot.clear();
         slot.extend_from_slice(scores);
@@ -101,7 +101,7 @@ impl LatestScp {
 
     /// Snapshot for the UI's `ViewModel` layer: never blocks on core locks
     /// held across painting.
-    pub fn snapshot(&self) -> Vec<ScpScore> {
+    pub fn snapshot(&self) -> Vec<FdScore> {
         self.0.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 }
@@ -204,7 +204,7 @@ impl LatestWaveforms {
 const SILENT_TIMELINE_POINT: TimelinePoint = TimelinePoint {
     rms_db: -120.0,
     peak_db: -120.0,
-    scp_score: 0.0,
+    fd_score: 0.0,
 };
 
 /// One channel's published 1 Hz timeline window: a fixed ring addressed by
@@ -218,8 +218,8 @@ struct TimelineSlot {
 }
 
 /// Latest-wins snapshot of every channel's 1 Hz timeline series — RMS/peak
-/// plus, as of TODO M3.15, the fused SCP score — feeding the card SCP
-/// sparkline (spec/05 §5.2) and the Timeline window's SCP lane (spec/05
+/// plus, as of TODO M3.15, the fused FD score — feeding the card FD
+/// sparkline (spec/05 §5.2) and the Timeline window's FD lane (spec/05
 /// §5.3). Same pattern as [`LatestWaveforms`], just at the decimator's 1
 /// point/s resolution instead of ~60 columns/s.
 #[derive(Clone)]
@@ -547,8 +547,8 @@ fn fill_replay_block(
 // Ten arguments: each is a distinct, individually-owned wire into the tick
 // loop with exactly one production call site (`app.rs`); a bundling struct
 // would only move the same ten names one level down. Revisit if T1 grows
-// more inputs (LTC lands through M3; the SCP/decimator state is owned
-// inside the thread and surfaces only as the returned `LatestScp`/
+// more inputs (LTC lands through M3; the FD/decimator state is owned
+// inside the thread and surfaces only as the returned `LatestFd`/
 // `LatestWaveforms`/`LatestTimeline`).
 #[allow(clippy::too_many_arguments)]
 pub fn spawn(
@@ -569,7 +569,7 @@ pub fn spawn(
     PendingImpulse,
     LatestTransport,
     LatestWaveforms,
-    LatestScp,
+    LatestFd,
     LatestTimeline,
 ) {
     let meters = LatestMeters::default();
@@ -578,8 +578,8 @@ pub fn spawn(
     let waveforms_for_thread = waveforms.clone();
     let timeline = LatestTimeline::new(channel_count, replay_window_secs);
     let timeline_for_thread = timeline.clone();
-    let latest_scp = LatestScp::default();
-    let latest_scp_for_thread = latest_scp.clone();
+    let latest_fd = LatestFd::default();
+    let latest_fd_for_thread = latest_fd.clone();
     let tick_load = TickLoad::default();
     let tick_load_for_thread = tick_load.clone();
     let pending_impulse = PendingImpulse::default();
@@ -609,27 +609,27 @@ pub fn spawn(
                     ChannelDecimator::new(ch as u32, sample_rate, block_len, replay_window_secs)
                 })
                 .collect();
-            // Per-channel SCP feature extraction + fusion (spec/02 §2.5,
-            // TODO M3.15): one `ScpChannel`/`ScpFusion` pair per channel,
+            // Per-channel FD feature extraction + fusion (spec/02 §2.5,
+            // TODO M3.15): one `FdChannel`/`FdFusion` pair per channel,
             // fed the same live-drained block the meters/decimator see,
             // every tick — the fusion layer's attack/release hysteresis and
             // `moisture`'s 60 s sliding window are wall-clock integrators
             // that must advance continuously, not something a UI-cadence
-            // caller could drive instead (unlike `LatestScp::publish`'s own
+            // caller could drive instead (unlike `LatestFd::publish`'s own
             // per-tick-vs-30-Hz choice, computing this *can't* be decoupled
             // from the tick rate). `carrier_present: None` always — no
             // telemetry source is bound to any channel yet (spec/02 §2.5's
             // "optional input"; `mute_stuck` simply never fires without
             // one), matching every other pre-M5.1 telemetry placeholder in
             // this codebase.
-            let mut scp_channels: Vec<ScpChannel> = (0..channel_count)
-                .map(|ch| ScpChannel::new(ch as u32, sample_rate))
+            let mut fd_channels: Vec<FdChannel> = (0..channel_count)
+                .map(|ch| FdChannel::new(ch as u32, sample_rate))
                 .collect();
-            let mut scp_fusion: Vec<ScpFusion> = (0..channel_count)
-                .map(|ch| ScpFusion::new(ch as u32))
+            let mut fd_fusion: Vec<FdFusion> = (0..channel_count)
+                .map(|ch| FdFusion::new(ch as u32))
                 .collect();
-            let mut scp_scores: Vec<ScpScore> = (0..channel_count)
-                .map(|ch| ScpScore {
+            let mut fd_scores: Vec<FdScore> = (0..channel_count)
+                .map(|ch| FdScore {
                     channel: ch as u32,
                     score: 0.0,
                     moisture: false,
@@ -640,7 +640,7 @@ pub fn spawn(
             // session), so this is computed once rather than every tick.
             let dt_s = block_len as f32 / sample_rate.max(1) as f32;
             // Each tick's per-channel `rms_db`, copied out of `frames`
-            // before the SCP/decimation loop needs to reborrow `tick`
+            // before the FD/decimation loop needs to reborrow `tick`
             // (`frames` ties an exclusive borrow of `tick` to its own
             // lifetime via `run_with`'s `&mut self`, so it can't still be
             // read once something else borrows `tick` again — see the
@@ -696,10 +696,10 @@ pub fn spawn(
 
                 // Copies each channel's `rms_db` out of `frames` right away,
                 // before anything below needs to reborrow `tick` (see
-                // `rms_snapshot`'s own doc comment) — `ScpFusion::process`
+                // `rms_snapshot`'s own doc comment) — `FdFusion::process`
                 // needs it (spec/02 §2.5's `moisture` reads the host's
                 // block RMS rather than computing a second one), but by the
-                // time the SCP/decimation loop runs, `frames` can no longer
+                // time the FD/decimation loop runs, `frames` can no longer
                 // be read.
                 for (ch, frame) in frames.iter().enumerate() {
                     if let Some(slot) = rms_snapshot.get_mut(ch) {
@@ -738,26 +738,26 @@ pub fn spawn(
                     }
                 }
 
-                // SCP + decimation (spec/02 §2.5, §2.7): the card waveform,
-                // card SCP sparkline, and Timeline window's level/SCP lanes
+                // FD + decimation (spec/02 §2.5, §2.7): the card waveform,
+                // card FD sparkline, and Timeline window's level/FD lanes
                 // all see the same live drained block the meters and replay
                 // ring saw — the grid keeps showing *live* even while a
                 // listener is in replay (spec/05 §5.4). Each channel's fused
-                // SCP score is computed first (it needs this tick's meter
+                // FD score is computed first (it needs this tick's meter
                 // `rms_db`, already available in `frames`) and fed straight
-                // into the decimator's `scp_score` parameter so it joins the
+                // into the decimator's `fd_score` parameter so it joins the
                 // same 1 Hz timeline point as RMS/peak (TODO M3.15).
                 // Completed waveform columns/timeline points publish
                 // immediately; they arrive at ~60/s and ~1/s per channel
                 // respectively, so both are already self-paced — no 30 Hz
-                // decoupling needed (`LatestScp` below is the one that
+                // decoupling needed (`LatestFd` below is the one that
                 // deliberately skips it in the other direction — every
                 // tick, not just on completion — see its own doc comment).
                 for ch in 0..channel_count {
                     let block = tick.channel_block(ch);
-                    let features = scp_channels[ch].process_block(block, None);
-                    let score = scp_fusion[ch].process(&features, rms_snapshot[ch], dt_s);
-                    scp_scores[ch] = score;
+                    let features = fd_channels[ch].process_block(block, None);
+                    let score = fd_fusion[ch].process(&features, rms_snapshot[ch], dt_s);
+                    fd_scores[ch] = score;
                     let decimated = decimators[ch].process_block(block, score.score);
                     if !decimated.columns.is_empty() {
                         waveforms_for_thread.append(ch, decimated.first_column, decimated.columns);
@@ -766,7 +766,7 @@ pub fn spawn(
                         timeline_for_thread.append(ch, decimated.first_point, decimated.points);
                     }
                 }
-                latest_scp_for_thread.publish(&scp_scores);
+                latest_fd_for_thread.publish(&fd_scores);
                 live_edge += block_len as u64;
 
                 next_tick += TICK_INTERVAL;
@@ -792,7 +792,7 @@ pub fn spawn(
         pending_impulse,
         latest_transport,
         waveforms,
-        latest_scp,
+        latest_fd,
         timeline,
     )
 }
@@ -909,8 +909,8 @@ mod tests {
         assert!(out.is_empty());
     }
 
-    fn scp_score(channel: u32, score: f32) -> ScpScore {
-        ScpScore {
+    fn fd_score(channel: u32, score: f32) -> FdScore {
+        FdScore {
             channel,
             score,
             moisture: false,
@@ -919,30 +919,27 @@ mod tests {
     }
 
     #[test]
-    fn latest_scp_publishes_and_snapshots() {
-        let latest = LatestScp::default();
+    fn latest_fd_publishes_and_snapshots() {
+        let latest = LatestFd::default();
         assert!(latest.snapshot().is_empty());
-        let scores = vec![scp_score(0, 12.5), scp_score(1, 87.0)];
+        let scores = vec![fd_score(0, 12.5), fd_score(1, 87.0)];
         latest.publish(&scores);
         assert_eq!(latest.snapshot(), scores);
     }
 
     #[test]
-    fn latest_scp_publish_overwrites_the_previous_tick_rather_than_accumulating() {
-        let latest = LatestScp::default();
-        latest.publish(&[scp_score(0, 12.5)]);
-        latest.publish(&[scp_score(0, 99.0), scp_score(1, 1.0)]);
-        assert_eq!(
-            latest.snapshot(),
-            vec![scp_score(0, 99.0), scp_score(1, 1.0)]
-        );
+    fn latest_fd_publish_overwrites_the_previous_tick_rather_than_accumulating() {
+        let latest = LatestFd::default();
+        latest.publish(&[fd_score(0, 12.5)]);
+        latest.publish(&[fd_score(0, 99.0), fd_score(1, 1.0)]);
+        assert_eq!(latest.snapshot(), vec![fd_score(0, 99.0), fd_score(1, 1.0)]);
     }
 
-    fn point(rms_db: f32, peak_db: f32, scp_score: f32) -> TimelinePoint {
+    fn point(rms_db: f32, peak_db: f32, fd_score: f32) -> TimelinePoint {
         TimelinePoint {
             rms_db,
             peak_db,
-            scp_score,
+            fd_score,
         }
     }
 
@@ -959,7 +956,7 @@ mod tests {
         assert_eq!(out[2], point(-10.0, -5.0, 20.0));
         assert_eq!(out[3], point(-8.0, -4.0, 65.0));
         // Everything older than the session reads as the silent baseline —
-        // including a `scp_score` of 0.0, the "no fault" default.
+        // including a `fd_score` of 0.0, the "no fault" default.
         assert!(out[..2].iter().all(|p| *p == SILENT_TIMELINE_POINT));
     }
 
@@ -976,8 +973,8 @@ mod tests {
         assert_eq!(end, total);
         assert_eq!(out.len(), 4);
         // Oldest surviving point is absolute index 3; newest is 6.
-        assert_eq!(out[0].scp_score, 3.0);
-        assert_eq!(out[3].scp_score, 6.0);
+        assert_eq!(out[0].fd_score, 3.0);
+        assert_eq!(out[3].fd_score, 6.0);
     }
 
     #[test]
@@ -1002,7 +999,7 @@ mod tests {
         let patch = Arc::new(Mutex::new(patch));
         let output = Arc::new(OutputRings::new(4096));
 
-        let (handle, _meters, _tick_load, _pending_impulse, _transport, waveforms, _scp, _timeline) =
+        let (handle, _meters, _tick_load, _pending_impulse, _transport, waveforms, _fd, _timeline) =
             spawn(
                 device_rings,
                 patch,
@@ -1034,9 +1031,9 @@ mod tests {
         assert_eq!(columns.len(), CARD_WAVEFORM_COLUMNS);
     }
 
-    /// TODO M3.15's own wiring test: the tick loop must actually run SCP
+    /// TODO M3.15's own wiring test: the tick loop must actually run FD
     /// feature extraction + fusion on the live block and join the result
-    /// into both `LatestScp` (every tick) and the decimator's 1 Hz timeline
+    /// into both `LatestFd` (every tick) and the decimator's 1 Hz timeline
     /// series (`LatestTimeline`), not just leave those structures at their
     /// all-zero defaults. A sustained DC bias — no legitimate program audio
     /// has one — drives the `dc_offset` feature (and therefore the fused
@@ -1045,7 +1042,7 @@ mod tests {
     /// feature (`dropout`, clicks) whose exact timing within the bounded
     /// wait below would be harder to pin down.
     #[test]
-    fn spawn_publishes_a_nonzero_scp_score_and_a_matching_timeline_point() {
+    fn spawn_publishes_a_nonzero_fd_score_and_a_matching_timeline_point() {
         let device_rings: Vec<Arc<SampleRing>> = vec![Arc::new(SampleRing::new(1 << 17))];
         for _ in 0..96_000u32 {
             device_rings[0].push(0.3);
@@ -1055,7 +1052,7 @@ mod tests {
         let patch = Arc::new(Mutex::new(patch));
         let output = Arc::new(OutputRings::new(4096));
 
-        let (handle, _meters, _tick_load, _pending_impulse, _transport, _waveforms, scp, timeline) =
+        let (handle, _meters, _tick_load, _pending_impulse, _transport, _waveforms, fd, timeline) =
             spawn(
                 device_rings,
                 patch,
@@ -1075,19 +1072,19 @@ mod tests {
         while !nonzero_score && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
             timeline.snapshot_channel(0, &mut points);
-            nonzero_score = points.iter().any(|p| p.scp_score > 0.0);
+            nonzero_score = points.iter().any(|p| p.fd_score > 0.0);
         }
-        let scores = scp.snapshot();
+        let scores = fd.snapshot();
         handle.stop();
 
         assert!(
             nonzero_score,
-            "a sustained DC-biased signal should drive a timeline point's scp_score above zero"
+            "a sustained DC-biased signal should drive a timeline point's fd_score above zero"
         );
         assert_eq!(
             scores.len(),
             1,
-            "LatestScp should have one entry per channel"
+            "LatestFd should have one entry per channel"
         );
         assert_eq!(scores[0].channel, 0);
         assert!(
@@ -1114,7 +1111,7 @@ mod tests {
         let selection = SharedSelection::default();
         selection.set(ListenSelection::solo(0));
 
-        let (handle, meters, _tick_load, _pending_impulse, _transport, _waveforms, _scp, _timeline) =
+        let (handle, meters, _tick_load, _pending_impulse, _transport, _waveforms, _fd, _timeline) =
             spawn(
                 device_rings,
                 patch,
@@ -1160,7 +1157,7 @@ mod tests {
             _pending_impulse,
             latest_transport,
             _waveforms,
-            _scp,
+            _fd,
             _timeline,
         ) = spawn(
             device_rings,
@@ -1253,7 +1250,7 @@ mod tests {
             _pending_impulse,
             latest_transport,
             _waveforms,
-            _scp,
+            _fd,
             _timeline,
         ) = spawn(
             device_rings,
@@ -1363,7 +1360,7 @@ mod tests {
         let selection = SharedSelection::default();
         selection.set(ListenSelection::solo(0));
 
-        let (handle, meters, _tick_load, _pending_impulse, _transport, _waveforms, _scp, _timeline) =
+        let (handle, meters, _tick_load, _pending_impulse, _transport, _waveforms, _fd, _timeline) =
             spawn(
                 device_rings,
                 patch,

@@ -1,4 +1,4 @@
-//! SCP -- per-tick fault-signature feature extraction (spec/02-audio-engine.md
+//! FD -- per-tick fault-signature feature extraction (spec/02-audio-engine.md
 //! §2.5, extended by spec/08-fault-detection.md §8.1/§8.2). Per channel, per
 //! tick, on the raw block: nine features, each a cheap, allocation-free-after-
 //! warm-up, no-FFT computation over the block plus a small amount of state
@@ -6,12 +6,12 @@
 //! thresholds) -- the same "process one block, keep running state" shape as
 //! [`crate::meters::ChannelMeter`].
 //!
-//! [`ScpChannel`] stops at the per-tick feature vector. M3.6 adds the next
+//! [`FdChannel`] stops at the per-tick feature vector. M3.6 adds the next
 //! layer on top, per spec/02 §2.5's "Fusion:..." paragraph and spec/08 §8.2:
 //! [`MoistureDetector`], the `moisture` 60 s-window joint detector that
 //! "consumes the other features' histories rather than raw samples, so it
 //! runs at 1 Hz on the decimated series, not in the per-tick hot path"; and
-//! [`ScpFusion`], which turns the per-tick feature vector (plus `moisture`)
+//! [`FdFusion`], which turns the per-tick feature vector (plus `moisture`)
 //! into a single 0-100 fault score with attack/release hysteresis. Neither
 //! reads raw samples, matching spec/02 §2.5's closing line that "this crate
 //! only ever computes per-channel features and scores **from samples**" --
@@ -19,7 +19,7 @@
 //! free constants below (`k` multipliers, gates, time constants, fusion
 //! weights) are reasonable placeholders, not calibrated data: spec/08 §8.8
 //! assigns their real values to `cargo xtask calibrate` sweeping the seed
-//! corpus (M3.4/M3.7) into a generated `scp_defaults.rs` -- "Hand-edited
+//! corpus (M3.4/M3.7) into a generated `fd_defaults.rs` -- "Hand-edited
 //! constants are rejected in review" applies to *that* file once it exists,
 //! not to a first cut here.
 //!
@@ -27,7 +27,7 @@
 //! own tie-breaker rule)
 //!
 //! - `click_rate` / `click_low` / `rattle` share one 2nd-order-difference
-//!   outlier scan (`ScpChannel::scan_click_magnitudes`); they differ only in
+//!   outlier scan (`FdChannel::scan_click_magnitudes`); they differ only in
 //!   where the trigger threshold comes from. The "MAD of the block" in the
 //!   spec table is implemented as `median(|d2|)` rather than the textbook
 //!   two-pass `median(|d2 - median(d2)|)`: a clean 2nd-order-difference
@@ -44,7 +44,7 @@
 //! - `env_ceiling` is a bool (sustained-condition flag), not a continuous
 //!   score, matching "sustained over seconds" -- a per-tick instant can't
 //!   itself be "sustained"; the state that makes that judgement (how long a
-//!   consistent, collapsed crest factor has held) lives in `ScpChannel`.
+//!   consistent, collapsed crest factor has held) lives in `FdChannel`.
 //! - `dropout`'s spec wording is "collapse ... then recovers". This
 //!   implementation flags the *collapse* itself: spec/08 §8.8's own
 //!   justification for the > 30 dB/< 20 ms threshold ("only electrical
@@ -59,7 +59,7 @@
 //!   module's streaming, backward-looking-only state does not do.
 //! - `mute_stuck` needs telemetry ("receiver reports carrier present") that
 //!   this crate must never depend on (spec/02 §2.5: "optional input"); it is
-//!   an `Option<bool>` parameter to [`ScpChannel::process_block`], supplied
+//!   an `Option<bool>` parameter to [`FdChannel::process_block`], supplied
 //!   by the (telemetry-aware) host. `None` means "no telemetry bound" and
 //!   the feature never fires, matching §8.3's "No telemetry bound -> Unknown"
 //!   default.
@@ -69,7 +69,7 @@
 //! - `moisture`'s "slow RMS drop" is read off the *block RMS the host
 //!   already meters* (spec/02 §2.4's `ChannelMeter`), not a second RMS
 //!   computed here -- [`MoistureDetector::push_tick`] and
-//!   [`ScpFusion::process`] both take an `rms_db` parameter rather than raw
+//!   [`FdFusion::process`] both take an `rms_db` parameter rather than raw
 //!   samples, keeping this layer feature-in/score-out as spec/02 §2.5's
 //!   closing line requires, and avoiding a duplicate RMS pass the host has
 //!   already paid for.
@@ -101,10 +101,10 @@ use crate::mine::DominantFeature;
 // --- free constants -- reasonable placeholders pending `cargo xtask
 // calibrate` (M3.7) over the seed corpus (M3.4), per spec/08 §8.8. ---
 
-/// `k` in "2nd-order difference exceeds `k * MAD`" for [`ScpFeatures::click_rate`]
+/// `k` in "2nd-order difference exceeds `k * MAD`" for [`FdFeatures::click_rate`]
 /// (spec/02 §2.5).
 pub const CLICK_MAD_K: f32 = 8.0;
-/// `k` for [`ScpFeatures::click_low`] (spec/08 §8.2): same outlier scan,
+/// `k` for [`FdFeatures::click_low`] (spec/08 §8.2): same outlier scan,
 /// thresholded against the channel's slow envelope instead of the block's
 /// own MAD.
 pub const CLICK_LOW_ENVELOPE_K: f32 = 6.0;
@@ -122,7 +122,7 @@ pub const CLICK_LOW_ENVELOPE_TAU_S: f32 = 0.5;
 /// envelope `click_low` thresholds against legitimately decays toward ~0,
 /// so the first onset tick after a long pause can still fall back to this
 /// floor and briefly over-report `click_low`. First-block phantom clicks
-/// from *zero-seeded* state are handled separately (`ScpChannel` seeds its
+/// from *zero-seeded* state are handled separately (`FdChannel` seeds its
 /// click history and envelope from real audio, not zero) -- this is the
 /// residual "decayed-envelope-after-real-silence" case, which is a genuine
 /// product of quiet audio rather than fake history, and is left for
@@ -191,10 +191,10 @@ const ENERGY_EPS: f64 = 1.0e-12;
 /// threshold (60), attack/release hysteresis". Bundled into one struct
 /// (rather than left as bare module `const`s) so `cargo xtask calibrate`
 /// (M3.7) can construct and evaluate many candidate parameterizations
-/// against the fixture corpus without editing source -- [`ScpConfig::default`]
+/// against the fixture corpus without editing source -- [`FdConfig::default`]
 /// reproduces exactly the placeholder values the bare constants held before
-/// this struct existed, so every pre-M3.7 call site (`ScpChannel::new`,
-/// `ScpFusion::new`) and their tests are unaffected.
+/// this struct existed, so every pre-M3.7 call site (`FdChannel::new`,
+/// `FdFusion::new`) and their tests are unaffected.
 ///
 /// Everything *not* in this struct (envelope time constants, the HF/LF band
 /// splits, the dropout collapse/lookback pair, noise-floor leak rate,
@@ -202,7 +202,7 @@ const ENERGY_EPS: f64 = 1.0e-12;
 /// self-normalizing baseline per spec/08 §8.8's own taxonomy, and stays a
 /// plain module constant -- calibration has nothing to say about those.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ScpConfig {
+pub struct FdConfig {
     /// `k` in [`CLICK_MAD_K`]'s "2nd-order difference exceeds `k * MAD`".
     pub click_mad_k: f32,
     /// `k` in [`CLICK_LOW_ENVELOPE_K`]'s slow-envelope-relative threshold.
@@ -211,7 +211,7 @@ pub struct ScpConfig {
     pub fusion_attack_tau_s: f32,
     /// Fusion release hysteresis time constant ([`FUSION_RELEASE_TAU_S`]).
     pub fusion_release_tau_s: f32,
-    /// The default SCP alert score threshold ([`SCP_ALERT_THRESHOLD`]).
+    /// The default FD alert score threshold ([`FD_ALERT_THRESHOLD`]).
     pub alert_threshold: f32,
     /// Feature-fusion weight for `click_rate` ([`FUSION_WEIGHT_CLICK_RATE`]).
     pub weight_click_rate: f32,
@@ -233,14 +233,14 @@ pub struct ScpConfig {
     pub weight_moisture: f32,
 }
 
-impl Default for ScpConfig {
+impl Default for FdConfig {
     fn default() -> Self {
         Self {
             click_mad_k: CLICK_MAD_K,
             click_low_envelope_k: CLICK_LOW_ENVELOPE_K,
             fusion_attack_tau_s: FUSION_ATTACK_TAU_S,
             fusion_release_tau_s: FUSION_RELEASE_TAU_S,
-            alert_threshold: SCP_ALERT_THRESHOLD,
+            alert_threshold: FD_ALERT_THRESHOLD,
             weight_click_rate: FUSION_WEIGHT_CLICK_RATE,
             weight_hf_ratio: FUSION_WEIGHT_HF_RATIO,
             weight_dropout: FUSION_WEIGHT_DROPOUT,
@@ -254,12 +254,12 @@ impl Default for ScpConfig {
     }
 }
 
-/// One channel's per-tick SCP feature vector (spec/02 §2.5's feature table,
+/// One channel's per-tick FD feature vector (spec/02 §2.5's feature table,
 /// plus the five spec/08 §8.2 additions). `moisture` is deliberately absent:
 /// it's a 1 Hz joint detector over these features' histories, not a per-tick
 /// value (M3.6).
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ScpFeatures {
+pub struct FdFeatures {
     pub channel: u32,
     /// Impulsive-discontinuity rate, in outliers/second, relative to this
     /// block's own MAD (spec/02 §2.5).
@@ -358,12 +358,12 @@ fn rate_per_sec(count: usize, dt: f32) -> f32 {
     }
 }
 
-/// Per-channel SCP feature-extraction state, fed one block of samples per
+/// Per-channel FD feature-extraction state, fed one block of samples per
 /// engine tick -- the same shape as [`crate::meters::ChannelMeter`].
-pub struct ScpChannel {
+pub struct FdChannel {
     channel: u32,
     sample_rate: u32,
-    config: ScpConfig,
+    config: FdConfig,
 
     // --- shared 2nd-order-difference outlier scan (click_rate/click_low/rattle) ---
     click_prev1: f32,
@@ -409,17 +409,17 @@ pub struct ScpChannel {
     ceiling_hold_s: f32,
 }
 
-impl ScpChannel {
-    /// Builds a channel with [`ScpConfig::default`] -- the placeholder
+impl FdChannel {
+    /// Builds a channel with [`FdConfig::default`] -- the placeholder
     /// constants this module shipped with before M3.7, unchanged.
     pub fn new(channel: u32, sample_rate: u32) -> Self {
-        Self::with_config(channel, sample_rate, ScpConfig::default())
+        Self::with_config(channel, sample_rate, FdConfig::default())
     }
 
-    /// Builds a channel with an explicit [`ScpConfig`], the constructor
+    /// Builds a channel with an explicit [`FdConfig`], the constructor
     /// `cargo xtask calibrate` (M3.7) uses to evaluate candidate `k` values
     /// against the fixture corpus without touching this module's source.
-    pub fn with_config(channel: u32, sample_rate: u32, config: ScpConfig) -> Self {
+    pub fn with_config(channel: u32, sample_rate: u32, config: FdConfig) -> Self {
         Self {
             channel,
             sample_rate,
@@ -504,7 +504,7 @@ impl ScpChannel {
     /// the fresh feature vector. `carrier_present` is the (optional,
     /// telemetry-sourced) receiver carrier state for `mute_stuck` -- `None`
     /// when no telemetry is bound to this channel.
-    pub fn process_block(&mut self, samples: &[f32], carrier_present: Option<bool>) -> ScpFeatures {
+    pub fn process_block(&mut self, samples: &[f32], carrier_present: Option<bool>) -> FdFeatures {
         let n = samples.len();
         let dt = if self.sample_rate > 0 {
             n as f32 / self.sample_rate as f32
@@ -656,7 +656,7 @@ impl ScpChannel {
         }
         let env_ceiling = self.ceiling_hold_s >= ENV_CEILING_SUSTAIN_S;
 
-        ScpFeatures {
+        FdFeatures {
             channel: self.channel,
             click_rate,
             hf_ratio,
@@ -701,8 +701,8 @@ struct MoistureSample {
 
 /// The `moisture` joint detector (spec/02 §2.5, spec/08 §8.2): "`hf_ratio`
 /// falling **and** `click_rate` rising **and** slow RMS drop -- jointly".
-/// Consumes `hf_ratio`/`click_rate` (from [`ScpChannel::process_block`]'s
-/// per-tick [`ScpFeatures`]) and the channel's block RMS (from the host's
+/// Consumes `hf_ratio`/`click_rate` (from [`FdChannel::process_block`]'s
+/// per-tick [`FdFeatures`]) and the channel's block RMS (from the host's
 /// meter, spec/02 §2.4) -- never raw samples, matching spec/02 §2.5's
 /// closing line. Internally decimates to [`MOISTURE_BUCKET_S`]-second
 /// buckets and keeps a [`MOISTURE_WINDOW_SAMPLES`]-long sliding window, so
@@ -736,7 +736,7 @@ impl MoistureDetector {
     }
 
     /// Feeds one tick's already-computed `hf_ratio`/`click_rate` (from this
-    /// tick's [`ScpFeatures`]) and block `rms_db` (from the host's meter).
+    /// tick's [`FdFeatures`]) and block `rms_db` (from the host's meter).
     /// Returns the current (possibly unchanged) `moisture` condition --
     /// re-evaluated only when a bucket completes, so most calls are a cheap
     /// accumulate-and-return.
@@ -830,8 +830,8 @@ impl MoistureDetector {
 pub const FUSION_ATTACK_TAU_S: f32 = 0.25;
 /// "release slow ~5 s so momentary hits stay visible" (spec/02 §2.5).
 pub const FUSION_RELEASE_TAU_S: f32 = 5.0;
-/// "Score > threshold (default 60, adjustable) => SCP alert" (spec/02 §2.5).
-pub const SCP_ALERT_THRESHOLD: f32 = 60.0;
+/// "Score > threshold (default 60, adjustable) => FD alert" (spec/02 §2.5).
+pub const FD_ALERT_THRESHOLD: f32 = 60.0;
 
 /// `click_rate`/`click_low`/`rattle` share a normalization reference (all
 /// three are outlier rates from the same underlying scan, see the module
@@ -878,10 +878,10 @@ fn saturating_ratio(value: f32, base: f32, full: f32) -> f32 {
 /// One attack/release hysteresis step (spec/02 §2.5: "attack fast ~250 ms,
 /// release slow ~5 s"): a fast-rising, slow-falling EWMA, same `1 -
 /// exp(-dt/tau)` shape as the plain EWMAs elsewhere in this module
-/// ([`ScpChannel`]'s `dc_ewma`/`envelope_ewma`), just with the time
+/// ([`FdChannel`]'s `dc_ewma`/`envelope_ewma`), just with the time
 /// constant chosen per-sample by whether the input is above or below the
 /// current state. `attack_tau_s`/`release_tau_s` come from the caller's
-/// [`ScpConfig`] rather than the bare [`FUSION_ATTACK_TAU_S`]/
+/// [`FdConfig`] rather than the bare [`FUSION_ATTACK_TAU_S`]/
 /// [`FUSION_RELEASE_TAU_S`] constants, so `cargo xtask calibrate` (M3.7) can
 /// sweep them.
 fn hysteresis_step(
@@ -903,10 +903,10 @@ fn hysteresis_step(
     state + alpha * (instant - state)
 }
 
-/// One channel's fused SCP output: the combined `0.0..=100.0` fault score,
+/// One channel's fused FD output: the combined `0.0..=100.0` fault score,
 /// the raw `moisture` condition, and the derived alert bool (spec/02 §2.5).
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ScpScore {
+pub struct FdScore {
     pub channel: u32,
     /// Combined fault score, `0.0..=100.0` (spec/02 §2.5).
     pub score: f32,
@@ -914,17 +914,17 @@ pub struct ScpScore {
     /// `score` via [`FUSION_WEIGHT_MOISTURE`] but surfaced separately so a
     /// host/UI can label a sweat-out event distinctly (spec/08 §8.7).
     pub moisture: bool,
-    /// `score > `[`SCP_ALERT_THRESHOLD`] (spec/02 §2.5).
+    /// `score > `[`FD_ALERT_THRESHOLD`] (spec/02 §2.5).
     pub alert: bool,
 }
 
 /// Per-channel fusion state: [`MoistureDetector`] plus one attack/release
 /// hysteresis state per fused feature. Same "per-channel, fed one block's
-/// worth of already-computed features per call" shape as [`ScpChannel`]
+/// worth of already-computed features per call" shape as [`FdChannel`]
 /// itself, one layer up the stack.
-pub struct ScpFusion {
+pub struct FdFusion {
     channel: u32,
-    config: ScpConfig,
+    config: FdConfig,
     moisture: MoistureDetector,
     click_rate_s: f32,
     hf_ratio_s: f32,
@@ -937,19 +937,19 @@ pub struct ScpFusion {
     moisture_s: f32,
 }
 
-impl ScpFusion {
-    /// Builds fusion state with [`ScpConfig::default`] -- the placeholder
+impl FdFusion {
+    /// Builds fusion state with [`FdConfig::default`] -- the placeholder
     /// weights/threshold/hysteresis this module shipped with before M3.7,
     /// unchanged.
     pub fn new(channel: u32) -> Self {
-        Self::with_config(channel, ScpConfig::default())
+        Self::with_config(channel, FdConfig::default())
     }
 
-    /// Builds fusion state with an explicit [`ScpConfig`], the constructor
+    /// Builds fusion state with an explicit [`FdConfig`], the constructor
     /// `cargo xtask calibrate` (M3.7) uses to evaluate candidate
     /// weights/threshold/hysteresis against the fixture corpus without
     /// touching this module's source.
-    pub fn with_config(channel: u32, config: ScpConfig) -> Self {
+    pub fn with_config(channel: u32, config: FdConfig) -> Self {
         Self {
             channel,
             config,
@@ -966,12 +966,12 @@ impl ScpFusion {
         }
     }
 
-    /// Folds one tick's [`ScpFeatures`] (plus the host-metered `rms_db`
+    /// Folds one tick's [`FdFeatures`] (plus the host-metered `rms_db`
     /// `moisture` needs) into the running fusion state and returns the
-    /// fresh [`ScpScore`]. `dt_s` is the same per-tick duration
-    /// [`ScpChannel::process_block`] derives internally -- the host already
+    /// fresh [`FdScore`]. `dt_s` is the same per-tick duration
+    /// [`FdChannel::process_block`] derives internally -- the host already
     /// has it (block length / sample rate) from driving that call.
-    pub fn process(&mut self, features: &ScpFeatures, rms_db: f32, dt_s: f32) -> ScpScore {
+    pub fn process(&mut self, features: &FdFeatures, rms_db: f32, dt_s: f32) -> FdScore {
         let moisture =
             self.moisture
                 .push_tick(features.hf_ratio, features.click_rate, rms_db, dt_s);
@@ -1057,7 +1057,7 @@ impl ScpFusion {
             + self.config.weight_moisture * self.moisture_s;
         let score = (raw * 100.0).clamp(0.0, 100.0);
 
-        ScpScore {
+        FdScore {
             channel: self.channel,
             score,
             moisture,
@@ -1068,7 +1068,7 @@ impl ScpFusion {
     /// Which feature's *weighted* contribution (`weight * hysteresis state`,
     /// not the raw smoothed state alone) is currently largest -- what
     /// actually drove [`Self::process`]'s last fused score, including
-    /// hysteresis, unlike an argmax over a tick's raw [`ScpFeatures`] alone
+    /// hysteresis, unlike an argmax over a tick's raw [`FdFeatures`] alone
     /// (which a fast-attack/slow-release feature could dominate transiently
     /// without dominating the smoothed score fusion actually sums). Used by
     /// [`crate::mine::mine_channel`] to label a mined candidate with a
@@ -1151,14 +1151,14 @@ mod tests {
 
     #[test]
     fn click_rate_fires_on_an_impulse_in_an_otherwise_quiet_block() {
-        let mut scp = ScpChannel::new(0, SR);
+        let mut fd = FdChannel::new(0, SR);
         let mut block = vec![0.0f32; 240];
         // A little dither so the MAD isn't a hard zero, then one sharp spike.
         for (i, s) in block.iter_mut().enumerate() {
             *s = if i % 7 == 0 { 0.001 } else { -0.001 };
         }
         block[120] = 0.95;
-        let frame = scp.process_block(&block, None);
+        let frame = fd.process_block(&block, None);
         assert!(
             frame.click_rate > 0.0,
             "expected a nonzero click_rate, got {}",
@@ -1168,8 +1168,8 @@ mod tests {
 
     #[test]
     fn click_rate_is_zero_on_a_clean_sine() {
-        let mut scp = ScpChannel::new(0, SR);
-        let mut last = ScpFeatures {
+        let mut fd = FdChannel::new(0, SR);
+        let mut last = FdFeatures {
             channel: 0,
             click_rate: -1.0,
             hf_ratio: 0.0,
@@ -1185,7 +1185,7 @@ mod tests {
         for _ in 0..20 {
             let block = sine_block(0.5, 1_000.0, SR, 240, phase);
             phase += 2.0 * std::f32::consts::PI * 1_000.0 * (240.0 / SR as f32);
-            last = scp.process_block(&block, None);
+            last = fd.process_block(&block, None);
         }
         assert_eq!(last.click_rate, 0.0, "clean sine should have no clicks");
     }
@@ -1198,11 +1198,11 @@ mod tests {
         // differences (against a fake all-zero "past") and threshold them
         // against an un-warmed (also zero) envelope, producing phantom
         // click_rate/click_low/rattle on perfectly clean audio.
-        let mut scp = ScpChannel::new(0, SR);
+        let mut fd = FdChannel::new(0, SR);
         // 1 kHz sine, amplitude 0.5, starting at its peak (phase = pi/2) --
         // the exact case that reproduced the bug.
         let block = sine_block(0.5, 1_000.0, SR, 240, std::f32::consts::FRAC_PI_2);
-        let frame = scp.process_block(&block, None);
+        let frame = fd.process_block(&block, None);
         assert_eq!(
             frame.click_rate, 0.0,
             "first block of clean audio must not report phantom clicks, got {}",
@@ -1227,8 +1227,8 @@ mod tests {
         // two samples. If `click_prev1`/`click_prev2` didn't carry across
         // `process_block` calls, streaming in 240-sample chunks would see a
         // default (zero) history there and miss it.
-        let mut whole = ScpChannel::new(0, SR);
-        let mut chunked = ScpChannel::new(0, SR);
+        let mut whole = FdChannel::new(0, SR);
+        let mut chunked = FdChannel::new(0, SR);
         let mut signal = vec![0.001f32; 2400];
         signal[960] = 0.9;
 
@@ -1252,11 +1252,11 @@ mod tests {
 
     #[test]
     fn hf_ratio_is_low_for_a_low_frequency_tone() {
-        let mut scp = ScpChannel::new(0, SR);
+        let mut fd = FdChannel::new(0, SR);
         let mut last = 1.0f32;
         for _ in 0..10 {
             let block = sine_block(0.5, 200.0, SR, 480, 0.0);
-            last = scp.process_block(&block, None).hf_ratio;
+            last = fd.process_block(&block, None).hf_ratio;
         }
         assert!(
             last < 0.05,
@@ -1266,11 +1266,11 @@ mod tests {
 
     #[test]
     fn hf_ratio_is_high_for_a_tone_well_above_the_split() {
-        let mut scp = ScpChannel::new(0, SR);
+        let mut fd = FdChannel::new(0, SR);
         let mut last = 0.0f32;
         for _ in 0..10 {
             let block = sine_block(0.5, 16_000.0, SR, 480, 0.0);
-            last = scp.process_block(&block, None).hf_ratio;
+            last = fd.process_block(&block, None).hf_ratio;
         }
         assert!(
             last > 0.8,
@@ -1284,13 +1284,13 @@ mod tests {
         // synthetic signal rather than another hand-rolled tone.
         let cfg = HfRolloffRampConfig::default();
         let gen = hf_rolloff_ramp(cfg);
-        let mut scp = ScpChannel::new(0, cfg.sample_rate);
+        let mut fd = FdChannel::new(0, cfg.sample_rate);
 
         let block_len = 480;
         let mut early_ratio = 1.0f32;
         let mut late_ratio = 1.0f32;
         for (i, block) in gen.samples.chunks(block_len).enumerate() {
-            let frame = scp.process_block(block, None);
+            let frame = fd.process_block(block, None);
             if i == 5 {
                 early_ratio = frame.hf_ratio;
             }
@@ -1316,11 +1316,11 @@ mod tests {
             collapse_time_s: 0.005,
         };
         let gen = gated_dropout(cfg);
-        let mut scp = ScpChannel::new(0, cfg.sample_rate);
+        let mut fd = FdChannel::new(0, cfg.sample_rate);
         let block_len = 240;
         let mut fired = false;
         for block in gen.samples.chunks(block_len) {
-            if scp.process_block(block, None).dropout {
+            if fd.process_block(block, None).dropout {
                 fired = true;
             }
         }
@@ -1329,13 +1329,13 @@ mod tests {
 
     #[test]
     fn dropout_never_fires_on_a_steady_tone() {
-        let mut scp = ScpChannel::new(0, SR);
+        let mut fd = FdChannel::new(0, SR);
         let mut fired = false;
         let mut phase = 0.0;
         for _ in 0..40 {
             let block = sine_block(0.4, 300.0, SR, 240, phase);
             phase += 2.0 * std::f32::consts::PI * 300.0 * (240.0 / SR as f32);
-            if scp.process_block(&block, None).dropout {
+            if fd.process_block(&block, None).dropout {
                 fired = true;
             }
         }
@@ -1346,14 +1346,14 @@ mod tests {
     fn dropout_never_fires_on_a_slow_natural_decay() {
         // Ramp amplitude down to nothing over 1s -- far slower than the
         // physics-derived 20 ms collapse window, so this must never trigger.
-        let mut scp = ScpChannel::new(0, SR);
+        let mut fd = FdChannel::new(0, SR);
         let block_len = 240;
         let total_blocks = SR as usize / block_len; // ~1 s
         let mut fired = false;
         for i in 0..total_blocks {
             let amp = 0.5 * (1.0 - i as f32 / total_blocks as f32);
             let block = sine_block(amp, 300.0, SR, block_len, 0.0);
-            if scp.process_block(&block, None).dropout {
+            if fd.process_block(&block, None).dropout {
                 fired = true;
             }
         }
@@ -1364,13 +1364,13 @@ mod tests {
 
     #[test]
     fn dc_offset_converges_to_a_constant_bias() {
-        let mut scp = ScpChannel::new(0, SR);
+        let mut fd = FdChannel::new(0, SR);
         let block = vec![0.2f32; 240];
         let mut last = 0.0f32;
         // DC_OFFSET_TAU_S is 1 s; at 5 ms/tick, ~7 tau (1400 ticks, 7 s of
         // audio) is comfortably enough for the EWMA to settle within 0.01.
         for _ in 0..1400 {
-            last = scp.process_block(&block, None).dc_offset;
+            last = fd.process_block(&block, None).dc_offset;
         }
         assert!(
             (last - 0.2).abs() < 0.01,
@@ -1380,11 +1380,11 @@ mod tests {
 
     #[test]
     fn dc_offset_stays_near_zero_for_a_zero_mean_sine() {
-        let mut scp = ScpChannel::new(0, SR);
+        let mut fd = FdChannel::new(0, SR);
         let mut last = 1.0f32;
         for i in 0..200 {
             let block = sine_block(0.5, 400.0, SR, 240, i as f32 * 0.1);
-            last = scp.process_block(&block, None).dc_offset;
+            last = fd.process_block(&block, None).dc_offset;
         }
         assert!(
             last.abs() < 0.01,
@@ -1396,29 +1396,29 @@ mod tests {
 
     #[test]
     fn mute_stuck_fires_only_when_quiet_and_carrier_present() {
-        let mut scp = ScpChannel::new(0, SR);
+        let mut fd = FdChannel::new(0, SR);
         let loud = vec![0.5f32; 240];
         let quiet = vec![0.0f32; 240];
 
         // Establish a floor from real (loud) program audio.
         for _ in 0..10 {
-            scp.process_block(&loud, None);
+            fd.process_block(&loud, None);
         }
 
         assert!(
-            !scp.process_block(&quiet, None).mute_stuck,
+            !fd.process_block(&quiet, None).mute_stuck,
             "no telemetry bound -> never fires"
         );
         assert!(
-            !scp.process_block(&quiet, Some(false)).mute_stuck,
+            !fd.process_block(&quiet, Some(false)).mute_stuck,
             "carrier absent -> not a stuck mute"
         );
         assert!(
-            scp.process_block(&quiet, Some(true)).mute_stuck,
+            fd.process_block(&quiet, Some(true)).mute_stuck,
             "quiet + carrier present -> stuck mute"
         );
         assert!(
-            !scp.process_block(&loud, Some(true)).mute_stuck,
+            !fd.process_block(&loud, Some(true)).mute_stuck,
             "loud audio with carrier present is not muted"
         );
     }
@@ -1427,13 +1427,13 @@ mod tests {
 
     #[test]
     fn lf_thump_fires_on_a_low_frequency_burst_with_no_speech_energy() {
-        let mut scp = ScpChannel::new(0, SR);
+        let mut fd = FdChannel::new(0, SR);
         let mut last = 0.0f32;
         let mut phase = 0.0;
         for _ in 0..10 {
             let block = sine_block(0.6, 60.0, SR, 480, phase);
             phase += 2.0 * std::f32::consts::PI * 60.0 * (480.0 / SR as f32);
-            last = scp.process_block(&block, None).lf_thump;
+            last = fd.process_block(&block, None).lf_thump;
         }
         assert!(
             last > 0.0,
@@ -1443,7 +1443,7 @@ mod tests {
 
     #[test]
     fn lf_thump_is_suppressed_when_speech_band_energy_is_present() {
-        let mut scp = ScpChannel::new(0, SR);
+        let mut fd = FdChannel::new(0, SR);
         let mut last = 1.0f32;
         let mut lf_phase = 0.0;
         let mut speech_phase = 0.0;
@@ -1453,7 +1453,7 @@ mod tests {
             let speech = sine_block(0.5, 1_000.0, SR, 480, speech_phase);
             speech_phase += 2.0 * std::f32::consts::PI * 1_000.0 * (480.0 / SR as f32);
             let block: Vec<f32> = lf.iter().zip(speech.iter()).map(|(a, b)| a + b).collect();
-            last = scp.process_block(&block, None).lf_thump;
+            last = fd.process_block(&block, None).lf_thump;
         }
         assert_eq!(
             last, 0.0,
@@ -1465,16 +1465,16 @@ mod tests {
 
     #[test]
     fn click_low_fires_on_small_clicks_on_a_quiet_channel() {
-        let mut scp = ScpChannel::new(0, SR);
+        let mut fd = FdChannel::new(0, SR);
         // Warm up the slow envelope on a very quiet, clean signal.
         let quiet = vec![0.001f32; 240];
         for _ in 0..20 {
-            scp.process_block(&quiet, None);
+            fd.process_block(&quiet, None);
         }
         // A small (but, relative to the quiet envelope, sharp) click.
         let mut block = vec![0.001f32; 240];
         block[100] = 0.02;
-        let frame = scp.process_block(&block, None);
+        let frame = fd.process_block(&block, None);
         assert!(
             frame.click_low > 0.0,
             "expected click_low to catch a small click on a quiet channel, got {}",
@@ -1484,11 +1484,11 @@ mod tests {
 
     #[test]
     fn click_low_is_zero_on_clean_quiet_audio() {
-        let mut scp = ScpChannel::new(0, SR);
+        let mut fd = FdChannel::new(0, SR);
         let quiet = vec![0.001f32; 240];
         let mut last = 1.0f32;
         for _ in 0..20 {
-            last = scp.process_block(&quiet, None).click_low;
+            last = fd.process_block(&quiet, None).click_low;
         }
         assert_eq!(last, 0.0);
     }
@@ -1497,10 +1497,10 @@ mod tests {
 
     #[test]
     fn rattle_fires_on_clicks_only_during_loud_passages() {
-        let mut scp = ScpChannel::new(0, SR);
+        let mut fd = FdChannel::new(0, SR);
         let mut loud_click = vec![0.5f32; 240];
         loud_click[50] = -0.98;
-        let frame = scp.process_block(&loud_click, None);
+        let frame = fd.process_block(&loud_click, None);
         assert!(
             frame.rattle > 0.0,
             "expected rattle on a click within a loud block, got {}",
@@ -1510,10 +1510,10 @@ mod tests {
 
     #[test]
     fn rattle_is_silent_for_the_same_click_pattern_at_low_level() {
-        let mut scp = ScpChannel::new(0, SR);
+        let mut fd = FdChannel::new(0, SR);
         let mut quiet_click = vec![0.05f32; 240];
         quiet_click[50] = -0.098; // same proportions as the loud case, scaled down
-        let frame = scp.process_block(&quiet_click, None);
+        let frame = fd.process_block(&quiet_click, None);
         assert_eq!(
             frame.rattle, 0.0,
             "rattle must stay silent when the block isn't loud"
@@ -1522,13 +1522,13 @@ mod tests {
 
     #[test]
     fn rattle_is_zero_on_clean_loud_audio() {
-        let mut scp = ScpChannel::new(0, SR);
+        let mut fd = FdChannel::new(0, SR);
         let mut last = 1.0f32;
         let mut phase = 0.0;
         for _ in 0..10 {
             let block = sine_block(0.7, 500.0, SR, 240, phase);
             phase += 2.0 * std::f32::consts::PI * 500.0 * (240.0 / SR as f32);
-            last = scp.process_block(&block, None).rattle;
+            last = fd.process_block(&block, None).rattle;
         }
         assert_eq!(last, 0.0, "clean loud audio should never rattle");
     }
@@ -1550,7 +1550,7 @@ mod tests {
 
     #[test]
     fn env_ceiling_fires_after_a_sustained_consistent_collapsed_crest() {
-        let mut scp = ScpChannel::new(0, SR);
+        let mut fd = FdChannel::new(0, SR);
         let block_len = 240;
         let ticks_needed = ((ENV_CEILING_SUSTAIN_S + 1.0) * SR as f32 / block_len as f32) as usize;
         let mut phase = 0.0;
@@ -1558,7 +1558,7 @@ mod tests {
         for _ in 0..ticks_needed {
             let block = hard_limited_block(0.7, 300.0, SR, block_len, phase);
             phase += 2.0 * std::f32::consts::PI * 300.0 * (block_len as f32 / SR as f32);
-            if scp.process_block(&block, None).env_ceiling {
+            if fd.process_block(&block, None).env_ceiling {
                 fired = true;
             }
         }
@@ -1570,7 +1570,7 @@ mod tests {
 
     #[test]
     fn env_ceiling_never_fires_on_a_bursty_high_crest_signal() {
-        let mut scp = ScpChannel::new(0, SR);
+        let mut fd = FdChannel::new(0, SR);
         let block_len = 240;
         let ticks_needed = ((ENV_CEILING_SUSTAIN_S + 1.0) * SR as f32 / block_len as f32) as usize;
         let mut fired = false;
@@ -1582,7 +1582,7 @@ mod tests {
             } else {
                 vec![0.0f32; block_len]
             };
-            if scp.process_block(&block, None).env_ceiling {
+            if fd.process_block(&block, None).env_ceiling {
                 fired = true;
             }
         }
@@ -1599,7 +1599,7 @@ mod tests {
         // feature permanently at its default) by running a varied signal and
         // checking every field took at least one non-default value across
         // the run.
-        let mut scp = ScpChannel::new(0, SR);
+        let mut fd = FdChannel::new(0, SR);
         let mut any_click = false;
         let mut any_hf = false;
         let mut any_dc = false;
@@ -1611,7 +1611,7 @@ mod tests {
             for s in block.iter_mut() {
                 *s += 0.05;
             }
-            let frame = scp.process_block(&block, Some(true));
+            let frame = fd.process_block(&block, Some(true));
             any_click = any_click || frame.click_rate > 0.0;
             any_hf = any_hf || frame.hf_ratio > 0.0;
             any_dc = any_dc || frame.dc_offset != 0.0;
@@ -1728,8 +1728,8 @@ mod tests {
 
     // --- fusion ---
 
-    fn quiet_features(channel: u32) -> ScpFeatures {
-        ScpFeatures {
+    fn quiet_features(channel: u32) -> FdFeatures {
+        FdFeatures {
             channel,
             click_rate: 0.0,
             hf_ratio: 0.10,
@@ -1745,9 +1745,9 @@ mod tests {
 
     #[test]
     fn fusion_score_is_near_zero_on_sustained_clean_features() {
-        let mut fusion = ScpFusion::new(0);
+        let mut fusion = FdFusion::new(0);
         let features = quiet_features(0);
-        let mut last = ScpScore {
+        let mut last = FdScore {
             channel: 0,
             score: 100.0,
             moisture: false,
@@ -1769,7 +1769,7 @@ mod tests {
     fn fusion_ignores_env_ceiling_entirely() {
         // spec/02 §2.5: env_ceiling "feeds a gain advisory, not the fault
         // score".
-        let mut fusion = ScpFusion::new(0);
+        let mut fusion = FdFusion::new(0);
         let mut features = quiet_features(0);
         features.env_ceiling = true;
         let mut last_score = 100.0;
@@ -1789,7 +1789,7 @@ mod tests {
         // fully saturate the attack, then off, and check the ballistics:
         // fast rise, slow fall (spec/02 §2.5: "attack fast ~250 ms, release
         // slow ~5 s so momentary hits stay visible").
-        let mut fusion = ScpFusion::new(0);
+        let mut fusion = FdFusion::new(0);
         let mut on = quiet_features(0);
         on.dropout = true;
         let off = quiet_features(0);
@@ -1832,7 +1832,7 @@ mod tests {
 
     #[test]
     fn fusion_alert_crosses_the_default_threshold_when_multiple_features_fire() {
-        let mut fusion = ScpFusion::new(0);
+        let mut fusion = FdFusion::new(0);
         let mut features = quiet_features(0);
         features.dropout = true;
         features.click_rate = FUSION_CLICK_RATE_FULL_SCORE_HZ;
@@ -1841,7 +1841,7 @@ mod tests {
         features.mute_stuck = true;
         // Weights: 0.20 + 0.15 + 0.10 + 0.10 + 0.10 = 0.65 -> saturates well
         // past the default 60 threshold once the attack settles.
-        let mut last = ScpScore {
+        let mut last = FdScore {
             channel: 0,
             score: 0.0,
             moisture: false,
@@ -1850,16 +1850,16 @@ mod tests {
         for _ in 0..500 {
             last = fusion.process(&features, -20.0, 0.005);
         }
-        assert!(last.score > SCP_ALERT_THRESHOLD, "got {}", last.score);
+        assert!(last.score > FD_ALERT_THRESHOLD, "got {}", last.score);
         assert!(last.alert);
     }
 
     #[test]
     fn fusion_alert_stays_false_for_a_single_weak_feature() {
-        let mut fusion = ScpFusion::new(0);
+        let mut fusion = FdFusion::new(0);
         let mut features = quiet_features(0);
         features.lf_thump = FUSION_LF_THUMP_FULL_SCORE; // saturates only lf_thump's 0.10 weight
-        let mut last = ScpScore {
+        let mut last = FdScore {
             channel: 0,
             score: 100.0,
             moisture: false,
@@ -1869,7 +1869,7 @@ mod tests {
             last = fusion.process(&features, -20.0, 0.005);
         }
         assert!(
-            last.score < SCP_ALERT_THRESHOLD,
+            last.score < FD_ALERT_THRESHOLD,
             "a single saturated weak feature must not cross the alert threshold, got {}",
             last.score
         );
@@ -1878,7 +1878,7 @@ mod tests {
 
     #[test]
     fn dominant_feature_picks_the_only_fired_feature() {
-        let mut fusion = ScpFusion::new(0);
+        let mut fusion = FdFusion::new(0);
         let mut features = quiet_features(0);
         features.dropout = true;
         for _ in 0..50 {
@@ -1892,7 +1892,7 @@ mod tests {
         // click_rate (weight 0.15) saturated vs. lf_thump (weight 0.10)
         // saturated: click_rate's larger weight must win even though both
         // raw hysteresis states settle to the same ~1.0.
-        let mut fusion = ScpFusion::new(0);
+        let mut fusion = FdFusion::new(0);
         let mut features = quiet_features(0);
         features.click_rate = FUSION_CLICK_RATE_FULL_SCORE_HZ;
         features.lf_thump = FUSION_LF_THUMP_FULL_SCORE;
@@ -1914,12 +1914,12 @@ mod tests {
         // FUSION_WEIGHT_CLICK_RATE regardless of whether moisture's
         // FUSION_WEIGHT_MOISTURE term is wired up at all, so that assertion
         // passed even with the moisture term deleted from the fusion sum.
-        let mut moisture_fusion = ScpFusion::new(0);
-        let mut control_fusion = ScpFusion::new(0);
+        let mut moisture_fusion = FdFusion::new(0);
+        let mut control_fusion = FdFusion::new(0);
         let mut hf = 0.40;
         let mut click = 1.0;
         let dt = 1.0; // one bucket per call, matching MoistureDetector's tests
-        let mut moisture_last = ScpScore {
+        let mut moisture_last = FdScore {
             channel: 0,
             score: 100.0,
             moisture: false,
@@ -1931,7 +1931,7 @@ mod tests {
                 hf = 0.10;
                 click = 5.0;
             }
-            let features = ScpFeatures {
+            let features = FdFeatures {
                 click_rate: click,
                 hf_ratio: hf,
                 ..quiet_features(0)
