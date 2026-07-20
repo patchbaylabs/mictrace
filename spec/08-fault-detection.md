@@ -477,7 +477,56 @@ that motivates it land as **two PRs** — the fixture merges in `mictrace-fixtur
 first, then the engine PR bumps `fixtures.lock` (and regenerates `fd_defaults.rs`
 if calibration moved). The lock bump keeps the pairing auditable.
 
-## 8.10 Testing
+## 8.10 FD event capture buffer
+
+The instant-replay ring ([02-audio-engine.md](02-audio-engine.md) §2.3) only ever holds
+the trailing 300 s — fine for "what just happened", useless for an alert a tech finally
+gets around to a couple of minutes into a busy show, whose onset has already rolled off
+the back of the ring by then. The FD event capture buffer exists to fix exactly that
+gap: a **second, independent in-RAM buffer**, one per open `AlertKind::Fd` event, that
+is filled once at fire time and then kept for as long as the alert stays open.
+
+- **Purpose**: preserve the fault's onset — the moment it started, not just "now" —
+  past the point the 300 s replay ring would otherwise have overwritten it.
+- **Pre-roll**: starts 5 s before the alert's trigger sample-time, copied out of the
+  channel's replay ring (clamped to whatever the ring still actually holds — a channel
+  whose ring already rolled past the requested window starts at the oldest sample it
+  has, rather than underflowing or padding with silence).
+- **Cap**: 65 s total (5 s pre-roll + 60 s post-roll), matching §8.9's own "alert time ±
+  60 s" convention for a `*.mtfixture` bundle's `features.json` window. Past the cap the
+  capture permanently stops growing — the still-live 300 s replay ring covers "now" for
+  as long as the alert stays open; this buffer's job is only the onset. A capture also
+  stops growing (and is flagged the same way) if the poll cadence ever falls far enough
+  behind that the 300 s replay ring wraps past its high-water mark before that stretch of
+  audio is copied out — the ring's own trailing window covers "now" regardless, so this
+  only ever costs onset detail on a badly-stalled poller, never a gap spliced into
+  otherwise-contiguous audio.
+- **Lifecycle**: **fire** (rising-edge `AlertKind::Fd`, back-fill the pre-roll) → **poll**
+  (every alert-evaluation cycle while the alert is open, append newly recorded audio) →
+  **freeze on clear** (`AlertStatus::Cleared` stops polling, but the capture itself is
+  kept — the technician hasn't necessarily looked at it yet; the alerts panel keeps a row
+  for a `Cleared` alert for exactly as long as its capture stays open, §5.8, rather than
+  dropping it the instant the alert clears) → **freed** when the technician dismisses the
+  alert (only legal while it's still `Active`) or explicitly discards its capture (the
+  only way to free a `Cleared` row's capture, and also available on an `Active` row) in
+  the alerts panel (§5.8), or when the session ends.
+- **Bound**: at most 16 concurrent captures (≈6 MB each at 48 kHz) — a channel stuck
+  flapping an FD alert must not grow this without limit. Past the bound, the oldest
+  *frozen* capture (its alert already cleared) is evicted first; if every open capture
+  is still actively polling, the new one is simply refused. A frozen capture also
+  releases its unused `FD_CAPTURE_MAX_SECS` reservation and its replay-ring reader
+  immediately (rather than holding both for the rest of the session) since it's never
+  polled again.
+- **Independent of §2.3's replay ring**: its own allocation, filled by copying already-
+  committed samples off the replay ring's read path (not a view into it), so it survives
+  that ring wrapping around the very audio it was built from. Not on the real-time tick
+  path — filled by the host's alert-evaluation loop, mirroring how playback/scrub/export
+  already read the replay ring off the tick thread.
+- Export: the whole capture → WAV (i16) via `export_wav(path)`, same header/atomic-write
+  convention as replay's own `export_wav` — the alerts panel's per-row "Export WAV"
+  action.
+
+## 8.11 Testing
 
 - Every Tier 1 feature: synthetic-signal unit tests + fixture precision/recall gates,
   same regime as FD (§2.5 tuning strategy).

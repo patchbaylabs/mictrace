@@ -125,7 +125,9 @@ Replay is the big consumer. Store int16 at native sample rate, **resident in RAM
   sequentially by the engine tick. Nothing touches disk until the user exports a clip.
 - The UI shows current replay RAM usage; the replay window length is configurable
   so smaller machines can trade duration for memory.
-- RAM also holds: decimated timeline series (trivial) and per-channel DSP state.
+- RAM also holds: decimated timeline series (trivial), per-channel DSP state, and the
+  FD event capture buffers ([08-fault-detection.md](08-fault-detection.md) §8.10) — up
+  to 16 concurrent captures × 65 s × 2 B ≈ 6 MB each at 48 kHz, ~100 MB worst case.
 
 ## Configuration & persistence
 

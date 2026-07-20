@@ -826,6 +826,74 @@ updated to match.)
       `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test
       --workspace` all clean.)_
 
+- [x] (2026-07-20) **M3.17** FD event capture buffer: a second, independent in-RAM
+      buffer per open `AlertKind::Fd` event, filled starting 5 s before the alert fires
+      so a technician can inspect the fault onset even after the 300 s instant-replay
+      ring (02 §2.3) has rolled past it (08 §8.10).
+      _(`crates/mictrace-engine/src/fd_capture.rs` (new, registered in `lib.rs`):
+      `FdCapture` — `samples: Vec<i16>` reserved once at `begin` to
+      `FD_CAPTURE_MAX_SECS` (65 s = 5 s pre-roll + 60 s post-roll, matching 08 §8.9's
+      "alert time ± 60 s" bundle convention) and never grown after; `begin(reader,
+      alert_at)` back-fills the pre-roll from a `ReplayReader`, clamped to
+      `valid_range()` (short pre-roll near session start, or already-overwritten
+      history — both start at the actual clamped time, never padded); `poll(reader)`
+      appends up to the write cursor and sets `truncated` at the cap; `freeze()` stops
+      polling permanently (alert cleared, capture kept); `export_wav(path)` reuses
+      `replay.rs`'s WAV header/atomic-staged-rename helpers verbatim (now
+      `pub(crate)`) so the two capture kinds' files are byte-identical in shape.
+      Explicitly NOT on the RT tick path — filled by copying off a `ReplayReader` on
+      the host's alert-evaluation loop, mirroring replay's own playback/scrub/export
+      split. 7 unit tests incl. pre-roll clamp near session start, clamp onto an
+      already-overwritten ring, poll across ring wraparound, truncation at the cap,
+      freeze, and export round-trip.
+      Host wiring lives in `mictrace-desktop` (new `fd_capture_store.rs` +
+      `App::evaluate_alerts`/`apply_alert_action` in `app.rs`), not `mictrace-core` —
+      it needs the replay reader `AlertEngine` deliberately stays blind of.
+      `FdCaptureStore` (new module, `FD_CAPTURE_MAX_EVENTS = 16`, ~6 MB/capture @
+      48 kHz) keyed by `AlertEvent::id`: `begin` on a rising-edge `Fd` event (skipped
+      with `tracing::warn` when the channel has no replay ring — low-memory mode),
+      evicting the oldest *frozen* capture past the bound or refusing the new one if
+      every capture is still active; `advance` every `evaluate_alerts` call polls
+      active captures and freezes any whose event just read `Cleared`; `remove` frees
+      one explicitly. Freed on **Dismiss** specifically (not the panel's own ✕ Close,
+      which only hides the sidebar tab) — 08 §8.5 already defines Dismiss as the
+      technician's "not a real fault" verdict, the closest existing per-alert
+      terminal action to "the technician is done with this alert"; also freed
+      implicitly when the session ends (`FdCaptureStore` lives inside
+      `AudioSession`). Alerts panel (`alerts_panel.rs`): new `FdCaptureVm` (plain
+      `duration_secs`/`truncated`, keeping this module `mictrace_engine`-free) joined
+      into `AlertRowVm::fd_capture` by `build_alert_rows`'s new `fd_captures` param;
+      FD rows render "capture 12.3 s" / "capture 65 s ⏹ truncated" plus an "Export
+      WAV" button, wired through a new `AlertAction::ExportFdCapture` to
+      `App::export_fd_capture` (Save-As dialog + background-thread `export_wav`,
+      same convention `export_channel_to`/`export_channel_range_to` already use). 4
+      new `fd_capture_store` unit tests + 2 new `alerts_panel` tests. spec/02 §2.3
+      gained a one-line cross-reference; spec/08 gained §8.10 (renumbering the old
+      §8.10 Testing to §8.11 — nothing else in the repo referenced that number).
+      `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings`,
+      `cargo test --workspace` all clean.
+      Follow-up (2026-07-20, code review): `poll` used to resize-then-zero-fill-then-
+      truncate every call once a capture's high-water mark aged out of the source
+      ring under a stalled poller (e.g. a blocking Save-As dialog on the same UI
+      thread), forever, without ever setting `truncated` — now latched on the first
+      such poll, matching the cap-hit case, checked before touching `samples` at all;
+      a still-empty capture whose clamped pre-roll start raced a live writer instead
+      re-clamps and retries rather than latching. `freeze()` now `shrink_to_fit`s the
+      unused `FD_CAPTURE_MAX_SECS` reservation, and `FdCaptureStore::advance` drops
+      the paired `ReplayReader` the moment it freezes an entry, since a frozen
+      capture is never polled again. The alerts panel used to show only
+      `AlertEngine::open_events()`, so a capture's row (and its only Export/free
+      surface) vanished the instant its alert cleared, orphaning it until LRU
+      eviction or session end — `render_alerts_panel` now also includes any
+      `Cleared` event that still has an open capture (joined against
+      `fd_captures.info()`, not a full-history scan), and a new
+      `AlertAction::FreeCapture`/"Discard capture" button (wired straight to
+      `FdCaptureStore::remove`, not through `AlertEngine::dismiss`, which isn't
+      legal once `Cleared`) is the only way to free a `Cleared` row's capture.
+      spec/08 §8.10 and spec/05 §5.8 updated to match. `cargo fmt --all`, `cargo
+      clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`
+      all clean.)_
+
 **Gate:** 07 §M3 — LTC locks within 2 frames on all fps fixtures; every fired alert
 replayable in one click. (2026-07-20: FD fixture precision/recall removed from this
 gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)

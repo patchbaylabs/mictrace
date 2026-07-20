@@ -15,13 +15,13 @@
 //!   supplied by a human at mark time), and the fixture-export dialog it
 //!   offers is M5.14. TODO M3.12's own task line lists rows/badge/ack-
 //!   dismiss/replay/sound/tinting, not the detail view.
-//! - `AlertKind::Fd` never actually appears here yet: the live tick source
-//!   only has a `MeterFrame` per channel (FD fusion isn't wired into
-//!   `tick.rs`'s per-channel pipeline — same M3.5/M3.6/M3.7 scope cut noted
-//!   in TODO.md), so `app.rs`'s per-frame `ChannelReading` always leaves
-//!   `fd_score: None`. The kind is still fully handled everywhere in this
-//!   module (labels, colors, sound, tint) — it'll just start actually firing
-//!   the moment a later task feeds it a live score.
+//! - `AlertKind::Fd` fires live as of M3.15: `app.rs`'s `evaluate_alerts`
+//!   joins `session.fd.snapshot()` into each frame's `ChannelReading::
+//!   fd_score`, closing the earlier M3.5/M3.6/M3.7 "nothing feeds it a score
+//!   yet" cut. Its default threshold (60) is rarely crossed with the current
+//!   placeholder fusion weights, so it's an easy kind to forget is actually
+//!   live — worth keeping in mind when this module's Fd-specific paths (rows,
+//!   capture buttons, sound, tint) look untested in the field.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -336,6 +336,27 @@ pub fn format_age(age: Duration) -> String {
     }
 }
 
+/// An FD alert row's independent capture buffer (spec/08 §"FD event capture
+/// buffer", TODO M3.17), summarized as plain data so this module stays
+/// `mictrace_engine`-free — `mictrace_engine::fd_capture::FdCapture::
+/// duration_secs`/`is_truncated` verbatim, joined in by the caller
+/// (`app.rs`'s `render_alerts_panel`, keyed by `AlertRowVm::id`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FdCaptureVm {
+    pub duration_secs: f64,
+    pub truncated: bool,
+}
+
+/// "capture 12.3 s" while still filling, "capture 65 s ⏹ truncated" once it
+/// hits the `FD_CAPTURE_MAX_SECS` cap (spec/08 §8.10 "FD event capture buffer").
+fn fd_capture_label(capture: FdCaptureVm) -> String {
+    if capture.truncated {
+        format!("capture {:.0} s ⏹ truncated", capture.duration_secs)
+    } else {
+        format!("capture {:.1} s", capture.duration_secs)
+    }
+}
+
 /// One alerts-panel row (spec/05 §5.8: "kind icon, channel, age, peak value,
 /// `likely_cause` badge, [▶ replay] [ack]").
 #[derive(Debug, Clone, PartialEq)]
@@ -357,6 +378,11 @@ pub struct AlertRowVm {
     /// auto-linked replay range start (`at - 10s`, spec/04 §4.3), not `at`
     /// itself — lands the listener just before the moment, not on top of it.
     pub replay_at: SampleTime,
+    /// `Some` only for `AlertKind::Fd` rows with a still-open capture
+    /// (spec/08 §8.10 "FD event capture buffer") — `None` for every other kind,
+    /// and for an Fd row whose capture was refused (low-memory channel, or
+    /// the store's `FD_CAPTURE_MAX_EVENTS` bound) or already freed.
+    pub fd_capture: Option<FdCaptureVm>,
 }
 
 /// Builds the panel's rows from the engine's open (non-`Cleared`) events,
@@ -369,6 +395,7 @@ pub fn build_alert_rows<'a>(
     channels: &[ChannelEntry],
     now: SampleTime,
     sample_rate: u32,
+    fd_captures: &HashMap<u64, FdCaptureVm>,
 ) -> Vec<AlertRowVm> {
     let mut rows: Vec<AlertRowVm> = open_events
         .map(|event| {
@@ -391,6 +418,7 @@ pub fn build_alert_rows<'a>(
                 status_label: status_label(&event.status),
                 ackable: matches!(event.status, AlertStatus::Active),
                 replay_at: event.replay_range.start,
+                fd_capture: fd_captures.get(&event.id).copied(),
             }
         })
         .collect();
@@ -407,8 +435,24 @@ pub enum AlertAction {
     Ack(u64),
     Dismiss(u64),
     AckAll(Vec<u64>),
-    ReplayJump { channel: u32, at: SampleTime },
+    ReplayJump {
+        channel: u32,
+        at: SampleTime,
+    },
     Close,
+    /// "Export WAV" on an FD row with an open capture (spec/08 §"FD event
+    /// capture buffer") — `app.rs` pops a Save-As dialog and writes the
+    /// capture's `FdCapture::export_wav`.
+    ExportFdCapture(u64),
+    /// Explicitly frees an FD row's capture buffer (spec/08 §8.10: freed
+    /// when the technician closes/dismisses the alert). Unlike `Dismiss`
+    /// (only legal from `Active`, and which also frees the capture as a
+    /// side effect), this is available on *any* row with a capture — in
+    /// particular a `Cleared` row, which has no ack/dismiss buttons at all
+    /// but still holds up to ~6 MB of frozen audio the technician is done
+    /// with. Wired straight to `FdCaptureStore::remove`, not through
+    /// `AlertEngine`.
+    FreeCapture(u64),
 }
 
 fn tint_color(tint: Option<AlertTint>) -> egui::Color32 {
@@ -482,6 +526,21 @@ pub fn show(
                         ui.small(format!("cause: {}", row.likely_cause_label));
                         ui.small(row.status_label);
                     });
+                    if let Some(capture) = row.fd_capture {
+                        ui.horizontal(|ui| {
+                            ui.small(fd_capture_label(capture));
+                            if ui.button("Export WAV").clicked() {
+                                actions.push(AlertAction::ExportFdCapture(row.id));
+                            }
+                            // On an `Active` row Dismiss below already frees
+                            // the capture; this is the only way to free one
+                            // on a `Cleared` row (spec/08 §8.10), which has
+                            // no ack/dismiss buttons at all.
+                            if ui.button("Discard capture").clicked() {
+                                actions.push(AlertAction::FreeCapture(row.id));
+                            }
+                        });
+                    }
                     ui.horizontal(|ui| {
                         if ui.button("▶ replay").clicked() {
                             actions.push(AlertAction::ReplayJump {
@@ -686,7 +745,13 @@ mod tests {
     fn build_alert_rows_joins_channel_name_and_computes_age() {
         let events = [event(0, AlertKind::Peak, 1, 480_000, -0.2)];
         // now = at + 2s worth of samples at 48kHz.
-        let rows = build_alert_rows(events.iter(), &channels(), 480_000 + 96_000, 48_000);
+        let rows = build_alert_rows(
+            events.iter(),
+            &channels(),
+            480_000 + 96_000,
+            48_000,
+            &HashMap::new(),
+        );
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].channel_label, "Ch 2 — Anna");
         assert_eq!(rows[0].age, Duration::from_secs(2));
@@ -698,14 +763,14 @@ mod tests {
     #[test]
     fn build_alert_rows_falls_back_to_bare_channel_number_when_unmatched() {
         let events = [event(0, AlertKind::Fd, 99, 0, 75.0)];
-        let rows = build_alert_rows(events.iter(), &channels(), 0, 48_000);
+        let rows = build_alert_rows(events.iter(), &channels(), 0, 48_000, &HashMap::new());
         assert_eq!(rows[0].channel_label, "Ch 100");
     }
 
     #[test]
     fn build_alert_rows_age_saturates_at_zero_when_now_precedes_at() {
         let events = [event(0, AlertKind::Peak, 1, 480_000, -0.2)];
-        let rows = build_alert_rows(events.iter(), &channels(), 0, 48_000);
+        let rows = build_alert_rows(events.iter(), &channels(), 0, 48_000, &HashMap::new());
         assert_eq!(rows[0].age, Duration::ZERO);
     }
 
@@ -716,7 +781,7 @@ mod tests {
             event(1, AlertKind::Silence, 2, 100, -70.0),
             event(2, AlertKind::Fd, 1, 200, 75.0),
         ];
-        let rows = build_alert_rows(events.iter(), &channels(), 1_000, 48_000);
+        let rows = build_alert_rows(events.iter(), &channels(), 1_000, 48_000, &HashMap::new());
         assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), vec![2, 1, 0]);
     }
 
@@ -726,9 +791,91 @@ mod tests {
         acked.status = AlertStatus::Acked {
             by: "x".to_string(),
         };
-        let rows = build_alert_rows(std::iter::once(&acked), &channels(), 0, 48_000);
+        let rows = build_alert_rows(
+            std::iter::once(&acked),
+            &channels(),
+            0,
+            48_000,
+            &HashMap::new(),
+        );
         assert!(!rows[0].ackable);
         assert_eq!(rows[0].status_label, "Acked");
+    }
+
+    #[test]
+    fn build_alert_rows_joins_fd_capture_info_only_for_matching_ids() {
+        let events = [
+            event(0, AlertKind::Fd, 1, 0, 75.0),
+            event(1, AlertKind::Peak, 2, 0, -0.2),
+        ];
+        let mut captures = HashMap::new();
+        captures.insert(
+            0,
+            FdCaptureVm {
+                duration_secs: 12.3,
+                truncated: false,
+            },
+        );
+        let rows = build_alert_rows(events.iter(), &channels(), 0, 48_000, &captures);
+        let fd_row = rows.iter().find(|r| r.id == 0).unwrap();
+        assert_eq!(
+            fd_row.fd_capture,
+            Some(FdCaptureVm {
+                duration_secs: 12.3,
+                truncated: false,
+            })
+        );
+        let peak_row = rows.iter().find(|r| r.id == 1).unwrap();
+        assert_eq!(peak_row.fd_capture, None);
+    }
+
+    /// spec/08 §8.10: a frozen FD capture must still be reachable after its
+    /// alert clears -- `build_alert_rows` is fed `Cleared` events with an
+    /// open capture by `app.rs`'s `render_alerts_panel` (not filtered out
+    /// like an ordinary `Cleared` row would be), and must still join the
+    /// capture info in and keep it un-ackable (`Dismiss`/`Ack` are only
+    /// legal from `Active`).
+    #[test]
+    fn build_alert_rows_keeps_a_cleared_row_with_its_capture_but_not_ackable() {
+        let mut cleared = event(0, AlertKind::Fd, 1, 0, 75.0);
+        cleared.status = AlertStatus::Cleared;
+        let mut captures = HashMap::new();
+        captures.insert(
+            0,
+            FdCaptureVm {
+                duration_secs: 40.0,
+                truncated: false,
+            },
+        );
+        let rows = build_alert_rows(std::iter::once(&cleared), &channels(), 0, 48_000, &captures);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].status_label, "Cleared");
+        assert!(!rows[0].ackable);
+        assert_eq!(
+            rows[0].fd_capture,
+            Some(FdCaptureVm {
+                duration_secs: 40.0,
+                truncated: false,
+            })
+        );
+    }
+
+    #[test]
+    fn fd_capture_label_shows_truncated_marker_only_once_capped() {
+        assert_eq!(
+            fd_capture_label(FdCaptureVm {
+                duration_secs: 12.34,
+                truncated: false,
+            }),
+            "capture 12.3 s"
+        );
+        assert_eq!(
+            fd_capture_label(FdCaptureVm {
+                duration_secs: 65.0,
+                truncated: true,
+            }),
+            "capture 65 s ⏹ truncated"
+        );
     }
 
     #[test]
