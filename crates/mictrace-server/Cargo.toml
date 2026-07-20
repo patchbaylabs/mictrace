@@ -9,11 +9,22 @@ publish.workspace = true
 [dependencies]
 mictrace-core.workspace = true
 mictrace-engine.workspace = true
+mictrace-proto.workspace = true
 mictrace-telemetry.workspace = true
 cpal.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 thread-priority.workspace = true
 sysinfo.workspace = true
+tokio.workspace = true
+quinn.workspace = true
+rustls.workspace = true
+rcgen.workspace = true
+directories.workspace = true
+bytes.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
+quinn.workspace = true
+rustls.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
