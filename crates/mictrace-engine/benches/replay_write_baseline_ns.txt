@@ -1,1 +1,5 @@
-25000
+112000
+# Recorded on the CI ubuntu-latest runner (2-vCPU shared GitHub Actions host),
+# not a local dev machine — that gap alone is ~4x. Typical CI runs cluster
+# 109k-115k ns; occasional noisy-neighbor spikes to ~155k ns are expected and
+# still safely under the spec's hard 1,250,000 ns ceiling.
