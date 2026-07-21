@@ -18,7 +18,7 @@
 
 use mictrace_proto::{
     AckVerdict, AlertEvent, AlertKind, AlertStatus, ChannelPatch, Command, DeniedPermission, Event,
-    FaultClass, LikelyCause, TimeRange,
+    FaultClass, LikelyCause, TimeRange, WaveformBatch,
 };
 
 /// `Command::Ping { t: 42 }`, postcard-encoded: variant index `9` (`Ping` is
@@ -46,6 +46,22 @@ const ALERT_BYTES: [u8; 24] = [
     5, 7, 1, 3, 128, 166, 29, 0, 0, 145, 66, 176, 159, 26, 128, 249, 43, 2, 1, 4, b'D', b'a', b'n',
     b'a',
 ];
+
+/// `WaveformBatch { first_column: 1_000, channels: 2, cols: 2, data: [-127,
+/// 127, 0, 64, -10, 10, -1, 1] }`, postcard-encoded (the **bare** struct —
+/// spec/03 §3.2's datagram-payload convention, no `Event` wrapper): `1_000`
+/// as a two-byte varint (`232, 7`), `channels = 2` as a one-byte varint,
+/// `cols = 2` as a single raw byte (`u8` isn't varint-encoded), the `data`
+/// `Vec<i8>`'s length `8` as a one-byte varint, then its 8 raw two's-
+/// complement bytes (`i8` isn't varint-encoded either — `-127` is `129`,
+/// `-10` is `246`, `-1` is `255`). Frozen wire format v1 (TODO M4.12).
+const WAVEFORM_BATCH_BYTES: [u8; 13] = [232, 7, 2, 2, 8, 129, 127, 0, 64, 246, 10, 255, 1];
+
+/// `Event::Waveform(WAVEFORM_BATCH_BYTES's batch)`: variant index `9`
+/// (`Waveform` is the 10th, zero-indexed, `Event` variant — appended after
+/// `Denied`, TODO M4.12), then the same bytes as [`WAVEFORM_BATCH_BYTES`].
+/// Frozen wire format v1.
+const EVENT_WAVEFORM_BYTES: [u8; 14] = [9, 232, 7, 2, 2, 8, 129, 127, 0, 64, 246, 10, 255, 1];
 
 #[test]
 fn golden_command_ping_matches_frozen_bytes() {
@@ -139,4 +155,25 @@ fn golden_command_mark_fault_matches_frozen_bytes() {
     };
     assert_eq!(command.encode().expect("encode"), BYTES);
     assert_eq!(Command::decode(&BYTES).expect("decode"), command);
+}
+
+fn sample_waveform_batch() -> WaveformBatch {
+    WaveformBatch::new(1_000, 2, 2, vec![-127, 127, 0, 64, -10, 10, -1, 1])
+}
+
+#[test]
+fn golden_waveform_batch_matches_frozen_bytes() {
+    let batch = sample_waveform_batch();
+    assert_eq!(batch.encode().expect("encode"), WAVEFORM_BATCH_BYTES);
+    assert_eq!(
+        WaveformBatch::decode(&WAVEFORM_BATCH_BYTES).expect("decode"),
+        batch
+    );
+}
+
+#[test]
+fn golden_event_waveform_matches_frozen_bytes() {
+    let event = Event::Waveform(sample_waveform_batch());
+    assert_eq!(event.encode().expect("encode"), EVENT_WAVEFORM_BYTES);
+    assert_eq!(Event::decode(&EVENT_WAVEFORM_BYTES).expect("decode"), event);
 }

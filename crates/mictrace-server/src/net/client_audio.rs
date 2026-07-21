@@ -29,14 +29,25 @@
 //! rendering can map it onto local time via `client_session`'s
 //! `ClockEstimator` (spec/03 §3.5's whole point) — no UI painting happens
 //! in this crate, just data + the clock-mapping input it needs.
+//!
+//! ## Waveform (TODO M4.12)
+//! `datagram_kind::WAVEFORM` (spec/03 §3.2 "Waveform streaming") gets the
+//! same per-kind stale/duplicate treatment, then decodes the bare
+//! `WaveformBatch` into [`NetworkWaveforms`] — a per-channel **fixed** ring
+//! addressed by absolute column index, deliberately not a compacting
+//! `VecDeque` (unlike [`NetworkTimeline`]'s `HashMap<u16, VecDeque<..>>>` —
+//! see [`NetworkWaveforms`]'s own doc comment for why TODO M4.11's lesson
+//! rules that shape out here specifically).
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use mictrace_engine::decimate::WaveformColumn;
 use mictrace_engine::ring::SampleRing;
 use mictrace_proto::{
-    datagram_kind, decode_datagram, MeterBatch, TimelineBatch, TimelineChannelPoint,
+    datagram_kind, decode_datagram, dequantize_waveform_sample, MeterBatch, TimelineBatch,
+    TimelineChannelPoint, WaveformBatch,
 };
 use tokio::time::MissedTickBehavior;
 
@@ -216,16 +227,173 @@ impl NetworkTimeline {
     }
 }
 
+/// Columns retained per channel in [`NetworkWaveforms`]'s ring (TODO
+/// M4.12, spec/03 §3.2 "Waveform streaming") — 60 s at the decimator's 60
+/// col/s (`mictrace_engine::decimate::WAVEFORM_COLUMNS_PER_SEC`), matching
+/// the server-mode card's own window (`crate::engine_thread::
+/// CARD_WAVEFORM_SECS`) so a client-mode card's ring never has to stretch a
+/// shorter or longer history across the same pixel width — same "fixed
+/// local constant, `Event::Welcome` doesn't carry the server's real
+/// window" rationale [`TIMELINE_RING_LEN`]'s own doc comment gives.
+pub const WAVEFORM_RING_LEN: usize = 3600;
+
+/// One channel's received waveform window: a fixed ring addressed by the
+/// decimator's absolute column index (`slot = index % len`), the exact
+/// shape `engine_thread::LatestWaveforms`'s own `WaveformSlot` uses
+/// server-side — appends are pure overwrites, eviction of the oldest
+/// column is implicit, and reading it back is O(1) per column rather than
+/// a `VecDeque`'s O(n) shift. Unwritten slots read `{0.0, 0.0}` (the same
+/// silent-baseline convention every ring in this codebase uses).
+struct WaveformRing {
+    columns: Vec<WaveformColumn>,
+    /// One past the newest received column's absolute index.
+    end: u64,
+}
+
+impl Default for WaveformRing {
+    fn default() -> Self {
+        Self {
+            columns: vec![WaveformColumn { min: 0.0, max: 0.0 }; WAVEFORM_RING_LEN],
+            end: 0,
+        }
+    }
+}
+
+/// Received per-channel waveform history (TODO M4.12) — client-side mirror
+/// of `engine_thread::LatestWaveforms`'s shape, **deliberately not** a
+/// compacting `VecDeque` like [`NetworkTimeline`]'s ring: TODO M4.11's own
+/// root-cause writeup is exactly this mistake one level up (a compacting
+/// deque stretched across a fixed pixel width silently time-zooms a young
+/// or lossy window instead of showing a flat gap) — `spec/05 §5.2`'s
+/// "client-mode card parity" rule and this module's own doc comment call
+/// this out explicitly so waveform streaming doesn't repeat it. Keyed by a
+/// `HashMap` rather than a pre-sized `Vec` for the same "this client
+/// doesn't know the channel count up front" reason [`NetworkTimeline`]'s
+/// doc comment gives; each channel's own ring is still the fixed,
+/// index-addressed shape [`snapshot_channel`](Self::snapshot_channel)'s
+/// contract depends on. Cheap to clone (`Arc` inside).
+#[derive(Clone, Default)]
+pub struct NetworkWaveforms(Arc<Mutex<HashMap<u16, WaveformRing>>>);
+
+impl NetworkWaveforms {
+    /// Decodes and stores one `WaveformBatch`'s columns (dequantized —
+    /// spec/03 §3.2's `q / 127.0`) into each channel's ring at their
+    /// absolute indices `batch.first_column..batch.first_column +
+    /// batch.cols`. A payload whose `data` is shorter than `channels *
+    /// cols * 2` (malformed/truncated) stops at the last channel it can
+    /// fully read rather than panicking on an out-of-bounds slice — datagram
+    /// payloads are never trusted to be well-formed (spec/03 §3.2's
+    /// loss-tolerant, best-effort framing).
+    ///
+    /// `pub` — unlike `NetworkMeters::publish`/`NetworkTimeline::push`
+    /// (private; every other crate builds test input via their public
+    /// `TimelineRow`/`MetersSnapshot` fields instead), this one has no such
+    /// escape hatch for `mictrace-desktop`'s TODO M4.12 view-model test
+    /// (`viewmodel::network_waveforms_snapshot_feeds_card_waveform_
+    /// amplitudes_with_the_same_shape_a_server_side_snapshot_does`), which
+    /// needs a genuinely populated `NetworkWaveforms` to prove the real
+    /// ring — not a hand-built stand-in — renders identically to server
+    /// mode. In production only `net::client_audio::handle_datagram` calls
+    /// this.
+    pub fn push(&self, batch: &WaveformBatch) {
+        let cols = batch.cols as usize;
+        if cols == 0 {
+            return;
+        }
+        let mut map = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        for channel in 0..batch.channels {
+            let base = (channel as usize) * cols * 2;
+            let Some(pairs) = batch.data.get(base..base + cols * 2) else {
+                break;
+            };
+            let ring = map.entry(channel).or_default();
+            let len = ring.columns.len() as u64;
+            // A gap between the ring's current end and this batch's first
+            // column (a lost datagram, or the server's catch-up jump in
+            // `net::broadcast` — this module's own doc comment) must read as
+            // silence, not whatever this ring's wrapped-around slots still
+            // hold from exactly one window ago (spec/03 §3.2: "a lost
+            // datagram ... reads as silence {0, 0}"; spec/05 §5.2's same
+            // rule for the client-mode card). Only the newest `len` skipped
+            // indices can still be visible in the window at all, so a gap
+            // spanning the whole ring or more just clears it outright rather
+            // than looping `len` times to the same effect.
+            if batch.first_column > ring.end {
+                let gap = batch.first_column - ring.end;
+                let silence = WaveformColumn { min: 0.0, max: 0.0 };
+                if gap >= len {
+                    ring.columns.fill(silence);
+                } else {
+                    for idx in ring.end..batch.first_column {
+                        ring.columns[(idx % len) as usize] = silence;
+                    }
+                }
+            }
+            for k in 0..cols {
+                let index = batch.first_column + k as u64;
+                let column = WaveformColumn {
+                    min: dequantize_waveform_sample(pairs[k * 2]),
+                    max: dequantize_waveform_sample(pairs[k * 2 + 1]),
+                };
+                ring.columns[(index % len) as usize] = column;
+            }
+            ring.end = ring.end.max(batch.first_column + cols as u64);
+        }
+    }
+
+    /// Snapshot for the UI's view-model layer, following
+    /// `engine_thread::LatestWaveforms::snapshot_channel`'s exact contract:
+    /// copies channel `channel`'s full [`WAVEFORM_RING_LEN`]-column window
+    /// into `out` (cleared first), oldest column first — right edge = now.
+    /// Columns never received (a young connection, a lost datagram, or a
+    /// channel this connection has never seen a `WaveformBatch` for at all)
+    /// read as `{0.0, 0.0}`. Returns one past the newest received column's
+    /// absolute index; an unknown channel leaves `out` empty and returns 0
+    /// — same as the server-side method, so `card_waveform_amplitudes`
+    /// renders identically fed from either (spec/05 §5.2's "client-mode
+    /// card parity").
+    pub fn snapshot_channel(&self, channel: u16, out: &mut Vec<WaveformColumn>) -> u64 {
+        out.clear();
+        let map = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(ring) = map.get(&channel) else {
+            return 0;
+        };
+        let len = ring.columns.len() as u64;
+        for j in 0..len {
+            out.push(ring.columns[((ring.end + j) % len) as usize]);
+        }
+        ring.end
+    }
+
+    /// Drops every channel's received ring (TODO M4.8/M4.12's epoch reset —
+    /// see [`NetworkMeters::reset`]'s doc comment for the shared rationale).
+    /// A client reconnecting afterward starts every channel's half-waveform
+    /// flat and re-fills in real time from the fresh connection's own
+    /// `WaveformBatch` datagrams, matching spec/03 §3.2's own "no backfill"
+    /// design.
+    pub fn reset(&self) {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    }
+}
+
 /// Builds a fresh [`AudioOut`] + [`AudioStats`] + [`NetworkMeters`] +
-/// [`NetworkTimeline`] set for a new connection — `net::client_session::run`
-/// calls this once, right before spawning [`run`], and keeps one side of
-/// each on [`crate::net::client_session::ClientSession`] for the UI to poll.
-pub fn new_handles() -> (AudioOut, AudioStats, NetworkMeters, NetworkTimeline) {
+/// [`NetworkTimeline`] + [`NetworkWaveforms`] set for a new connection —
+/// `net::client_session::run` calls this once, right before spawning
+/// [`run`], and keeps one side of each on
+/// [`crate::net::client_session::ClientSession`] for the UI to poll.
+pub fn new_handles() -> (
+    AudioOut,
+    AudioStats,
+    NetworkMeters,
+    NetworkTimeline,
+    NetworkWaveforms,
+) {
     (
         AudioOut::new(),
         AudioStats::default(),
         NetworkMeters::default(),
         NetworkTimeline::default(),
+        NetworkWaveforms::default(),
     )
 }
 
@@ -241,17 +409,19 @@ struct DatagramState {
     logged_unknown_kind: bool,
     meters_last_seq: Option<u32>,
     timeline_last_seq: Option<u32>,
+    waveform_last_seq: Option<u32>,
 }
 
 /// Runs until `connection` closes. See this module's doc comment for the
 /// full receive → jitter → decode → output pipeline (and the meters/
-/// timeline side path).
+/// timeline/waveform side paths).
 pub async fn run(
     connection: quinn::Connection,
     out: AudioOut,
     stats: AudioStats,
     meters: NetworkMeters,
     timeline: NetworkTimeline,
+    waveforms: NetworkWaveforms,
 ) {
     let mut decoder = match AudioDecoder::new() {
         Ok(decoder) => decoder,
@@ -280,7 +450,7 @@ pub async fn run(
             datagram = connection.read_datagram() => {
                 match datagram {
                     Ok(bytes) => {
-                        handle_datagram(&bytes, &mut jitter, &meters, &timeline, &mut datagram_state);
+                        handle_datagram(&bytes, &mut jitter, &meters, &timeline, &waveforms, &mut datagram_state);
                     }
                     Err(err) => {
                         tracing::debug!(error = %err, "datagram read error; audio pipeline stopping");
@@ -311,18 +481,20 @@ pub async fn run(
 
 /// Decodes one received datagram's header and dispatches by
 /// `datagram_kind` (spec/03 §3.2's table): `AUDIO` feeds `jitter`; `METERS`/
-/// `TIMELINE` (TODO M4.7) each check their own per-kind stale/duplicate
-/// sequence first (spec/03 §3.2: "receivers drop stale packets rather than
-/// reorder") before decoding the **bare** batch payload (no `Event`
-/// wrapper — `net::broadcast`'s doc comment) into `meters`/`timeline`.
-/// Anything else — a malformed datagram, or a `kind` this build doesn't
-/// recognize at all — is logged and dropped, never a reason to tear down
-/// the connection (spec/03 §3.2's datagrams are inherently loss-tolerant).
+/// `TIMELINE`/`WAVEFORM` (TODO M4.7 / M4.12) each check their own per-kind
+/// stale/duplicate sequence first (spec/03 §3.2: "receivers drop stale
+/// packets rather than reorder") before decoding the **bare** batch payload
+/// (no `Event` wrapper — `net::broadcast`'s doc comment) into
+/// `meters`/`timeline`/`waveforms`. Anything else — a malformed datagram,
+/// or a `kind` this build doesn't recognize at all — is logged and
+/// dropped, never a reason to tear down the connection (spec/03 §3.2's
+/// datagrams are inherently loss-tolerant).
 fn handle_datagram(
     bytes: &[u8],
     jitter: &mut JitterBuffer,
     meters: &NetworkMeters,
     timeline: &NetworkTimeline,
+    waveforms: &NetworkWaveforms,
     state: &mut DatagramState,
 ) {
     match decode_datagram(bytes) {
@@ -359,6 +531,21 @@ fn handle_datagram(
                 }
             }
         }
+        Ok((header, payload)) if header.kind == datagram_kind::WAVEFORM => {
+            if state
+                .waveform_last_seq
+                .is_some_and(|last| header.is_stale(last))
+            {
+                return;
+            }
+            state.waveform_last_seq = Some(header.seq);
+            match WaveformBatch::decode(payload) {
+                Ok(batch) => waveforms.push(&batch),
+                Err(err) => {
+                    tracing::debug!(error = %err, "malformed WaveformBatch payload; dropping");
+                }
+            }
+        }
         Ok((header, _payload)) => {
             if !state.logged_unknown_kind {
                 tracing::debug!(
@@ -384,18 +571,25 @@ mod tests {
     /// `TIMELINE` are both handled.
     const UNRECOGNIZED_KIND: u8 = 99;
 
-    fn helpers() -> (JitterBuffer, NetworkMeters, NetworkTimeline, DatagramState) {
+    fn helpers() -> (
+        JitterBuffer,
+        NetworkMeters,
+        NetworkTimeline,
+        NetworkWaveforms,
+        DatagramState,
+    ) {
         (
             JitterBuffer::new(),
             NetworkMeters::default(),
             NetworkTimeline::default(),
+            NetworkWaveforms::default(),
             DatagramState::default(),
         )
     }
 
     #[test]
     fn new_handles_start_empty() {
-        let (out, stats, meters, timeline) = new_handles();
+        let (out, stats, meters, timeline, waveforms) = new_handles();
         let mut buf = [0.0f32; 8];
         assert_eq!(out.pop_into(&mut buf), 0);
         assert_eq!(stats.snapshot(), JitterStats::default());
@@ -403,14 +597,24 @@ mod tests {
         let mut rows = Vec::new();
         timeline.snapshot_channel(0, &mut rows);
         assert!(rows.is_empty());
+        let mut columns = Vec::new();
+        assert_eq!(waveforms.snapshot_channel(0, &mut columns), 0);
+        assert!(columns.is_empty());
     }
 
     #[test]
     fn handle_datagram_feeds_audio_payloads_into_the_jitter_buffer() {
-        let (mut jitter, meters, timeline, mut state) = helpers();
+        let (mut jitter, meters, timeline, waveforms, mut state) = helpers();
         let header = DatagramHeader::new(datagram_kind::AUDIO, 0, 0);
         let datagram = encode_datagram(header, b"opus bytes").expect("encode");
-        handle_datagram(&datagram, &mut jitter, &meters, &timeline, &mut state);
+        handle_datagram(
+            &datagram,
+            &mut jitter,
+            &meters,
+            &timeline,
+            &waveforms,
+            &mut state,
+        );
         assert_eq!(jitter.buffered_len(), 1);
         assert!(
             !state.logged_unknown_kind,
@@ -420,10 +624,17 @@ mod tests {
 
     #[test]
     fn handle_datagram_drops_and_logs_once_for_an_unrecognized_kind() {
-        let (mut jitter, meters, timeline, mut state) = helpers();
+        let (mut jitter, meters, timeline, waveforms, mut state) = helpers();
         let header = DatagramHeader::new(UNRECOGNIZED_KIND, 0, 0);
         let datagram = encode_datagram(header, b"mystery bytes").expect("encode");
-        handle_datagram(&datagram, &mut jitter, &meters, &timeline, &mut state);
+        handle_datagram(
+            &datagram,
+            &mut jitter,
+            &meters,
+            &timeline,
+            &waveforms,
+            &mut state,
+        );
         assert_eq!(
             jitter.buffered_len(),
             0,
@@ -433,14 +644,21 @@ mod tests {
 
         // A second one shouldn't need to be logged again -- caller already
         // tracked it, `handle_datagram` just respects the flag it's given.
-        handle_datagram(&datagram, &mut jitter, &meters, &timeline, &mut state);
+        handle_datagram(
+            &datagram,
+            &mut jitter,
+            &meters,
+            &timeline,
+            &waveforms,
+            &mut state,
+        );
         assert!(state.logged_unknown_kind);
     }
 
     #[test]
     fn handle_datagram_drops_malformed_bytes_without_panicking() {
-        let (mut jitter, meters, timeline, mut state) = helpers();
-        handle_datagram(&[], &mut jitter, &meters, &timeline, &mut state);
+        let (mut jitter, meters, timeline, waveforms, mut state) = helpers();
+        handle_datagram(&[], &mut jitter, &meters, &timeline, &waveforms, &mut state);
         assert_eq!(jitter.buffered_len(), 0);
         assert_eq!(meters.snapshot(), None);
     }
@@ -456,12 +674,19 @@ mod tests {
 
     #[test]
     fn handle_datagram_stores_a_meters_batch_latest_wins() {
-        let (mut jitter, meters, timeline, mut state) = helpers();
+        let (mut jitter, meters, timeline, waveforms, mut state) = helpers();
         let batch = meter_batch();
         let header = DatagramHeader::new(datagram_kind::METERS, 0, 480_000);
         let datagram = encode_datagram(header, &batch.encode().expect("encode batch"))
             .expect("encode datagram");
-        handle_datagram(&datagram, &mut jitter, &meters, &timeline, &mut state);
+        handle_datagram(
+            &datagram,
+            &mut jitter,
+            &meters,
+            &timeline,
+            &waveforms,
+            &mut state,
+        );
 
         let snapshot = meters.snapshot().expect("a batch was published");
         assert_eq!(snapshot.clock, 480_000);
@@ -479,7 +704,14 @@ mod tests {
         let header2 = DatagramHeader::new(datagram_kind::METERS, 1, 480_960);
         let datagram2 = encode_datagram(header2, &second.encode().expect("encode batch"))
             .expect("encode datagram");
-        handle_datagram(&datagram2, &mut jitter, &meters, &timeline, &mut state);
+        handle_datagram(
+            &datagram2,
+            &mut jitter,
+            &meters,
+            &timeline,
+            &waveforms,
+            &mut state,
+        );
         let snapshot2 = meters.snapshot().expect("a batch was published");
         assert_eq!(snapshot2.clock, 480_960);
         assert_eq!(snapshot2.batch, second);
@@ -487,11 +719,18 @@ mod tests {
 
     #[test]
     fn handle_datagram_drops_a_stale_or_duplicate_meters_datagram() {
-        let (mut jitter, meters, timeline, mut state) = helpers();
+        let (mut jitter, meters, timeline, waveforms, mut state) = helpers();
         let batch = meter_batch();
         let fresh = DatagramHeader::new(datagram_kind::METERS, 10, 1_000);
         let datagram = encode_datagram(fresh, &batch.encode().unwrap()).unwrap();
-        handle_datagram(&datagram, &mut jitter, &meters, &timeline, &mut state);
+        handle_datagram(
+            &datagram,
+            &mut jitter,
+            &meters,
+            &timeline,
+            &waveforms,
+            &mut state,
+        );
         assert_eq!(meters.snapshot().unwrap().clock, 1_000);
 
         // A duplicate of the same sequence, and an older one, must both be
@@ -500,7 +739,14 @@ mod tests {
         let stale = DatagramHeader::new(datagram_kind::METERS, 5, 3_000);
         for header in [duplicate, stale] {
             let datagram = encode_datagram(header, &batch.encode().unwrap()).unwrap();
-            handle_datagram(&datagram, &mut jitter, &meters, &timeline, &mut state);
+            handle_datagram(
+                &datagram,
+                &mut jitter,
+                &meters,
+                &timeline,
+                &waveforms,
+                &mut state,
+            );
         }
         assert_eq!(
             meters.snapshot().unwrap().clock,
@@ -511,7 +757,14 @@ mod tests {
         // A genuinely newer sequence still gets through.
         let newer = DatagramHeader::new(datagram_kind::METERS, 11, 4_000);
         let datagram = encode_datagram(newer, &batch.encode().unwrap()).unwrap();
-        handle_datagram(&datagram, &mut jitter, &meters, &timeline, &mut state);
+        handle_datagram(
+            &datagram,
+            &mut jitter,
+            &meters,
+            &timeline,
+            &waveforms,
+            &mut state,
+        );
         assert_eq!(meters.snapshot().unwrap().clock, 4_000);
     }
 
@@ -526,11 +779,18 @@ mod tests {
 
     #[test]
     fn handle_datagram_appends_a_timeline_batch_to_each_channels_ring() {
-        let (mut jitter, meters, timeline, mut state) = helpers();
+        let (mut jitter, meters, timeline, waveforms, mut state) = helpers();
         let batch = TimelineBatch::new(5, vec![timeline_point(1, 10.0), timeline_point(2, 20.0)]);
         let header = DatagramHeader::new(datagram_kind::TIMELINE, 0, 240_000);
         let datagram = encode_datagram(header, &batch.encode().unwrap()).unwrap();
-        handle_datagram(&datagram, &mut jitter, &meters, &timeline, &mut state);
+        handle_datagram(
+            &datagram,
+            &mut jitter,
+            &meters,
+            &timeline,
+            &waveforms,
+            &mut state,
+        );
 
         let mut rows = Vec::new();
         timeline.snapshot_channel(1, &mut rows);
@@ -551,15 +811,29 @@ mod tests {
 
     #[test]
     fn handle_datagram_drops_a_stale_or_duplicate_timeline_datagram() {
-        let (mut jitter, meters, timeline, mut state) = helpers();
+        let (mut jitter, meters, timeline, waveforms, mut state) = helpers();
         let first = TimelineBatch::new(1, vec![timeline_point(0, 1.0)]);
         let header = DatagramHeader::new(datagram_kind::TIMELINE, 3, 1_000);
         let datagram = encode_datagram(header, &first.encode().unwrap()).unwrap();
-        handle_datagram(&datagram, &mut jitter, &meters, &timeline, &mut state);
+        handle_datagram(
+            &datagram,
+            &mut jitter,
+            &meters,
+            &timeline,
+            &waveforms,
+            &mut state,
+        );
 
         let stale = DatagramHeader::new(datagram_kind::TIMELINE, 2, 500);
         let datagram = encode_datagram(stale, &first.encode().unwrap()).unwrap();
-        handle_datagram(&datagram, &mut jitter, &meters, &timeline, &mut state);
+        handle_datagram(
+            &datagram,
+            &mut jitter,
+            &meters,
+            &timeline,
+            &waveforms,
+            &mut state,
+        );
 
         let mut rows = Vec::new();
         timeline.snapshot_channel(0, &mut rows);
@@ -618,5 +892,229 @@ mod tests {
         // the last one pushed.
         assert_eq!(rows.first().unwrap().index, 5);
         assert_eq!(rows.last().unwrap().index, TIMELINE_RING_LEN as u64 + 4);
+    }
+
+    /// The value stored/read back through [`NetworkWaveforms`] round-trips
+    /// through `quantize_waveform_sample`/`dequantize_waveform_sample`
+    /// (spec/03 §3.2), so a test's *expected* column must go through the
+    /// same lossy round trip rather than comparing against the untouched
+    /// `f32` input -- exactly what this helper does.
+    fn waveform_column(min: f32, max: f32) -> WaveformColumn {
+        WaveformColumn {
+            min: mictrace_proto::dequantize_waveform_sample(
+                mictrace_proto::quantize_waveform_sample(min),
+            ),
+            max: mictrace_proto::dequantize_waveform_sample(
+                mictrace_proto::quantize_waveform_sample(max),
+            ),
+        }
+    }
+
+    fn quantized_pair(min: f32, max: f32) -> [i8; 2] {
+        [
+            mictrace_proto::quantize_waveform_sample(min),
+            mictrace_proto::quantize_waveform_sample(max),
+        ]
+    }
+
+    #[test]
+    fn network_waveforms_push_dequantizes_and_places_columns_channel_major() {
+        let waveforms = NetworkWaveforms::default();
+        // 2 channels, 2 columns each, channel-major.
+        let mut data = Vec::new();
+        data.extend(quantized_pair(-1.0, 1.0)); // channel 0, col 0
+        data.extend(quantized_pair(-0.5, 0.5)); // channel 0, col 1
+        data.extend(quantized_pair(0.0, 0.0)); // channel 1, col 0
+        data.extend(quantized_pair(-0.25, 0.25)); // channel 1, col 1
+        let batch = WaveformBatch::new(10, 2, 2, data);
+        waveforms.push(&batch);
+
+        let mut out = Vec::new();
+        let end = waveforms.snapshot_channel(0, &mut out);
+        assert_eq!(end, 12);
+        assert_eq!(out.len(), WAVEFORM_RING_LEN);
+        assert_eq!(out[WAVEFORM_RING_LEN - 2], waveform_column(-1.0, 1.0));
+        assert_eq!(out[WAVEFORM_RING_LEN - 1], waveform_column(-0.5, 0.5));
+
+        waveforms.snapshot_channel(1, &mut out);
+        assert_eq!(out[WAVEFORM_RING_LEN - 2], waveform_column(0.0, 0.0));
+        assert_eq!(out[WAVEFORM_RING_LEN - 1], waveform_column(-0.25, 0.25));
+
+        // A channel never mentioned in any batch reads empty.
+        assert_eq!(waveforms.snapshot_channel(2, &mut out), 0);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn network_waveforms_snapshot_pads_the_unfilled_left_edge_with_silence() {
+        let waveforms = NetworkWaveforms::default();
+        let mut data = Vec::new();
+        data.extend(quantized_pair(-0.3, 0.1));
+        data.extend(quantized_pair(-0.1, 0.7));
+        waveforms.push(&WaveformBatch::new(0, 1, 2, data));
+
+        let mut out = Vec::new();
+        let end = waveforms.snapshot_channel(0, &mut out);
+        assert_eq!(end, 2);
+        assert_eq!(out.len(), WAVEFORM_RING_LEN);
+        assert_eq!(out[WAVEFORM_RING_LEN - 2], waveform_column(-0.3, 0.1));
+        assert_eq!(out[WAVEFORM_RING_LEN - 1], waveform_column(-0.1, 0.7));
+        assert!(out[..WAVEFORM_RING_LEN - 2]
+            .iter()
+            .all(|c| *c == waveform_column(0.0, 0.0)));
+    }
+
+    #[test]
+    fn network_waveforms_ring_wraps_and_keeps_only_the_newest_columns() {
+        let waveforms = NetworkWaveforms::default();
+        let total = WAVEFORM_RING_LEN as u64 + 5;
+        for i in 0..total {
+            let data = quantized_pair(-1.0, 1.0).to_vec();
+            waveforms.push(&WaveformBatch::new(i, 1, 1, data));
+        }
+        let mut out = Vec::new();
+        let end = waveforms.snapshot_channel(0, &mut out);
+        assert_eq!(end, total);
+        assert_eq!(out.len(), WAVEFORM_RING_LEN);
+    }
+
+    #[test]
+    fn network_waveforms_push_reads_a_post_wrap_gap_as_silence_not_a_stale_echo() {
+        // Fill the ring exactly once around so `ring.end` sits right at the
+        // wrap boundary with every slot holding real (non-silent) data --
+        // the scenario this fix targets: without it, a later gap would land
+        // on slots still holding this same data from exactly one window ago
+        // (spec/03 §3.2's "a lost datagram ... reads as silence {0, 0}").
+        let waveforms = NetworkWaveforms::default();
+        for i in 0..WAVEFORM_RING_LEN as u64 {
+            waveforms.push(&WaveformBatch::new(
+                i,
+                1,
+                1,
+                quantized_pair(-1.0, 1.0).to_vec(),
+            ));
+        }
+
+        // A batch arrives after a 10-column gap (a lost datagram, or the
+        // server's catch-up jump in `net::broadcast`) -- exactly the slots
+        // that gap skips (absolute indices `ring.end..first_column`, which
+        // wrap to slots 0..10, the very slots that just held real data) must
+        // read back as silence, not that stale echo.
+        let gap = 10u64;
+        let first_column = WAVEFORM_RING_LEN as u64 + gap;
+        waveforms.push(&WaveformBatch::new(
+            first_column,
+            1,
+            1,
+            quantized_pair(0.4, 0.4).to_vec(),
+        ));
+
+        let mut out = Vec::new();
+        let end = waveforms.snapshot_channel(0, &mut out);
+        assert_eq!(end, first_column + 1);
+        assert_eq!(out.len(), WAVEFORM_RING_LEN);
+
+        // Absolute indices [ring_end_before_gap, first_column) == [3600,
+        // 3610) are the gap; their offset into the oldest-first `out` is
+        // `index - (end - len)`.
+        let window_start = end - WAVEFORM_RING_LEN as u64;
+        for index in (WAVEFORM_RING_LEN as u64)..first_column {
+            let offset = (index - window_start) as usize;
+            assert_eq!(
+                out[offset],
+                waveform_column(0.0, 0.0),
+                "gap column at absolute index {index} must read as silence, not a stale echo"
+            );
+        }
+
+        // The freshly-written column at the tail must still read as the new
+        // data, not silence.
+        assert_eq!(out[WAVEFORM_RING_LEN - 1], waveform_column(0.4, 0.4));
+    }
+
+    #[test]
+    fn network_waveforms_reset_clears_every_channels_ring() {
+        let waveforms = NetworkWaveforms::default();
+        waveforms.push(&WaveformBatch::new(
+            0,
+            1,
+            1,
+            quantized_pair(-1.0, 1.0).to_vec(),
+        ));
+        waveforms.reset();
+        let mut out = Vec::new();
+        assert_eq!(waveforms.snapshot_channel(0, &mut out), 0);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn network_waveforms_push_ignores_a_channel_whose_data_is_truncated() {
+        let waveforms = NetworkWaveforms::default();
+        // Claims 2 channels but only carries data for one -- must not panic.
+        let batch = WaveformBatch::new(0, 2, 2, quantized_pair(-1.0, 1.0).to_vec());
+        waveforms.push(&batch);
+        let mut out = Vec::new();
+        // Channel 0 never got a full 2-column pair either (data.len() == 2,
+        // need 4), so nothing should have been written at all.
+        assert_eq!(waveforms.snapshot_channel(0, &mut out), 0);
+        assert!(out.is_empty());
+    }
+
+    fn waveform_batch(header: DatagramHeader, batch: &WaveformBatch) -> Vec<u8> {
+        encode_datagram(header, &batch.encode().expect("encode batch")).expect("encode datagram")
+    }
+
+    #[test]
+    fn handle_datagram_stores_a_waveform_batch() {
+        let (mut jitter, meters, timeline, waveforms, mut state) = helpers();
+        let batch = WaveformBatch::new(5, 1, 1, quantized_pair(-0.6, 0.6).to_vec());
+        let header = DatagramHeader::new(datagram_kind::WAVEFORM, 0, 240_000);
+        let datagram = waveform_batch(header, &batch);
+        handle_datagram(
+            &datagram,
+            &mut jitter,
+            &meters,
+            &timeline,
+            &waveforms,
+            &mut state,
+        );
+
+        let mut out = Vec::new();
+        let end = waveforms.snapshot_channel(0, &mut out);
+        assert_eq!(end, 6);
+        assert_eq!(out[WAVEFORM_RING_LEN - 1], waveform_column(-0.6, 0.6));
+        assert!(!state.logged_unknown_kind);
+    }
+
+    #[test]
+    fn handle_datagram_drops_a_stale_or_duplicate_waveform_datagram() {
+        let (mut jitter, meters, timeline, waveforms, mut state) = helpers();
+        let batch = WaveformBatch::new(0, 1, 1, quantized_pair(-1.0, 1.0).to_vec());
+        let fresh = DatagramHeader::new(datagram_kind::WAVEFORM, 3, 1_000);
+        handle_datagram(
+            &waveform_batch(fresh, &batch),
+            &mut jitter,
+            &meters,
+            &timeline,
+            &waveforms,
+            &mut state,
+        );
+
+        let stale = DatagramHeader::new(datagram_kind::WAVEFORM, 2, 500);
+        let stale_batch = WaveformBatch::new(1, 1, 1, quantized_pair(0.9, 0.9).to_vec());
+        handle_datagram(
+            &waveform_batch(stale, &stale_batch),
+            &mut jitter,
+            &meters,
+            &timeline,
+            &waveforms,
+            &mut state,
+        );
+
+        // The stale datagram's column must not have overwritten anything.
+        let mut out = Vec::new();
+        let end = waveforms.snapshot_channel(0, &mut out);
+        assert_eq!(end, 1, "a stale WAVEFORM datagram must not be applied");
+        assert_eq!(out[WAVEFORM_RING_LEN - 1], waveform_column(-1.0, 1.0));
     }
 }

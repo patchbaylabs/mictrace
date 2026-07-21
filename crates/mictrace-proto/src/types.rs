@@ -32,6 +32,9 @@
 //! [`LtcTimecode`], [`FeatureSample`] — see its own doc comment) don't,
 //! since plain construction ergonomics matter more than forward-compat for
 //! those and a real shape change there is a `PROTO_VER` bump either way.
+//! [`WaveformBatch`] (TODO M4.12) joins the `#[non_exhaustive]` group with
+//! [`MeterBatch`]/[`TimelineBatch`] — same "another datagram batch struct
+//! likely to grow" reasoning.
 
 use std::ops::Range;
 
@@ -490,6 +493,67 @@ impl TimelineBatch {
     }
 }
 
+/// Quantizes one waveform min/max sample (engine `f32`, bounded `-1..1`) to
+/// the wire's `i8` form (spec/03 §3.2 "Waveform streaming"): `round(clamp(x,
+/// -1, 1) * 127)`. At card size the resulting `±1/127` error is invisible,
+/// and it cuts wire cost 4× vs. sending raw `f32` pairs. The clamp means an
+/// out-of-range input (shouldn't happen — the engine's min/max are already
+/// bounded — but a defensive clamp costs nothing) never overflows `i8`:
+/// `127.0.round() as i8 == 127` and `(-127.0).round() as i8 == -127`, both
+/// well inside `i8`'s `-128..=127` range.
+pub fn quantize_waveform_sample(x: f32) -> i8 {
+    (x.clamp(-1.0, 1.0) * 127.0).round() as i8
+}
+
+/// Inverse of [`quantize_waveform_sample`]: `q / 127.0`.
+pub fn dequantize_waveform_sample(q: i8) -> f32 {
+    f32::from(q) / 127.0
+}
+
+/// spec/03 §3.2's `WAVEFORM` datagram payload (TODO M4.12): quantized
+/// signed min/max columns for every channel over one absolute column-index
+/// range. Sits after a [`crate::framing::DatagramHeader`] on the wire (same
+/// bare-struct convention as [`MeterBatch`]/[`TimelineBatch`] — see
+/// [`MeterBatch::encode`]'s doc comment — the header carries the
+/// timestamp/sequence, this struct just the data). `first_column` is the
+/// engine decimator's absolute column index (spec/02 §2.7, the same
+/// indexing `mictrace_server::engine_thread::LatestWaveforms` uses);
+/// receivers place columns by index, never by arrival order. `data` is
+/// channel-major and dense: channel 0's `cols` `(min, max)` pairs, then
+/// channel 1's, … for `channels` dense ids `0..channels` (no per-channel id
+/// is spent on the wire) — `data.len() == channels as usize * cols as
+/// usize * 2`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct WaveformBatch {
+    pub first_column: u64,
+    pub channels: u16,
+    pub cols: u8,
+    pub data: Vec<i8>,
+}
+
+impl WaveformBatch {
+    pub fn new(first_column: u64, channels: u16, cols: u8, data: Vec<i8>) -> Self {
+        Self {
+            first_column,
+            channels,
+            cols,
+            data,
+        }
+    }
+
+    /// See [`MeterBatch::encode`]'s doc comment — identical bare-struct
+    /// datagram-payload convention, kept consistent across all three
+    /// datagram kinds.
+    pub fn encode(&self) -> Result<Vec<u8>, ProtoError> {
+        Ok(postcard::to_allocvec(self)?)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        Ok(postcard::from_bytes(bytes)?)
+    }
+}
+
 /// `mictrace_engine::ltc::LtcTimecode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct LtcTimecode {
@@ -645,6 +709,59 @@ mod tests {
             postcard::to_allocvec(&batch).expect("postcard encode")
         );
         assert_eq!(TimelineBatch::decode(&bytes).expect("decode"), batch);
+    }
+
+    #[test]
+    fn waveform_batch_encode_decode_round_trips_bare_not_event_wrapped() {
+        let batch = WaveformBatch::new(1_000, 2, 2, vec![-127, 127, 0, 64, -10, 10, -1, 1]);
+        let bytes = batch.encode().expect("encode");
+        assert_eq!(
+            bytes,
+            postcard::to_allocvec(&batch).expect("postcard encode")
+        );
+        assert_eq!(WaveformBatch::decode(&bytes).expect("decode"), batch);
+    }
+
+    #[test]
+    fn quantize_waveform_sample_maps_the_bounds_and_zero_exactly() {
+        assert_eq!(quantize_waveform_sample(1.0), 127);
+        assert_eq!(quantize_waveform_sample(-1.0), -127);
+        assert_eq!(quantize_waveform_sample(0.0), 0);
+    }
+
+    #[test]
+    fn quantize_waveform_sample_clamps_out_of_range_input() {
+        assert_eq!(quantize_waveform_sample(5.0), 127);
+        assert_eq!(quantize_waveform_sample(-5.0), -127);
+        assert_eq!(quantize_waveform_sample(f32::INFINITY), 127);
+        assert_eq!(quantize_waveform_sample(f32::NEG_INFINITY), -127);
+    }
+
+    #[test]
+    fn dequantize_waveform_sample_is_the_inverse_of_quantize_at_the_bounds() {
+        assert_eq!(dequantize_waveform_sample(127), 1.0);
+        assert_eq!(dequantize_waveform_sample(-127), -1.0);
+        assert_eq!(dequantize_waveform_sample(0), 0.0);
+    }
+
+    #[test]
+    fn waveform_quantization_round_trip_error_is_bounded_by_one_step() {
+        // 1/127 is the quantizer's step size -- the round-trip error for
+        // any input in -1..=1 must never exceed half that step... but
+        // `round()` already guarantees the encoded value is the *nearest*
+        // step, so the bound this test locks in is a full step (1/127),
+        // matching spec/03 §3.2's "at card size the ±1/127 error is
+        // invisible" sizing claim.
+        let samples = [-1.0, -0.7, -0.33, -0.001, 0.0, 0.001, 0.33, 0.7, 1.0];
+        for &x in &samples {
+            let q = quantize_waveform_sample(x);
+            let back = dequantize_waveform_sample(q);
+            let err = (back - x).abs();
+            assert!(
+                err <= 1.0 / 127.0 + f32::EPSILON,
+                "round-trip error {err} for x={x} exceeds one quantization step"
+            );
+        }
     }
 
     #[test]

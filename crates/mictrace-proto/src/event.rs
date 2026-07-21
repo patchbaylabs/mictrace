@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::delta::StateDelta;
 use crate::error::ProtoError;
 use crate::types::{
-    AlertEvent, DeniedPermission, LtcFrame, MeterBatch, StateSnapshot, TimelineBatch,
+    AlertEvent, DeniedPermission, LtcFrame, MeterBatch, StateSnapshot, TimelineBatch, WaveformBatch,
 };
 
 /// Server → client (spec/03 §3.3). `Meters`/`Timeline` travel over
@@ -59,6 +59,16 @@ pub enum Event {
         permission: DeniedPermission,
         detail: String,
     },
+    /// ~60 col/s, datagram (spec/03 §3.2 "Waveform streaming"). Appended at
+    /// the end of the enum for the same in-place-v1-amendment reason
+    /// [`PairRequired`]'s doc comment explains above — no `PROTO_VER` bump,
+    /// existing variant discriminants and golden bytes are untouched. Like
+    /// `Meters`/`Timeline`, nothing on the wire ever actually constructs
+    /// this variant — the datagram payload is the **bare** `WaveformBatch`
+    /// (`net::broadcast`'s doc comment covers why) — it stays defined here
+    /// because control-stream `Event` is still "the shared message
+    /// vocabulary either transport carries" (this enum's own doc comment).
+    Waveform(WaveformBatch),
 }
 
 impl Event {
@@ -197,6 +207,15 @@ mod tests {
     #[test]
     fn pair_required_round_trips() {
         assert_round_trips(&Event::PairRequired);
+    }
+
+    #[test]
+    fn waveform_round_trips() {
+        assert_round_trips(&Event::Waveform(sample_waveform_batch()));
+    }
+
+    fn sample_waveform_batch() -> crate::types::WaveformBatch {
+        crate::types::WaveformBatch::new(1_000, 2, 2, vec![-127, 127, 0, 64, -10, 10, -1, 1])
     }
 
     #[test]

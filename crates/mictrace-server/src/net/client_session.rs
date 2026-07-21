@@ -59,7 +59,9 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::MissedTickBehavior;
 
 use crate::net::client::{self, ClientIdentity};
-use crate::net::client_audio::{self, AudioOut, AudioStats, NetworkMeters, NetworkTimeline};
+use crate::net::client_audio::{
+    self, AudioOut, AudioStats, NetworkMeters, NetworkTimeline, NetworkWaveforms,
+};
 use crate::net::clock_sync::{self, ClockEstimator};
 use crate::net::jitter::JitterStats;
 use crate::net::tofu::{TofuStore, TofuVerifier};
@@ -630,6 +632,10 @@ pub struct ClientSession {
     /// Bounded per-channel received timeline history (TODO M4.7), reset on
     /// every reconnect.
     network_timeline: NetworkTimeline,
+    /// Received per-channel waveform column ring (TODO M4.12), reset on
+    /// every reconnect — same eager-allocation, "empty until the pipeline
+    /// starts" shape as `network_meters`/`network_timeline`.
+    network_waveforms: NetworkWaveforms,
     /// This connection's clock-sync estimator (spec/03 §3.5, TODO M4.7) —
     /// same eager-allocation shape as `audio_out`, reset on every
     /// reconnect.
@@ -684,7 +690,7 @@ impl ClientSession {
 
         let state = Arc::new(Mutex::new(ClientSessionState::Connecting));
         let mirror = Arc::new(Mutex::new(None));
-        let (audio_out, audio_stats, network_meters, network_timeline) =
+        let (audio_out, audio_stats, network_meters, network_timeline, network_waveforms) =
             client_audio::new_handles();
         let clock_sync = ClockSync::default();
         let denial = DenialTracker::default();
@@ -698,6 +704,7 @@ impl ClientSession {
         let audio_stats_for_task = audio_stats.clone();
         let network_meters_for_task = network_meters.clone();
         let network_timeline_for_task = network_timeline.clone();
+        let network_waveforms_for_task = network_waveforms.clone();
         let clock_sync_for_task = clock_sync.clone();
         let denial_for_task = denial.clone();
         let join_handle = runtime.spawn(supervise(
@@ -714,6 +721,7 @@ impl ClientSession {
             audio_stats_for_task,
             network_meters_for_task,
             network_timeline_for_task,
+            network_waveforms_for_task,
             clock_sync_for_task,
             denial_for_task,
             pair_rx,
@@ -733,6 +741,7 @@ impl ClientSession {
             audio_stats,
             network_meters,
             network_timeline,
+            network_waveforms,
             clock_sync,
             denial,
         })
@@ -780,6 +789,15 @@ impl ClientSession {
     /// (TODO M4.7).
     pub fn network_timeline(&self) -> NetworkTimeline {
         self.network_timeline.clone()
+    }
+
+    /// This connection's received per-channel waveform column ring (TODO
+    /// M4.12) — `mictrace-desktop`'s client-mode card half-waveform row is
+    /// the eventual consumer, painted with the exact same
+    /// `card_waveform_amplitudes` path server mode uses (spec/05 §5.2's
+    /// "client-mode card parity").
+    pub fn network_waveforms(&self) -> NetworkWaveforms {
+        self.network_waveforms.clone()
     }
 
     /// This connection's clock-sync estimator (spec/03 §3.5, TODO M4.7) —
@@ -1174,6 +1192,7 @@ async fn run_once(
     audio_stats: &AudioStats,
     network_meters: &NetworkMeters,
     network_timeline: &NetworkTimeline,
+    network_waveforms: &NetworkWaveforms,
     clock_sync: &ClockSync,
     denial: &DenialTracker,
     pair_rx: &mut mpsc::UnboundedReceiver<String>,
@@ -1266,6 +1285,7 @@ async fn run_once(
             *mirror.lock().unwrap_or_else(|p| p.into_inner()) = Some(ClientMirror::seed(snapshot));
             network_meters.reset();
             network_timeline.reset();
+            network_waveforms.reset();
             audio_stats.reset();
             clock_sync.reset();
             denial.reset();
@@ -1318,6 +1338,7 @@ async fn run_once(
         audio_stats.clone(),
         network_meters.clone(),
         network_timeline.clone(),
+        network_waveforms.clone(),
     ));
 
     let outcome = connected_loop(
@@ -1384,6 +1405,7 @@ async fn supervise(
     audio_stats: AudioStats,
     network_meters: NetworkMeters,
     network_timeline: NetworkTimeline,
+    network_waveforms: NetworkWaveforms,
     clock_sync: ClockSync,
     denial: DenialTracker,
     mut pair_rx: mpsc::UnboundedReceiver<String>,
@@ -1409,6 +1431,7 @@ async fn supervise(
             &audio_stats,
             &network_meters,
             &network_timeline,
+            &network_waveforms,
             &clock_sync,
             &denial,
             &mut pair_rx,

@@ -1515,26 +1515,27 @@ async fn meters_and_timeline_broadcast_reach_a_connected_client_session() {
     let block_len = 240;
     let audio_taps = ClientAudioTaps::new(block_len);
 
-    let (engine_handle, meters, .., timeline, engine_clock) = mictrace_server::engine_thread::spawn(
-        device_rings,
-        patch,
-        1,
-        output,
-        48_000,
-        block_len,
-        mictrace_server::engine_thread::CARD_WAVEFORM_SECS,
-        mictrace_server::engine_thread::SharedSelection::default(),
-        vec![],
-        mictrace_server::engine_thread::TransportControl::default(),
-        audio_taps.clone(),
-    );
+    let (engine_handle, meters, _, _, _, waveforms, _, timeline, engine_clock) =
+        mictrace_server::engine_thread::spawn(
+            device_rings,
+            patch,
+            1,
+            output,
+            48_000,
+            block_len,
+            mictrace_server::engine_thread::CARD_WAVEFORM_SECS,
+            mictrace_server::engine_thread::SharedSelection::default(),
+            vec![],
+            mictrace_server::engine_thread::TransportControl::default(),
+            audio_taps.clone(),
+        );
 
     let clock: Arc<dyn ClockSource> = Arc::new(engine_clock);
     let server = start_test_server_with_audio_taps_and_clock(store.clone(), audio_taps, clock);
-    // The T3 broadcast task (TODO M4.7) -- separate call from `spawn`
-    // itself, per `NetworkServer::spawn_meter_timeline_broadcast`'s doc
-    // comment.
-    server.spawn_meter_timeline_broadcast(meters, timeline);
+    // The T3 broadcast task (TODO M4.7 + M4.12) -- separate call from
+    // `spawn` itself, per `NetworkServer::spawn_meter_timeline_broadcast`'s
+    // doc comment.
+    server.spawn_meter_timeline_broadcast(meters, timeline, waveforms);
 
     let session = ClientSession::connect(
         loopback_addr(&server),
@@ -1610,6 +1611,121 @@ async fn meters_and_timeline_broadcast_reach_a_connected_client_session() {
     assert!(
         rows[0].clock > 0,
         "expected a nonzero server-clock timestamp on the timeline row"
+    );
+
+    tokio::task::spawn_blocking(move || drop(session))
+        .await
+        .expect("ClientSession drop must not panic");
+    tokio::task::spawn_blocking(move || server.shutdown())
+        .await
+        .expect("shutdown must not panic");
+    engine_handle.stop();
+}
+
+/// TODO M4.12, spec/03 §3.2 "Waveform streaming": same real
+/// `engine_thread` + `NetworkServer` + `spawn_meter_timeline_broadcast` +
+/// `ClientSession` rig as
+/// `meters_and_timeline_broadcast_reach_a_connected_client_session` above,
+/// this time confirming the client's received `NetworkWaveforms` columns
+/// are index-aligned with the server's own `LatestWaveforms` end (allowing
+/// for the small in-flight lag a real network hop introduces — the client
+/// must never read as *ahead* of the server, only a little behind) and
+/// carry real, non-silent audio.
+#[tokio::test]
+async fn waveform_broadcast_reaches_a_connected_client_session_index_aligned() {
+    let store = PairedClientsStore::load_or_default_at(None);
+    let identity = paired_client_identity(&store, "Waveform Tester", ClientKind::Desktop);
+
+    // A loud, sustained tone -- same signal shape as the meters/timeline
+    // test's, so received columns are non-silent.
+    let device_rings: Vec<Arc<mictrace_engine::ring::SampleRing>> =
+        vec![Arc::new(mictrace_engine::ring::SampleRing::new(1 << 21))];
+    for i in 0..960_000u32 {
+        let sample = (std::f32::consts::TAU * 220.0 * i as f32 / 48_000.0).sin() * 0.6;
+        device_rings[0].push(sample);
+    }
+    let mut patch = mictrace_core::patch::Patch::new();
+    patch.map_one_to_one(1);
+    let patch = Arc::new(Mutex::new(patch));
+    let output = Arc::new(mictrace_server::capture::OutputRings::new(4096));
+    let block_len = 240;
+    let audio_taps = ClientAudioTaps::new(block_len);
+
+    let (engine_handle, meters, _, _, _, waveforms, _, timeline, engine_clock) =
+        mictrace_server::engine_thread::spawn(
+            device_rings,
+            patch,
+            1,
+            output,
+            48_000,
+            block_len,
+            mictrace_server::engine_thread::CARD_WAVEFORM_SECS,
+            mictrace_server::engine_thread::SharedSelection::default(),
+            vec![],
+            mictrace_server::engine_thread::TransportControl::default(),
+            audio_taps.clone(),
+        );
+
+    let clock: Arc<dyn ClockSource> = Arc::new(engine_clock);
+    let server = start_test_server_with_audio_taps_and_clock(store.clone(), audio_taps, clock);
+    server.spawn_meter_timeline_broadcast(meters, timeline, waveforms.clone());
+
+    let session = ClientSession::connect(
+        loopback_addr(&server),
+        identity,
+        Arc::new(resolve_verifier(None, &TofuStore::load_or_default_at(None))),
+        None,
+        "Waveform Tester".into(),
+        None,
+        PROTO_VER,
+    )
+    .expect("build client session");
+
+    let state = wait_for_state(&session, |s| {
+        matches!(
+            s,
+            ClientSessionState::Connected { .. } | ClientSessionState::Failed { .. }
+        )
+    })
+    .await;
+    assert!(
+        matches!(state, ClientSessionState::Connected { .. }),
+        "expected Connected, got {state:?}"
+    );
+
+    let network_waveforms = session.network_waveforms();
+    let mut columns = Vec::new();
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    let mut client_end = 0u64;
+    while client_end == 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        client_end = network_waveforms.snapshot_channel(0, &mut columns);
+    }
+    assert!(
+        client_end > 0,
+        "expected waveform columns within the timeout"
+    );
+
+    // Index alignment: the client's absolute column index must never read
+    // ahead of the server's own `LatestWaveforms` end, and shouldn't lag it
+    // by more than a generous few seconds' worth of columns (60 col/s) even
+    // on a loaded CI box.
+    let mut server_out = Vec::new();
+    let server_end = waveforms.snapshot_channel(0, &mut server_out);
+    assert!(
+        client_end <= server_end,
+        "client end {client_end} must never be ahead of the server's own end {server_end}"
+    );
+    assert!(
+        server_end.saturating_sub(client_end) < 600,
+        "client end {client_end} fell too far behind server end {server_end}"
+    );
+
+    // Confirms this is real synthesized-tone data, not just the ring's
+    // default-initialized silent baseline.
+    assert!(
+        columns.iter().any(|c| c.max - c.min > 0.01),
+        "expected at least one non-silent waveform column"
     );
 
     tokio::task::spawn_blocking(move || drop(session))
@@ -1913,16 +2029,17 @@ async fn reconnect_after_server_restart_reaches_connected_and_restores_selection
         .expect("server2 shutdown must not panic");
 }
 
-/// TODO M4.8's epoch-reset design decision: a fresh `Welcome` (a reconnect
-/// included) clears `NetworkMeters`/`NetworkTimeline`/the clock estimator
-/// so stale pre-restart data can never be mistaken for the new epoch's.
-/// Feeds real meter/timeline data to the client before the restart (via a
-/// real `engine_thread` + `spawn_meter_timeline_broadcast`, same rig
+/// TODO M4.8/M4.12's epoch-reset design decision: a fresh `Welcome` (a
+/// reconnect included) clears `NetworkMeters`/`NetworkTimeline`/
+/// `NetworkWaveforms`/the clock estimator so stale pre-restart data can
+/// never be mistaken for the new epoch's. Feeds real meter/timeline/
+/// waveform data to the client before the restart (via a real
+/// `engine_thread` + `spawn_meter_timeline_broadcast`, same rig
 /// `meters_and_timeline_broadcast_reach_a_connected_client_session` uses),
 /// confirms it actually arrived, then restarts the server *without* wiring
 /// up a new broadcast task on the second one — so if the reset didn't
-/// happen, the pre-restart snapshot/rows would still be sitting there
-/// after reconnecting; if it did, they read empty until something new
+/// happen, the pre-restart snapshot/rows/columns would still be sitting
+/// there after reconnecting; if it did, they read empty until something new
 /// arrives (which, in this test, never does).
 #[tokio::test]
 async fn reconnect_resets_meters_timeline_and_clock_estimator_to_a_fresh_epoch() {
@@ -1949,19 +2066,20 @@ async fn reconnect_resets_meters_timeline_and_clock_estimator_to_a_fresh_epoch()
     let block_len = 240;
     let audio_taps = ClientAudioTaps::new(block_len);
 
-    let (engine_handle, meters, .., timeline, engine_clock) = mictrace_server::engine_thread::spawn(
-        device_rings,
-        patch,
-        1,
-        output,
-        48_000,
-        block_len,
-        mictrace_server::engine_thread::CARD_WAVEFORM_SECS,
-        mictrace_server::engine_thread::SharedSelection::default(),
-        vec![],
-        mictrace_server::engine_thread::TransportControl::default(),
-        audio_taps.clone(),
-    );
+    let (engine_handle, meters, _, _, _, waveforms, _, timeline, engine_clock) =
+        mictrace_server::engine_thread::spawn(
+            device_rings,
+            patch,
+            1,
+            output,
+            48_000,
+            block_len,
+            mictrace_server::engine_thread::CARD_WAVEFORM_SECS,
+            mictrace_server::engine_thread::SharedSelection::default(),
+            vec![],
+            mictrace_server::engine_thread::TransportControl::default(),
+            audio_taps.clone(),
+        );
     let clock: Arc<dyn ClockSource> = Arc::new(engine_clock);
     let server1 = NetworkServer::spawn(
         NetworkConfig {
@@ -1978,7 +2096,7 @@ async fn reconnect_resets_meters_timeline_and_clock_estimator_to_a_fresh_epoch()
     )
     .expect("server1 must bind on an OS-chosen ephemeral port");
     let port = server1.local_addr().port();
-    server1.spawn_meter_timeline_broadcast(meters, timeline);
+    server1.spawn_meter_timeline_broadcast(meters, timeline, waveforms);
 
     let tofu_store = TofuStore::load_or_default_at(None);
     let verifier = Arc::new(resolve_verifier(None, &tofu_store));
@@ -2013,6 +2131,17 @@ async fn reconnect_resets_meters_timeline_and_clock_estimator_to_a_fresh_epoch()
     assert!(
         !rows.is_empty(),
         "expected pre-restart timeline data to have arrived"
+    );
+    let network_waveforms = session.network_waveforms();
+    let mut columns = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while network_waveforms.snapshot_channel(0, &mut columns) == 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_ne!(
+        network_waveforms.snapshot_channel(0, &mut columns),
+        0,
+        "expected pre-restart waveform columns to have arrived"
     );
     let clock_sync = session.clock_sync();
     wait_until(TEST_TIMEOUT, || clock_sync.rtt_stats().is_some()).await;
@@ -2060,6 +2189,15 @@ async fn reconnect_resets_meters_timeline_and_clock_estimator_to_a_fresh_epoch()
         rows_after.is_empty(),
         "a fresh Welcome must reset NetworkTimeline, not carry the previous epoch's rows forward"
     );
+    let mut columns_after = Vec::new();
+    assert_eq!(
+        session
+            .network_waveforms()
+            .snapshot_channel(0, &mut columns_after),
+        0,
+        "a fresh Welcome must reset NetworkWaveforms, not carry the previous epoch's columns forward"
+    );
+    assert!(columns_after.is_empty());
     // The clock estimator's reset (`ClockSync::reset`, called from the same
     // `run_once` epoch-reset block as the two assertions above) is *not*
     // asserted here as "still None" -- `tokio::time::interval`'s first

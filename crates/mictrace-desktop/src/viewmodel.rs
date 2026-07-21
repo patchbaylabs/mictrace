@@ -824,6 +824,75 @@ mod tests {
         assert!(out.is_empty());
     }
 
+    /// TODO M4.12, spec/05 §5.2's "client-mode card parity": unlike
+    /// `NetworkTimeline` (a compacting `VecDeque`, TODO M4.11's own
+    /// root-cause bug), `NetworkWaveforms` is a fixed, index-addressed ring
+    /// — the exact shape `engine_thread::LatestWaveforms::snapshot_channel`
+    /// itself is (oldest column first, right edge = now, unwritten/evicted
+    /// positions read `{0.0, 0.0}`) — so there's no reshaping function to
+    /// test here the way `timeline_points_from_network` needed one; the
+    /// parity claim is that a real, populated `NetworkWaveforms` snapshot
+    /// feeds `card_waveform_amplitudes` identically to a hand-built
+    /// window shaped exactly the way the server-side ring's own tests
+    /// (`engine_thread::tests::latest_waveforms_snapshot_is_oldest_first_
+    /// with_silent_left_padding`) already establish it behaves.
+    #[test]
+    fn network_waveforms_snapshot_feeds_card_waveform_amplitudes_with_the_same_shape_a_server_side_snapshot_does(
+    ) {
+        use mictrace_server::net::client_audio::{NetworkWaveforms, WAVEFORM_RING_LEN};
+
+        // A young connection: only a handful of columns received so far,
+        // starting partway into the ring (absolute index 10, not 0) --
+        // exercises the same "silent left padding" shape a young
+        // server-side session's `LatestWaveforms::snapshot_channel` window
+        // has.
+        let received: Vec<WaveformColumn> = (0..5)
+            .map(|i| column(-0.1 * (i as f32 + 1.0), 0.1 * (i as f32 + 1.0)))
+            .collect();
+        let mut data = Vec::new();
+        for c in &received {
+            data.push(mictrace_proto::quantize_waveform_sample(c.min));
+            data.push(mictrace_proto::quantize_waveform_sample(c.max));
+        }
+        let batch = mictrace_proto::WaveformBatch::new(10, 1, received.len() as u8, data);
+
+        let network = NetworkWaveforms::default();
+        network.push(&batch);
+        let mut client_columns = Vec::new();
+        let end = network.snapshot_channel(0, &mut client_columns);
+        assert_eq!(end, 15);
+        assert_eq!(client_columns.len(), WAVEFORM_RING_LEN);
+
+        // The equivalent server-shaped window: same fixed length, silent
+        // left padding, the same 5 received columns (dequantized through
+        // the identical lossy round trip) pinned to the right edge --
+        // exactly `LatestWaveforms::snapshot_channel`'s own documented
+        // contract.
+        let mut server_columns = vec![column(0.0, 0.0); WAVEFORM_RING_LEN];
+        for (i, c) in received.iter().enumerate() {
+            let dequantized = column(
+                mictrace_proto::dequantize_waveform_sample(
+                    mictrace_proto::quantize_waveform_sample(c.min),
+                ),
+                mictrace_proto::dequantize_waveform_sample(
+                    mictrace_proto::quantize_waveform_sample(c.max),
+                ),
+            );
+            server_columns[WAVEFORM_RING_LEN - received.len() + i] = dequantized;
+        }
+        assert_eq!(
+            client_columns, server_columns,
+            "a NetworkWaveforms snapshot must be shaped exactly like a server-side LatestWaveforms one"
+        );
+
+        let width_px = 64;
+        let mut client_amps = Vec::new();
+        let mut server_amps = Vec::new();
+        card_waveform_amplitudes(&client_columns, width_px, &mut client_amps);
+        card_waveform_amplitudes(&server_columns, width_px, &mut server_amps);
+        assert_eq!(client_amps, server_amps);
+    }
+
     #[test]
     fn scrub_window_amplitude_keeps_sign_unlike_the_cards_unipolar_view() {
         // Same negative-dominated column as the unipolar test above, but the

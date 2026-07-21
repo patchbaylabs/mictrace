@@ -194,6 +194,71 @@ impl LatestWaveforms {
         }
         slot.end
     }
+
+    /// Channel count this window was sized for — `net::broadcast`'s
+    /// `WAVEFORM` arm (TODO M4.12) needs this to reshape [`columns_since`]'s
+    /// flat channel-major `out` buffer back into per-channel slices before
+    /// chunking it into datagrams: the encoded `mictrace_proto::
+    /// WaveformBatch` doesn't carry per-channel ids (spec/03 §3.2), so
+    /// sender and receiver must agree on the same dense `0..channels`
+    /// indexing [`new`](Self::new) established.
+    pub fn channel_count(&self) -> usize {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).len()
+    }
+
+    /// Broadcast-task reader (TODO M4.12, spec/03 §3.2 "Waveform
+    /// streaming"): copies up to `max_cols` newly completed columns
+    /// starting at absolute index `first_column`, for **every** channel,
+    /// channel-major (channel 0's columns, then channel 1's, …), into `out`
+    /// — the exact layout `mictrace_proto::WaveformBatch::data` wants.
+    /// Returns the current end: one past the newest column index every
+    /// channel has completed (the *min* of each channel's own `end`, not
+    /// the max — a column isn't "ready to send" until every channel has
+    /// actually published it; in practice every channel's decimator
+    /// advances on the same tick, so this is exact, not an approximation,
+    /// mirroring [`LatestTimeline::latest_row`]'s identical "channels roll
+    /// over together" note). `max_cols` bounds how many columns are
+    /// actually copied — the caller (`net::broadcast`) chunks those into
+    /// multiple ≤2-column datagrams per spec/03's MTU rule — but the
+    /// returned end reflects the true current end regardless of how much
+    /// `max_cols` truncated, so a caller can still detect (and catch up on)
+    /// a large backlog with a small `max_cols`. `first_column` older than
+    /// what any channel's ring still retains reads as the silent baseline
+    /// `{0.0, 0.0}` (this struct's own eviction convention, same as
+    /// [`snapshot_channel`](Self::snapshot_channel)'s unwritten-slot
+    /// reading) rather than stale wrapped-around ring contents. The lock
+    /// brackets only this O(channels · min(max_cols, pending)) copy — no
+    /// encoding happens while it's held, same short-hold discipline
+    /// [`append`](Self::append) already follows.
+    pub fn columns_since(
+        &self,
+        first_column: u64,
+        max_cols: usize,
+        out: &mut Vec<WaveformColumn>,
+    ) -> u64 {
+        out.clear();
+        let slots = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let end = slots.iter().map(|slot| slot.end).min().unwrap_or(0);
+        let take = end.saturating_sub(first_column).min(max_cols as u64);
+        for slot in slots.iter() {
+            let len = slot.columns.len() as u64;
+            for k in 0..take {
+                let index = first_column + k;
+                // Valid only inside this channel's retained window,
+                // [slot.end - len, slot.end) -- anything else (not yet
+                // published by this channel, or evicted by wraparound)
+                // reads as silence rather than stale ring contents from a
+                // completely different absolute index.
+                let column = if index < slot.end && slot.end - index <= len {
+                    slot.columns[(index % len) as usize]
+                } else {
+                    WaveformColumn { min: 0.0, max: 0.0 }
+                };
+                out.push(column);
+            }
+        }
+        end
+    }
 }
 
 /// A silent, no-fault `TimelinePoint` — what an unwritten [`TimelineSlot`]
@@ -1002,6 +1067,91 @@ mod tests {
         // Stale contents must be cleared even when the channel is unknown.
         let mut out = vec![column(1.0, 1.0)];
         assert_eq!(waveforms.snapshot_channel(7, &mut out), 0);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn latest_waveforms_channel_count_matches_new() {
+        let waveforms = LatestWaveforms::new(5, CARD_WAVEFORM_SECS);
+        assert_eq!(waveforms.channel_count(), 5);
+    }
+
+    #[test]
+    fn columns_since_returns_channel_major_layout_and_end() {
+        let waveforms = LatestWaveforms::new(2, CARD_WAVEFORM_SECS);
+        waveforms.append(0, 0, &[column(-0.1, 0.1), column(-0.2, 0.2)]);
+        waveforms.append(1, 0, &[column(-0.3, 0.3), column(-0.4, 0.4)]);
+
+        let mut out = Vec::new();
+        let end = waveforms.columns_since(0, 10, &mut out);
+        assert_eq!(end, 2);
+        // Channel-major: channel 0's 2 columns, then channel 1's 2.
+        assert_eq!(
+            out,
+            vec![
+                column(-0.1, 0.1),
+                column(-0.2, 0.2),
+                column(-0.3, 0.3),
+                column(-0.4, 0.4),
+            ]
+        );
+    }
+
+    #[test]
+    fn columns_since_caps_the_copy_at_max_cols_but_still_reports_the_true_end() {
+        let waveforms = LatestWaveforms::new(1, CARD_WAVEFORM_SECS);
+        for i in 0..10u64 {
+            waveforms.append(0, i, &[column(-(i as f32), i as f32)]);
+        }
+
+        let mut out = Vec::new();
+        let end = waveforms.columns_since(0, 3, &mut out);
+        assert_eq!(end, 10, "end reflects the true backlog, not the copy cap");
+        assert_eq!(
+            out,
+            vec![column(0.0, 0.0), column(-1.0, 1.0), column(-2.0, 2.0)]
+        );
+    }
+
+    #[test]
+    fn columns_since_reads_evicted_columns_as_silent() {
+        // A 1 s window (60 columns) so eviction is reachable without a huge loop.
+        let waveforms = LatestWaveforms::new(1, 1);
+        let total = 70u64;
+        for i in 0..total {
+            waveforms.append(0, i, &[column(-1.0, 1.0)]);
+        }
+
+        // Column 0 is long since evicted (window only retains the newest 60).
+        let mut out = Vec::new();
+        let end = waveforms.columns_since(0, 5, &mut out);
+        assert_eq!(end, total);
+        assert_eq!(
+            out,
+            vec![column(0.0, 0.0); 5],
+            "columns older than the retained window must read as silent, not stale wrapped data"
+        );
+    }
+
+    #[test]
+    fn columns_since_end_is_the_min_across_channels_not_the_max() {
+        let waveforms = LatestWaveforms::new(2, CARD_WAVEFORM_SECS);
+        waveforms.append(0, 0, &[column(-1.0, 1.0); 10]);
+        waveforms.append(1, 0, &[column(-1.0, 1.0); 4]);
+
+        let mut out = Vec::new();
+        let end = waveforms.columns_since(0, 100, &mut out);
+        assert_eq!(end, 4, "a column isn't ready until every channel has it");
+        // Only 4 columns' worth per channel should have been copied.
+        assert_eq!(out.len(), 2 * 4);
+    }
+
+    #[test]
+    fn columns_since_before_any_publish_returns_empty_with_zero_end() {
+        let waveforms = LatestWaveforms::new(2, CARD_WAVEFORM_SECS);
+        let mut out = vec![column(1.0, 1.0)];
+        let end = waveforms.columns_since(0, 10, &mut out);
+        assert_eq!(end, 0);
         assert!(out.is_empty());
     }
 

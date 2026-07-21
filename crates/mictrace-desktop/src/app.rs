@@ -1900,14 +1900,19 @@ impl MictraceApp {
                         audio_taps.clone(),
                     ) {
                         Ok(server) => {
-                            // Meters/timeline datagram broadcast (spec/03
-                            // §3.2, TODO M4.7): its own T3 task on the
-                            // server's runtime, fed the *same* `meters`/
-                            // `timeline` handles the local UI reads —
-                            // see `NetworkServer::spawn_meter_timeline_
-                            // broadcast`'s doc comment for why this is a
-                            // separate call rather than folded into `spawn`.
-                            server.spawn_meter_timeline_broadcast(meters.clone(), timeline.clone());
+                            // Meters/timeline/waveform datagram broadcast
+                            // (spec/03 §3.2, TODO M4.7 + M4.12): its own T3
+                            // task on the server's runtime, fed the *same*
+                            // `meters`/`timeline`/`waveforms` handles the
+                            // local UI reads — see `NetworkServer::
+                            // spawn_meter_timeline_broadcast`'s doc comment
+                            // for why this is a separate call rather than
+                            // folded into `spawn`.
+                            server.spawn_meter_timeline_broadcast(
+                                meters.clone(),
+                                timeline.clone(),
+                                waveforms.clone(),
+                            );
                             Some(server)
                         }
                         Err(err) => {
@@ -3633,11 +3638,21 @@ impl MictraceApp {
                             .waveforms
                             .snapshot_channel(card.channel, &mut self.waveform_columns);
                         let width_px = rect.width().round().max(1.0) as usize;
-                        card_waveform_amplitudes(
-                            &self.waveform_columns,
-                            width_px,
-                            &mut self.waveform_amps,
-                        );
+                        // `LatestWaveforms` is sized to the session's full
+                        // replay window (M2.2's `--replay-seconds`, default
+                        // 300 s), not the card's ~60 s view (this struct's
+                        // own doc comment: "the card takes only the newest
+                        // CARD_WAVEFORM_COLUMNS") -- slice to just that
+                        // newest slice before re-decimating, or a longer
+                        // replay window silently time-zooms this card out
+                        // relative to the client-mode card's fixed ~60 s
+                        // `NetworkWaveforms` ring (spec/05 §5.2's
+                        // client-mode card parity).
+                        let newest = &self.waveform_columns[self
+                            .waveform_columns
+                            .len()
+                            .saturating_sub(CARD_WAVEFORM_COLUMNS)..];
+                        card_waveform_amplitudes(newest, width_px, &mut self.waveform_amps);
                         let count = self.waveform_amps.len().max(1) as f32;
                         let stroke =
                             egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(120, 200, 140));
@@ -3817,15 +3832,19 @@ impl MictraceApp {
         }
     }
 
-    /// Client mode's channel card (TODO M4.8, spec/05 §5.2's client-mode
-    /// design decisions) — the network-fed analog of [`show_card`]:
+    /// Client mode's channel card (TODO M4.8/M4.12, spec/05 §5.2's
+    /// client-mode design decisions) — the network-fed analog of
+    /// [`show_card`]:
     /// - Meters (RMS bar/peak/clip) come from `card`
     ///   (`viewmodel::build_network_channel_cards`, joined against the
     ///   latest `MeterBatch`), dimmed when `card.stale`.
-    /// - **No half-waveform row** — waveform frames aren't streamed
-    ///   (spec/03 §3.2's datagram table has no waveform row at all); a
-    ///   subtle "no waveform (remote)" label fills that space instead of
-    ///   leaving it blank.
+    /// - **Half-waveform row** (TODO M4.12): painted *identically* to
+    ///   [`show_card`]'s own — snapshot into the same reused
+    ///   `self.waveform_columns` scratch, `card_waveform_amplitudes`,
+    ///   same green line-segment painting — just fed from
+    ///   `client_session.network_waveforms()` instead of the local session's
+    ///   `LatestWaveforms`. Dims the same way the meter bar does when
+    ///   `card.stale` (spec/05 §5.2's client-mode design decision).
     /// - The FD sparkline reuses `fd_amplitudes` fed from
     ///   `client_session.network_timeline()`, same painting code
     ///   [`show_card`] uses for the server-mode series.
@@ -3897,22 +3916,54 @@ impl MictraceApp {
                         ui.small("⚠ stale (network)");
                     }
 
+                    // Half-waveform (TODO M4.12, spec/05 §5.2's "client-mode
+                    // card parity"): painted identically to `show_card`'s
+                    // own half-waveform row — same reused scratch buffers,
+                    // same re-decimation, same green line-segments — just
+                    // fed from `client_session.network_waveforms()` instead
+                    // of the local session's `LatestWaveforms`, and dimmed
+                    // like the meter bar above when `card.stale`.
                     let fd_sparkline_height: f32 = 12.0;
-                    let placeholder_height =
+                    let waveform_height =
                         (ui.available_height() - fd_sparkline_height - CARD_SPACING).max(16.0);
                     let (rect, _resp) = ui.allocate_exact_size(
-                        egui::vec2(content_size, placeholder_height),
+                        egui::vec2(content_size, waveform_height),
                         egui::Sense::hover(),
                     );
                     ui.painter()
                         .rect_filled(rect, 2.0, egui::Color32::from_gray(28));
-                    ui.painter().text(
-                        rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "no waveform (remote)",
-                        egui::FontId::proportional(11.0),
-                        ui.visuals().weak_text_color(),
-                    );
+                    if let Some(session) = &self.client_session {
+                        session
+                            .network_waveforms()
+                            .snapshot_channel(card.channel as u16, &mut self.waveform_columns);
+                        let width_px = rect.width().round().max(1.0) as usize;
+                        card_waveform_amplitudes(
+                            &self.waveform_columns,
+                            width_px,
+                            &mut self.waveform_amps,
+                        );
+                        let count = self.waveform_amps.len().max(1) as f32;
+                        let stroke_color = if card.stale {
+                            egui::Color32::from_rgb(60, 100, 70)
+                        } else {
+                            egui::Color32::from_rgb(120, 200, 140)
+                        };
+                        let stroke = egui::Stroke::new(1.0_f32, stroke_color);
+                        for (i, &amp) in self.waveform_amps.iter().enumerate() {
+                            let height = amp.clamp(0.0, 1.0) * (rect.height() - 1.0);
+                            if height <= 0.0 {
+                                continue;
+                            }
+                            let x = rect.left() + (i as f32 + 0.5) * rect.width() / count;
+                            ui.painter().line_segment(
+                                [
+                                    egui::pos2(x, rect.bottom()),
+                                    egui::pos2(x, rect.bottom() - height),
+                                ],
+                                stroke,
+                            );
+                        }
+                    }
 
                     // FD sparkline: same painting code as `show_card`'s,
                     // fed from the client-mode timeline store instead of

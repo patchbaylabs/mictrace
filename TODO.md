@@ -1317,7 +1317,7 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       as the silent point), with 5 tests incl. an `fd_amplitudes` parity check
       against a server-shaped window. Implemented by a Sonnet 5 subagent;
       reviewed by Fable agents (workflow).)_
-- [ ] **M4.12** Waveform streaming: `WAVEFORM = 4` datagrams (quantized i8 min/max
+- [x] (2026-07-21) **M4.12** Waveform streaming: `WAVEFORM = 4` datagrams (quantized i8 min/max
       columns, all channels), client-side column ring, card half-waveform row in
       client mode (03 §3.2 "Waveform streaming", 05 §5.2's client-mode card parity)
       _(Closes M4.8's doc'd "no waveform row (not streamed)" gap. Design is fixed
@@ -1341,7 +1341,27 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       golden bytes + quantization bounds, loopback integration (real
       engine_thread → NetworkServer → ClientSession, columns arrive
       index-aligned), epoch-reset case. Timeline/scrub windows stay
-      server-mode-only — replay needs `RequestReplay`, out of scope.)_
+      server-mode-only — replay needs `RequestReplay`, out of scope.
+      Landed 2026-07-21 exactly per the spec/03 §3.2 wire design: proto grew
+      `datagram_kind::WAVEFORM = 4`, bare `WaveformBatch` encode/decode, and
+      `quantize/dequantize_waveform_sample`, with `Event::Waveform` appended
+      last (existing goldens untouched, two new ones added); the server got
+      `LatestWaveforms::columns_since` (short lock hold, end = min across
+      channels, evicted columns read silent) feeding a third ~33 ms broadcast
+      arm with the > 60-column catch-up jump and ≤ 2-column datagrams; the
+      client got `NetworkWaveforms` — a fixed 3600-column (60 s) per-channel
+      ring addressed by absolute index, not a compacting deque (M4.11's
+      lesson) — reset on every fresh Welcome; and the client-mode card's
+      "no waveform (remote)" placeholder became the real half-waveform row on
+      the server-mode paint path, dimmed when stale. Doc-worthy deviations:
+      `NetworkWaveforms::push` is `pub` (unlike its Network* siblings) so the
+      desktop parity test can feed a real instance, and the ring is fixed at
+      60 s to match the card window regardless of the server's
+      `--replay-seconds`. 25 new tests (proto goldens/quantization, server
+      `columns_since`, client ring, an index-alignment loopback, a desktop
+      parity check) plus waveform assertions added to the epoch-reset
+      loopback. Implemented by a Sonnet 5 subagent; reviewed by a three-lens
+      Fable panel (workflow).)_
 
 **Gate:** 07 §M4 acceptance (M4.10).
 
