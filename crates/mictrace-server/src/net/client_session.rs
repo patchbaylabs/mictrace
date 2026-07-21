@@ -852,7 +852,19 @@ impl Drop for ClientSession {
         }
         if let Some(runtime) = self.runtime.take() {
             if let Some(handle) = self.join_handle.take() {
-                let _ = runtime.block_on(tokio::time::timeout(SHUTDOWN_GRACE, handle));
+                // `tokio::time::timeout(...)` eagerly registers its `Sleep`
+                // with the *current* thread's reactor at construction time,
+                // not lazily on first poll — calling it directly as a
+                // `block_on` argument evaluates it on the calling thread
+                // before any runtime context is entered, panicking with "no
+                // reactor running" whenever this drop runs on a thread with
+                // no ambient tokio context (e.g. `mictrace-desktop`'s UI
+                // thread replacing an old `ClientSession`). Wrapping it in
+                // an async block defers construction to first-poll time,
+                // which happens inside `block_on` after it has entered
+                // this runtime.
+                let _ =
+                    runtime.block_on(async { tokio::time::timeout(SHUTDOWN_GRACE, handle).await });
             }
             runtime.shutdown_timeout(SHUTDOWN_GRACE);
         }
