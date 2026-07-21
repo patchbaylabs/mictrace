@@ -77,6 +77,53 @@ const CARD_SPACING: f32 = 6.0;
 /// refreshing them at this interval makes the readout advance at one
 /// consistent rate no matter how often the window itself repaints.
 const DIAGNOSTICS_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
+/// Cadence for the state-hash desync check's broadcast (spec/03, TODO
+/// M4.5) — see `MictraceApp::publish_network_state`'s doc comment for the
+/// per-broadcast cost reasoning that makes this interval, not "every
+/// frame", the right choice (unlike the snapshot publish itself, which
+/// *does* run every frame).
+const HASH_BROADCAST_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Which side of the identical command path (spec/04 §4.6, TODO M4.5)
+/// originated a `Command` passed to [`MictraceApp::dispatch_command`] — the
+/// desktop app's own local UI (alerts panel Ack/Dismiss/"Ack all", Timeline
+/// "Create mark", Patch Editor channel rename), or a connected client.
+///
+/// **M4.9's insertion point**: a `Client` origin's command should be
+/// checked against that client's `mark`/`edit` permission (spec/03 §3.6)
+/// before `dispatch_command` applies it — nothing gates on that yet, this
+/// is exactly the "leave the match arm structure ready" doc-marked spot
+/// M4.2 left for M4.3's pairing gate, repeated here for permission
+/// enforcement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommandOrigin {
+    Server,
+    Client(mictrace_server::net::ClientId),
+}
+
+/// Encodes `payload` into `Event::Delta` and broadcasts it to every
+/// connected client via that connection's bounded outbound event queue
+/// (spec/03 §3.2, TODO M4.5). A free function (rather than a `MictraceApp`
+/// method) so call sites already holding a live `&mut AudioSession` borrow
+/// (`evaluate_alerts`) can pass `session.network.as_ref()` straight through
+/// without re-borrowing `self` — a `self.broadcast_delta(..)` method call
+/// there would conflict with that still-live `&mut self.audio` borrow. A
+/// no-op when `network` is `None` (no session running, or its
+/// `NetworkServer` failed to bind).
+fn broadcast_delta_via_network(
+    network: Option<&mictrace_server::net::NetworkServer>,
+    payload: mictrace_proto::DeltaPayload,
+) {
+    let Some(network) = network else {
+        return;
+    };
+    match mictrace_proto::StateDelta::encode(&payload) {
+        Ok(delta) => network
+            .registry()
+            .broadcast_event(mictrace_proto::Event::Delta(delta)),
+        Err(err) => tracing::warn!(error = %err, "failed to encode delta for broadcast"),
+    }
+}
 
 struct AudioSession {
     capture: CaptureHost,
@@ -156,6 +203,11 @@ struct AudioSession {
     /// succeeds) since `Event::Welcome` needs it; shut down alongside
     /// `capture`/`engine` in `stop_audio`.
     network: Option<mictrace_server::net::NetworkServer>,
+    /// Last time `publish_network_state` broadcast a `DeltaPayload::StateHash`
+    /// (spec/03's state-hash desync check, TODO M4.5) — checked against
+    /// `HASH_BROADCAST_INTERVAL` every frame; the snapshot publish itself
+    /// (feeding a freshly-`Welcome`d client) runs every frame regardless.
+    last_hash_broadcast: Instant,
 }
 
 /// This session's per-channel replay ring handles (spec/01 §memory budget:
@@ -406,6 +458,93 @@ fn sample_feature_slice(
         // first race.
     }
     Err("replay read raced the live writer repeatedly; try marking again".to_string())
+}
+
+// --- Pure dispatch-command helpers (spec/04 §4.6, TODO M4.5) ---------------
+//
+// `MictraceApp::dispatch_command`'s per-`Command` handlers are thin wrappers
+// around these three free functions, factored out specifically so the
+// "apply this command's mutation" logic is unit-testable without a live
+// `AudioSession` (which needs a real `cpal` device/`CaptureHost` to
+// construct) — each one only touches the plain data structure(s) the
+// mutation actually needs.
+
+/// `Command::AckAlert`'s engine transition (spec/03 §3.3, spec/04 §4.3's
+/// `Active -> Acked|Dismissed` lifecycle), freeing any open FD capture on
+/// `Dismiss` (spec/08 §8.10: Dismiss is the "not a real fault" verdict).
+/// Returns the transitioned event on success; `None` for an illegal
+/// transition (unknown id, already resolved) — the caller treats that as a
+/// no-op toward the network (`dispatch_ack_alert`'s doc comment).
+fn apply_ack_alert(
+    engine: &mut AlertEngine,
+    fd_captures: &mut crate::fd_capture_store::FdCaptureStore,
+    alert: u64,
+    verdict: mictrace_proto::AckVerdict,
+    actor: &str,
+) -> Option<AlertEvent> {
+    let result = match verdict {
+        mictrace_proto::AckVerdict::Dismiss => engine.dismiss(alert, actor),
+        // `AckVerdict` is `#[non_exhaustive]`; the only other variant it has
+        // today is `Ack`. A future variant this build predates falls back
+        // to `Ack` too -- the safer of the two lifecycle transitions to
+        // default to, and this branch can't actually be hit today.
+        _ => engine.ack(alert, actor),
+    };
+    result.ok()?;
+    if verdict == mictrace_proto::AckVerdict::Dismiss {
+        fd_captures.remove(alert);
+    }
+    engine.event(alert).cloned()
+}
+
+/// `Command::EditChannel`'s name change (spec/03 §3.3) applied to
+/// `channels`, returning the updated channel's wire snapshot for
+/// broadcasting. `None` for a `None` name (`mictrace_proto::ChannelPatch`'s
+/// own doc comment: nothing else is edit-able yet) or an unknown channel id.
+fn apply_edit_channel(
+    channels: &mut [ChannelEntry],
+    channel: mictrace_proto::ChannelId,
+    patch: mictrace_proto::ChannelPatch,
+) -> Option<mictrace_proto::ChannelSnapshot> {
+    let name = patch.name?;
+    let entry = channels.iter_mut().find(|c| c.id == channel)?;
+    entry.name = name;
+    Some(mictrace_core::wire::channel_snapshot(entry))
+}
+
+/// `Command::MarkFault` (spec/03 §3.3, spec/04 §4.8): samples the embedded
+/// `FeatureSlice` from `replay` over `range` and creates a real
+/// `MarkedEvent` via the existing creation path (mic resolution against an
+/// empty map — spec/04 §4.7's `MicAsset` inventory doesn't exist yet, M5.7),
+/// appending it to `marked_events` and advancing `next_id`. `Err` (nothing
+/// appended, `next_id` untouched) when the selection has aged out of the
+/// replay window — the caller decides how to surface that
+/// (`dispatch_mark_fault`'s doc comment).
+#[allow(clippy::too_many_arguments)]
+fn apply_mark_fault(
+    replay: &ReplayStore,
+    marked_events: &mut Vec<MarkedEvent>,
+    next_id: &mut u64,
+    at: mictrace_core::alerts::SampleTime,
+    channel: mictrace_proto::ChannelId,
+    range: Range<u64>,
+    class: Option<mictrace_core::marked_events::FaultClass>,
+    actor: String,
+) -> Result<MarkedEvent, String> {
+    let features = sample_feature_slice(replay, u32::from(channel), &range)?;
+    let event = MarkedEvent::create(
+        *next_id,
+        channel,
+        range,
+        class,
+        features,
+        actor,
+        at,
+        &HashMap::new(),
+    );
+    *next_id += 1;
+    marked_events.push(event.clone());
+    Ok(event)
 }
 
 /// The latency loopback test blocks its thread for ~300ms and must not race
@@ -841,15 +980,29 @@ pub struct MictraceApp {
     /// channel Export button, just carrying an explicit range instead of
     /// `export_range()`'s cursor-derived one.
     pending_range_export: Arc<Mutex<Option<RangeExportRequest>>>,
-    /// Marked events a Timeline window's "Create mark" button finished
-    /// building (spec/04 §4.8, M3.10's data model + this task's replay-
-    /// sampling integration) — `id` is a placeholder `0` here;
-    /// `apply_pending_marks` assigns the session's real next id and appends
-    /// to `AudioSession::marked_events` on the next `update()`. A queue
-    /// (unlike `pending_channel_export`'s single slot) since two different
-    /// channels' Timeline windows could each finish a mark in the same
+    /// `Command`s a deferred-viewport closure (which can't call `&mut self`
+    /// methods) queued for dispatch through the identical command path
+    /// (spec/04 §4.6, TODO M4.5) — the Timeline window's "Create mark"
+    /// button (`Command::MarkFault`) and the Patch Editor's channel-name
+    /// field (`Command::EditChannel`). Drained by
+    /// `apply_pending_server_commands`, which calls `dispatch_command(
+    /// CommandOrigin::Server, ..)` for each — the same chokepoint a
+    /// connected client's commands go through, per spec/04 §4.6: "The
+    /// server's own UI uses the identical command path." A queue (unlike
+    /// `pending_channel_export`'s single slot) since two different
+    /// Timeline/Patch Editor windows could each queue one in the same
     /// frame.
-    pending_marked_events: Arc<Mutex<Vec<MarkedEvent>>>,
+    pending_server_commands: Arc<Mutex<Vec<mictrace_proto::Command>>>,
+    /// Set by the Patch Editor's deferred-viewport closure whenever the
+    /// device-input <-> channel mapping itself changed this frame (Map 1:1,
+    /// a `ComboBox` selection) — spec/03's `Command::EditChannel` only
+    /// covers a channel's *name*, so there's no `Command` for this (doc-note,
+    /// TODO M4.5: device-input mapping is server-hardware-bound, remote
+    /// patch editing has little use in v1). `apply_pending_patch_broadcast`
+    /// checks-and-clears this every frame and, if set, broadcasts the whole
+    /// patch table as `DeltaPayload::PatchChanged` directly (spec/04 §4.6's
+    /// "mutations without a Command still broadcast their delta").
+    pending_patch_broadcast: Arc<Mutex<bool>>,
     /// See [`WindowSizes`]. `Arc<Mutex<>>` for the same reason `patch`/
     /// `audio_settings` are: each deferred viewport's closure can't call
     /// `&mut self` methods, so it writes its current size back through this
@@ -939,7 +1092,7 @@ pub struct MictraceApp {
     /// Settings→Network's queued Revoke/permission-edit/Cancel-pending
     /// clicks (`network_settings::NetworkAction`) — same "deferred viewport
     /// can't call `&mut self`, so queue and apply next frame" shape as
-    /// `pending_marked_events`/`pending_range_export`.
+    /// `pending_server_commands`/`pending_range_export`.
     pending_network_actions: Arc<Mutex<Vec<crate::network_settings::NetworkAction>>>,
     /// Connect window toggle (spec/05 §5.1, TODO M4.4) — same plain-`bool`
     /// shape as `show_settings`/`show_diagnostics`.
@@ -1202,7 +1355,8 @@ impl MictraceApp {
             pending_channel_export: Arc::new(Mutex::new(None)),
             timeline_drag: Arc::new(Mutex::new(HashMap::new())),
             pending_range_export: Arc::new(Mutex::new(None)),
-            pending_marked_events: Arc::new(Mutex::new(Vec::new())),
+            pending_server_commands: Arc::new(Mutex::new(Vec::new())),
+            pending_patch_broadcast: Arc::new(Mutex::new(false)),
             window_sizes: Arc::new(Mutex::new(WindowSizes::default())),
             show_alerts_panel: false,
             alert_sound_settings: Arc::new(Mutex::new(alert_sound_settings)),
@@ -1624,6 +1778,7 @@ impl MictraceApp {
             marked_events: Vec::new(),
             next_marked_event_id: 1,
             network,
+            last_hash_broadcast: Instant::now(),
         });
     }
 
@@ -1826,6 +1981,359 @@ impl MictraceApp {
         self.shared_selection.set(self.selection.clone());
     }
 
+    /// The display name attributed to a dispatched command's effect
+    /// (`AlertStatus::Acked { by }`, `MarkedEvent::author`, ...) — spec/04
+    /// §4.3/§4.8's `ClientName`. `Server` origin reuses
+    /// `alerts_panel::LOCAL_OPERATOR` ("local") rather than a new literal:
+    /// that's already what every pre-M4.5 local ack/dismiss/mark recorded,
+    /// so this keeps existing alerts-panel/timeline display text and tests
+    /// unchanged. `Client` origin looks the connected client's current
+    /// display name up in the registry; if it's already gone (a race
+    /// between the command being queued and this dispatch), falls back to
+    /// a synthesized `client-<id>` label rather than failing the dispatch.
+    fn command_actor_name(&self, origin: CommandOrigin) -> String {
+        match origin {
+            CommandOrigin::Server => alerts_panel::LOCAL_OPERATOR.to_string(),
+            CommandOrigin::Client(id) => self
+                .audio
+                .as_ref()
+                .and_then(|s| s.network.as_ref())
+                .map(|n| n.registry())
+                .and_then(|registry| registry.snapshot().into_iter().find(|c| c.id == id))
+                .map(|c| c.name)
+                .unwrap_or_else(|| format!("client-{id}")),
+        }
+    }
+
+    /// The single chokepoint every mutating `Command` flows through
+    /// (spec/04 §4.6: "client Command -> server validates permission ->
+    /// applies -> broadcasts StateDelta. The server's own UI uses the
+    /// identical command path", TODO M4.5) — called both for commands
+    /// decoded off a connected client's control stream
+    /// (`drain_inbound_commands`) and for the desktop app's own local UI
+    /// actions (`apply_alert_action`, the Timeline "Create mark" button, the
+    /// Patch Editor's channel rename field), tagged with which one via
+    /// `origin`.
+    ///
+    /// **M4.9's insertion point** is `CommandOrigin`'s own doc comment —
+    /// permission checks against a `Client` origin belong at the very top of
+    /// this function, before any match arm below mutates state.
+    fn dispatch_command(&mut self, origin: CommandOrigin, command: mictrace_proto::Command) {
+        use mictrace_proto::Command;
+        match command {
+            Command::AckAlert { alert, verdict } => self.dispatch_ack_alert(origin, alert, verdict),
+            Command::MarkFault {
+                channel,
+                range,
+                class,
+                note,
+            } => self.dispatch_mark_fault(origin, channel, range, class, note),
+            Command::EditChannel { channel, patch } => {
+                self.dispatch_edit_channel(origin, channel, patch)
+            }
+            Command::Listen(selection) => self.dispatch_listen(origin, selection),
+            // Decode fine, applied nowhere yet -- each landing milestone
+            // named per the M4.5 design note (TODO.md M4.5).
+            Command::SetMicCheck { .. } => {
+                tracing::debug!(
+                    ?origin,
+                    "SetMicCheck decoded but not applied (mic-check tracking lands M5.10)"
+                );
+            }
+            Command::AddNote { .. } => {
+                tracing::debug!(
+                    ?origin,
+                    "AddNote decoded but not applied (Notebook lands M5.11)"
+                );
+            }
+            Command::RecallSnapshot { .. } => {
+                tracing::debug!(
+                    ?origin,
+                    "RecallSnapshot decoded but not applied (group Snapshots land M5.9)"
+                );
+            }
+            Command::RequestReplay { .. } => {
+                tracing::debug!(?origin, "RequestReplay decoded but not applied (replay-audio streaming lands M4.6 or later)");
+            }
+            // `Hello`/`Ping`/`Pair` are handled earlier in the connection
+            // lifecycle (handshake, pairing gate, clock ping) and should
+            // never actually reach the inbox this drains from -- logged
+            // rather than silently dropped in case that assumption is ever
+            // wrong, but never treated as an error.
+            Command::Hello { .. } | Command::Ping { .. } | Command::Pair { .. } => {
+                tracing::debug!(
+                    ?origin,
+                    "command handled earlier in the connection lifecycle; ignoring here"
+                );
+            }
+            // `Command` is `#[non_exhaustive]`; a future variant this build
+            // predates is the same "decodes fine, nothing to apply yet"
+            // shape as the not-yet-implemented arms above.
+            _ => {
+                tracing::debug!(?origin, "unrecognized command variant; ignoring");
+            }
+        }
+    }
+
+    /// `Command::AckAlert` (spec/03 §3.3, spec/04 §4.3's `Active ->
+    /// Acked|Dismissed` lifecycle). Illegal transitions (unknown id,
+    /// already resolved) are a no-op toward the network — logged, never a
+    /// panic, no error reply (v1 has no `Command` failure-reply variant,
+    /// design decision). `Dismiss` also frees any open FD capture for this
+    /// alert (spec/08 §8.10: Dismiss is the "not a real fault" verdict),
+    /// matching this codebase's pre-M4.5 local-only behavior.
+    fn dispatch_ack_alert(
+        &mut self,
+        origin: CommandOrigin,
+        alert: mictrace_proto::AlertId,
+        verdict: mictrace_proto::AckVerdict,
+    ) {
+        let actor = self.command_actor_name(origin);
+        let Some(session) = &mut self.audio else {
+            return;
+        };
+        let Some(event) = apply_ack_alert(
+            &mut session.alert_engine,
+            &mut session.fd_captures,
+            alert,
+            verdict,
+            &actor,
+        ) else {
+            tracing::debug!(
+                alert,
+                ?origin,
+                ?verdict,
+                "AckAlert: illegal transition, ignoring"
+            );
+            return;
+        };
+        broadcast_delta_via_network(
+            session.network.as_ref(),
+            mictrace_proto::DeltaPayload::AlertUpdated(mictrace_core::wire::alert_event_to_proto(
+                &event,
+            )),
+        );
+    }
+
+    /// `Command::MarkFault` (spec/03 §3.3, spec/04 §4.8): creates a real
+    /// `MarkedEvent` via the existing creation path (replay-ring feature
+    /// sampling + mic resolution at mark time), broadcasting
+    /// `MarkedEventAdded`. `note`'s operator-typed text has nowhere to
+    /// persist yet (spec/04 §4.8's `note: Option<NotebookEntryId>` — the
+    /// `Notebook` entity itself lands M5.11) so it's dropped here, matching
+    /// this command's own field being "there for M5" per the design note.
+    /// A sampling failure (selection aged out of the replay window) drops
+    /// the mark with a warning rather than creating an empty one; a
+    /// `Server`-origin failure also surfaces in `export_status` so the
+    /// operator sees why nothing appeared, mirroring this codebase's
+    /// pre-M4.5 local-only error feedback.
+    fn dispatch_mark_fault(
+        &mut self,
+        origin: CommandOrigin,
+        channel: mictrace_proto::ChannelId,
+        range: mictrace_proto::TimeRange,
+        class: Option<mictrace_proto::FaultClass>,
+        _note: Option<String>,
+    ) {
+        let actor = self.command_actor_name(origin);
+        let core_class = class.and_then(mictrace_core::wire::fault_class_from_proto);
+        let sample_range: Range<u64> = range.into();
+        let Some(session) = &mut self.audio else {
+            return;
+        };
+        let at = session.transport_view.snapshot().live_edge;
+        match apply_mark_fault(
+            &session.replay,
+            &mut session.marked_events,
+            &mut session.next_marked_event_id,
+            at,
+            channel,
+            sample_range,
+            core_class,
+            actor,
+        ) {
+            Ok(event) => {
+                broadcast_delta_via_network(
+                    session.network.as_ref(),
+                    mictrace_proto::DeltaPayload::MarkedEventAdded(
+                        mictrace_core::wire::marked_event_to_proto(&event),
+                    ),
+                );
+            }
+            Err(err) => {
+                tracing::warn!(?origin, channel, error = %err, "MarkFault: could not sample features; mark dropped");
+                if origin == CommandOrigin::Server {
+                    *self.export_status.lock().unwrap_or_else(|p| p.into_inner()) =
+                        Some(format!("Mark not created: {err}"));
+                }
+            }
+        }
+    }
+
+    /// `Command::EditChannel` (spec/03 §3.3): applies a name change to the
+    /// project's `ChannelEntry` and broadcasts `ChannelUpdated`. Every other
+    /// `ChannelPatch` field is `None` in v1 (`ChannelPatch`'s own doc
+    /// comment — only `name` is edit-able today), so a `None` name is a
+    /// no-op; an unknown channel id is logged and ignored.
+    fn dispatch_edit_channel(
+        &mut self,
+        origin: CommandOrigin,
+        channel: mictrace_proto::ChannelId,
+        patch: mictrace_proto::ChannelPatch,
+    ) {
+        let updated = {
+            let mut channels = self.channels.lock().unwrap_or_else(|p| p.into_inner());
+            apply_edit_channel(&mut channels, channel, patch)
+        };
+        match updated {
+            Some(snapshot) => {
+                let network = self.audio.as_ref().and_then(|s| s.network.as_ref());
+                broadcast_delta_via_network(
+                    network,
+                    mictrace_proto::DeltaPayload::ChannelUpdated(snapshot),
+                );
+            }
+            None => tracing::debug!(
+                ?origin,
+                channel,
+                "EditChannel: unknown channel id or no name given; ignoring"
+            ),
+        }
+    }
+
+    /// `Command::Listen` (spec/03 §3.3): stored per-client on the session's
+    /// registry entry (M4.6 consumes it for per-listener encoding). No delta
+    /// is ever broadcast for this — another client's listen selection isn't
+    /// shared state (design decision, spec/03's `Command::Listen` has no
+    /// corresponding `Event`). A `Server` origin is a no-op: the server's own
+    /// listen selection is `self.selection`, driven directly by grid clicks,
+    /// never by a `Command::Listen` round trip -- nothing actually produces
+    /// one, but this stays a documented no-op rather than a panic if that
+    /// ever changes.
+    fn dispatch_listen(
+        &mut self,
+        origin: CommandOrigin,
+        selection: mictrace_proto::ListenSelection,
+    ) {
+        let CommandOrigin::Client(id) = origin else {
+            return;
+        };
+        if let Some(registry) = self
+            .audio
+            .as_ref()
+            .and_then(|s| s.network.as_ref())
+            .map(|n| n.registry())
+        {
+            registry.set_listen(id, selection);
+        }
+    }
+
+    /// Drains every `Command` a connected client sent this frame (spec/04
+    /// §4.6, TODO M4.5) and dispatches each through the identical command
+    /// path the desktop app's own local UI uses. A no-op when no session
+    /// (and therefore no `NetworkServer`) is running.
+    fn drain_inbound_commands(&mut self) {
+        let Some(inbox) = self
+            .audio
+            .as_ref()
+            .and_then(|s| s.network.as_ref())
+            .map(|n| n.command_inbox())
+        else {
+            return;
+        };
+        for (client_id, command) in inbox.drain() {
+            self.dispatch_command(CommandOrigin::Client(client_id), command);
+        }
+    }
+
+    /// Drains `pending_server_commands` (a deferred viewport's queued
+    /// `Command`, see that field's doc comment) and dispatches each through
+    /// the identical command path. Runs every frame regardless of whether
+    /// the queue is empty or a session is running, same unconditional-drain
+    /// shape every other `pending_*` apply in this file already has.
+    fn apply_pending_server_commands(&mut self) {
+        let commands: Vec<mictrace_proto::Command> = std::mem::take(
+            &mut *self
+                .pending_server_commands
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()),
+        );
+        for command in commands {
+            self.dispatch_command(CommandOrigin::Server, command);
+        }
+    }
+
+    /// Broadcasts the whole patch table as `DeltaPayload::PatchChanged` if
+    /// the Patch Editor's device-input <-> channel mapping changed this
+    /// frame (`pending_patch_broadcast`'s doc comment: there's no `Command`
+    /// for this, so it's applied directly and only the broadcast half goes
+    /// through this method).
+    fn apply_pending_patch_broadcast(&mut self) {
+        let mut flag = self
+            .pending_patch_broadcast
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if !*flag {
+            return;
+        }
+        *flag = false;
+        drop(flag);
+        let entries: Vec<mictrace_proto::PatchEntry> = self
+            .patch
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entries()
+            .iter()
+            .copied()
+            .map(mictrace_core::wire::patch_entry_to_proto)
+            .collect();
+        let network = self.audio.as_ref().and_then(|s| s.network.as_ref());
+        broadcast_delta_via_network(network, mictrace_proto::DeltaPayload::PatchChanged(entries));
+    }
+
+    /// Publishes this frame's canonical `StateSnapshot` to the network layer
+    /// (feeds a freshly-`Welcome`d client's `Welcome.snapshot`) and, every
+    /// `HASH_BROADCAST_INTERVAL`, broadcasts a `DeltaPayload::StateHash`
+    /// clients use to detect desync (spec/03's state-hash desync check,
+    /// TODO M4.5). A no-op when no session (and therefore no
+    /// `NetworkServer`) is running.
+    ///
+    /// The snapshot rebuild itself runs every frame regardless of the hash
+    /// cadence — cheap at <=128 channels plus a realistic number of open
+    /// alerts/marks (`mictrace_core::wire::build_state_snapshot`/
+    /// `state_hash`'s own doc comment covers the cost reasoning in detail);
+    /// there's no reason to gate republishing the snapshot itself on a
+    /// timer the way the (heavier, SHA-256-hashing) hash broadcast is.
+    fn publish_network_state(&mut self) {
+        let Some(session) = &mut self.audio else {
+            return;
+        };
+        let Some(network) = session.network.as_ref() else {
+            return;
+        };
+        let channels_guard = self.channels.lock().unwrap_or_else(|p| p.into_inner());
+        let patch_guard = self.patch.lock().unwrap_or_else(|p| p.into_inner());
+        let snapshot = mictrace_core::wire::build_state_snapshot(
+            &channels_guard,
+            &patch_guard,
+            session.alert_engine.open_events(),
+            &session.marked_events,
+        );
+        drop(channels_guard);
+        drop(patch_guard);
+        network.latest_snapshot().publish(snapshot.clone());
+
+        let now = Instant::now();
+        if now.duration_since(session.last_hash_broadcast) >= HASH_BROADCAST_INTERVAL {
+            session.last_hash_broadcast = now;
+            let hash = mictrace_core::wire::state_hash(&snapshot);
+            broadcast_delta_via_network(
+                Some(network),
+                mictrace_proto::DeltaPayload::StateHash(hash),
+            );
+        }
+    }
+
     /// Feeds one `ChannelReading` per channel per frame through the running
     /// session's `AlertEngine` (spec/04 §4.3, M3.9's core engine — M3.12
     /// wires it to a live source) and queues a local chime for any kind that
@@ -1840,7 +2348,11 @@ impl MictraceApp {
     /// M3.9/M3.12 "fully wired end-to-end ... for the moment something
     /// feeds it a score" cut; `AlertKind::Fd` can fire live now. `group` is
     /// always `None` — the real `Group` entity lands in M5.9, matching
-    /// `mictrace_core::alerts`' own documented placeholder.
+    /// `mictrace_core::alerts`' own documented placeholder. Every alert
+    /// transition (fire or, diffed against the open set before/after this
+    /// call, clear) broadcasts `AlertUpdated` (spec/04 §4.6, TODO M4.5) —
+    /// Ack/Dismiss transitions broadcast from `dispatch_ack_alert` instead,
+    /// since they don't originate here.
     fn evaluate_alerts(&mut self) {
         let Some(session) = &mut self.audio else {
             return;
@@ -1862,6 +2374,14 @@ impl MictraceApp {
         let fd_scores = session.fd.snapshot();
         let live_edge = session.transport_view.snapshot().live_edge;
         let sample_rate = session.capture.sample_rate();
+
+        // Snapshotted before/after this call's evaluation pass so a clear
+        // (an id present in `open_before` but not `open_after`) can be
+        // detected and broadcast too (TODO M4.5) -- `AlertEngine::evaluate`
+        // only ever *returns* rising edges (`fired`, below), clears happen
+        // silently inside it (spec/04 §4.6: "every transition (fire, ack,
+        // dismiss, clear) reaches clients").
+        let open_before: HashSet<u64> = session.alert_engine.open_events().map(|e| e.id).collect();
 
         let mut fired: Vec<AlertEvent> = Vec::new();
         let channels_guard = self.channels.lock().unwrap_or_else(|p| p.into_inner());
@@ -1885,6 +2405,26 @@ impl MictraceApp {
             fired.extend(session.alert_engine.evaluate(&reading));
         }
         drop(channels_guard);
+
+        let open_after: HashSet<u64> = session.alert_engine.open_events().map(|e| e.id).collect();
+        for event in &fired {
+            broadcast_delta_via_network(
+                session.network.as_ref(),
+                mictrace_proto::DeltaPayload::AlertUpdated(
+                    mictrace_core::wire::alert_event_to_proto(event),
+                ),
+            );
+        }
+        for cleared_id in open_before.difference(&open_after) {
+            if let Some(event) = session.alert_engine.event(*cleared_id) {
+                broadcast_delta_via_network(
+                    session.network.as_ref(),
+                    mictrace_proto::DeltaPayload::AlertUpdated(
+                        mictrace_core::wire::alert_event_to_proto(event),
+                    ),
+                );
+            }
+        }
 
         // FD event capture buffers (spec/08 §8.10 "FD event capture buffer", TODO
         // M3.17): a rising-edge Fd alert starts one from that channel's
@@ -2010,36 +2550,43 @@ impl MictraceApp {
     }
 
     /// Applies one panel click (spec/05 §5.8: ack/dismiss, "Ack all", "▶
-    /// replay") against the live `AlertEngine`/transport. Ack/dismiss
-    /// failures (e.g. a double-click racing an already-Acked row) are
-    /// silently ignored — the panel already only shows those buttons on
-    /// `Active` rows, so a failure here means a stale click from a row that
-    /// changed status between frames, not something worth surfacing.
+    /// replay"). Ack/Dismiss/"Ack all" now go through `dispatch_command`
+    /// (spec/04 §4.6: "the server's own UI uses the identical command
+    /// path", TODO M4.5) as `Command::AckAlert` — the exact same path a
+    /// connected client's own AckAlert reaches. Illegal transitions (e.g. a
+    /// double-click racing an already-Acked row) are silently no-ops there
+    /// too — the panel already only shows those buttons on `Active` rows,
+    /// so a failure here means a stale click from a row that changed status
+    /// between frames, not something worth surfacing.
     fn apply_alert_action(&mut self, action: alerts_panel::AlertAction) {
         match action {
             alerts_panel::AlertAction::Ack(id) => {
-                if let Some(session) = &mut self.audio {
-                    let _ = session.alert_engine.ack(id, alerts_panel::LOCAL_OPERATOR);
-                }
+                self.dispatch_command(
+                    CommandOrigin::Server,
+                    mictrace_proto::Command::AckAlert {
+                        alert: id,
+                        verdict: mictrace_proto::AckVerdict::Ack,
+                    },
+                );
             }
             alerts_panel::AlertAction::Dismiss(id) => {
-                if let Some(session) = &mut self.audio {
-                    let _ = session
-                        .alert_engine
-                        .dismiss(id, alerts_panel::LOCAL_OPERATOR);
-                    // spec/08 §8.10 "FD event capture buffer": Dismiss is the
-                    // technician's "not a real fault" verdict (§8.5's own
-                    // ack/dismiss labeling), so any FD capture open for this
-                    // alert is freed right away rather than waiting for the
-                    // session to end.
-                    session.fd_captures.remove(id);
-                }
+                self.dispatch_command(
+                    CommandOrigin::Server,
+                    mictrace_proto::Command::AckAlert {
+                        alert: id,
+                        verdict: mictrace_proto::AckVerdict::Dismiss,
+                    },
+                );
             }
             alerts_panel::AlertAction::AckAll(ids) => {
-                if let Some(session) = &mut self.audio {
-                    for id in ids {
-                        let _ = session.alert_engine.ack(id, alerts_panel::LOCAL_OPERATOR);
-                    }
+                for id in ids {
+                    self.dispatch_command(
+                        CommandOrigin::Server,
+                        mictrace_proto::Command::AckAlert {
+                            alert: id,
+                            verdict: mictrace_proto::AckVerdict::Ack,
+                        },
+                    );
                 }
             }
             // Alert→replay jump (M3.12): solo the alert's channel and seek
@@ -2305,33 +2852,6 @@ impl MictraceApp {
         });
     }
 
-    /// Drains `pending_marked_events` (spec/04 §4.8, M3.13's "Mark as fault"
-    /// button — see that field's doc comment), assigning each a real
-    /// sequential id off the live session's counter and appending it to
-    /// `AudioSession::marked_events`. Silently drops queued marks if the
-    /// session ended before this ran (the id counter/store they'd land in no
-    /// longer exists) — the same "no session, nothing to do" shape every
-    /// other session-scoped apply in this file already has.
-    fn apply_pending_marks(&mut self) {
-        let new_marks: Vec<MarkedEvent> = std::mem::take(
-            &mut *self
-                .pending_marked_events
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()),
-        );
-        if new_marks.is_empty() {
-            return;
-        }
-        let Some(session) = &mut self.audio else {
-            return;
-        };
-        for mut event in new_marks {
-            event.id = session.next_marked_event_id;
-            session.next_marked_event_id += 1;
-            session.marked_events.push(event);
-        }
-    }
-
     /// Drains `pending_network_actions` (Settings→Network's Revoke/
     /// permission-edit/Cancel-pending clicks, `network_settings::show`'s
     /// doc comment) and applies each against `paired_clients` — and, for
@@ -2339,9 +2859,9 @@ impl MictraceApp {
     /// running, so a just-revoked client doesn't linger connected
     /// (`ClientRegistry::close_by_fingerprint`'s doc comment). Runs every
     /// frame regardless of whether Settings is even open, same
-    /// unconditional-drain shape as `apply_pending_marks` — an action
-    /// queued the instant before the operator closed the window must still
-    /// land.
+    /// unconditional-drain shape as `apply_pending_server_commands` — an
+    /// action queued the instant before the operator closed the window must
+    /// still land.
     fn apply_pending_network_actions(&mut self) {
         let actions: Vec<crate::network_settings::NetworkAction> = std::mem::take(
             &mut *self
@@ -2812,8 +3332,10 @@ impl MictraceApp {
     ///
     /// A drag-select on the level lane (M3.13, `crate::viewmodel::
     /// drag_select_range`) opens a small toolbar: **Export selection**
-    /// (Save-As dialog, `pending_range_export`) or **Mark as fault**
-    /// (class picker, `pending_marked_events` — spec/04 §4.8's `MarkedEvent`,
+    /// (Save-As dialog, `pending_range_export`) or **Mark as fault** (class
+    /// picker, queues a `Command::MarkFault` onto `pending_server_commands`
+    /// — spec/04 §4.6/§4.8, TODO M4.5 — dispatched through the identical
+    /// command path, which does the actual replay-ring feature sampling via
     /// `crate::timeline_window::feature_samples_from_pcm` for the embedded
     /// `FeatureSlice`).
     ///
@@ -2904,7 +3426,7 @@ impl MictraceApp {
             let pending = self.pending_ui_commands.clone();
             let pending_channel_export = self.pending_channel_export.clone();
             let pending_range_export = self.pending_range_export.clone();
-            let pending_marked_events = self.pending_marked_events.clone();
+            let pending_server_commands = self.pending_server_commands.clone();
             let timeline_drag = self.timeline_drag.clone();
             let replay_store = replay_store.clone();
             let export_status = export_status.clone();
@@ -3184,51 +3706,35 @@ impl MictraceApp {
                                                     )
                                                     .clicked()
                                                 {
-                                                    match sample_feature_slice(
-                                                        &replay_store,
-                                                        channel,
-                                                        &selection,
-                                                    ) {
-                                                        Ok(features) => {
-                                                            let event = MarkedEvent::create(
-                                                                0,
-                                                                channel_id,
-                                                                selection.clone(),
-                                                                state.mark_form.class,
-                                                                features,
-                                                                alerts_panel::LOCAL_OPERATOR
-                                                                    .to_string(),
-                                                                live_edge,
-                                                                &HashMap::new(),
-                                                            );
-                                                            pending_marked_events
-                                                                .lock()
-                                                                .unwrap_or_else(|p| p.into_inner())
-                                                                .push(event);
-                                                            state.selection = None;
-                                                            state.mark_form.reset();
-                                                        }
-                                                        Err(err) => {
-                                                            // Leaves the
-                                                            // selection/form
-                                                            // in place so the
-                                                            // operator can
-                                                            // retry, instead
-                                                            // of silently
-                                                            // embedding an
-                                                            // empty
-                                                            // `FeatureSlice`
-                                                            // (M3.13 review
-                                                            // major finding).
-                                                            *export_status
-                                                                .lock()
-                                                                .unwrap_or_else(|p| {
-                                                                    p.into_inner()
-                                                                }) = Some(format!(
-                                                                "Mark not created: {err}"
-                                                            ));
-                                                        }
-                                                    }
+                                                    // Queues a `Command::MarkFault` for
+                                                    // `MictraceApp::dispatch_command` to
+                                                    // apply next frame (spec/04 §4.6, TODO
+                                                    // M4.5) rather than sampling/creating the
+                                                    // `MarkedEvent` right here — this closure
+                                                    // has no `&mut self` to dispatch through
+                                                    // directly (`pending_server_commands`'s
+                                                    // doc comment). The feature-sampling
+                                                    // failure case (selection aged out between
+                                                    // this click and the dispatch actually
+                                                    // running, a frame later) is handled
+                                                    // there now, including the
+                                                    // `export_status` feedback this used to
+                                                    // set inline.
+                                                    let class = state
+                                                        .mark_form
+                                                        .class
+                                                        .map(mictrace_core::wire::fault_class_to_proto);
+                                                    pending_server_commands
+                                                        .lock()
+                                                        .unwrap_or_else(|p| p.into_inner())
+                                                        .push(mictrace_proto::Command::MarkFault {
+                                                            channel: channel_id,
+                                                            range: selection.clone().into(),
+                                                            class,
+                                                            note: None,
+                                                        });
+                                                    state.selection = None;
+                                                    state.mark_form.reset();
                                                 }
                                                 if ui.button("Cancel").clicked() {
                                                     state.mark_form.reset();
@@ -3891,9 +4397,18 @@ impl eframe::App for MictraceApp {
         if let Some((channel, range, path)) = range_export {
             self.export_channel_range_to(channel, range, path);
         }
-        // Marks a Timeline window's "Create mark" button finished building
-        // this frame (see `pending_marked_events`'s doc comment).
-        self.apply_pending_marks();
+        // Commands a deferred viewport (Timeline "Create mark", Patch Editor
+        // channel rename) queued this frame (see `pending_server_commands`'s
+        // doc comment) — dispatched through the identical command path
+        // (spec/04 §4.6, TODO M4.5).
+        self.apply_pending_server_commands();
+        // The Patch Editor's device-input <-> channel mapping edits (no
+        // `Command` exists for those — `pending_patch_broadcast`'s doc
+        // comment) broadcast directly.
+        self.apply_pending_patch_broadcast();
+        // Commands a connected client sent this frame (spec/04 §4.6, TODO
+        // M4.5) — dispatched through the identical command path.
+        self.drain_inbound_commands();
         // Settings→Network's Revoke/permission-edit/Cancel-pending clicks
         // (see `pending_network_actions`'s doc comment).
         self.apply_pending_network_actions();
@@ -3910,6 +4425,10 @@ impl eframe::App for MictraceApp {
         // alerts sidebar is even open — card tinting (§5.2) and the local
         // sound cue both depend on it.
         self.evaluate_alerts();
+        // Publishes this frame's canonical state to the network layer and,
+        // on its own cadence, the state-hash desync check (spec/03, TODO
+        // M4.5).
+        self.publish_network_state();
 
         let meters = self
             .audio
@@ -4111,6 +4630,8 @@ impl eframe::App for MictraceApp {
                 .map(|a| a.capture.input_rings().len() as u16)
                 .unwrap_or_else(|| channels.lock().unwrap_or_else(|p| p.into_inner()).len() as u16);
             let pending = self.pending_ui_commands.clone();
+            let pending_server_commands = self.pending_server_commands.clone();
+            let pending_patch_broadcast = self.pending_patch_broadcast.clone();
             let window_sizes = self.window_sizes.clone();
             let initial_size = window_sizes
                 .lock()
@@ -4149,12 +4670,39 @@ impl eframe::App for MictraceApp {
                     egui::CentralPanel::default().show(ui, |ui| {
                         let mut patch_guard = patch.lock().unwrap_or_else(|p| p.into_inner());
                         let mut channels_guard = channels.lock().unwrap_or_else(|p| p.into_inner());
-                        patch_editor::show(
+                        let patch_before = patch_guard.clone();
+                        let renames = patch_editor::show(
                             ui,
                             &mut patch_guard,
                             &mut channels_guard,
                             device_input_count,
                         );
+                        let patch_changed = *patch_guard != patch_before;
+                        drop(patch_guard);
+                        drop(channels_guard);
+                        if !renames.is_empty() {
+                            let mut queue = pending_server_commands
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner());
+                            for (channel, name) in renames {
+                                queue.push(mictrace_proto::Command::EditChannel {
+                                    channel,
+                                    patch: mictrace_proto::ChannelPatch::new(Some(name)),
+                                });
+                            }
+                        }
+                        if patch_changed {
+                            *pending_patch_broadcast
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner()) = true;
+                        }
+                        if patch_changed {
+                            // Applied next `ui()` pass, same
+                            // deferred-viewport-can't-call-`&mut self`
+                            // convention as every other queued action here —
+                            // a root repaint gets that pass running promptly.
+                            ctx.request_repaint_of(egui::ViewportId::ROOT);
+                        }
                     });
                 },
             );
@@ -5246,42 +5794,331 @@ mod tests {
         assert!(!selection_still_replayable(&store, 0, &(0..1_000)));
     }
 
-    /// `apply_pending_marks` must drain the queue (so it never grows
-    /// unbounded) even when there's no session for the marks to land in —
-    /// mirrors the "no session, nothing to do" guard every other
+    /// `apply_pending_server_commands` must drain the queue (so it never
+    /// grows unbounded) even when there's no session for a `MarkFault` to
+    /// land in — mirrors the "no session, nothing to do" guard every other
     /// session-scoped apply in this file already has, and must not panic.
     #[test]
-    fn apply_pending_marks_drains_the_queue_without_a_running_session() {
+    fn apply_pending_server_commands_drains_the_queue_without_a_running_session() {
         let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
-        app.pending_marked_events
+        app.pending_server_commands
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .push(MarkedEvent::create(
-                0,
-                0,
-                0..1,
-                None,
-                FeatureSlice::default(),
-                "tech1".into(),
-                0,
-                &HashMap::new(),
-            ));
+            .push(mictrace_proto::Command::MarkFault {
+                channel: 0,
+                range: mictrace_proto::TimeRange::new(0, 1),
+                class: None,
+                note: None,
+            });
 
-        app.apply_pending_marks();
+        app.apply_pending_server_commands();
 
         assert!(app
-            .pending_marked_events
+            .pending_server_commands
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .is_empty());
     }
 
     #[test]
-    fn apply_pending_marks_is_a_no_op_with_an_empty_queue() {
+    fn apply_pending_server_commands_is_a_no_op_with_an_empty_queue() {
         let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
         // Must not panic reaching for `self.audio` when there's nothing
         // queued either.
-        app.apply_pending_marks();
+        app.apply_pending_server_commands();
+        assert!(app.audio.is_none());
+    }
+
+    // --- Dispatcher unit tests (pure parts, spec/04 §4.6, TODO M4.5) -------
+    //
+    // `dispatch_command` itself needs a live `AudioSession` (a real `cpal`
+    // device) for anything beyond the "no session" no-op path already
+    // covered above -- these instead exercise the pure `apply_*` helpers
+    // `dispatch_ack_alert`/`dispatch_mark_fault`/`dispatch_edit_channel`
+    // delegate to, which is exactly where the actual mutation logic lives.
+
+    fn fired_alert_engine() -> (AlertEngine, u64) {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        let reading = ChannelReading {
+            channel: 1,
+            group: None,
+            at: 0,
+            dt_s: 0.1,
+            meter: Some(mictrace_engine::meters::MeterFrame {
+                channel: 1,
+                rms_db: -10.0,
+                peak_db: -0.5, // crosses the default -1.0 dBFS peak threshold
+                clip: false,
+            }),
+            fd_score: None,
+        };
+        let fired = engine.evaluate(&reading);
+        assert_eq!(fired.len(), 1, "test setup must fire exactly one alert");
+        (engine, fired[0].id)
+    }
+
+    #[test]
+    fn apply_ack_alert_ack_transitions_the_engine_and_returns_the_event() {
+        let (mut engine, id) = fired_alert_engine();
+        let mut fd_captures = crate::fd_capture_store::FdCaptureStore::default();
+        let event = apply_ack_alert(
+            &mut engine,
+            &mut fd_captures,
+            id,
+            mictrace_proto::AckVerdict::Ack,
+            "tech1",
+        )
+        .expect("legal Ack transition must return the updated event");
+        assert_eq!(
+            event.status,
+            mictrace_core::alerts::AlertStatus::Acked { by: "tech1".into() }
+        );
+        assert_eq!(
+            engine.event(id).unwrap().status,
+            mictrace_core::alerts::AlertStatus::Acked { by: "tech1".into() }
+        );
+    }
+
+    #[test]
+    fn apply_ack_alert_dismiss_transitions_the_engine_and_frees_any_fd_capture() {
+        let (mut engine, id) = fired_alert_engine();
+        let mut fd_captures = crate::fd_capture_store::FdCaptureStore::default();
+        let event = apply_ack_alert(
+            &mut engine,
+            &mut fd_captures,
+            id,
+            mictrace_proto::AckVerdict::Dismiss,
+            "tech1",
+        )
+        .expect("legal Dismiss transition must return the updated event");
+        assert_eq!(
+            event.status,
+            mictrace_core::alerts::AlertStatus::Dismissed { by: "tech1".into() }
+        );
+        // No capture was actually open for this id -- `remove` on an absent
+        // id must still be a harmless no-op (asserting mainly that this
+        // doesn't panic).
+        assert!(fd_captures.info().next().is_none());
+    }
+
+    #[test]
+    fn apply_ack_alert_on_an_unknown_id_returns_none_without_panicking() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        let mut fd_captures = crate::fd_capture_store::FdCaptureStore::default();
+        assert!(apply_ack_alert(
+            &mut engine,
+            &mut fd_captures,
+            999,
+            mictrace_proto::AckVerdict::Ack,
+            "tech1",
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn apply_ack_alert_on_an_already_acked_id_returns_none() {
+        let (mut engine, id) = fired_alert_engine();
+        let mut fd_captures = crate::fd_capture_store::FdCaptureStore::default();
+        assert!(apply_ack_alert(
+            &mut engine,
+            &mut fd_captures,
+            id,
+            mictrace_proto::AckVerdict::Ack,
+            "tech1",
+        )
+        .is_some());
+        // Second Ack on the now-Acked alert is an illegal transition.
+        assert!(apply_ack_alert(
+            &mut engine,
+            &mut fd_captures,
+            id,
+            mictrace_proto::AckVerdict::Ack,
+            "tech2",
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn apply_edit_channel_renames_a_known_channel_and_returns_its_snapshot() {
+        let mut channels = vec![
+            ChannelEntry {
+                id: 1,
+                name: "Ch 1".into(),
+            },
+            ChannelEntry {
+                id: 2,
+                name: "Ch 2".into(),
+            },
+        ];
+        let snapshot = apply_edit_channel(
+            &mut channels,
+            2,
+            mictrace_proto::ChannelPatch::new(Some("Lav 12".into())),
+        )
+        .expect("known channel with a name must return a snapshot");
+        assert_eq!(snapshot.id, 2);
+        assert_eq!(snapshot.name, "Lav 12");
+        assert_eq!(channels[1].name, "Lav 12");
+        assert_eq!(channels[0].name, "Ch 1", "must not touch the other channel");
+    }
+
+    #[test]
+    fn apply_edit_channel_on_an_unknown_id_returns_none() {
+        let mut channels = vec![ChannelEntry {
+            id: 1,
+            name: "Ch 1".into(),
+        }];
+        assert!(apply_edit_channel(
+            &mut channels,
+            99,
+            mictrace_proto::ChannelPatch::new(Some("New name".into())),
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn apply_edit_channel_with_no_name_is_a_no_op() {
+        let mut channels = vec![ChannelEntry {
+            id: 1,
+            name: "Ch 1".into(),
+        }];
+        assert!(
+            apply_edit_channel(&mut channels, 1, mictrace_proto::ChannelPatch::new(None)).is_none()
+        );
+        assert_eq!(channels[0].name, "Ch 1");
+    }
+
+    #[test]
+    fn apply_mark_fault_creates_a_marked_event_and_advances_the_id_counter() {
+        let (mut writer, handle) = ReplayWriter::create_with_capacity(48_000, 1_000)
+            .unwrap_or_else(|e| panic!("create ring: {e}"));
+        writer.append(&[0.5_f32; 1_000]); // valid range is now 0..1000
+        let store = ReplayStore(vec![Some(handle)]);
+        let mut marked_events = Vec::new();
+        let mut next_id = 5u64;
+
+        let event = apply_mark_fault(
+            &store,
+            &mut marked_events,
+            &mut next_id,
+            500,
+            0,
+            0..1_000,
+            Some(mictrace_core::marked_events::FaultClass::Moisture),
+            "tech1".to_string(),
+        )
+        .expect("a covered range must sample successfully");
+
+        assert_eq!(event.id, 5);
+        assert_eq!(next_id, 6, "the counter must advance past the assigned id");
+        assert_eq!(marked_events.len(), 1);
+        assert_eq!(marked_events[0].id, 5);
+        assert_eq!(
+            marked_events[0].class,
+            Some(mictrace_core::marked_events::FaultClass::Moisture)
+        );
+        assert_eq!(marked_events[0].author, "tech1");
+        assert!(!marked_events[0].features.samples.is_empty());
+    }
+
+    #[test]
+    fn apply_mark_fault_on_an_aged_out_range_errs_and_appends_nothing() {
+        let store = ReplayStore(vec![None]); // no ring at all for this channel
+        let mut marked_events = Vec::new();
+        let mut next_id = 1u64;
+
+        let result = apply_mark_fault(
+            &store,
+            &mut marked_events,
+            &mut next_id,
+            0,
+            0,
+            0..100,
+            None,
+            "tech1".to_string(),
+        );
+
+        assert!(result.is_err());
+        assert!(marked_events.is_empty());
+        assert_eq!(next_id, 1, "the counter must not advance on failure");
+    }
+
+    /// The alerts panel's Ack/Dismiss/"Ack all" click handlers construct
+    /// `Command::AckAlert` and route it through `dispatch_command` (spec/04
+    /// §4.6: "the server's own UI uses the identical command path", TODO
+    /// M4.5) rather than mutating `AlertEngine` directly — this exercises
+    /// that call path end to end (short of a live `AudioSession`, which
+    /// `apply_ack_alert_*`'s tests above already cover for the actual
+    /// mutation logic).
+    #[test]
+    fn apply_alert_action_ack_dismiss_and_ack_all_route_through_dispatch_command() {
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        // No session running -- these must reach `dispatch_ack_alert` (via
+        // `dispatch_command`) and no-op there without panicking, the same
+        // "no session, nothing to do" shape every dispatch handler has.
+        app.apply_alert_action(alerts_panel::AlertAction::Ack(1));
+        app.apply_alert_action(alerts_panel::AlertAction::Dismiss(2));
+        app.apply_alert_action(alerts_panel::AlertAction::AckAll(vec![3, 4]));
+        assert!(app.audio.is_none());
+    }
+
+    /// `Command::Listen` for a `Server` origin never touches the registry
+    /// (`dispatch_listen`'s own doc comment: the server's own listen
+    /// selection isn't `Command`-routed) -- with no session running this is
+    /// trivially a no-op, exercised here mainly so `dispatch_command`'s full
+    /// match arm set is covered and never panics reaching for `self.audio`.
+    #[test]
+    fn dispatch_command_listen_is_a_no_op_without_a_running_session() {
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        app.dispatch_command(
+            CommandOrigin::Server,
+            mictrace_proto::Command::Listen(mictrace_proto::ListenSelection::solo(3)),
+        );
+        app.dispatch_command(
+            CommandOrigin::Client(1),
+            mictrace_proto::Command::Listen(mictrace_proto::ListenSelection::solo(3)),
+        );
+        assert!(app.audio.is_none());
+    }
+
+    /// Commands that decode fine but have no landing logic yet (spec/04
+    /// §4.6, TODO M4.5's design note: `SetMicCheck`/`AddNote`/
+    /// `RecallSnapshot`/`RequestReplay`) must be pure no-ops -- logged, never
+    /// a panic, nothing queued or mutated.
+    #[test]
+    fn dispatch_command_ignores_not_yet_implemented_commands_without_panicking() {
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        app.dispatch_command(
+            CommandOrigin::Server,
+            mictrace_proto::Command::SetMicCheck {
+                channel: 1,
+                state: mictrace_proto::CheckState::Unchecked,
+            },
+        );
+        app.dispatch_command(
+            CommandOrigin::Server,
+            mictrace_proto::Command::AddNote {
+                target: mictrace_proto::NoteTarget::Show,
+                text: "note".into(),
+            },
+        );
+        app.dispatch_command(
+            CommandOrigin::Server,
+            mictrace_proto::Command::RecallSnapshot { snapshot: 1 },
+        );
+        app.dispatch_command(
+            CommandOrigin::Server,
+            mictrace_proto::Command::RequestReplay {
+                channel: 1,
+                range: mictrace_proto::TimeRange::new(0, 1),
+            },
+        );
+        // Handshake/clock commands reaching dispatch_command (shouldn't in
+        // practice) must also just be logged, never panic.
+        app.dispatch_command(
+            CommandOrigin::Server,
+            mictrace_proto::Command::Ping { t: 0 },
+        );
         assert!(app.audio.is_none());
     }
 }

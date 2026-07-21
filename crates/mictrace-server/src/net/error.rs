@@ -36,4 +36,12 @@ pub enum NetworkError {
 
     #[error("failed to send datagram: {0}")]
     Datagram(#[from] quinn::SendDatagramError),
+
+    /// A client's per-connection outbound `Event` queue (spec/03 §3.2/§3.7,
+    /// TODO M4.5) was already full — that client isn't draining fast enough
+    /// (or its connection task has stalled). `ClientRegistry::send_event`
+    /// closes the connection with `PROTOCOL_VIOLATION` before returning
+    /// this, matching spec/03 §3.7's "a slow client only hurts itself."
+    #[error("client {0}'s outbound event queue is full; connection closed")]
+    SendQueueFull(ClientId),
 }

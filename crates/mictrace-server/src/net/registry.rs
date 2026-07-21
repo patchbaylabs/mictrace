@@ -21,11 +21,21 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use mictrace_proto::{encode_datagram, ClientKind, DatagramHeader};
+use mictrace_proto::{encode_datagram, ClientKind, DatagramHeader, Event, ListenSelection};
+use tokio::sync::mpsc;
 
+use crate::net::connection::close_code;
 use crate::net::error::NetworkError;
 
 pub type ClientId = u64;
+
+/// Bound on a connected client's outbound `Event` queue (spec/03 §3.2's
+/// per-connection control-stream traffic — tiny per event, so this is
+/// generous relative to how far behind a client could plausibly fall
+/// between two broadcasts before something's actually wrong with it, not a
+/// tight memory budget). A client that fills this queue is treated as
+/// broken/stalled — see [`ClientRegistry::send_event`].
+pub const OUTBOUND_QUEUE_CAPACITY: usize = 256;
 
 /// A connected client's display-facing info — everything the Diagnostics
 /// window's client list (TODO X.4) and M4.3's paired-clients Settings list
@@ -47,6 +57,16 @@ pub struct ClientInfo {
 struct Entry {
     info: ClientInfo,
     connection: quinn::Connection,
+    /// This client's bounded outbound `Event` queue (spec/03 §3.2, TODO
+    /// M4.5) — `connection.rs`'s control-loop task owns the receiving half
+    /// and drains it into `send_frame`; every `StateDelta` broadcast and
+    /// this client's own `Welcome` reply travel through here.
+    outbound_tx: mpsc::Sender<Event>,
+    /// This client's most recent `Command::Listen` selection (spec/03 §3.3),
+    /// consumed by M4.6's per-listener encoding — stored here rather than
+    /// broadcast anywhere else, since another client's listen selection
+    /// isn't shared state (design decision, TODO M4.5).
+    listen: ListenSelection,
 }
 
 /// Shared handle: every clone refers to the same underlying table (`Arc`
@@ -60,10 +80,13 @@ pub struct ClientRegistry {
 }
 
 impl ClientRegistry {
-    /// `net::connection`-internal: registers a newly `Welcome`d client.
-    /// Not `pub` outside this crate's `net` module — `connection.rs` is the
-    /// only writer, everything else only ever reads via `snapshot`/`len`
-    /// or sends via `send_datagram`/`broadcast_datagram`.
+    /// `net::connection`-internal: registers a newly `Welcome`d client,
+    /// creating its bounded outbound `Event` queue and handing the
+    /// receiving half back to the caller (`connection.rs`'s control-loop
+    /// task owns and drains it into `send_frame`). Not `pub` outside this
+    /// crate's `net` module — `connection.rs` is the only writer, everything
+    /// else only ever reads via `snapshot`/`len` or sends via
+    /// `send_datagram`/`broadcast_datagram`/`send_event`/`broadcast_event`.
     pub(crate) fn insert(
         &self,
         name: String,
@@ -71,7 +94,7 @@ impl ClientRegistry {
         remote_addr: SocketAddr,
         fingerprint_hex: String,
         connection: quinn::Connection,
-    ) -> ClientId {
+    ) -> (ClientId, mpsc::Receiver<Event>) {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let info = ClientInfo {
             id,
@@ -81,11 +104,17 @@ impl ClientRegistry {
             connected_at: Instant::now(),
             fingerprint_hex,
         };
-        self.inner
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(id, Entry { info, connection });
-        id
+        let (outbound_tx, outbound_rx) = mpsc::channel(OUTBOUND_QUEUE_CAPACITY);
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).insert(
+            id,
+            Entry {
+                info,
+                connection,
+                outbound_tx,
+                listen: ListenSelection::default(),
+            },
+        );
+        (id, outbound_rx)
     }
 
     /// `net::connection`-internal: called once the per-connection task
@@ -174,6 +203,88 @@ impl ClientRegistry {
         Ok(())
     }
 
+    /// Sends one `Event` (a `Welcome`, a `StateDelta`, ...) to exactly one
+    /// connected client via its bounded outbound queue (spec/03 §3.2/§3.7,
+    /// TODO M4.5). `Err(NetworkError::UnknownClient)` if that client already
+    /// disconnected — the same race any caller polling this registry from
+    /// outside the runtime can hit (`send_datagram`'s doc comment).
+    ///
+    /// A **full** queue means this client isn't draining fast enough (or
+    /// its connection task has stalled) — rather than silently dropping the
+    /// event or blocking the caller, this closes the connection with
+    /// `PROTOCOL_VIOLATION` (spec/03 §3.7's "a slow client only hurts
+    /// itself": the *policy* here is "hurts itself all the way to being
+    /// disconnected," not just losing one update) and returns
+    /// `Err(NetworkError::SendQueueFull)`; the registry entry itself is
+    /// cleaned up the normal way once the connection task's `closed()` arm
+    /// observes the close.
+    pub fn send_event(&self, id: ClientId, event: Event) -> Result<(), NetworkError> {
+        let (sender, connection) = {
+            let table = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(entry) = table.get(&id) else {
+                return Err(NetworkError::UnknownClient(id));
+            };
+            (entry.outbound_tx.clone(), entry.connection.clone())
+        };
+        match sender.try_send(event) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                tracing::warn!(client = id, "outbound event queue full; closing connection");
+                connection.close(
+                    close_code::PROTOCOL_VIOLATION.into(),
+                    b"outbound queue overflow",
+                );
+                Err(NetworkError::SendQueueFull(id))
+            }
+            // The receiving half is gone -- the connection task already
+            // exited (or is about to); nothing to close, this is the same
+            // "already gone" race `UnknownClient` covers everywhere else.
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(NetworkError::UnknownClient(id)),
+        }
+    }
+
+    /// Sends the same `Event` to every currently connected client,
+    /// best-effort: one client's send failure (already gone, queue full —
+    /// see [`send_event`](Self::send_event)) is logged and skipped rather
+    /// than aborting the rest, matching `broadcast_datagram`'s identical
+    /// "a slow client only hurts itself" convention.
+    pub fn broadcast_event(&self, event: Event) {
+        let ids: Vec<ClientId> = {
+            let table = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            table.keys().copied().collect()
+        };
+        for id in ids {
+            if let Err(err) = self.send_event(id, event.clone()) {
+                tracing::debug!(client = id, error = %err, "broadcast event send failed for one client");
+            }
+        }
+    }
+
+    /// Records `id`'s most recent `Command::Listen` selection (spec/03
+    /// §3.3) — a no-op if that client already disconnected between the
+    /// command being queued and this call. Consumed by M4.6's per-listener
+    /// encoding.
+    pub fn set_listen(&self, id: ClientId, selection: ListenSelection) {
+        if let Some(entry) = self
+            .inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_mut(&id)
+        {
+            entry.listen = selection;
+        }
+    }
+
+    /// `id`'s most recently recorded listen selection, or `None` if that
+    /// client isn't currently connected.
+    pub fn listen_selection(&self, id: ClientId) -> Option<ListenSelection> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&id)
+            .map(|entry| entry.listen.clone())
+    }
+
     /// Proactively closes every currently connected client whose paired
     /// fingerprint matches `fingerprint_hex` — `mictrace-desktop`'s
     /// Settings→Network Revoke button calls this right after
@@ -240,5 +351,46 @@ mod tests {
         registry
             .broadcast_datagram(DatagramHeader::new(0, 0), b"hello")
             .expect("broadcasting to nobody must not error");
+    }
+
+    #[test]
+    fn send_event_to_an_unknown_client_errors_without_panicking() {
+        let registry = ClientRegistry::default();
+        let err = registry
+            .send_event(
+                999,
+                Event::Pong {
+                    t: 0,
+                    server_clock: 0,
+                },
+            )
+            .expect_err("no client 999 is registered");
+        assert!(matches!(err, NetworkError::UnknownClient(999)));
+    }
+
+    #[test]
+    fn broadcast_event_on_an_empty_registry_is_a_harmless_no_op() {
+        let registry = ClientRegistry::default();
+        // Must not panic/error broadcasting to nobody -- `broadcast_event`
+        // has no `Result` to assert on, just that this returns at all.
+        registry.broadcast_event(Event::Pong {
+            t: 0,
+            server_clock: 0,
+        });
+    }
+
+    #[test]
+    fn listen_selection_for_an_unknown_client_is_none() {
+        let registry = ClientRegistry::default();
+        assert_eq!(registry.listen_selection(999), None);
+    }
+
+    #[test]
+    fn set_listen_on_an_unknown_client_is_a_harmless_no_op() {
+        let registry = ClientRegistry::default();
+        // Must not panic -- the same "client vanished between the command
+        // being queued and this call" race every other per-client method
+        // has to tolerate.
+        registry.set_listen(999, ListenSelection::solo(3));
     }
 }

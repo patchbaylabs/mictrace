@@ -25,8 +25,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mictrace_proto::{
-    decode_datagram, encode_frame, ClientKind, Command, DatagramHeader, Event, FrameDecoder,
-    PROTO_VER,
+    decode_datagram, encode_frame, AlertEvent, AlertKind, AlertStatus, ChannelSnapshot, CheckState,
+    ClientKind, Command, DatagramHeader, DeltaPayload, Event, FrameDecoder, LikelyCause,
+    StateDelta, StateSnapshot, TimeRange, PROTO_VER,
 };
 use mictrace_server::net::client::{self, ClientIdentity};
 use mictrace_server::net::client_session::{resolve_verifier, ClientSession, ClientSessionState};
@@ -284,6 +285,57 @@ async fn ping_receives_pong_with_the_same_t() {
         Event::Pong { t, .. } => assert_eq!(t, 987_654),
         other => panic!("expected Pong, got {other:?}"),
     }
+
+    drop((send, recv));
+    endpoint.close(0u32.into(), b"test done");
+    tokio::task::spawn_blocking(move || server.shutdown())
+        .await
+        .expect("shutdown must not panic");
+}
+
+/// `Command::Listen` decoded off a client's control stream lands in
+/// `ClientRegistry` (spec/03 §3.3, TODO M4.5 — `MictraceApp::
+/// dispatch_command`'s `Command::Listen` handler, which isn't reachable
+/// from this crate's tests, just calls `ClientRegistry::set_listen` for a
+/// `Client` origin; this test exercises that store/retrieve path directly
+/// against a real registered client, which the registry's own unit tests
+/// can't do without a live connection).
+#[tokio::test]
+async fn a_clients_listen_selection_can_be_stored_and_read_back_from_the_registry() {
+    let store = PairedClientsStore::load_or_default_at(None);
+    let server = start_test_server(store.clone());
+    let identity = paired_client_identity(&store, "Listen Tester", ClientKind::Desktop);
+    let (endpoint, connection) = connect(loopback_addr(&server), &identity).await;
+    let (mut send, mut recv) = connection.open_bi().await.expect("open control stream");
+    let mut decoder = FrameDecoder::new();
+
+    send_command(
+        &mut send,
+        &Command::Hello {
+            proto_ver: PROTO_VER,
+            name: "Listen Tester".into(),
+            kind: ClientKind::Desktop,
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_event(&mut recv, &mut decoder).await,
+        Some(Event::Welcome { .. })
+    ));
+
+    let client_id = wait_for_registered_client(&server).await;
+    assert_eq!(
+        server.registry().listen_selection(client_id),
+        Some(mictrace_proto::ListenSelection::None),
+        "a freshly connected client starts with the default (no) selection"
+    );
+
+    let selection = mictrace_proto::ListenSelection::solo(7);
+    server.registry().set_listen(client_id, selection.clone());
+    assert_eq!(
+        server.registry().listen_selection(client_id),
+        Some(selection)
+    );
 
     drop((send, recv));
     endpoint.close(0u32.into(), b"test done");
@@ -910,6 +962,318 @@ async fn client_session_version_refusal_reaches_failed_with_reason() {
     // runtime (`ClientSession`'s `Drop` impl doc comment) — same "run a
     // blocking teardown via `spawn_blocking`, never inline in an async
     // test" convention `NetworkServer::shutdown` calls already use above.
+    tokio::task::spawn_blocking(move || drop(session))
+        .await
+        .expect("ClientSession drop must not panic");
+    tokio::task::spawn_blocking(move || server.shutdown())
+        .await
+        .expect("shutdown must not panic");
+}
+
+// --- M4.5 state-sync loopback tests -----------------------------------------
+//
+// The dispatch logic that actually *produces* these broadcasts
+// (`MictraceApp::dispatch_command`) lives in `mictrace-desktop` and isn't
+// reachable from this crate's tests -- these tests instead exercise the
+// network layer's own contract: `Welcome` carries whatever was last
+// published to `NetworkServer::latest_snapshot`, and every connected client
+// receives every `ClientRegistry::broadcast_event` (which is exactly what a
+// real dispatch would call to fan a delta out), constructing the deltas by
+// hand the same way `mictrace-desktop`'s dispatcher does.
+
+fn sample_snapshot(channel_name: &str) -> StateSnapshot {
+    StateSnapshot::new(
+        vec![ChannelSnapshot::new(
+            1,
+            channel_name.to_string(),
+            CheckState::Unchecked,
+        )],
+        vec![],
+        vec![],
+        vec![],
+    )
+}
+
+#[tokio::test]
+async fn welcome_carries_the_servers_published_snapshot() {
+    let store = PairedClientsStore::load_or_default_at(None);
+    let server = start_test_server(store.clone());
+    let snapshot = sample_snapshot("Host");
+    server.latest_snapshot().publish(snapshot.clone());
+
+    let identity = paired_client_identity(&store, "Snapshot Tester", ClientKind::Desktop);
+    let (endpoint, connection) = connect(loopback_addr(&server), &identity).await;
+    let (mut send, mut recv) = connection.open_bi().await.expect("open control stream");
+    let mut decoder = FrameDecoder::new();
+
+    send_command(
+        &mut send,
+        &Command::Hello {
+            proto_ver: PROTO_VER,
+            name: "Snapshot Tester".into(),
+            kind: ClientKind::Desktop,
+        },
+    )
+    .await;
+
+    let event = recv_event(&mut recv, &mut decoder)
+        .await
+        .expect("server must reply with Welcome");
+    match event {
+        Event::Welcome {
+            snapshot: received, ..
+        } => assert_eq!(
+            received, snapshot,
+            "Welcome must carry the published snapshot"
+        ),
+        other => panic!("expected Welcome, got {other:?}"),
+    }
+
+    drop((send, recv));
+    endpoint.close(0u32.into(), b"test done");
+    tokio::task::spawn_blocking(move || server.shutdown())
+        .await
+        .expect("shutdown must not panic");
+}
+
+#[tokio::test]
+async fn broadcast_alert_updated_delta_reaches_every_connected_client() {
+    let store = PairedClientsStore::load_or_default_at(None);
+    let server = start_test_server(store.clone());
+
+    let identity_a = paired_client_identity(&store, "Client A", ClientKind::Desktop);
+    let (endpoint_a, connection_a) = connect(loopback_addr(&server), &identity_a).await;
+    let (mut send_a, mut recv_a) = connection_a.open_bi().await.expect("open stream a");
+    let mut decoder_a = FrameDecoder::new();
+    send_command(
+        &mut send_a,
+        &Command::Hello {
+            proto_ver: PROTO_VER,
+            name: "Client A".into(),
+            kind: ClientKind::Desktop,
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_event(&mut recv_a, &mut decoder_a).await,
+        Some(Event::Welcome { .. })
+    ));
+
+    let identity_b = paired_client_identity(&store, "Client B", ClientKind::Desktop);
+    let (endpoint_b, connection_b) = connect(loopback_addr(&server), &identity_b).await;
+    let (mut send_b, mut recv_b) = connection_b.open_bi().await.expect("open stream b");
+    let mut decoder_b = FrameDecoder::new();
+    send_command(
+        &mut send_b,
+        &Command::Hello {
+            proto_ver: PROTO_VER,
+            name: "Client B".into(),
+            kind: ClientKind::Desktop,
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_event(&mut recv_b, &mut decoder_b).await,
+        Some(Event::Welcome { .. })
+    ));
+
+    let alert = AlertEvent::new(
+        1,
+        AlertKind::Peak,
+        3,
+        1_000,
+        -0.5,
+        TimeRange::new(0, 1),
+        LikelyCause::Unknown,
+        AlertStatus::Acked { by: "local".into() },
+    );
+    let delta =
+        StateDelta::encode(&DeltaPayload::AlertUpdated(alert.clone())).expect("encode delta");
+    server.registry().broadcast_event(Event::Delta(delta));
+
+    let received_a = recv_event(&mut recv_a, &mut decoder_a)
+        .await
+        .expect("client A must receive the broadcast delta");
+    match received_a {
+        Event::Delta(delta) => match delta.decode().expect("decode delta") {
+            DeltaPayload::AlertUpdated(received) => assert_eq!(received, alert),
+            other => panic!("expected AlertUpdated, got {other:?}"),
+        },
+        other => panic!("expected Delta, got {other:?}"),
+    }
+    let received_b = recv_event(&mut recv_b, &mut decoder_b)
+        .await
+        .expect("client B must receive the broadcast delta too");
+    assert!(matches!(received_b, Event::Delta(_)));
+
+    drop((send_a, recv_a, send_b, recv_b));
+    endpoint_a.close(0u32.into(), b"test done");
+    endpoint_b.close(0u32.into(), b"test done");
+    tokio::task::spawn_blocking(move || server.shutdown())
+        .await
+        .expect("shutdown must not panic");
+}
+
+#[tokio::test]
+async fn client_session_mirror_reflects_welcome_then_a_subsequent_delta() {
+    let store = PairedClientsStore::load_or_default_at(None);
+    let server = start_test_server(store.clone());
+    let initial = sample_snapshot("Host");
+    server.latest_snapshot().publish(initial.clone());
+
+    let identity = paired_client_identity(&store, "Mirror Tester", ClientKind::Desktop);
+    let tofu_store = TofuStore::load_or_default_at(None);
+    let verifier = Arc::new(resolve_verifier(None, &tofu_store));
+    let session = ClientSession::connect(
+        loopback_addr(&server),
+        identity,
+        verifier,
+        Some(tofu_store),
+        "Mirror Tester".into(),
+        None,
+        PROTO_VER,
+    )
+    .expect("build client session");
+
+    let state = wait_for_state(&session, |s| {
+        matches!(s, ClientSessionState::Connected { .. })
+    })
+    .await;
+    assert!(matches!(state, ClientSessionState::Connected { .. }));
+
+    // The mirror is seeded a beat after `Connected` is published (`run`'s
+    // own ordering) -- poll rather than assert immediately.
+    wait_until(TEST_TIMEOUT, || {
+        session
+            .mirror()
+            .is_some_and(|m| !m.snapshot.channels.is_empty())
+    })
+    .await;
+    let mirror = session.mirror().expect("mirror seeded after Welcome");
+    assert_eq!(mirror.snapshot, initial);
+    assert!(!mirror.desynced);
+
+    let renamed = ChannelSnapshot::new(1, "Renamed".into(), CheckState::Unchecked);
+    let delta = StateDelta::encode(&DeltaPayload::ChannelUpdated(renamed)).expect("encode delta");
+    server.registry().broadcast_event(Event::Delta(delta));
+
+    wait_until(TEST_TIMEOUT, || {
+        session.mirror().is_some_and(|m| {
+            m.snapshot.channels.first().map(|c| c.name.as_str()) == Some("Renamed")
+        })
+    })
+    .await;
+
+    tokio::task::spawn_blocking(move || drop(session))
+        .await
+        .expect("ClientSession drop must not panic");
+    tokio::task::spawn_blocking(move || server.shutdown())
+        .await
+        .expect("shutdown must not panic");
+}
+
+#[tokio::test]
+async fn client_mirror_hash_matches_server_hash_for_the_same_state() {
+    let store = PairedClientsStore::load_or_default_at(None);
+    let server = start_test_server(store.clone());
+    let snapshot = sample_snapshot("Host");
+    server.latest_snapshot().publish(snapshot.clone());
+
+    let identity = paired_client_identity(&store, "Hash Tester", ClientKind::Desktop);
+    let tofu_store = TofuStore::load_or_default_at(None);
+    let verifier = Arc::new(resolve_verifier(None, &tofu_store));
+    let session = ClientSession::connect(
+        loopback_addr(&server),
+        identity,
+        verifier,
+        Some(tofu_store),
+        "Hash Tester".into(),
+        None,
+        PROTO_VER,
+    )
+    .expect("build client session");
+
+    wait_for_state(&session, |s| {
+        matches!(s, ClientSessionState::Connected { .. })
+    })
+    .await;
+    wait_until(TEST_TIMEOUT, || {
+        session
+            .mirror()
+            .is_some_and(|m| !m.snapshot.channels.is_empty())
+    })
+    .await;
+
+    let server_hash = mictrace_core::wire::state_hash(&snapshot);
+    let delta = StateDelta::encode(&DeltaPayload::StateHash(server_hash)).expect("encode delta");
+    server.registry().broadcast_event(Event::Delta(delta));
+
+    // No event to await for "the delta was processed" beyond the hash
+    // check itself succeeding -- a brief fixed wait, same convention as
+    // `client_session_wrong_code_then_exhausted_reaches_failed`'s "give the
+    // server a moment to process."
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mirror = session.mirror().expect("mirror present");
+    assert!(!mirror.desynced, "matching hash must not flag a desync");
+    assert_eq!(
+        mictrace_core::wire::state_hash(&mirror.snapshot),
+        server_hash
+    );
+
+    tokio::task::spawn_blocking(move || drop(session))
+        .await
+        .expect("ClientSession drop must not panic");
+    tokio::task::spawn_blocking(move || server.shutdown())
+        .await
+        .expect("shutdown must not panic");
+}
+
+#[tokio::test]
+async fn a_state_hash_mismatch_sets_the_mirrors_desynced_flag() {
+    let store = PairedClientsStore::load_or_default_at(None);
+    let server = start_test_server(store.clone());
+    let snapshot = sample_snapshot("Host");
+    server.latest_snapshot().publish(snapshot.clone());
+
+    let identity = paired_client_identity(&store, "Desync Tester", ClientKind::Desktop);
+    let tofu_store = TofuStore::load_or_default_at(None);
+    let verifier = Arc::new(resolve_verifier(None, &tofu_store));
+    let session = ClientSession::connect(
+        loopback_addr(&server),
+        identity,
+        verifier,
+        Some(tofu_store),
+        "Desync Tester".into(),
+        None,
+        PROTO_VER,
+    )
+    .expect("build client session");
+
+    wait_for_state(&session, |s| {
+        matches!(s, ClientSessionState::Connected { .. })
+    })
+    .await;
+    wait_until(TEST_TIMEOUT, || {
+        session
+            .mirror()
+            .is_some_and(|m| !m.snapshot.channels.is_empty())
+    })
+    .await;
+
+    // A hash for a state that is deliberately *not* what Welcome actually
+    // sent -- simulates the client's mirror having drifted from the
+    // server's real state (a dropped delta, a bug, ...).
+    let different = sample_snapshot("Something Else");
+    let wrong_hash = mictrace_core::wire::state_hash(&different);
+    let delta = StateDelta::encode(&DeltaPayload::StateHash(wrong_hash)).expect("encode delta");
+    server.registry().broadcast_event(Event::Delta(delta));
+
+    wait_until(TEST_TIMEOUT, || {
+        session.mirror().is_some_and(|m| m.desynced)
+    })
+    .await;
+    assert!(session.mirror().expect("mirror present").desynced);
+
     tokio::task::spawn_blocking(move || drop(session))
         .await
         .expect("ClientSession drop must not panic");

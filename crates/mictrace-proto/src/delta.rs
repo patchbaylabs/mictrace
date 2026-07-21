@@ -42,6 +42,14 @@ pub mod delta_kind {
     pub const ALERT_UPDATED: u16 = 3;
     pub const MARKED_EVENT_ADDED: u16 = 4;
     pub const MIC_CHECK_RESET: u16 = 5;
+    /// TODO M4.5: the state-hash desync check (spec/03's "state-hash desync
+    /// check"). Purely additive — old readers already tolerate an unknown
+    /// `kind` via [`DeltaPayload::Unknown`], so this needs no `PROTO_VER`
+    /// bump (same "in-place amendment while v1 is unreleased" precedent
+    /// `Command::Pair`/`Event::PairRequired` set, though this one doesn't
+    /// even need that excuse — it's a genuinely new, additive `kind`, not a
+    /// renumbering).
+    pub const STATE_HASH: u16 = 6;
 }
 
 /// spec/04 §4.2: "Start mic check" resets channels to `Unchecked`, scoped
@@ -73,6 +81,14 @@ pub enum DeltaPayload {
     MarkedEventAdded(MarkedEvent),
     /// Mic check was reset (spec/04 §4.2).
     MicCheckReset(MicCheckResetScope),
+    /// The server's periodic state-hash broadcast (spec/03's desync check,
+    /// TODO M4.5) — a truncated SHA-256 over the postcard encoding of a
+    /// canonically-ordered `StateSnapshot`
+    /// (`mictrace_core::wire::state_hash`'s doc comment covers the exact
+    /// truncation/byte-order contract). A client recomputes the same hash
+    /// over its own mirrored state and flags a mismatch rather than trying
+    /// to reconcile it in place (v1's remedy is a full reconnect, M4.8).
+    StateHash(u64),
     /// A delta kind this build doesn't recognize — skippable, see this
     /// module's doc comment.
     Unknown { kind: u16, payload: Vec<u8> },
@@ -103,6 +119,7 @@ impl StateDelta {
             DeltaPayload::MicCheckReset(v) => {
                 (delta_kind::MIC_CHECK_RESET, postcard::to_allocvec(v)?)
             }
+            DeltaPayload::StateHash(v) => (delta_kind::STATE_HASH, postcard::to_allocvec(v)?),
             DeltaPayload::Unknown { kind, payload } => (*kind, payload.clone()),
         };
         Ok(Self {
@@ -132,6 +149,7 @@ impl StateDelta {
             delta_kind::MIC_CHECK_RESET => {
                 DeltaPayload::MicCheckReset(postcard::from_bytes(&self.payload)?)
             }
+            delta_kind::STATE_HASH => DeltaPayload::StateHash(postcard::from_bytes(&self.payload)?),
             kind => DeltaPayload::Unknown {
                 kind,
                 payload: self.payload.clone(),
@@ -176,6 +194,14 @@ mod tests {
     fn mic_check_reset_round_trips() {
         let payload = DeltaPayload::MicCheckReset(MicCheckResetScope::All);
         let envelope = StateDelta::encode(&payload).expect("encode");
+        assert_eq!(envelope.decode().expect("decode"), payload);
+    }
+
+    #[test]
+    fn state_hash_round_trips() {
+        let payload = DeltaPayload::StateHash(0xDEAD_BEEF_0BAD_F00D);
+        let envelope = StateDelta::encode(&payload).expect("encode");
+        assert_eq!(envelope.kind, delta_kind::STATE_HASH);
         assert_eq!(envelope.decode().expect("decode"), payload);
     }
 

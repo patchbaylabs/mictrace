@@ -38,15 +38,27 @@ pairing-code trust (see § Security).
 ## 3.2 Streams & datagrams
 
 | Channel         | QUIC primitive              | Direction | Content                                                               |
-| --------------- | --------------------------- | --------- | --------------------------------------------------------------------- |
-| Control         | bidi stream 0               | both      | handshake, commands, acks (postcard-encoded, length-prefixed)         |
-| State sync      | server-initiated uni stream | S→C       | full `StateSnapshot` on join + incremental `StateDelta`s              |
-| Meters/timeline | datagrams                   | S→C       | `MeterBatch` 30 Hz, `TimelineBatch` 1 Hz — loss-tolerant, latest-wins |
-| Audio           | datagrams                   | S→C       | Opus frames for that client's listen selection                        |
-| Replay audio    | uni stream per request      | S→C       | reliable bulk transfer for scrub/export (not latency-sensitive)       |
+| --------------- | ---------------------------- | --------- | --------------------------------------------------------------------- |
+| Control         | bidi stream 0                | both      | handshake, commands, acks, `Welcome` + `StateDelta`s (postcard-encoded, length-prefixed) |
+| Meters/timeline | datagrams                    | S→C       | `MeterBatch` 30 Hz, `TimelineBatch` 1 Hz — loss-tolerant, latest-wins |
+| Audio           | datagrams                    | S→C       | Opus frames for that client's listen selection                        |
+| Replay audio    | uni stream per request       | S→C       | reliable bulk transfer for scrub/export (not latency-sensitive)       |
 
 Datagram payloads carry a `u32` sequence + `u64` sample-clock timestamp; receivers
 drop stale packets rather than reorder.
+
+**State sync rides the control stream in v1** (TODO M4.5): `Welcome{StateSnapshot}`
+and every subsequent `StateDelta` are just more control-stream traffic, sharing the
+same length-prefixed framing as commands/acks, rather than the dedicated
+server-initiated uni stream this table originally called for. Control-stream
+traffic is small even with a full `StateSnapshot` at the 128-channel ceiling — a
+handful of KB, negligible next to Meters/Audio's datagram volume — so splitting it
+onto its own stream buys nothing in v1. Every `Event` a client receives, full stop,
+flows through the same per-connection outbound queue (`ClientRegistry`'s bounded
+`mpsc::Sender<Event>`, spec/03 §3.7). A dedicated uni stream for state sync remains
+a plausible future optimization (e.g. once `StateSnapshot` grows enough — Groups,
+Notebook, Mic inventory, spec/04 §4.1 — that isolating it from command/ack latency
+actually matters) but isn't warranted yet.
 
 ## 3.3 Message model (excerpt)
 
@@ -93,7 +105,9 @@ Wire details (v1, `mictrace-proto`):
   directly followed by the payload — no length prefix, QUIC datagrams self-frame.
 - `StateDelta` is a tagged envelope `{ kind: u16, payload: bytes }` — the envelope
   always decodes; an unrecognized `kind` surfaces as a skippable `Unknown`, so old
-  receivers survive new delta kinds without a stream error.
+  receivers survive new delta kinds without a stream error. `kind`s: 1
+  `ChannelUpdated`, 2 `PatchChanged`, 3 `AlertUpdated`, 4 `MarkedEventAdded`, 5
+  `MicCheckReset`, 6 `StateHash` (TODO M4.5, additive — see below).
 - `StateSnapshot` v1 carries what exists today: channels (id/name/mic-check), patch
   entries, open alerts, marked events. Groups/snapshots/mic inventory/notebook join
   the struct (`#[non_exhaustive]`) as their M5.x tasks land.
@@ -101,6 +115,26 @@ Wire details (v1, `mictrace-proto`):
   unreleased (M4, one branch, never shipped) — an in-place amendment, not a
   compatible-evolution event: all prior variant indices (and their golden-byte tests)
   are untouched, so `proto_ver` stays 1.
+- **State sync (TODO M4.5)**: `Welcome`'s `snapshot` field is the live,
+  canonically-ordered `StateSnapshot` the server's UI thread last published (channels/
+  patch/alerts/marked-events each sorted by id — `mictrace_core::wire::
+  build_state_snapshot`) rather than an always-empty placeholder. Every mutation
+  still flows client `Command` → server `dispatch_command` → applies → broadcasts
+  `StateDelta` to every connected client via its own bounded outbound queue (04
+  §4.6); the server's own UI (alerts panel, Timeline "Create mark," Patch Editor
+  rename) calls the identical `dispatch_command` chokepoint instead of mutating
+  state directly. Mutations with no `Command` (the Patch Editor's device-input ↔
+  channel mapping — server-hardware-bound, little use for a remote client in v1)
+  broadcast their delta (`PatchChanged`) directly.
+- **State-hash desync check (TODO M4.5)**: the server broadcasts
+  `DeltaPayload::StateHash(u64)` (`delta_kind` 6, purely additive) roughly every 5 s —
+  the first 8 bytes (little-endian `u64`) of a SHA-256 over the postcard encoding of
+  the current canonically-ordered `StateSnapshot` (`mictrace_core::wire::
+  state_hash`). Truncated because this is a change detector, not a security
+  boundary. A client maintains a mirror of server state (`Welcome`'s snapshot with
+  every subsequent `StateDelta` applied, same canonical ordering) and compares its
+  own computed hash on receipt; a mismatch sets a `desynced` flag + logs a warning.
+  v1's remedy is a full reconnect (M4.8); nothing auto-recovers a desync in place.
 - QUIC application close codes (server → refused client): 0 shutdown, 1 version too
   old, 2 protocol violation, 3 pairing failed, 4 revoked.
 

@@ -20,12 +20,103 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use mictrace_proto::{encode_frame, ClientKind, Command, Event, FrameDecoder};
+use mictrace_proto::{encode_frame, ClientKind, Command, DeltaPayload, Event, FrameDecoder};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::net::client::{self, ClientIdentity};
 use crate::net::tofu::{TofuStore, TofuVerifier};
+
+/// This client's local mirror of the server's state (spec/03's `Welcome` +
+/// `StateDelta` stream, TODO M4.5) — seeded from `Welcome`'s snapshot, then
+/// kept up to date by applying every subsequent `Event::Delta`, in the same
+/// canonical (id-sorted) order `mictrace_core::wire::build_state_snapshot`
+/// produces server-side, so [`state_hash`](mictrace_core::wire::state_hash)
+/// computed over this mirror agrees with the server's own periodic
+/// `DeltaPayload::StateHash` broadcast when nothing has actually diverged.
+///
+/// `mictrace-desktop`'s network-fed client views (M4.8) read this via
+/// [`ClientSession::mirror`]; nothing here renders anything itself.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ClientMirror {
+    pub snapshot: mictrace_proto::StateSnapshot,
+    /// Set once a `DeltaPayload::StateHash` broadcast doesn't match this
+    /// mirror's own computed hash (this module's `apply_delta`) — the v1
+    /// remedy is a full reconnect (M4.8's job); this flag is just the
+    /// signal something a technician should see happened.
+    pub desynced: bool,
+}
+
+impl ClientMirror {
+    fn seed(snapshot: mictrace_proto::StateSnapshot) -> Self {
+        Self {
+            snapshot,
+            desynced: false,
+        }
+    }
+
+    /// Applies one decoded `StateDelta` payload, keeping every list
+    /// canonically (id-)sorted exactly like the server-side snapshot
+    /// builder — see this struct's doc comment for why that matters for
+    /// `DeltaPayload::StateHash` comparisons. `DeltaPayload::Unknown` (a
+    /// delta kind this build doesn't recognize) and
+    /// `DeltaPayload::MicCheckReset` (mic-check tracking isn't wired into
+    /// `ChannelSnapshot` yet, M5.10) are no-ops.
+    fn apply_delta(&mut self, payload: DeltaPayload) {
+        match payload {
+            DeltaPayload::ChannelUpdated(channel) => {
+                match self
+                    .snapshot
+                    .channels
+                    .iter_mut()
+                    .find(|c| c.id == channel.id)
+                {
+                    Some(existing) => *existing = channel,
+                    None => self.snapshot.channels.push(channel),
+                }
+                self.snapshot.channels.sort_by_key(|c| c.id);
+            }
+            DeltaPayload::PatchChanged(mut entries) => {
+                entries.sort_by_key(|e| e.device_input);
+                self.snapshot.patch = entries;
+            }
+            DeltaPayload::AlertUpdated(alert) => {
+                // `StateSnapshot::alerts` only ever holds not-yet-`Cleared`
+                // alerts (matching the server's own snapshot builder) --
+                // a `Cleared` update means "remove it," not "upsert it."
+                self.snapshot.alerts.retain(|a| a.id != alert.id);
+                if !matches!(alert.status, mictrace_proto::AlertStatus::Cleared) {
+                    self.snapshot.alerts.push(alert);
+                    self.snapshot.alerts.sort_by_key(|a| a.id);
+                }
+            }
+            DeltaPayload::MarkedEventAdded(event) => {
+                if !self.snapshot.marked_events.iter().any(|e| e.id == event.id) {
+                    self.snapshot.marked_events.push(event);
+                    self.snapshot.marked_events.sort_by_key(|e| e.id);
+                }
+            }
+            DeltaPayload::MicCheckReset(_) => {}
+            DeltaPayload::StateHash(server_hash) => {
+                let mine = mictrace_core::wire::state_hash(&self.snapshot);
+                if mine != server_hash {
+                    tracing::warn!(
+                        mine,
+                        server_hash,
+                        "state-hash mismatch: this client's mirror has desynced from the server"
+                    );
+                    self.desynced = true;
+                }
+            }
+            // `DeltaPayload::Unknown` (a delta kind this build doesn't
+            // recognize) and any future non-exhaustive addition this build
+            // predates (the wildcard `#[non_exhaustive]` forces) are both
+            // no-ops for the same reason: nothing here can apply a delta it
+            // can't interpret.
+            _ => {}
+        }
+    }
+}
 
 /// Generous bound on the graceful-shutdown wait when a `ClientSession`
 /// drops — same rationale/duration as `net::NetworkServer::SHUTDOWN_GRACE`.
@@ -161,6 +252,10 @@ fn set_state(state: &Arc<Mutex<ClientSessionState>>, new: ClientSessionState) {
 pub struct ClientSession {
     runtime: Option<tokio::runtime::Runtime>,
     state: Arc<Mutex<ClientSessionState>>,
+    /// This connection's local mirror of server state (TODO M4.5) — `None`
+    /// until `Welcome` actually lands (there's nothing to mirror before
+    /// that); see [`ClientMirror`]'s doc comment.
+    mirror: Arc<Mutex<Option<ClientMirror>>>,
     pair_tx: mpsc::UnboundedSender<String>,
     cancel_tx: Option<oneshot::Sender<()>>,
 }
@@ -204,10 +299,12 @@ impl ClientSession {
             .map_err(ClientSessionError::Runtime)?;
 
         let state = Arc::new(Mutex::new(ClientSessionState::Connecting));
+        let mirror = Arc::new(Mutex::new(None));
         let (pair_tx, pair_rx) = mpsc::unbounded_channel();
         let (cancel_tx, cancel_rx) = oneshot::channel();
 
         let state_for_task = state.clone();
+        let mirror_for_task = mirror.clone();
         runtime.spawn(run(
             addr,
             identity,
@@ -217,6 +314,7 @@ impl ClientSession {
             target_label,
             proto_ver,
             state_for_task,
+            mirror_for_task,
             pair_rx,
             cancel_rx,
         ));
@@ -224,6 +322,7 @@ impl ClientSession {
         Ok(Self {
             runtime: Some(runtime),
             state,
+            mirror,
             pair_tx,
             cancel_tx: Some(cancel_tx),
         })
@@ -233,6 +332,16 @@ impl ClientSession {
     /// a lock across a paint (same convention as `ClientRegistry::snapshot`).
     pub fn state(&self) -> ClientSessionState {
         self.state.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// This connection's local mirror of server state (TODO M4.5) — `None`
+    /// until `Welcome` has actually landed. Cheap to call every UI frame,
+    /// same convention as [`state`](Self::state).
+    pub fn mirror(&self) -> Option<ClientMirror> {
+        self.mirror
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     /// Submits an operator-typed pairing code (spec/03 §3.1). A no-op if
@@ -267,6 +376,9 @@ enum EstablishOutcome {
     Connected {
         sample_rate: u32,
         clock: u64,
+        /// `Welcome`'s full snapshot (TODO M4.5) — seeds `run`'s
+        /// [`ClientMirror`].
+        snapshot: mictrace_proto::StateSnapshot,
         /// Whether this connection went through `PairingRequired` before
         /// reaching `Welcome` — gates whether `run` persists the observed
         /// fingerprint (this module's doc comment, `resolve_verifier`'s
@@ -340,8 +452,8 @@ async fn establish(
         tokio::select! {
             frame = read_event(recv, decoder) => {
                 match frame {
-                    Ok(Some(Event::Welcome { sample_rate, clock, .. })) => {
-                        return EstablishOutcome::Connected { sample_rate, clock, first_pairing: pairing };
+                    Ok(Some(Event::Welcome { snapshot, sample_rate, clock })) => {
+                        return EstablishOutcome::Connected { sample_rate, clock, snapshot, first_pairing: pairing };
                     }
                     Ok(Some(Event::PairRequired)) => {
                         pairing = true;
@@ -390,6 +502,7 @@ async fn run(
     target_label: Option<String>,
     proto_ver: u16,
     state: Arc<Mutex<ClientSessionState>>,
+    mirror: Arc<Mutex<Option<ClientMirror>>>,
     mut pair_rx: mpsc::UnboundedReceiver<String>,
     mut cancel_rx: oneshot::Receiver<()>,
 ) {
@@ -456,6 +569,7 @@ async fn run(
         EstablishOutcome::Connected {
             sample_rate,
             clock,
+            snapshot,
             first_pairing,
         } => {
             if first_pairing {
@@ -466,6 +580,11 @@ async fn run(
                     store.remember(fingerprint, label);
                 }
             }
+            // Seed the mirror from `Welcome`'s snapshot (TODO M4.5) --
+            // canonically ordered already (the server only ever publishes
+            // via `mictrace_core::wire::build_state_snapshot`), so no
+            // re-sort is needed here.
+            *mirror.lock().unwrap_or_else(|p| p.into_inner()) = Some(ClientMirror::seed(snapshot));
             (sample_rate, clock)
         }
         EstablishOutcome::Closed => {
@@ -487,15 +606,28 @@ async fn run(
         },
     );
 
-    // Post-handshake: log and ignore every further `Event` (this module's
-    // doc comment — state-sync/meters/audio consumption is M4.5/M4.8's
-    // job) until the connection ends or the operator disconnects.
+    // Post-handshake: `Event::Delta` gets applied to the mirror (TODO
+    // M4.5); everything else (meters/timeline datagrams, `Alert`, `Ltc`,
+    // `Pong`) is still just logged — that consumption is M4.6/M4.7/M4.8's
+    // job — until the connection ends or the operator disconnects.
     loop {
         tokio::select! {
             frame = read_event(&mut recv, &mut decoder) => {
                 match frame {
+                    Ok(Some(Event::Delta(delta))) => {
+                        match delta.decode() {
+                            Ok(payload) => {
+                                if let Some(mirror) = mirror.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+                                    mirror.apply_delta(payload);
+                                }
+                            }
+                            Err(err) => {
+                                tracing::warn!(error = %err, "malformed StateDelta payload; ignoring");
+                            }
+                        }
+                    }
                     Ok(Some(event)) => {
-                        tracing::debug!(?event, "received event (dispatch not yet wired, TODO M4.5/M4.8)");
+                        tracing::debug!(?event, "received event (consumption not yet wired, TODO M4.6/M4.7/M4.8)");
                     }
                     Ok(None) => {
                         set_state(&state, ClientSessionState::Closed);

@@ -12,13 +12,28 @@ use mictrace_core::patch::Patch;
 use mictrace_core::project::ChannelEntry;
 
 /// Renders the patch editor body into `ui`, mutating `patch` and `channels`
-/// (names only — `id`/order are fixed) directly.
+/// (names only — `id`/order are fixed) directly for responsiveness (this
+/// codebase's established convention for every deferred-viewport text
+/// field — `settings::show`/`connect_window`'s manual-entry field — since
+/// this closure has no `&mut self` to round-trip a per-keystroke command
+/// through). Returns any `(channel id, new name)` edits made *this frame*
+/// so the caller (`MictraceApp`'s patch-editor viewport) can additionally
+/// queue a `Command::EditChannel` for each — spec/04 §4.6's "the server's
+/// own UI uses the identical command path" (TODO M4.5): the direct mutation
+/// above and the queued command both ultimately target the same shared
+/// channel list, so this isn't double state, just an eagerly-applied UI
+/// value with a one-frame-lagged command/broadcast audit trail. The
+/// device-input <-> channel *mapping* itself (Map 1:1, the `ComboBox`) has
+/// no corresponding `Command` (device-input mapping is server-hardware-
+/// bound; spec's §3.3 excerpt doesn't cover it) — the caller detects that
+/// change separately by comparing `patch` before/after this call.
 pub fn show(
     ui: &mut egui::Ui,
     patch: &mut Patch,
     channels: &mut [ChannelEntry],
     device_input_count: u16,
-) {
+) -> Vec<(u16, String)> {
+    let mut renames = Vec::new();
     ui.horizontal(|ui| {
         ui.heading("Patch editor");
         if ui
@@ -40,11 +55,14 @@ pub fn show(
             ui.end_row();
 
             for channel in channels.iter_mut() {
-                ui.add(
+                let response = ui.add(
                     egui::TextEdit::singleline(&mut channel.name)
                         .desired_width(140.0)
                         .id_salt(("patch-channel-name", channel.id)),
                 );
+                if response.changed() {
+                    renames.push((channel.id, channel.name.clone()));
+                }
                 let current = patch.input_for_channel(channel.id);
                 // `input` stays 0-indexed everywhere it touches `Patch`
                 // (matching the engine's device-ring indexing) — only the
@@ -75,4 +93,5 @@ pub fn show(
                 ui.end_row();
             }
         });
+    renames
 }

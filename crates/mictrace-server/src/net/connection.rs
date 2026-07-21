@@ -14,13 +14,16 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use mictrace_proto::{encode_frame, ClientKind, Command, Event, FrameDecoder, StateSnapshot};
+use mictrace_proto::{encode_frame, ClientKind, Command, Event, FrameDecoder};
 use rustls::pki_types::CertificateDer;
 use thiserror::Error;
+use tokio::sync::mpsc;
 
+use crate::net::inbox::CommandInbox;
 use crate::net::pairing::{PairedClientsStore, PendingPairings};
 use crate::net::peer_cert::spki_fingerprint_hex;
-use crate::net::registry::ClientRegistry;
+use crate::net::registry::{ClientId, ClientRegistry};
+use crate::net::snapshot::SharedSnapshot;
 use crate::net::ClockSource;
 
 /// QUIC application-level close codes this server sends back to a refused
@@ -78,6 +81,14 @@ pub(crate) struct ConnectionContext {
     pub clock: Arc<dyn ClockSource>,
     pub paired: PairedClientsStore,
     pub pending: PendingPairings,
+    /// Where every decoded post-handshake `Command` (barring `Ping`) lands
+    /// for `mictrace-desktop`'s UI thread to dispatch (spec/04 §4.6, TODO
+    /// M4.5) — see [`CommandInbox`]'s module doc comment.
+    pub inbox: CommandInbox,
+    /// The latest full state the UI thread has published — `Welcome`'s
+    /// `snapshot` field reads this instead of `StateSnapshot::default()`
+    /// (TODO M4.5).
+    pub latest_snapshot: SharedSnapshot,
 }
 
 /// Internal-only: never escapes this module as a real error value (see the
@@ -265,17 +276,17 @@ async fn handle_connection_inner(
     }
 
     let welcome = Event::Welcome {
-        // M4.5's job to populate for real (spec/03 §3.3: "full StateSnapshot
-        // on join"). `StateSnapshot::default()` is empty-but-valid — every
-        // field is a `Vec`, so a client that renders "0 channels, 0 alerts"
-        // right after connecting is showing the truth, not a broken state.
-        snapshot: StateSnapshot::default(),
+        // TODO M4.5: the real, live snapshot the UI thread last published
+        // (`ctx.latest_snapshot`) -- `StateSnapshot::default()` (empty but
+        // valid) only until the app's first `publish` call, e.g. a session
+        // that hasn't run a single frame yet.
+        snapshot: ctx.latest_snapshot.get(),
         sample_rate: ctx.sample_rate,
         clock: ctx.clock.now(),
     };
     send_frame(&mut send, &welcome).await?;
 
-    let id = registry.insert(
+    let (id, outbound_rx) = registry.insert(
         name.clone(),
         kind,
         remote_addr,
@@ -284,7 +295,17 @@ async fn handle_connection_inner(
     );
     tracing::info!(client = %name, %remote_addr, ?kind, "client connected");
 
-    let result = control_loop(&mut send, &mut recv, &mut decoder, &connection, &name, &ctx).await;
+    let result = control_loop(
+        &mut send,
+        &mut recv,
+        &mut decoder,
+        &connection,
+        id,
+        &name,
+        &ctx,
+        outbound_rx,
+    )
+    .await;
 
     registry.remove(id);
     tracing::info!(client = %name, %remote_addr, "client disconnected");
@@ -367,17 +388,34 @@ fn generate_pairing_code() -> String {
     format!("{:06}", rand::random_range(0..1_000_000u32))
 }
 
-/// Runs after a successful handshake: replies to `Ping`, logs (but doesn't
-/// yet dispatch — M4.5/M4.9's job) every other `Command`, until the
-/// connection closes or the stream produces an unrecoverable error.
+/// Runs after a successful handshake: replies to `Ping` directly (clock
+/// sync, M4.7's job to make the clock itself real), hands every other
+/// decoded `Command` to `ctx.inbox` for the UI thread to dispatch (spec/04
+/// §4.6, TODO M4.5 — permission checks against `client_id` land M4.9, see
+/// `MictraceApp::dispatch_command`'s `CommandOrigin` doc comment for the
+/// exact insertion point), and drains `outbound_rx` (this client's bounded
+/// event queue, fed by `ClientRegistry::send_event`/`broadcast_event`) into
+/// the control stream — until the connection closes or the stream produces
+/// an unrecoverable error.
+#[allow(clippy::too_many_arguments)]
 async fn control_loop(
     send: &mut quinn::SendStream,
     recv: &mut quinn::RecvStream,
     decoder: &mut FrameDecoder,
     connection: &quinn::Connection,
+    client_id: ClientId,
     client_name: &str,
     ctx: &ConnectionContext,
+    mut outbound_rx: mpsc::Receiver<Event>,
 ) -> Result<(), ConnectionTaskError> {
+    // Guards the `outbound_rx.recv()` arm below: once the sending half is
+    // gone, `recv()` resolves to `None` *immediately* on every poll rather
+    // than pending, which would otherwise turn that `select!` arm into a
+    // busy-loop. Shouldn't happen in practice (the sender only lives in
+    // this connection's own registry `Entry`, which nothing removes before
+    // this task itself returns) but this keeps that theoretical case cheap
+    // rather than pegging a tokio worker.
+    let mut outbound_closed = false;
     loop {
         tokio::select! {
             frame = read_frame(recv, decoder) => {
@@ -394,16 +432,23 @@ async fn control_loop(
                         send_frame(send, &pong).await?;
                     }
                     Ok(other) => {
-                        // Dispatch (state mutation -> StateDelta broadcast,
-                        // permission checks) lands M4.5/M4.9. For now every
-                        // other Command decodes correctly and is logged,
-                        // matching the "leave the match arm structure
-                        // ready" scope cut.
-                        tracing::debug!(client = %client_name, command = ?other, "received command (dispatch not yet wired)");
+                        // The network runtime never mutates application
+                        // state itself (spec/04 §4.6) -- just hand this off
+                        // to the UI thread's dispatcher.
+                        ctx.inbox.push(client_id, other);
                     }
                     Err(err) => {
                         tracing::warn!(client = %client_name, error = %err, "malformed control-stream frame; dropping connection");
                         return Ok(());
+                    }
+                }
+            }
+            event = outbound_rx.recv(), if !outbound_closed => {
+                match event {
+                    Some(event) => send_frame(send, &event).await?,
+                    None => {
+                        tracing::debug!(client = %client_name, "outbound event sender dropped unexpectedly");
+                        outbound_closed = true;
                     }
                 }
             }

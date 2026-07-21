@@ -73,11 +73,13 @@ pub mod client_session;
 pub mod connection;
 pub mod error;
 pub mod identity;
+pub mod inbox;
 pub mod mdns;
 pub mod pairing;
 pub(crate) mod peer_cert;
 pub(crate) mod persist;
 pub mod registry;
+pub mod snapshot;
 pub(crate) mod tls_identity;
 pub mod tofu;
 
@@ -87,8 +89,10 @@ use std::time::Duration;
 
 pub use error::NetworkError;
 pub use identity::{IdentityError, ServerIdentity};
+pub use inbox::CommandInbox;
 pub use pairing::PairedClientsStore;
 pub use registry::{ClientId, ClientInfo, ClientRegistry};
+pub use snapshot::SharedSnapshot;
 
 /// spec/03-network-protocol.md's default QUIC port.
 pub const DEFAULT_PORT: u16 = 48620;
@@ -170,6 +174,15 @@ pub struct NetworkServer {
     endpoint: quinn::Endpoint,
     registry: ClientRegistry,
     pending_pairings: pairing::PendingPairings,
+    /// Decoded `Command`s from every connected client, waiting for
+    /// `mictrace-desktop`'s UI thread to drain and dispatch (spec/04 §4.6,
+    /// TODO M4.5) — see [`inbox::CommandInbox`]'s module doc comment.
+    command_inbox: CommandInbox,
+    /// The latest full state the UI thread has published, read by a
+    /// connection task at `Welcome` time and by the periodic state-hash
+    /// broadcast (TODO M4.5) — see [`snapshot::SharedSnapshot`]'s module
+    /// doc comment.
+    latest_snapshot: SharedSnapshot,
     local_addr: SocketAddr,
     /// `None` when registration failed at spawn time — see `mdns_error`
     /// for why, surfaced together as [`mdns::MdnsStatus`] via
@@ -241,11 +254,15 @@ impl NetworkServer {
 
         let registry = ClientRegistry::default();
         let pending_pairings = pairing::PendingPairings::default();
+        let command_inbox = CommandInbox::default();
+        let latest_snapshot = SharedSnapshot::default();
         let ctx = Arc::new(connection::ConnectionContext {
             sample_rate,
             clock,
             paired,
             pending: pending_pairings.clone(),
+            inbox: command_inbox.clone(),
+            latest_snapshot: latest_snapshot.clone(),
         });
 
         runtime.spawn(accept_loop(endpoint.clone(), registry.clone(), ctx));
@@ -274,6 +291,8 @@ impl NetworkServer {
             endpoint,
             registry,
             pending_pairings,
+            command_inbox,
+            latest_snapshot,
             local_addr,
             mdns,
             mdns_error,
@@ -312,6 +331,22 @@ impl NetworkServer {
     /// read-outside-the-runtime convention as [`registry`](Self::registry).
     pub fn pending_pairings(&self) -> pairing::PendingPairings {
         self.pending_pairings.clone()
+    }
+
+    /// A cloneable handle to this session's inbound command queue (spec/04
+    /// §4.6, TODO M4.5) — `mictrace-desktop`'s `MictraceApp` drains this
+    /// every frame and dispatches each command through the identical
+    /// command path its own local UI uses.
+    pub fn command_inbox(&self) -> CommandInbox {
+        self.command_inbox.clone()
+    }
+
+    /// A cloneable handle to this session's latest-published-snapshot
+    /// mailbox (TODO M4.5) — `mictrace-desktop` republishes into this every
+    /// frame; a connection task reads it at `Welcome` time and the periodic
+    /// state-hash broadcast reads it on its own cadence.
+    pub fn latest_snapshot(&self) -> SharedSnapshot {
+        self.latest_snapshot.clone()
     }
 
     /// Closes the endpoint (every connected client sees a clean
