@@ -1,0 +1,544 @@
+//! Wire-format conversions between `mictrace-core`'s real domain types and
+//! `mictrace-proto`'s wire mirrors (spec/03-network-protocol.md §3.3, TODO
+//! M4.1's deferred "`From`/`TryFrom` glue ... is deliberately M4.5's job").
+//!
+//! Lives here — not in `mictrace-proto` (a leaf crate that must never depend
+//! on `mictrace-core`, AGENTS.md's `proto ← core` dependency direction) and
+//! not as free functions scattered across `mictrace-server`/`-desktop`
+//! either. `mictrace-core` already depends on `mictrace-proto` (see its own
+//! `Cargo.toml`), so this is the one crate every consumer of *both* types
+//! (`mictrace-server`'s network runtime, `mictrace-desktop`'s `MictraceApp`,
+//! and eventually `mictrace-ffi`) already has on its dependency graph —
+//! putting the glue here means none of them have to reinvent it.
+//!
+//! ## Canonical ordering
+//! [`build_state_snapshot`] sorts every list it assembles by id (channels,
+//! patch entries by device input, alerts, marked events) so two sessions
+//! holding logically-equal state produce byte-identical postcard encodings —
+//! required for [`state_hash`]'s desync check to actually agree between
+//! server and client (spec/03's state-hash check, TODO M4.5).
+//! `AlertEngine::open_events()`/a project's channel `Vec` happen to already
+//! be close to id/insertion order in practice, but sorting explicitly here
+//! doesn't depend on that staying true.
+
+use mictrace_proto as proto;
+
+use crate::alerts;
+use crate::marked_events;
+use crate::patch;
+use crate::project;
+
+// --- AlertKind / LikelyCause / AlertStatus / AlertEvent ---------------------
+
+pub fn alert_kind_to_proto(kind: alerts::AlertKind) -> proto::AlertKind {
+    match kind {
+        alerts::AlertKind::Peak => proto::AlertKind::Peak,
+        alerts::AlertKind::Fd => proto::AlertKind::Fd,
+        alerts::AlertKind::Silence => proto::AlertKind::Silence,
+        alerts::AlertKind::Battery => proto::AlertKind::Battery,
+        alerts::AlertKind::LowRf => proto::AlertKind::LowRf,
+    }
+}
+
+pub fn likely_cause_to_proto(cause: alerts::LikelyCause) -> proto::LikelyCause {
+    match cause {
+        alerts::LikelyCause::Unknown => proto::LikelyCause::Unknown,
+        alerts::LikelyCause::RfLink => proto::LikelyCause::RfLink,
+        alerts::LikelyCause::Hardware => proto::LikelyCause::Hardware,
+    }
+}
+
+pub fn alert_status_to_proto(status: &alerts::AlertStatus) -> proto::AlertStatus {
+    match status {
+        alerts::AlertStatus::Active => proto::AlertStatus::Active,
+        alerts::AlertStatus::Acked { by } => proto::AlertStatus::Acked { by: by.clone() },
+        alerts::AlertStatus::Dismissed { by } => proto::AlertStatus::Dismissed { by: by.clone() },
+        alerts::AlertStatus::Cleared => proto::AlertStatus::Cleared,
+    }
+}
+
+/// `mictrace_core::alerts::AlertEvent` -> its wire mirror, field-for-field
+/// (spec/04 §4.3).
+pub fn alert_event_to_proto(event: &alerts::AlertEvent) -> proto::AlertEvent {
+    proto::AlertEvent::new(
+        event.id,
+        alert_kind_to_proto(event.kind),
+        event.channel,
+        event.at,
+        event.value,
+        event.replay_range.clone().into(),
+        likely_cause_to_proto(event.likely_cause),
+        alert_status_to_proto(&event.status),
+    )
+}
+
+// --- FaultClass --------------------------------------------------------------
+
+pub fn fault_class_to_proto(class: marked_events::FaultClass) -> proto::FaultClass {
+    match class {
+        marked_events::FaultClass::SolderIntermittent => proto::FaultClass::SolderIntermittent,
+        marked_events::FaultClass::CableStrain => proto::FaultClass::CableStrain,
+        marked_events::FaultClass::ConnectorOxidation => proto::FaultClass::ConnectorOxidation,
+        marked_events::FaultClass::LavMicrophonics => proto::FaultClass::LavMicrophonics,
+        marked_events::FaultClass::LooseCapsule => proto::FaultClass::LooseCapsule,
+        marked_events::FaultClass::Moisture => proto::FaultClass::Moisture,
+        marked_events::FaultClass::Condensation => proto::FaultClass::Condensation,
+        marked_events::FaultClass::RfCompander => proto::FaultClass::RfCompander,
+        marked_events::FaultClass::RfHit => proto::FaultClass::RfHit,
+        marked_events::FaultClass::TxLimiter => proto::FaultClass::TxLimiter,
+        marked_events::FaultClass::SquelchMute => proto::FaultClass::SquelchMute,
+        marked_events::FaultClass::CapsuleAging => proto::FaultClass::CapsuleAging,
+        marked_events::FaultClass::DiaphragmFatigue => proto::FaultClass::DiaphragmFatigue,
+        marked_events::FaultClass::ResonanceDrift => proto::FaultClass::ResonanceDrift,
+    }
+}
+
+/// The inverse of [`fault_class_to_proto`] — needed for `Command::MarkFault`
+/// decoding (a client's wire `FaultClass` has to become a real
+/// `marked_events::FaultClass` before `MarkedEvent::create` can use it).
+/// Returns `None` for a wire variant this build doesn't recognize rather
+/// than panicking or silently picking an arbitrary class — currently
+/// unreachable (the two enums are variant-for-variant identical today), but
+/// `proto::FaultClass` is `#[non_exhaustive]` so a future proto-side
+/// addition must still compile here.
+pub fn fault_class_from_proto(class: proto::FaultClass) -> Option<marked_events::FaultClass> {
+    Some(match class {
+        proto::FaultClass::SolderIntermittent => marked_events::FaultClass::SolderIntermittent,
+        proto::FaultClass::CableStrain => marked_events::FaultClass::CableStrain,
+        proto::FaultClass::ConnectorOxidation => marked_events::FaultClass::ConnectorOxidation,
+        proto::FaultClass::LavMicrophonics => marked_events::FaultClass::LavMicrophonics,
+        proto::FaultClass::LooseCapsule => marked_events::FaultClass::LooseCapsule,
+        proto::FaultClass::Moisture => marked_events::FaultClass::Moisture,
+        proto::FaultClass::Condensation => marked_events::FaultClass::Condensation,
+        proto::FaultClass::RfCompander => marked_events::FaultClass::RfCompander,
+        proto::FaultClass::RfHit => marked_events::FaultClass::RfHit,
+        proto::FaultClass::TxLimiter => marked_events::FaultClass::TxLimiter,
+        proto::FaultClass::SquelchMute => marked_events::FaultClass::SquelchMute,
+        proto::FaultClass::CapsuleAging => marked_events::FaultClass::CapsuleAging,
+        proto::FaultClass::DiaphragmFatigue => marked_events::FaultClass::DiaphragmFatigue,
+        proto::FaultClass::ResonanceDrift => marked_events::FaultClass::ResonanceDrift,
+        _ => return None,
+    })
+}
+
+// --- FeatureSample / MarkedEvent --------------------------------------------
+
+pub fn feature_sample_to_proto(sample: marked_events::FeatureSample) -> proto::FeatureSample {
+    proto::FeatureSample {
+        at: sample.at,
+        rms_db: sample.rms_db,
+        peak_db: sample.peak_db,
+        fd_score: sample.fd_score,
+        moisture: sample.moisture,
+        click_rate: sample.click_rate,
+        hf_ratio: sample.hf_ratio,
+        dropout: sample.dropout,
+        dc_offset: sample.dc_offset,
+        mute_stuck: sample.mute_stuck,
+        lf_thump: sample.lf_thump,
+        click_low: sample.click_low,
+        rattle: sample.rattle,
+        env_ceiling: sample.env_ceiling,
+    }
+}
+
+/// `mictrace_core::marked_events::MarkedEvent` -> its wire mirror.
+/// `features` flattens `FeatureSlice { samples }` to a plain `Vec` (spec/04
+/// §4.8, matching [`proto::MarkedEvent::features`]'s own doc comment).
+pub fn marked_event_to_proto(event: &marked_events::MarkedEvent) -> proto::MarkedEvent {
+    proto::MarkedEvent::new(
+        event.id,
+        event.channel,
+        event.mic,
+        event.range.clone().into(),
+        event.class.map(fault_class_to_proto),
+        event
+            .features
+            .samples
+            .iter()
+            .copied()
+            .map(feature_sample_to_proto)
+            .collect(),
+        event.author.clone(),
+        event.at,
+        event.note,
+    )
+}
+
+// --- Channel / Patch ---------------------------------------------------------
+
+/// `mictrace_core::project::ChannelEntry` -> its wire mirror. `mic_check`
+/// always reads [`proto::CheckState::Unchecked`] — `mictrace-core` doesn't
+/// track per-channel mic-check state yet (lands M5.10; see
+/// [`proto::CheckState`]'s own doc comment for the identical scope note on
+/// the wire side).
+pub fn channel_snapshot(entry: &project::ChannelEntry) -> proto::ChannelSnapshot {
+    proto::ChannelSnapshot::new(entry.id, entry.name.clone(), proto::CheckState::Unchecked)
+}
+
+pub fn patch_entry_to_proto(entry: patch::PatchEntry) -> proto::PatchEntry {
+    proto::PatchEntry {
+        device_input: entry.device_input,
+        channel: entry.channel,
+    }
+}
+
+// --- StateSnapshot -----------------------------------------------------------
+
+/// Assembles a wire [`proto::StateSnapshot`] from the live state, in
+/// canonical (id-sorted) order — see this module's doc comment. `alerts` is
+/// meant to be `AlertEngine::open_events()` (spec/03's `Welcome`/snapshot
+/// only ever carries not-yet-`Cleared` alerts, matching
+/// [`proto::StateSnapshot::alerts`]'s own doc comment).
+pub fn build_state_snapshot<'a>(
+    channels: &[project::ChannelEntry],
+    patch: &patch::Patch,
+    alerts: impl Iterator<Item = &'a alerts::AlertEvent>,
+    marked_events: &[marked_events::MarkedEvent],
+) -> proto::StateSnapshot {
+    let mut channel_snapshots: Vec<proto::ChannelSnapshot> =
+        channels.iter().map(channel_snapshot).collect();
+    channel_snapshots.sort_by_key(|c| c.id);
+
+    let mut patch_entries: Vec<proto::PatchEntry> = patch
+        .entries()
+        .iter()
+        .copied()
+        .map(patch_entry_to_proto)
+        .collect();
+    patch_entries.sort_by_key(|e| e.device_input);
+
+    let mut alert_snapshots: Vec<proto::AlertEvent> = alerts.map(alert_event_to_proto).collect();
+    alert_snapshots.sort_by_key(|e| e.id);
+
+    let mut marked_event_snapshots: Vec<proto::MarkedEvent> =
+        marked_events.iter().map(marked_event_to_proto).collect();
+    marked_event_snapshots.sort_by_key(|e| e.id);
+
+    proto::StateSnapshot::new(
+        channel_snapshots,
+        patch_entries,
+        alert_snapshots,
+        marked_event_snapshots,
+    )
+}
+
+/// SHA-256 over the postcard encoding of a canonically-ordered
+/// `StateSnapshot` (see [`build_state_snapshot`]), truncated to its first 8
+/// bytes as a little-endian `u64` (spec/03's state-hash desync check, TODO
+/// M4.5). A truncated hash is plenty for "did the server and this client's
+/// mirror diverge" — this isn't a security boundary, just a change
+/// detector — and fitting it in a plain `u64` lets it ride the existing
+/// tagged-envelope `DeltaPayload` machinery (`DeltaPayload::StateHash`)
+/// without a new byte-vector wire type.
+///
+/// Cost: rebuilding the canonical snapshot and hashing it at the ~5 s
+/// broadcast cadence `MictraceApp` uses (TODO M4.5) is cheap relative to a
+/// UI frame budget even at the 128-channel ceiling plus a realistic number
+/// of open alerts/marks — a handful of small `Vec` allocations, an id sort,
+/// one postcard encode, and one SHA-256 over (at most) a few tens of KB, not
+/// a per-tick or even per-frame cost.
+///
+/// Changing this truncation/byte-order choice is a wire-visible break
+/// (every already-deployed client's hash would stop agreeing with a server
+/// on the new build) — don't, without bumping `PROTO_VER`.
+pub fn state_hash(snapshot: &proto::StateSnapshot) -> u64 {
+    use sha2::{Digest, Sha256};
+    let bytes = postcard::to_allocvec(snapshot).expect("StateSnapshot always encodes");
+    let digest = Sha256::digest(&bytes);
+    u64::from_le_bytes(digest[..8].try_into().expect("SHA-256 digest is 32 bytes"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn sample_channel(id: u16, name: &str) -> project::ChannelEntry {
+        project::ChannelEntry {
+            id,
+            name: name.to_string(),
+        }
+    }
+
+    #[test]
+    fn alert_kind_covers_every_variant() {
+        assert_eq!(
+            alert_kind_to_proto(alerts::AlertKind::Peak),
+            proto::AlertKind::Peak
+        );
+        assert_eq!(
+            alert_kind_to_proto(alerts::AlertKind::Fd),
+            proto::AlertKind::Fd
+        );
+        assert_eq!(
+            alert_kind_to_proto(alerts::AlertKind::Silence),
+            proto::AlertKind::Silence
+        );
+        assert_eq!(
+            alert_kind_to_proto(alerts::AlertKind::Battery),
+            proto::AlertKind::Battery
+        );
+        assert_eq!(
+            alert_kind_to_proto(alerts::AlertKind::LowRf),
+            proto::AlertKind::LowRf
+        );
+    }
+
+    #[test]
+    fn likely_cause_covers_every_variant() {
+        assert_eq!(
+            likely_cause_to_proto(alerts::LikelyCause::Unknown),
+            proto::LikelyCause::Unknown
+        );
+        assert_eq!(
+            likely_cause_to_proto(alerts::LikelyCause::RfLink),
+            proto::LikelyCause::RfLink
+        );
+        assert_eq!(
+            likely_cause_to_proto(alerts::LikelyCause::Hardware),
+            proto::LikelyCause::Hardware
+        );
+    }
+
+    #[test]
+    fn alert_status_covers_every_variant() {
+        assert_eq!(
+            alert_status_to_proto(&alerts::AlertStatus::Active),
+            proto::AlertStatus::Active
+        );
+        assert_eq!(
+            alert_status_to_proto(&alerts::AlertStatus::Acked { by: "a".into() }),
+            proto::AlertStatus::Acked { by: "a".into() }
+        );
+        assert_eq!(
+            alert_status_to_proto(&alerts::AlertStatus::Dismissed { by: "b".into() }),
+            proto::AlertStatus::Dismissed { by: "b".into() }
+        );
+        assert_eq!(
+            alert_status_to_proto(&alerts::AlertStatus::Cleared),
+            proto::AlertStatus::Cleared
+        );
+    }
+
+    #[test]
+    fn alert_event_converts_every_field() {
+        let event = alerts::AlertEvent {
+            id: 3,
+            kind: alerts::AlertKind::Fd,
+            channel: 5,
+            at: 1_000,
+            value: 72.0,
+            replay_range: 500..1_500,
+            likely_cause: alerts::LikelyCause::Hardware,
+            status: alerts::AlertStatus::Acked { by: "Cole".into() },
+        };
+        let wire = alert_event_to_proto(&event);
+        assert_eq!(wire.id, 3);
+        assert_eq!(wire.kind, proto::AlertKind::Fd);
+        assert_eq!(wire.channel, 5);
+        assert_eq!(wire.at, 1_000);
+        assert_eq!(wire.value, 72.0);
+        assert_eq!(wire.replay_range, proto::TimeRange::new(500, 1_500));
+        assert_eq!(wire.likely_cause, proto::LikelyCause::Hardware);
+        assert_eq!(wire.status, proto::AlertStatus::Acked { by: "Cole".into() });
+    }
+
+    #[test]
+    fn fault_class_round_trips_every_variant() {
+        for class in marked_events::FaultClass::ALL {
+            let wire = fault_class_to_proto(class);
+            assert_eq!(fault_class_from_proto(wire), Some(class));
+        }
+    }
+
+    #[test]
+    fn marked_event_flattens_feature_slice_to_a_plain_vec() {
+        let mut links = HashMap::new();
+        links.insert(3u16, 7u32);
+        let sample = marked_events::FeatureSample {
+            at: 48_000,
+            rms_db: -20.0,
+            peak_db: -9.0,
+            fd_score: 72.0,
+            moisture: true,
+            click_rate: 1.5,
+            hf_ratio: 0.2,
+            dropout: false,
+            dc_offset: 0.0,
+            mute_stuck: false,
+            lf_thump: 0.0,
+            click_low: 0.0,
+            rattle: 0.0,
+            env_ceiling: false,
+        };
+        let event = marked_events::MarkedEvent::create(
+            9,
+            3,
+            48_000..96_000,
+            Some(marked_events::FaultClass::Moisture),
+            marked_events::FeatureSlice::new(vec![sample]),
+            "tech2".into(),
+            60_000,
+            &links,
+        );
+        let wire = marked_event_to_proto(&event);
+        assert_eq!(wire.id, 9);
+        assert_eq!(wire.channel, 3);
+        assert_eq!(wire.mic, Some(7));
+        assert_eq!(wire.range, proto::TimeRange::new(48_000, 96_000));
+        assert_eq!(wire.class, Some(proto::FaultClass::Moisture));
+        assert_eq!(wire.author, "tech2");
+        assert_eq!(wire.features.len(), 1);
+        assert_eq!(wire.features[0].fd_score, 72.0);
+        assert!(wire.features[0].moisture);
+    }
+
+    #[test]
+    fn channel_snapshot_mic_check_is_always_unchecked_pending_m5_10() {
+        let entry = sample_channel(4, "Lav 12");
+        let wire = channel_snapshot(&entry);
+        assert_eq!(wire.id, 4);
+        assert_eq!(wire.name, "Lav 12");
+        assert_eq!(wire.mic_check, proto::CheckState::Unchecked);
+    }
+
+    #[test]
+    fn build_state_snapshot_sorts_shuffled_channels_by_id() {
+        let channels = vec![
+            sample_channel(3, "C"),
+            sample_channel(1, "A"),
+            sample_channel(2, "B"),
+        ];
+        let patch = patch::Patch::new();
+        let snapshot = build_state_snapshot(&channels, &patch, std::iter::empty(), &[]);
+        let ids: Vec<u16> = snapshot.channels.iter().map(|c| c.id).collect();
+        assert_eq!(ids, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn build_state_snapshot_sorts_patch_entries_by_device_input() {
+        let mut patch = patch::Patch::new();
+        patch.set(5, 0);
+        patch.set(1, 1);
+        patch.set(3, 2);
+        let snapshot = build_state_snapshot(&[], &patch, std::iter::empty(), &[]);
+        let inputs: Vec<u16> = snapshot.patch.iter().map(|e| e.device_input).collect();
+        assert_eq!(inputs, vec![1, 3, 5]);
+    }
+
+    #[test]
+    fn build_state_snapshot_sorts_alerts_and_marked_events_by_id() {
+        let patch = patch::Patch::new();
+        let a = alerts::AlertEvent {
+            id: 5,
+            kind: alerts::AlertKind::Peak,
+            channel: 0,
+            at: 0,
+            value: 0.0,
+            replay_range: 0..1,
+            likely_cause: alerts::LikelyCause::Unknown,
+            status: alerts::AlertStatus::Active,
+        };
+        let mut b = a.clone();
+        b.id = 1;
+        let snapshot = build_state_snapshot(&[], &patch, [&a, &b].into_iter(), &[]);
+        let ids: Vec<u64> = snapshot.alerts.iter().map(|e| e.id).collect();
+        assert_eq!(ids, vec![1, 5]);
+
+        let m1 = marked_events::MarkedEvent::create(
+            9,
+            0,
+            0..1,
+            None,
+            marked_events::FeatureSlice::default(),
+            "t".into(),
+            0,
+            &HashMap::new(),
+        );
+        let m2 = marked_events::MarkedEvent::create(
+            2,
+            0,
+            0..1,
+            None,
+            marked_events::FeatureSlice::default(),
+            "t".into(),
+            0,
+            &HashMap::new(),
+        );
+        let snapshot = build_state_snapshot(&[], &patch, std::iter::empty(), &[m1, m2]);
+        let ids: Vec<u64> = snapshot.marked_events.iter().map(|e| e.id).collect();
+        assert_eq!(ids, vec![2, 9]);
+    }
+
+    #[test]
+    fn equal_states_from_differently_ordered_input_encode_and_hash_identically() {
+        let a_channels = vec![sample_channel(1, "A"), sample_channel(2, "B")];
+        let b_channels = vec![sample_channel(2, "B"), sample_channel(1, "A")];
+        let patch = patch::Patch::new();
+        let snap_a = build_state_snapshot(&a_channels, &patch, std::iter::empty(), &[]);
+        let snap_b = build_state_snapshot(&b_channels, &patch, std::iter::empty(), &[]);
+        assert_eq!(
+            postcard::to_allocvec(&snap_a).unwrap(),
+            postcard::to_allocvec(&snap_b).unwrap(),
+            "canonical ordering must make shuffled-input snapshots byte-identical"
+        );
+        assert_eq!(state_hash(&snap_a), state_hash(&snap_b));
+    }
+
+    #[test]
+    fn state_hash_is_deterministic() {
+        let patch = patch::Patch::new();
+        let snapshot =
+            build_state_snapshot(&[sample_channel(1, "A")], &patch, std::iter::empty(), &[]);
+        assert_eq!(state_hash(&snapshot), state_hash(&snapshot));
+    }
+
+    #[test]
+    fn state_hash_changes_when_a_channel_name_changes() {
+        let patch = patch::Patch::new();
+        let a = build_state_snapshot(&[sample_channel(1, "A")], &patch, std::iter::empty(), &[]);
+        let b = build_state_snapshot(
+            &[sample_channel(1, "A-renamed")],
+            &patch,
+            std::iter::empty(),
+            &[],
+        );
+        assert_ne!(state_hash(&a), state_hash(&b));
+    }
+
+    #[test]
+    fn state_hash_changes_when_an_alert_status_changes() {
+        let patch = patch::Patch::new();
+        let active = alerts::AlertEvent {
+            id: 1,
+            kind: alerts::AlertKind::Peak,
+            channel: 1,
+            at: 0,
+            value: 0.0,
+            replay_range: 0..1,
+            likely_cause: alerts::LikelyCause::Unknown,
+            status: alerts::AlertStatus::Active,
+        };
+        let mut acked = active.clone();
+        acked.status = alerts::AlertStatus::Acked { by: "x".into() };
+        let snap_active = build_state_snapshot(&[], &patch, std::iter::once(&active), &[]);
+        let snap_acked = build_state_snapshot(&[], &patch, std::iter::once(&acked), &[]);
+        assert_ne!(state_hash(&snap_active), state_hash(&snap_acked));
+    }
+
+    /// Golden value for a fixed tiny snapshot — changing [`state_hash`]'s
+    /// truncation/byte-order is a wire-visible break (this module's doc
+    /// comment); a diff here means that happened, deliberately or not.
+    #[test]
+    fn state_hash_golden_value_for_a_fixed_tiny_snapshot() {
+        let patch = patch::Patch::new();
+        let snapshot = build_state_snapshot(
+            &[sample_channel(1, "Host")],
+            &patch,
+            std::iter::empty(),
+            &[],
+        );
+        assert_eq!(state_hash(&snapshot), 0x62656687c7e5b246_u64);
+    }
+}

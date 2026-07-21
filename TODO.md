@@ -1066,8 +1066,59 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       round-trip (CI containers often block multicast — manual run only).
       spec/05 §5.1/§5.9 updated; spec/03 untouched (already accurate).
       Implemented by a Sonnet 5 subagent; reviewed by Fable.)_
-- [ ] **M4.5** State sync: `Welcome{StateSnapshot}` + `StateDelta` broadcast; server's
+- [x] (2026-07-20) **M4.5** State sync: `Welcome{StateSnapshot}` + `StateDelta` broadcast; server's
       own UI uses the identical command path (04 §4.6); state-hash desync check
+      _(Design decision at review: state sync rides the **control stream** in v1
+      (spec/03 §3.2 table amended per X.5, with the original server-initiated
+      uni stream noted as a future optimization once the snapshot grows) —
+      control traffic is a handful of KB even at 128 channels. The M4.1-deferred
+      conversion glue landed in a new `mictrace_core::wire` module (core already
+      depended on proto since M0's workspace wiring, so every consumer of both
+      type systems gets it for free): per-field core→proto conversions for
+      alerts/marked events/channels/patch, `fault_class_from_proto` returning
+      `Option` for future wire variants, `build_state_snapshot` with canonical
+      id-sorted ordering so logically-equal states produce byte-identical
+      postcard encodings, and `state_hash` = SHA-256 over that encoding
+      truncated to a LE u64 (a change detector, not a security boundary —
+      doc'd, with a golden-value test pinning it). Ownership stays on the UI
+      thread: connection.rs pushes decoded Commands into a bounded
+      `CommandInbox` (cap 256, drop-newest-with-warn, never blocks the
+      runtime); `MictraceApp::dispatch_command(CommandOrigin::{Server,
+      Client(id)}, Command)` drains it every frame — the ONE chokepoint,
+      with M4.9's permission-check insertion point doc-marked at its top.
+      Server UI now routes its own mutations through the identical path per 04
+      §4.6: alerts-panel Ack/Dismiss/Ack-all → `Command::AckAlert`, timeline
+      Create-mark → `Command::MarkFault`, patch-editor rename →
+      `Command::EditChannel` (eager text-field mutation kept for
+      responsiveness + lagged command trail, doc'd); patch-table edits have no
+      Command in spec's excerpt (device-input mapping is server-hardware-bound
+      — doc'd) so they broadcast `PatchChanged` directly; server-side alert
+      lifecycle transitions from `evaluate_alerts` broadcast `AlertUpdated` so
+      every fire/ack/dismiss/clear reaches clients. Apply semantics: illegal
+      alert transitions are logged no-ops toward the network (no failure-reply
+      variant in v1); MarkFault's `note` dropped until Notebook (M5.11);
+      Listen stored per-client on the registry entry for M4.6's per-listener
+      encode, no delta (another client's selection isn't shared state);
+      SetMicCheck/AddNote/RecallSnapshot/RequestReplay decode + log with their
+      landing milestones named. Broadcast: per-client bounded outbound
+      `mpsc::Sender<Event>` (cap 256) on the registry entry, drained by a new
+      control_loop select! arm; a full queue closes that client
+      (PROTOCOL_VIOLATION) per §3.7's "a slow client only hurts itself".
+      `Welcome` now carries the real snapshot via a `SharedSnapshot`
+      latest-wins mailbox the app republishes every frame (cheap at ≤128 ch,
+      doc'd); `DeltaPayload::StateHash` (new `delta_kind::STATE_HASH = 6`,
+      purely additive — M4.1 golden-byte tests pass unmodified) broadcast
+      every 5 s. `ClientSession` grew a `ClientMirror`: applies
+      Welcome/Delta to a mirrored snapshot, recomputes the hash on every
+      StateHash delta, sets a `desynced` flag + warn on mismatch (v1 remedy =
+      M4.8's reconnect logic, doc'd); meters/timeline datagrams stay
+      M4.6/M4.8. ~49 new tests: 15 wire-conversion (incl. canonical-ordering
+      and hash determinism/sensitivity/golden), 21 loopback integration
+      (Welcome carries seeded state, cross-client AlertUpdated broadcast,
+      mirror equality, hash match + deliberate-corruption desync, listen
+      storage), 12 pure dispatcher units, proto StateHash round-trip. 682
+      workspace tests green. Implemented by a Sonnet 5 subagent; reviewed by
+      Fable.)_
 - [ ] **M4.6** Audio streaming: per-listener Opus encode (48 kHz, RESTRICTED_LOWDELAY,
       64 kbps default) over datagrams; client jitter buffer (2–4 frames adaptive) +
       concealment counting (03)

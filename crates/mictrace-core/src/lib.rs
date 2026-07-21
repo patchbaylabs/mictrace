@@ -7,6 +7,7 @@ pub mod diagnostics;
 pub mod marked_events;
 pub mod patch;
 pub mod project;
+pub mod wire;
 
 pub fn crate_name() -> &'static str {
     env!("CARGO_PKG_NAME")
