@@ -410,6 +410,77 @@ fn run_export_to(store: &ReplayStore, channel: u32, range: &Range<u64>, path: &P
     }
 }
 
+/// Canonical 44-byte header for a mono 16-bit PCM WAV stream — hand-rolled
+/// here rather than reused from `mictrace_engine::replay`'s identical
+/// `wav_header`/`export_wav` (spec's own note on this insertion point: reuse
+/// only if trivially extractable *without* touching engine semantics,
+/// otherwise hand-roll in desktop) because that helper is `pub(crate)` to
+/// `mictrace-engine`, and there is no local `ReplayReader` to write through
+/// on the client-mode Export path anyway (TODO M4.15) — this is raw `i16`
+/// PCM received over the wire (`Command::RequestReplay`'s `ReplayAudio` uni
+/// stream), not a local replay ring. Byte-for-byte the same layout:
+/// RIFF/WAVE/`fmt `/`data` chunks, PCM format 1, 1 channel, 16 bits/sample.
+fn wav_header_bytes(sample_rate: u32, byte_rate: u32, data_bytes: u32) -> [u8; 44] {
+    let mut header = [0u8; 44];
+    header[0..4].copy_from_slice(b"RIFF");
+    header[4..8].copy_from_slice(&(36u32 + data_bytes).to_le_bytes());
+    header[8..12].copy_from_slice(b"WAVE");
+    header[12..16].copy_from_slice(b"fmt ");
+    header[16..20].copy_from_slice(&16u32.to_le_bytes()); // fmt chunk size
+    header[20..22].copy_from_slice(&1u16.to_le_bytes()); // format: PCM
+    header[22..24].copy_from_slice(&1u16.to_le_bytes()); // channels: mono
+    header[24..28].copy_from_slice(&sample_rate.to_le_bytes());
+    header[28..32].copy_from_slice(&byte_rate.to_le_bytes());
+    header[32..34].copy_from_slice(&2u16.to_le_bytes()); // block align (2 bytes/sample, mono)
+    header[34..36].copy_from_slice(&16u16.to_le_bytes()); // bits per sample
+    header[36..40].copy_from_slice(b"data");
+    header[40..44].copy_from_slice(&data_bytes.to_le_bytes());
+    header
+}
+
+/// Builds a complete mono 16-bit PCM WAV file's bytes (44-byte header +
+/// little-endian `i16` samples verbatim) from raw PCM — the pure half of
+/// the client-mode Export flow (TODO M4.15), split out from
+/// [`write_replay_export_wav`]'s file-I/O so the byte layout itself is
+/// unit-testable without touching the filesystem. `data_bytes` saturates at
+/// `u32::MAX` rather than panicking on overflow — unreachable in practice
+/// (the spec's worst-case 300 s export is ~28.8 MB, nowhere near 4 GiB) but
+/// this stays a safe, well-defined header either way.
+fn wav_bytes_from_i16_mono(sample_rate: u32, samples: &[i16]) -> Vec<u8> {
+    let data_bytes = u32::try_from(samples.len().saturating_mul(2)).unwrap_or(u32::MAX);
+    let byte_rate = sample_rate.saturating_mul(2);
+    let mut bytes = Vec::with_capacity(44 + data_bytes as usize);
+    bytes.extend_from_slice(&wav_header_bytes(sample_rate, byte_rate, data_bytes));
+    for sample in samples {
+        bytes.extend_from_slice(&sample.to_le_bytes());
+    }
+    bytes
+}
+
+/// Writes a completed client-mode `ReplayAudio` reply to `path` as a WAV
+/// file (spec/05 §5.3, TODO M4.15) — the file-I/O wrapper around
+/// [`wav_bytes_from_i16_mono`], called on a background thread
+/// ([`MictraceApp::apply_pending_client_replay_exports`]'s doc comment),
+/// same message-string convention (`"Exported to …"` / `"Export failed:
+/// …"`) every other export path in this file uses for `export_status`. An
+/// empty `samples` (the server clamped the requested range to nothing —
+/// `net::uni_stream::send_replay_audio`'s own doc comment on a range that
+/// clamps to empty) is reported as a failure rather than writing an empty
+/// WAV file the operator would otherwise have to notice is silent.
+fn write_replay_export_wav(
+    result: &mictrace_server::net::client_audio::ReplayAudioResult,
+    path: &Path,
+) -> String {
+    if result.samples.is_empty() {
+        return "Export failed: the server had nothing left in range to send".to_string();
+    }
+    let bytes = wav_bytes_from_i16_mono(result.sample_rate, &result.samples);
+    match std::fs::write(path, bytes) {
+        Ok(()) => format!("Exported to {}", path.display()),
+        Err(err) => format!("Export failed: {err}"),
+    }
+}
+
 /// Whether `range` still has *any* overlap with `channel`'s replay ring
 /// (spec/04 §4.8) — the guard `feature_samples_from_pcm`'s own doc comment
 /// calls out as "the caller's job to reject before offering 'Create mark'":
@@ -1077,6 +1148,22 @@ pub struct MictraceApp {
     /// instead of the local `dispatch_command` chokepoint: a client has no
     /// local state to mutate for a mark, only the server does.
     pending_client_commands: Arc<Mutex<Vec<mictrace_proto::Command>>>,
+    /// The client-mode Timeline window's drag-select "Export selection…"
+    /// Save-As dialog result (spec/05 §5.3, TODO M4.15): the destination
+    /// path a `Command::RequestReplay` for `channel` is awaiting a reply
+    /// for, keyed by channel so more than one channel's export can be
+    /// in flight (matching the server's own "one in-flight `ReplayAudio`
+    /// stream per channel per client" rule) without one clobbering another
+    /// the way a single `Option` slot (`pending_range_export`'s shape)
+    /// would. Polled every frame by
+    /// [`apply_pending_client_replay_exports`](Self::apply_pending_client_replay_exports)
+    /// against `ClientSession::replay_exports` — non-blocking, the same
+    /// "poll a shared handle every frame" convention every other async
+    /// client-mode state in this file uses (`poll_client_output`,
+    /// `advance_client_transport`) — rather than awaiting the reply
+    /// synchronously, which would stall the UI thread for however long the
+    /// export takes to stream over the wire.
+    pending_client_replay_export: Arc<Mutex<HashMap<u32, PathBuf>>>,
     /// Set by the Patch Editor's deferred-viewport closure whenever the
     /// device-input <-> channel mapping itself changed this frame (Map 1:1,
     /// a `ComboBox` selection) — spec/03's `Command::EditChannel` only
@@ -1525,6 +1612,7 @@ impl MictraceApp {
             pending_range_export: Arc::new(Mutex::new(None)),
             pending_server_commands: Arc::new(Mutex::new(Vec::new())),
             pending_client_commands: Arc::new(Mutex::new(Vec::new())),
+            pending_client_replay_export: Arc::new(Mutex::new(HashMap::new())),
             pending_patch_broadcast: Arc::new(Mutex::new(false)),
             window_sizes: Arc::new(Mutex::new(WindowSizes::default())),
             show_alerts_panel: false,
@@ -2596,8 +2684,8 @@ impl MictraceApp {
                     "RecallSnapshot decoded but not applied (group Snapshots land M5.9)"
                 );
             }
-            Command::RequestReplay { .. } => {
-                tracing::debug!(?origin, "RequestReplay decoded but not applied (replay-audio streaming lands M4.6 or later)");
+            Command::RequestReplay { channel, range } => {
+                self.dispatch_request_replay(origin, channel, range)
             }
             // `Hello`/`Ping`/`Pair` are handled earlier in the connection
             // lifecycle (handshake, pairing gate, clock ping) and should
@@ -2800,6 +2888,32 @@ impl MictraceApp {
         }
     }
 
+    /// `Command::RequestReplay` (spec/03 §3.2 "Replay bulk transfer +
+    /// history backfill", TODO M4.15): a `Client` origin gets a real,
+    /// lossless export over a fresh `ReplayAudio` uni stream
+    /// (`NetworkServer::request_replay`, spawned on this session's own T3
+    /// runtime — never the tick thread). A `Server` origin is a documented
+    /// no-op, same "nothing today actually produces one, but this stays
+    /// harmless rather than a panic" precedent
+    /// [`dispatch_transport`](Self::dispatch_transport) already establishes
+    /// for its own `Server`-origin case: server mode already exports
+    /// straight from its own local `ReplayReader`
+    /// (`export_channel_to`/`export_channel_range_to`), never by sending
+    /// itself a `Command::RequestReplay` round trip.
+    fn dispatch_request_replay(
+        &mut self,
+        origin: CommandOrigin,
+        channel: mictrace_proto::ChannelId,
+        range: mictrace_proto::TimeRange,
+    ) {
+        let CommandOrigin::Client(id) = origin else {
+            return;
+        };
+        if let Some(network) = self.audio.as_ref().and_then(|s| s.network.as_ref()) {
+            network.request_replay(id, channel, range.into());
+        }
+    }
+
     /// Drains every `Command` a connected client sent this frame (spec/04
     /// §4.6, TODO M4.5) and dispatches each through the identical command
     /// path the desktop app's own local UI uses. A no-op when no session
@@ -2854,6 +2968,82 @@ impl MictraceApp {
         };
         for command in commands {
             session.send_command(command);
+        }
+    }
+
+    /// Polls `ClientSession::replay_exports` for every channel this frame's
+    /// `pending_client_replay_export` table (that field's own doc comment)
+    /// is still awaiting a reply for (spec/05 §5.3, TODO M4.15) —
+    /// non-blocking, run every frame regardless of whether anything's
+    /// pending, same unconditional-poll shape
+    /// [`poll_client_output`](Self::poll_client_output)/
+    /// [`advance_client_transport`](Self::advance_client_transport) already
+    /// use for other async client-mode state. A resolved channel's WAV
+    /// write happens on a background thread (file I/O, same convention as
+    /// `export_channel_to`/`export_channel_range_to`), reusing
+    /// `export_status` for the result message.
+    ///
+    /// A pending entry left over once this attempt is no longer `Connected`
+    /// (no session at all, or one that's `Reconnecting`/`PairingRequired`/
+    /// `Closed`/`Failed`) can never resolve: `ClientSession`'s own
+    /// `replay_exports` table is cleared on every fresh `Welcome` (TODO
+    /// M4.8's epoch reset, `client_session::run_once`'s doc comment), so a
+    /// request from a previous epoch — or one that never got sent because
+    /// the connection dropped mid-flight — has no reply coming, ever. Left
+    /// alone, that entry would sit forever (surviving a reconnect too,
+    /// since only the session's *own* table resets, not this one) with
+    /// `export_status` stuck at "Requesting export…" and no way for the
+    /// operator to tell the export failed short of quitting the app.
+    /// Clearing it here and surfacing a failure is the same "poll every
+    /// frame regardless" shape as the rest of this method, just checking a
+    /// different condition first.
+    fn apply_pending_client_replay_exports(&mut self) {
+        let connected = self.client_session.as_ref().is_some_and(|session| {
+            matches!(
+                session.state(),
+                mictrace_server::net::client_session::ClientSessionState::Connected { .. }
+            )
+        });
+        if !connected {
+            let stale = std::mem::take(
+                &mut *self
+                    .pending_client_replay_export
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()),
+            );
+            if !stale.is_empty() {
+                self.set_export_status("Export failed: disconnected before the server replied");
+            }
+            return;
+        }
+        let session = self
+            .client_session
+            .as_ref()
+            .expect("connected implies a session exists");
+        let pending: Vec<(u32, PathBuf)> = self
+            .pending_client_replay_export
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .map(|(channel, path)| (*channel, path.clone()))
+            .collect();
+        let replay_exports = session.replay_exports();
+        for (channel, path) in pending {
+            let Ok(channel_id) = mictrace_proto::ChannelId::try_from(channel) else {
+                continue;
+            };
+            let Some(result) = replay_exports.take(channel_id) else {
+                continue;
+            };
+            self.pending_client_replay_export
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&channel);
+            let status = self.export_status.clone();
+            std::thread::spawn(move || {
+                let message = write_replay_export_wav(&result, &path);
+                *status.lock().unwrap_or_else(|p| p.into_inner()) = Some(message);
+            });
         }
     }
 
@@ -5334,6 +5524,8 @@ impl MictraceApp {
         let timeline = session.network_timeline();
         let pending = self.pending_ui_commands.clone();
         let pending_client_commands = self.pending_client_commands.clone();
+        let pending_client_replay_export = self.pending_client_replay_export.clone();
+        let export_status = self.export_status.clone();
         let timeline_drag = self.timeline_drag.clone();
         let window_sizes = self.window_sizes.clone();
         let initial_size = window_sizes
@@ -5409,10 +5601,21 @@ impl MictraceApp {
                                 .unwrap_or_else(|p| p.into_inner())
                                 .push(UiCommand::TransportLive);
                         }
-                        // TODO M4.15 insertion point: an "Export" button
-                        // here (`Command::RequestReplay` + local WAV write)
-                        // — hidden until then (spec/05 §5.3's client-mode
-                        // scope note).
+                        // No whole-window "Export" button here, unlike
+                        // server mode's plain per-channel Export
+                        // (`export_range()`-derived) — TODO M4.15 only
+                        // specified the drag-select "Export selection…"
+                        // flow below (spec/05 §5.3: "drag-select = export
+                        // range to WAV"); a client-mode analog of the plain
+                        // button remains a deliberate scope cut, not an
+                        // oversight.
+                        let status = export_status
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .clone();
+                        if let Some(status) = status {
+                            ui.small(status);
+                        }
                     });
 
                     let mut state: TimelineDragState = {
@@ -5428,9 +5631,47 @@ impl MictraceApp {
                                     let secs = (selection.end - selection.start) as f64
                                         / f64::from(sample_rate.max(1));
                                     ui.small(format!("Selection: {secs:.1}s"));
-                                    // No "Export selection..." here (TODO
-                                    // M4.15's insertion point, same note as
-                                    // the toolbar's Export button above).
+                                    // spec/05 §5.3, TODO M4.15: pulls the
+                                    // drag-selected range over the wire
+                                    // (`Command::RequestReplay`) and writes
+                                    // it locally once the reply lands —
+                                    // same native Save-As flow server mode's
+                                    // "Export selection…" button uses, just
+                                    // polled asynchronously afterward
+                                    // instead of a synchronous local ring
+                                    // read (`pending_client_replay_export`'s
+                                    // doc comment: there is no local replay
+                                    // ring in client mode to read from
+                                    // directly).
+                                    if ui.button("Export selection…").clicked() {
+                                        if let Some(path) = rfd::FileDialog::new()
+                                            .set_title("Export selection audio")
+                                            .set_directory(export_output_dir())
+                                            .set_file_name(format!(
+                                                "mictrace-ch{:03}-selection.wav",
+                                                channel + 1
+                                            ))
+                                            .add_filter("WAV audio", &["wav"])
+                                            .save_file()
+                                        {
+                                            pending_client_replay_export
+                                                .lock()
+                                                .unwrap_or_else(|p| p.into_inner())
+                                                .insert(channel, path);
+                                            pending_client_commands
+                                                .lock()
+                                                .unwrap_or_else(|p| p.into_inner())
+                                                .push(mictrace_proto::Command::RequestReplay {
+                                                    channel: channel_id,
+                                                    range: selection.clone().into(),
+                                                });
+                                            *export_status
+                                                .lock()
+                                                .unwrap_or_else(|p| p.into_inner()) =
+                                                Some("Requesting export…".to_string());
+                                            state.selection = None;
+                                        }
+                                    }
                                     if ui.button("Mark as fault…").clicked() {
                                         state.mark_form.open = true;
                                     }
@@ -6051,6 +6292,11 @@ impl eframe::App for MictraceApp {
         // The client-mode Timeline window's "Mark as fault" button (spec/03
         // §3.2, TODO M4.14) — see `pending_client_commands`'s doc comment.
         self.apply_pending_client_commands();
+        // The client-mode Timeline window's "Export selection…" button
+        // (spec/05 §5.3, TODO M4.15) — polls for replies to whatever
+        // `Command::RequestReplay`s that button's queued this session, see
+        // `pending_client_replay_export`'s doc comment.
+        self.apply_pending_client_replay_exports();
         // The Patch Editor's device-input <-> channel mapping edits (no
         // `Command` exists for those — `pending_patch_broadcast`'s doc
         // comment) broadcast directly.
@@ -7210,6 +7456,103 @@ mod tests {
         assert_eq!(buffer_frames_label(None), "device default");
     }
 
+    // --- TODO M4.15: client-mode replay-export WAV bytes -------------------
+
+    #[test]
+    fn wav_header_bytes_matches_the_canonical_44_byte_mono_16_bit_pcm_layout() {
+        let header = wav_header_bytes(48_000, 96_000, 8);
+        assert_eq!(header.len(), 44);
+        assert_eq!(&header[0..4], b"RIFF");
+        assert_eq!(u32::from_le_bytes(header[4..8].try_into().unwrap()), 44);
+        assert_eq!(&header[8..12], b"WAVE");
+        assert_eq!(&header[12..16], b"fmt ");
+        assert_eq!(u32::from_le_bytes(header[16..20].try_into().unwrap()), 16);
+        assert_eq!(u16::from_le_bytes(header[20..22].try_into().unwrap()), 1);
+        assert_eq!(
+            u16::from_le_bytes(header[22..24].try_into().unwrap()),
+            1,
+            "mono"
+        );
+        assert_eq!(
+            u32::from_le_bytes(header[24..28].try_into().unwrap()),
+            48_000
+        );
+        assert_eq!(
+            u32::from_le_bytes(header[28..32].try_into().unwrap()),
+            96_000
+        );
+        assert_eq!(u16::from_le_bytes(header[32..34].try_into().unwrap()), 2);
+        assert_eq!(u16::from_le_bytes(header[34..36].try_into().unwrap()), 16);
+        assert_eq!(&header[36..40], b"data");
+        assert_eq!(u32::from_le_bytes(header[40..44].try_into().unwrap()), 8);
+    }
+
+    #[test]
+    fn wav_bytes_from_i16_mono_round_trips_samples_verbatim_after_the_header() {
+        let samples: Vec<i16> = vec![0, 1, -1, i16::MAX, i16::MIN, 12_345];
+        let bytes = wav_bytes_from_i16_mono(44_100, &samples);
+        assert_eq!(bytes.len(), 44 + samples.len() * 2);
+        // byte_rate = sample_rate * 2 (mono, 16-bit).
+        assert_eq!(
+            u32::from_le_bytes(bytes[28..32].try_into().unwrap()),
+            88_200
+        );
+        let decoded: Vec<i16> = bytes[44..]
+            .chunks_exact(2)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        assert_eq!(decoded, samples, "samples must survive byte-for-byte");
+    }
+
+    #[test]
+    fn wav_bytes_from_i16_mono_of_an_empty_slice_is_just_the_header() {
+        let bytes = wav_bytes_from_i16_mono(48_000, &[]);
+        assert_eq!(bytes.len(), 44);
+        assert_eq!(u32::from_le_bytes(bytes[40..44].try_into().unwrap()), 0);
+    }
+
+    #[test]
+    fn write_replay_export_wav_rejects_an_empty_samples_result_without_touching_the_filesystem() {
+        let path = std::env::temp_dir().join(format!(
+            "mictrace-test-empty-replay-export-{}.wav",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let result = mictrace_server::net::client_audio::ReplayAudioResult {
+            channel: 0,
+            start: 0,
+            sample_rate: 48_000,
+            samples: vec![],
+        };
+        let message = write_replay_export_wav(&result, &path);
+        assert!(message.contains("Export failed"));
+        assert!(
+            !path.exists(),
+            "an empty-samples result must not write a file at all"
+        );
+    }
+
+    #[test]
+    fn write_replay_export_wav_writes_the_exact_wav_bytes_to_disk() {
+        let path = std::env::temp_dir().join(format!(
+            "mictrace-test-replay-export-{}.wav",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let samples = vec![100i16, -100, 200, -200];
+        let result = mictrace_server::net::client_audio::ReplayAudioResult {
+            channel: 3,
+            start: 1_000,
+            sample_rate: 48_000,
+            samples: samples.clone(),
+        };
+        let message = write_replay_export_wav(&result, &path);
+        assert!(message.starts_with("Exported to"));
+        let bytes = std::fs::read(&path).expect("file must have been written");
+        assert_eq!(bytes, wav_bytes_from_i16_mono(48_000, &samples));
+        let _ = std::fs::remove_file(&path);
+    }
+
     fn ring_with_overruns(capacity: usize, overruns: usize) -> Arc<SampleRing> {
         let ring = Arc::new(SampleRing::new(capacity));
         for i in 0..(capacity + overruns) {
@@ -7970,10 +8313,12 @@ mod tests {
         assert!(app.audio.is_none());
     }
 
-    /// Commands that decode fine but have no landing logic yet (spec/04
-    /// §4.6, TODO M4.5's design note: `SetMicCheck`/`AddNote`/
-    /// `RecallSnapshot`/`RequestReplay`) must be pure no-ops -- logged, never
-    /// a panic, nothing queued or mutated.
+    /// Commands that decode fine but have no landing logic yet from a
+    /// `Server` origin (spec/04 §4.6, TODO M4.5's design note:
+    /// `SetMicCheck`/`AddNote`/`RecallSnapshot`, plus `RequestReplay`'s own
+    /// documented `Server`-origin no-op, TODO M4.15's
+    /// `dispatch_request_replay` doc comment) must be pure no-ops -- logged,
+    /// never a panic, nothing queued or mutated.
     #[test]
     fn dispatch_command_ignores_not_yet_implemented_commands_without_panicking() {
         let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());

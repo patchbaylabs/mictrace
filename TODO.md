@@ -1448,7 +1448,7 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       ring, and Live returns it to the (now silent) live tap. 27 new tests.
       Implemented by a Sonnet 5 subagent; reviewed by a 3-lens Fable panel
       (workflow).)_
-- [ ] **M4.15** `RequestReplay` uni streams: lossless replay export + one-shot history
+- [x] (2026-07-21) **M4.15** `RequestReplay` uni streams: lossless replay export + one-shot history
       backfill (03 §3.2 "Replay bulk transfer + history backfill", 05 §5.3 client
       mode)
       _(First uni streams in the codebase. Wire: `UniStreamHeader`
@@ -1472,7 +1472,21 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       round-trip (received samples byte-equal to a pattern written into the
       server ring, clamping verified); backfill-populates-rings-on-connect
       loopback (late joiner sees full history); client WAV export golden file;
-      supersede case.)_
+      supersede case.
+      Landed 2026-07-21 per the design above: `UniStreamHeader`
+      (`#[non_exhaustive]`, 4-byte LE length prefix) carries `ReplayAudio`
+      (raw i16 LE mono, lossless) and `HistoryBackfill` (postcard body) as
+      the codebase's first uni streams, goldens for both. `RequestReplay` is
+      real end to end — clamped to `ReplayReader::valid_range`, streamed
+      from a T3 task via `open_uni`, one in-flight request per channel per
+      client with newer superseding via abort. `HistoryBackfill` goes out
+      once right after Welcome/ReplayConfig, merging under live datagrams
+      (live wins on index collision) so late joiners see the full retained
+      window — retiring M4.12's "starts flat" note. The client Timeline
+      Window's Export button pulls the drag-selected range and writes the
+      WAV locally (hand-rolled 44-byte header, engine untouched). 31 new
+      tests. Implemented by a Sonnet 5 subagent; reviewed by a 3-lens Fable
+      panel (workflow).)_
 
 **Gate:** 07 §M4 acceptance (M4.10).
 

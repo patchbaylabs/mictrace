@@ -24,12 +24,13 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use mictrace_proto::{encode_datagram, ClientKind, DatagramHeader, Event};
+use mictrace_proto::{encode_datagram, ChannelId, ClientKind, DatagramHeader, Event};
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 
 use crate::net::connection::close_code;
 use crate::net::error::NetworkError;
@@ -69,6 +70,29 @@ struct Entry {
     /// and drains it into `send_frame`; every `StateDelta` broadcast and
     /// this client's own `Welcome` reply travel through here.
     outbound_tx: mpsc::Sender<Event>,
+    /// This client's in-flight `ReplayAudio` uni-stream sender task, keyed
+    /// by channel (spec/03 §3.2, TODO M4.15) — at most one per channel: a
+    /// newer `Command::RequestReplay` for the same channel supersedes
+    /// whatever was already running here (`ClientRegistry::
+    /// supersede_replay_task`) rather than letting two streams race each
+    /// other onto the wire.
+    replay_tasks: HashMap<ChannelId, ReplayTask>,
+}
+
+/// One in-flight `ReplayAudio` uni-stream sender task's handle plus its
+/// cooperative-cancellation flag (spec/03 §3.2, TODO M4.15). Superseding
+/// this task must *not* be a `JoinHandle::abort` — dropping an in-flight
+/// `quinn::SendStream` without resetting it first calls `finish()` on
+/// `Drop` (quinn 0.11's `SendStream::Drop` impl), which the client can't
+/// tell apart from a genuinely complete, merely-short reply, so an
+/// abort-dropped superseded stream would land as a clean (wrong) result
+/// instead of a failed one. `cancel` lets `net::uni_stream::
+/// send_replay_audio` notice at its own next checkpoint (before opening,
+/// before the header write, and once per PCM chunk) and reset the stream
+/// itself instead — see that function's doc comment.
+struct ReplayTask {
+    handle: JoinHandle<()>,
+    cancel: Arc<AtomicBool>,
 }
 
 /// Shared handle: every clone refers to the same underlying table (`Arc`
@@ -113,18 +137,78 @@ impl ClientRegistry {
                 info,
                 connection,
                 outbound_tx,
+                replay_tasks: HashMap::new(),
             },
         );
         (id, outbound_rx)
     }
 
     /// `net::connection`-internal: called once the per-connection task
-    /// exits for any reason (clean close, error, malformed frame).
+    /// exits for any reason (clean close, error, malformed frame). Also
+    /// aborts any still-running `ReplayAudio` uni-stream sender tasks this
+    /// client had in flight (`Entry::replay_tasks`) — they'd fail on their
+    /// next write to the now-closed connection anyway, but aborting is
+    /// immediate and tidier than waiting for that to happen.
     pub(crate) fn remove(&self, id: ClientId) {
-        self.inner
+        let entry = self
+            .inner
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(&id);
+        if let Some(entry) = entry {
+            // The connection is already gone (or on its way out) by the
+            // time this runs, so there's no client left to observe a
+            // clean-finish-vs-reset distinction on these streams — a plain
+            // abort is fine here (unlike `supersede_replay_task`'s
+            // still-connected case, this doc comment's own concern).
+            for (_, task) in entry.replay_tasks {
+                task.handle.abort();
+            }
+        }
+    }
+
+    /// Registers `handle`/`cancel` as this client's now-current in-flight
+    /// `ReplayAudio` stream task for `channel`, superseding whatever task
+    /// was previously registered for that (client, channel) pair — spec/03
+    /// §3.2's "a newer request for the same channel supersedes" (TODO
+    /// M4.15). The *previous* task is asked to cancel cooperatively (its
+    /// `cancel` flag set) rather than `JoinHandle::abort`-ed: aborting
+    /// would drop its `quinn::SendStream` mid-write, which quinn 0.11
+    /// finishes cleanly on `Drop` rather than resetting — indistinguishable
+    /// from a genuinely short reply on the wire (`ReplayTask`'s own doc
+    /// comment). Setting `cancel` lets that task reset the stream itself at
+    /// its own next checkpoint, so the client's `handle_uni_stream` sees a
+    /// real `Err` (reset) and discards rather than stores what arrived. Not
+    /// joined/awaited here — this call itself never blocks its caller
+    /// (`NetworkServer::request_replay`'s own doc comment), the superseded
+    /// task simply finishes resetting on its own time. `pub(crate)`: only
+    /// `net::mod`'s `NetworkServer::request_replay` calls this. A client
+    /// that's already disconnected by the time this lands (the same
+    /// "already gone" race every other per-`id` registry lookup can hit)
+    /// just cancels `handle`'s task immediately via its own `cancel` flag
+    /// rather than registering a task nothing will ever supersede.
+    pub(crate) fn supersede_replay_task(
+        &self,
+        id: ClientId,
+        channel: ChannelId,
+        handle: JoinHandle<()>,
+        cancel: Arc<AtomicBool>,
+    ) {
+        let previous = {
+            let mut table = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            match table.get_mut(&id) {
+                Some(entry) => entry
+                    .replay_tasks
+                    .insert(channel, ReplayTask { handle, cancel }),
+                None => {
+                    cancel.store(true, Ordering::Relaxed);
+                    return;
+                }
+            }
+        };
+        if let Some(previous) = previous {
+            previous.cancel.store(true, Ordering::Relaxed);
+        }
     }
 
     /// A point-in-time snapshot for display or fan-out — never holds the
@@ -158,6 +242,24 @@ impl ClientRegistry {
             .unwrap_or_else(|p| p.into_inner())
             .get(&id)
             .map(|entry| entry.info.fingerprint_hex.clone())
+    }
+
+    /// This client's live `quinn::Connection` handle, or `None` if it's
+    /// already disconnected — the same "already gone" race every other
+    /// per-`id` lookup on this registry can hit. `net::uni_stream`'s
+    /// `RequestReplay`/`HistoryBackfill` uni-stream senders (TODO M4.15) use
+    /// this to `open_uni` on a client's connection from outside the network
+    /// runtime's own per-connection task, the same "cheap lookup, no tokio
+    /// context needed to call it" shape `send_datagram`/`send_event` already
+    /// establish for this registry. `pub(crate)`: only `net::mod`'s
+    /// `NetworkServer::request_replay`/history-backfill spawn path calls
+    /// this — external callers go through those, not the registry directly.
+    pub(crate) fn connection_of(&self, id: ClientId) -> Option<quinn::Connection> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&id)
+            .map(|entry| entry.connection.clone())
     }
 
     pub fn len(&self) -> usize {

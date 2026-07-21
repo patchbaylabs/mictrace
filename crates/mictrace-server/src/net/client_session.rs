@@ -61,7 +61,7 @@ use tokio::time::MissedTickBehavior;
 
 use crate::net::client::{self, ClientIdentity};
 use crate::net::client_audio::{
-    self, AudioOut, AudioStats, NetworkMeters, NetworkTimeline, NetworkWaveforms,
+    self, AudioOut, AudioStats, NetworkMeters, NetworkTimeline, NetworkWaveforms, ReplayExports,
 };
 use crate::net::clock_sync::{self, ClockEstimator};
 use crate::net::jitter::JitterStats;
@@ -665,6 +665,12 @@ pub struct ClientSession {
     /// every reconnect — same eager-allocation, "empty until the pipeline
     /// starts" shape as `network_meters`/`network_timeline`.
     network_waveforms: NetworkWaveforms,
+    /// Per-channel pending/completed `ReplayAudio` uni-stream replies
+    /// (spec/03 §3.2, TODO M4.15) — same eager-allocation shape as
+    /// `network_waveforms`, reset on every reconnect (a previous
+    /// connection's in-flight or completed export has no relationship to
+    /// the fresh one).
+    replay_exports: ReplayExports,
     /// This connection's clock-sync estimator (spec/03 §3.5, TODO M4.7) —
     /// same eager-allocation shape as `audio_out`, reset on every
     /// reconnect.
@@ -723,8 +729,14 @@ impl ClientSession {
 
         let state = Arc::new(Mutex::new(ClientSessionState::Connecting));
         let mirror = Arc::new(Mutex::new(None));
-        let (audio_out, audio_stats, network_meters, network_timeline, network_waveforms) =
-            client_audio::new_handles();
+        let (
+            audio_out,
+            audio_stats,
+            network_meters,
+            network_timeline,
+            network_waveforms,
+            replay_exports,
+        ) = client_audio::new_handles();
         let clock_sync = ClockSync::default();
         let denial = DenialTracker::default();
         let replay_window = ReplayWindow::default();
@@ -739,6 +751,7 @@ impl ClientSession {
         let network_meters_for_task = network_meters.clone();
         let network_timeline_for_task = network_timeline.clone();
         let network_waveforms_for_task = network_waveforms.clone();
+        let replay_exports_for_task = replay_exports.clone();
         let clock_sync_for_task = clock_sync.clone();
         let denial_for_task = denial.clone();
         let replay_window_for_task = replay_window.clone();
@@ -757,6 +770,7 @@ impl ClientSession {
             network_meters_for_task,
             network_timeline_for_task,
             network_waveforms_for_task,
+            replay_exports_for_task,
             clock_sync_for_task,
             denial_for_task,
             replay_window_for_task,
@@ -778,6 +792,7 @@ impl ClientSession {
             network_meters,
             network_timeline,
             network_waveforms,
+            replay_exports,
             clock_sync,
             denial,
             replay_window,
@@ -835,6 +850,16 @@ impl ClientSession {
     /// "client-mode card parity").
     pub fn network_waveforms(&self) -> NetworkWaveforms {
         self.network_waveforms.clone()
+    }
+
+    /// This connection's per-channel pending/completed `ReplayAudio`
+    /// uni-stream replies (spec/03 §3.2, TODO M4.15) —
+    /// `mictrace-desktop`'s client-mode Timeline Window Export flow polls
+    /// [`ReplayExports::take`] on this once per frame per outstanding
+    /// request (non-blocking UI, same "poll a shared handle every frame"
+    /// convention every other async client-mode state uses).
+    pub fn replay_exports(&self) -> ReplayExports {
+        self.replay_exports.clone()
     }
 
     /// This connection's clock-sync estimator (spec/03 §3.5, TODO M4.7) —
@@ -952,6 +977,17 @@ enum AttemptOutcome {
         /// observed fingerprint (this module's doc comment,
         /// `resolve_verifier`'s doc comment).
         first_pairing: bool,
+        /// `Event::ReplayConfig`'s payload — `establish` waits for this
+        /// frame too (the server always sends it immediately after
+        /// `Welcome`, before this client is even added to the broadcast
+        /// registry, so no other control-stream traffic can land in
+        /// between) so `run_once` can size `network_timeline`/
+        /// `network_waveforms` *before* spawning `client_audio::run_uni`.
+        /// TODO M4.15's own race: spawning the backfill-receiving uni-stream
+        /// loop before this resize had landed let a fast-arriving backfill
+        /// get wiped out by the resize's own `.clear()` moments later
+        /// (`connected_loop`'s stale doc comment, this module's history).
+        replay_window_secs: u32,
     },
     /// The operator hit Disconnect (`cancel_rx` fired) — never retried,
     /// `supervise` stops immediately with `ClientSessionState::Closed`.
@@ -1033,12 +1069,35 @@ async fn establish(
     state: &Arc<Mutex<ClientSessionState>>,
 ) -> AttemptOutcome {
     let mut pairing = false;
+    // Set the moment `Welcome` lands; `establish` keeps looping (instead of
+    // returning immediately) until `Event::ReplayConfig` also arrives —
+    // `AttemptOutcome::Connected`'s own doc comment explains why this
+    // ordering matters to `run_once`.
+    let mut welcome: Option<(u32, u64, mictrace_proto::StateSnapshot)> = None;
     loop {
         tokio::select! {
             frame = read_event(recv, decoder) => {
                 match frame {
                     Ok(Some(Event::Welcome { snapshot, sample_rate, clock })) => {
-                        return AttemptOutcome::Connected { sample_rate, clock, snapshot, first_pairing: pairing };
+                        welcome = Some((sample_rate, clock, snapshot));
+                    }
+                    Ok(Some(Event::ReplayConfig { window_secs })) => {
+                        let Some((sample_rate, clock, snapshot)) = welcome else {
+                            // Out-of-order relative to the server's own
+                            // send order (`net::connection`'s doc comment:
+                            // always Welcome, then ReplayConfig) -- forward-
+                            // compat, same "log and keep waiting" treatment
+                            // as any other unexpected pre-Welcome event.
+                            tracing::debug!("ReplayConfig before Welcome; ignoring");
+                            continue;
+                        };
+                        return AttemptOutcome::Connected {
+                            sample_rate,
+                            clock,
+                            snapshot,
+                            first_pairing: pairing,
+                            replay_window_secs: window_secs,
+                        };
                     }
                     Ok(Some(Event::PairRequired)) => {
                         pairing = true;
@@ -1046,9 +1105,9 @@ async fn establish(
                     }
                     Ok(Some(other)) => {
                         // Forward-compat: an event we don't expect before
-                        // Welcome. Log and keep waiting rather than treating
-                        // it as fatal.
-                        tracing::debug!(event = ?other, "unexpected event before Welcome; ignoring");
+                        // Welcome/ReplayConfig. Log and keep waiting rather
+                        // than treating it as fatal.
+                        tracing::debug!(event = ?other, "unexpected event before Welcome/ReplayConfig; ignoring");
                     }
                     Ok(None) => {
                         return AttemptOutcome::Retryable {
@@ -1197,14 +1256,17 @@ async fn connected_loop(
                         denial.record(permission, detail);
                     }
                     Ok(Some(Event::ReplayConfig { window_secs })) => {
-                        // spec/03 §3.2, TODO M4.14: size the history rings
-                        // to the server's actual replay window instead of
-                        // the pre-`ReplayConfig` fixed-const fallback
-                        // (`NetworkTimeline`/`NetworkWaveforms`'s own doc
-                        // comments) -- both resizes clear whatever was
-                        // already buffered, but this arrives moments after
-                        // `Welcome`'s own epoch reset already cleared them,
-                        // so there is nothing to lose.
+                        // Normally unreachable: `establish` now waits for
+                        // this event right after `Welcome` and applies the
+                        // resize itself, before `client_audio::run_uni` (the
+                        // backfill receiver) is ever spawned -- TODO M4.15's
+                        // own regression fix, `AttemptOutcome::Connected`'s
+                        // doc comment. Handled here too, defensively, only
+                        // in case a future server ever re-sends this event
+                        // mid-session: re-resizing *would* clear whatever
+                        // history has accumulated since, so this is
+                        // deliberately not the steady-state path.
+                        tracing::debug!(window_secs, "unexpected mid-session ReplayConfig; resizing anyway");
                         replay_window.set(window_secs);
                         network_timeline.resize(window_secs as usize);
                         network_waveforms
@@ -1254,6 +1316,7 @@ async fn run_once(
     network_meters: &NetworkMeters,
     network_timeline: &NetworkTimeline,
     network_waveforms: &NetworkWaveforms,
+    replay_exports: &ReplayExports,
     clock_sync: &ClockSync,
     denial: &DenialTracker,
     replay_window: &ReplayWindow,
@@ -1328,6 +1391,7 @@ async fn run_once(
             clock,
             snapshot,
             first_pairing,
+            replay_window_secs,
         } => {
             if first_pairing {
                 if let (Some(store), Some(fingerprint)) =
@@ -1348,10 +1412,25 @@ async fn run_once(
             network_meters.reset();
             network_timeline.reset();
             network_waveforms.reset();
+            replay_exports.reset();
             audio_stats.reset();
             clock_sync.reset();
             denial.reset();
             replay_window.reset();
+            // spec/03 §3.2, TODO M4.14: size the history rings to the
+            // server's actual replay window instead of the pre-
+            // `ReplayConfig` fixed-const fallback (`NetworkTimeline`/
+            // `NetworkWaveforms`'s own doc comments) -- applied here,
+            // before `client_audio::run_uni` is ever spawned below, so a
+            // `HistoryBackfill` that finishes decoding fast can never race
+            // this resize's own `.clear()` (TODO M4.15's own regression:
+            // `establish` now waits for `Event::ReplayConfig` right after
+            // `Welcome` for exactly this ordering guarantee, its own doc
+            // comment).
+            replay_window.set(replay_window_secs);
+            network_timeline.resize(replay_window_secs as usize);
+            network_waveforms
+                .resize((replay_window_secs as usize) * (WAVEFORM_COLUMNS_PER_SEC as usize));
             // Mirrors this attempt's `started` reference (this module's
             // "started" doc comments) so `ClockSync::server_clock_now_live`
             // stays usable from outside this module for the (this
@@ -1402,6 +1481,19 @@ async fn run_once(
         network_meters.clone(),
         network_timeline.clone(),
         network_waveforms.clone(),
+    ));
+
+    // One `accept_uni` loop per connection (spec/03 §3.2 "Replay bulk
+    // transfer + history backfill", TODO M4.15), alongside the datagram
+    // loop above rather than folded into it (`client_audio::run_uni`'s own
+    // doc comment). Same fresh-task-per-attempt lifecycle as the datagram
+    // pipeline just above -- ends on its own once `connection.closed()`
+    // resolves (`accept_uni` errors).
+    tokio::spawn(client_audio::run_uni(
+        connection.clone(),
+        network_waveforms.clone(),
+        network_timeline.clone(),
+        replay_exports.clone(),
     ));
 
     let outcome = connected_loop(
@@ -1472,6 +1564,7 @@ async fn supervise(
     network_meters: NetworkMeters,
     network_timeline: NetworkTimeline,
     network_waveforms: NetworkWaveforms,
+    replay_exports: ReplayExports,
     clock_sync: ClockSync,
     denial: DenialTracker,
     replay_window: ReplayWindow,
@@ -1499,6 +1592,7 @@ async fn supervise(
             &network_meters,
             &network_timeline,
             &network_waveforms,
+            &replay_exports,
             &clock_sync,
             &denial,
             &replay_window,

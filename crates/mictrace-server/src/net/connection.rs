@@ -22,12 +22,13 @@ use tokio::sync::mpsc;
 
 use crate::audio_stream::ClientAudioTaps;
 use crate::net::audio_encode;
+use crate::net::history::HistorySources;
 use crate::net::inbox::CommandInbox;
 use crate::net::pairing::{PairedClientsStore, PendingPairings};
 use crate::net::peer_cert::spki_fingerprint_hex;
 use crate::net::registry::{ClientId, ClientRegistry};
 use crate::net::snapshot::SharedSnapshot;
-use crate::net::ClockSource;
+use crate::net::{uni_stream, ClockSource};
 
 /// QUIC application-level close codes this server sends back to a refused
 /// client (spec/03 §3.3's versioning paragraph, §3.7's failure behavior),
@@ -114,6 +115,12 @@ pub(crate) struct ConnectionContext {
     /// a client can size its history rings/scrub geometry to match instead
     /// of a guessed fixed constant.
     pub replay_window_secs: u32,
+    /// This session's history-backfill snapshot source (spec/03 §3.2, TODO
+    /// M4.15) — `handle_connection_inner` reads this right after `Welcome`/
+    /// `Event::ReplayConfig` to send the one-shot `HistoryBackfill` uni
+    /// stream (`HistorySources::build_backfill`'s doc comment covers the
+    /// `None`-until-`spawn_meter_timeline_broadcast` race).
+    pub history_sources: HistorySources,
 }
 
 /// Internal-only: never escapes this module as a real error value (see the
@@ -322,6 +329,30 @@ async fn handle_connection_inner(
         },
     )
     .await?;
+
+    // spec/03 §3.2 "Replay bulk transfer + history backfill" (TODO M4.15):
+    // sent once, right after `Welcome`/`Event::ReplayConfig`, first connect
+    // or reconnect alike, so a (re)joining client's cards/Timeline show the
+    // full retained history immediately instead of starting flat and
+    // filling over real time. Its own uni stream, spawned rather than
+    // awaited here, so a large backfill (spec/03: ~4.6 MB at the 128-
+    // channel ceiling) never delays `control_loop` from starting. A `None`
+    // source (`HistorySources`'s own doc comment: vanishingly unlikely --
+    // this connection would have to race ahead of `spawn_meter_timeline_
+    // broadcast`) just skips this client's backfill, logged at debug --
+    // never a panic or a blocked `Welcome`.
+    match ctx.history_sources.build_backfill() {
+        Some(body) => {
+            let backfill_connection = connection.clone();
+            let window_secs = ctx.replay_window_secs;
+            tokio::spawn(async move {
+                uni_stream::send_history_backfill(&backfill_connection, window_secs, &body).await;
+            });
+        }
+        None => {
+            tracing::debug!(%remote_addr, client = %name, "history sources not ready yet; skipping this client's backfill");
+        }
+    }
 
     let (id, outbound_rx) = registry.insert(
         name.clone(),

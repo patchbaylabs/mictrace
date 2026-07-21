@@ -581,6 +581,92 @@ impl WaveformBatch {
     }
 }
 
+/// One channel's 1 Hz history point inside a [`HistoryBackfillBody`] —
+/// [`TimelineChannelPoint`]'s three data fields without the redundant
+/// `channel` id: [`ChannelHistory`] already carries it once for the whole
+/// per-channel series, the same "no per-column id, dense/channel-major"
+/// economy [`WaveformBatch`]'s own doc comment establishes for waveform
+/// columns.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TimelineHistoryPoint {
+    pub rms_db: f32,
+    pub peak_db: f32,
+    pub fd_score: f32,
+}
+
+/// One channel's retained history inside a [`HistoryBackfillBody`] (spec/03
+/// §3.2 "Replay bulk transfer + history backfill", TODO M4.15): its
+/// currently-retained quantized waveform columns and 1 Hz timeline points,
+/// each with the absolute index its first entry starts at — the same
+/// indexing [`WaveformBatch::first_column`]/[`TimelineBatch::index`] use,
+/// so a client places this history by index exactly like it places live
+/// datagram data, letting the two merge (live wins on collision — spec/03
+/// §3.2) rather than needing a separate code path.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ChannelHistory {
+    pub channel: ChannelId,
+    /// Absolute index of `waveform`'s first `(min, max)` pair — same
+    /// quantization as [`WaveformBatch::data`] (`quantize_waveform_sample`),
+    /// `waveform.len() == cols * 2`.
+    pub waveform_first_column: u64,
+    pub waveform: Vec<i8>,
+    /// Absolute index of `timeline`'s first point.
+    pub timeline_first_index: u64,
+    pub timeline: Vec<TimelineHistoryPoint>,
+}
+
+impl ChannelHistory {
+    pub fn new(
+        channel: ChannelId,
+        waveform_first_column: u64,
+        waveform: Vec<i8>,
+        timeline_first_index: u64,
+        timeline: Vec<TimelineHistoryPoint>,
+    ) -> Self {
+        Self {
+            channel,
+            waveform_first_column,
+            waveform,
+            timeline_first_index,
+            timeline,
+        }
+    }
+}
+
+/// [`crate::framing::UniStreamHeader::HistoryBackfill`]'s payload (spec/03
+/// §3.2, TODO M4.15): every channel's retained history, sent once right
+/// after `Welcome`/`Event::ReplayConfig` so a late-joining client's
+/// cards/Timeline show the full retained window immediately instead of
+/// starting flat and filling over real time (retiring TODO M4.12's
+/// "starts flat" note). Same bare-struct wire convention as
+/// [`MeterBatch`]/[`TimelineBatch`]/[`WaveformBatch`] — see
+/// [`MeterBatch::encode`]'s doc comment — even though this one rides a uni
+/// stream rather than a datagram: `UniStreamHeader` already carries the
+/// framing/kind discrimination a datagram's `DatagramHeader` would, so
+/// there's nothing an `Event` wrapper would add here either.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct HistoryBackfillBody {
+    pub channels: Vec<ChannelHistory>,
+}
+
+impl HistoryBackfillBody {
+    pub fn new(channels: Vec<ChannelHistory>) -> Self {
+        Self { channels }
+    }
+
+    /// See [`MeterBatch::encode`]'s doc comment — identical bare-struct
+    /// payload convention.
+    pub fn encode(&self) -> Result<Vec<u8>, ProtoError> {
+        Ok(postcard::to_allocvec(self)?)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        Ok(postcard::from_bytes(bytes)?)
+    }
+}
+
 /// `mictrace_engine::ltc::LtcTimecode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct LtcTimecode {
@@ -789,6 +875,53 @@ mod tests {
                 "round-trip error {err} for x={x} exceeds one quantization step"
             );
         }
+    }
+
+    #[test]
+    fn history_backfill_body_encode_decode_round_trips_bare_not_event_wrapped() {
+        let body = HistoryBackfillBody::new(vec![ChannelHistory::new(
+            4,
+            1_000,
+            vec![-127, 127, 0, 64],
+            998,
+            vec![
+                TimelineHistoryPoint {
+                    rms_db: -20.0,
+                    peak_db: -6.0,
+                    fd_score: 12.0,
+                },
+                TimelineHistoryPoint {
+                    rms_db: -18.0,
+                    peak_db: -4.0,
+                    fd_score: 15.0,
+                },
+            ],
+        )]);
+        let bytes = body.encode().expect("encode");
+        assert_eq!(
+            bytes,
+            postcard::to_allocvec(&body).expect("postcard encode")
+        );
+        assert_eq!(HistoryBackfillBody::decode(&bytes).expect("decode"), body);
+    }
+
+    #[test]
+    fn history_backfill_body_round_trips_with_multiple_channels_and_an_empty_one() {
+        let body = HistoryBackfillBody::new(vec![
+            ChannelHistory::new(0, 0, vec![], 0, vec![]),
+            ChannelHistory::new(
+                1,
+                500,
+                vec![10, -10],
+                500,
+                vec![TimelineHistoryPoint {
+                    rms_db: -30.0,
+                    peak_db: -10.0,
+                    fd_score: 0.0,
+                }],
+            ),
+        ]);
+        assert_eq!(round_trip(&body), body);
     }
 
     #[test]
