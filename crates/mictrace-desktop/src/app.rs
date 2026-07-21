@@ -1019,15 +1019,17 @@ pub struct MictraceApp {
     /// waveform scratch pair above.
     timeline_points: Vec<TimelinePoint>,
     fd_amps: Vec<f32>,
-    /// Channels with an open per-channel Timeline window (spec/05 §5.3),
-    /// scoped for M2 to just the audio lane; the FD lane, crosshair, and
-    /// drag-select (export/mark) land in M3.13. Opened by clicking a card
-    /// while Solo mode is off, or double-clicking one in any mode (spec/05
-    /// §5.2, M3.16 — see `show_card`); multiple may be open at once
-    /// (spec/05 §5.1). Only ever grows from a card click — closing an entry
-    /// is the window's own job (OS chrome / `CloseWaveformWindow`), matching
-    /// how Diagnostics already doesn't react to its own close button either.
-    open_waveform_windows: std::collections::BTreeSet<u32>,
+    /// The channel with an open Timeline window (spec/05 §5.3), scoped for
+    /// M2 to just the audio lane; the FD lane, crosshair, and drag-select
+    /// (export/mark) land in M3.13. Opened by clicking a card while Solo
+    /// mode is off, or double-clicking one in any mode (spec/05 §5.2,
+    /// M3.16 — see `show_card`). At most one may be open at a time: opening
+    /// a different channel's window replaces this rather than adding to it
+    /// (both perf — one deferred viewport is already the app's heaviest
+    /// per-frame cost — and intent, an operator inspecting a new channel is
+    /// done with the last one). Set by a card click; cleared either by that
+    /// replacement or by `CloseWaveformWindow` (OS chrome close button).
+    open_waveform_window: Option<u32>,
     /// The one-line export result ("Exporting…", "Exported to …", or an
     /// error), written by the export worker thread (see
     /// `export_channel_to`) and displayed in every open waveform window
@@ -1469,7 +1471,7 @@ impl MictraceApp {
             waveform_amps: Vec::new(),
             timeline_points: Vec::new(),
             fd_amps: Vec::new(),
-            open_waveform_windows: std::collections::BTreeSet::new(),
+            open_waveform_window: None,
             export_status: Arc::new(Mutex::new(None)),
             pending_channel_export: Arc::new(Mutex::new(None)),
             timeline_drag: Arc::new(Mutex::new(HashMap::new())),
@@ -1972,9 +1974,9 @@ impl MictraceApp {
             self.network_error = None;
         }
         // No live session means no live waveforms to plot — close whatever
-        // per-channel scrub windows were open rather than leaving them
-        // showing a frozen last frame.
-        self.open_waveform_windows.clear();
+        // per-channel scrub window was open rather than leaving it showing
+        // a frozen last frame.
+        self.open_waveform_window = None;
         // Any in-progress drag-select/mark-form state referenced absolute
         // sample times on the now-gone session's replay clock (spec/02
         // §2.3) — carrying it into a fresh session (whose clock restarts at
@@ -3172,7 +3174,13 @@ impl MictraceApp {
             // keep playing from that stale replay point after the window
             // that was navigating it is gone.
             UiCommand::CloseWaveformWindow(channel) => {
-                self.open_waveform_windows.remove(&channel);
+                // Only clear if this close request is still for the
+                // currently-open channel — a stale close queued by the old
+                // window's OS chrome must not clobber a different channel's
+                // window opened in the same frame it was superseded.
+                if self.open_waveform_window == Some(channel) {
+                    self.open_waveform_window = None;
+                }
                 self.handle_command(UiCommand::TransportLive);
                 return;
             }
@@ -3749,7 +3757,7 @@ impl MictraceApp {
                     self.set_selection(prior_selection);
                     self.solo_awaiting_first_click = prior_awaiting_first_click;
                 }
-                self.open_waveform_windows.insert(card.channel);
+                self.open_waveform_window = Some(card.channel);
             } else if response.clicked() {
                 if self.solo_mode_armed {
                     // First click after arming replaces the selection
@@ -3770,7 +3778,7 @@ impl MictraceApp {
                         clicked_at: ui.input(|i| i.time),
                     });
                 } else {
-                    self.open_waveform_windows.insert(card.channel);
+                    self.open_waveform_window = Some(card.channel);
                     // Disarmed clicks never write `pending_solo_click`, but
                     // one could still be sitting there from before the mode
                     // was disarmed if this frame raced the disarm somehow;
@@ -3979,9 +3987,10 @@ impl MictraceApp {
         }
     }
 
-    /// Per-channel Timeline windows (spec/05 §5.3): one deferred viewport
-    /// per channel in `open_waveform_windows`, each plotting that channel's
-    /// full replay buffer (spec/01 §memory budget's configurable window,
+    /// Per-channel Timeline window (spec/05 §5.3): at most one deferred
+    /// viewport, for the channel in `open_waveform_window`, plotting that
+    /// channel's full replay buffer (spec/01 §memory budget's configurable
+    /// window,
     /// M2.2 — `self.replay_window_secs`, not a hardcoded 60 s/5 min slice)
     /// as two stacked lanes:
     /// - **Level** (M2): mirrored min/max waveform, click/drag-to-scrub. A
@@ -4080,13 +4089,13 @@ impl MictraceApp {
             transport_vm.cursor_label.clone()
         };
 
-        // Snapshot the open set: a window's own closure queues
-        // insert/remove-adjacent commands (via SoloChannel) but never
-        // mutates `open_waveform_windows` directly, so iterating
-        // a clone here isn't strictly required for borrow-checking — done
-        // anyway so a future close-request handler can safely shrink the
-        // real set mid-loop without this needing to change.
-        for channel in self.open_waveform_windows.clone() {
+        // A window's own closure queues insert/remove-adjacent commands (via
+        // SoloChannel) but never mutates `open_waveform_window` directly, so
+        // iterating a copy here isn't strictly required for
+        // borrow-checking — done anyway so a future close-request handler
+        // can safely clear the real field mid-loop without this needing to
+        // change.
+        if let Some(channel) = self.open_waveform_window {
             let Some((channel_id, name)) = ({
                 let channels_guard = self.channels.lock().unwrap_or_else(|p| p.into_inner());
                 channels_guard
@@ -4094,7 +4103,7 @@ impl MictraceApp {
                     .find(|ch| u32::from(ch.id) == channel)
                     .map(|ch| (ch.id, ch.name.clone()))
             }) else {
-                continue;
+                return;
             };
             let waveforms = waveforms.clone();
             let timeline = timeline.clone();
@@ -4156,7 +4165,7 @@ impl MictraceApp {
                             .waveform = rect.size();
                     }
                     // The OS close button only requests this viewport
-                    // close; it doesn't touch `open_waveform_windows`, so
+                    // close; it doesn't touch `open_waveform_window`, so
                     // without this the viewport would just get recreated
                     // next frame. Queued like every other click here since
                     // the closure can't call `&mut self` methods directly.
@@ -5818,10 +5827,11 @@ impl eframe::App for MictraceApp {
             );
         }
 
-        // Per-channel waveform/scrub windows (spec/05 §5.3, M2's UX
-        // resolution) — one deferred viewport per entry in
-        // `open_waveform_windows`, opened by a card click/double-click
-        // (spec/05 §5.2, M3.16 — see `show_card`).
+        // Per-channel waveform/scrub window (spec/05 §5.3, M2's UX
+        // resolution) — at most one deferred viewport, for
+        // `open_waveform_window`, opened by a card click/double-click
+        // (spec/05 §5.2, M3.16 — see `show_card`); opening a different
+        // channel's window replaces it rather than stacking another one.
         self.show_waveform_windows(&ctx);
 
         if self.show_diagnostics {
@@ -6555,22 +6565,34 @@ mod tests {
         assert_eq!(app.selection, ListenSelection::Solo(5));
     }
 
-    /// Closing a scrub window must both drop it from the open set and snap
-    /// the shared transport back to LIVE — without a running session there's
-    /// no transport queue to send to, so this only exercises the former, but
+    /// Closing a scrub window must both clear it and snap the shared
+    /// transport back to LIVE — without a running session there's no
+    /// transport queue to send to, so this only exercises the former, but
     /// it must not panic reaching for `session.transport` when `self.audio`
     /// is `None` (mirrors the other transport-command arms' `if let Some`
     /// guard).
     #[test]
-    fn close_waveform_window_clears_the_open_set_and_does_not_panic_without_a_session() {
+    fn close_waveform_window_clears_the_open_field_and_does_not_panic_without_a_session() {
         let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
-        app.open_waveform_windows.insert(3);
-        app.open_waveform_windows.insert(5);
+        app.open_waveform_window = Some(3);
 
         app.handle_command(UiCommand::CloseWaveformWindow(3));
 
-        assert!(!app.open_waveform_windows.contains(&3));
-        assert!(app.open_waveform_windows.contains(&5));
+        assert_eq!(app.open_waveform_window, None);
+    }
+
+    /// A stale close request (e.g. from a viewport that was already
+    /// superseded this frame) must not clobber whatever channel's window is
+    /// actually open now — only a close matching the currently-open channel
+    /// may clear it. Covers the same race the field's doc comment calls out.
+    #[test]
+    fn close_waveform_window_ignores_a_stale_channel_that_is_no_longer_open() {
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        app.open_waveform_window = Some(5);
+
+        app.handle_command(UiCommand::CloseWaveformWindow(3));
+
+        assert_eq!(app.open_waveform_window, Some(5));
     }
 
     #[test]
