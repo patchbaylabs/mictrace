@@ -222,14 +222,32 @@ pub fn timeline_points_from_network(
     out: &mut Vec<TimelinePoint>,
 ) {
     use mictrace_server::net::client_audio::TIMELINE_RING_LEN;
-    let ring_len = TIMELINE_RING_LEN as u64;
+    timeline_points_from_network_windowed(rows, TIMELINE_RING_LEN, out);
+}
+
+/// [`timeline_points_from_network`], generalized to an arbitrary window
+/// width in points rather than the card's fixed [`TIMELINE_RING_LEN`] — the
+/// client-mode Timeline Window's FD lane (spec/05 §5.3, TODO M4.14) needs
+/// the session's *actual* configured replay window (`Event::ReplayConfig`'s
+/// `window_secs`, one point per second at the 1 Hz timeline cadence — spec/03
+/// §3.2), not the card's shorter fixed view. `ring_len` should match
+/// `NetworkTimeline`'s own currently-configured capacity
+/// (`NetworkTimeline::resize`'s doc comment) so every row the ring could
+/// possibly still hold has a slot to land in.
+pub fn timeline_points_from_network_windowed(
+    rows: &[mictrace_server::net::client_audio::TimelineRow],
+    ring_len: usize,
+    out: &mut Vec<TimelinePoint>,
+) {
+    let ring_len_u64 = ring_len.max(1) as u64;
 
     out.clear();
-    out.resize(TIMELINE_RING_LEN, SILENT_TIMELINE_POINT);
+    out.resize(ring_len.max(1), SILENT_TIMELINE_POINT);
 
     let Some(end) = rows.iter().map(|row| row.index + 1).max() else {
         return;
     };
+    let ring_len = ring_len_u64;
     for row in rows {
         // `age` = how many indices behind `end` (the just-past-newest
         // index) this row is: 1 for the newest row itself, up to
@@ -675,6 +693,7 @@ pub fn resolve_double_click_revert(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mictrace_engine::transport::{Transport, TransportCommand};
 
     fn channels() -> Vec<ChannelEntry> {
         vec![
@@ -1001,6 +1020,97 @@ mod tests {
         let vm = build_transport_strip(snap(state, 3 * WINDOW), RATE, WINDOW_SECS);
         assert_eq!(vm.cursor_fraction, 0.0);
         assert!(!vm.playing);
+    }
+
+    // --- Client-mode transport-mirror tests (spec/03 §3.2 "client-side
+    // mirror, no server feedback in v1", TODO M4.14) ----------------------
+    //
+    // `MictraceApp::client_transport` is a plain `mictrace_engine::
+    // transport::Transport` (the exact type these tests drive directly),
+    // ticked once per frame by `MictraceApp::advance_client_transport` with
+    // however many samples elapsed in real time since the last tick — these
+    // tests prove that same mechanism (command -> tick -> build_transport_
+    // strip) independent of any live `egui`/`ClientSession`, matching every
+    // other viewmodel test in this module's "pure function, no UI" shape.
+
+    #[test]
+    fn transport_mirror_strip_renders_replay_after_a_seek_settles() {
+        let mut mirror = Transport::new();
+        let live_edge = 10 * WINDOW;
+        mirror.command(
+            TransportCommand::Seek(live_edge - RATE as u64 * 5),
+            live_edge,
+        );
+        // Two ticks: the click-free fade protocol
+        // (`mictrace_engine::transport`'s own module doc comment) stages a
+        // seek across a ramp-down tick and a ramp-up tick before `state()`
+        // reflects it — the same two-tick settle
+        // `advance_client_transport`'s per-frame ticking naturally produces
+        // across two UI frames.
+        mirror.tick(0, live_edge);
+        mirror.tick(0, live_edge);
+        let vm = build_transport_strip(snap(mirror.state(), live_edge), RATE, WINDOW_SECS);
+        assert!(vm.in_replay, "a settled seek must render as REPLAY");
+        assert!(vm.playing, "a fresh seek from live starts playing");
+        assert_eq!(vm.cursor_label, "-00:05.0");
+    }
+
+    #[test]
+    fn transport_mirror_cursor_extrapolates_forward_while_playing_between_ticks() {
+        let mut mirror = Transport::new();
+        let live_edge = 10 * WINDOW;
+        let start_cursor = live_edge - RATE as u64 * 10; // 10 s behind
+        mirror.command(TransportCommand::Seek(start_cursor), live_edge);
+        mirror.tick(0, live_edge);
+        mirror.tick(0, live_edge); // settled into Replay { playing: true }
+
+        // A later frame's tick, `elapsed_samples` standing in for
+        // `advance_client_transport`'s real-time-derived block length —
+        // one second's worth at this connection's sample rate.
+        let elapsed_samples = u64::from(RATE);
+        mirror.tick(elapsed_samples, live_edge);
+
+        let TransportState::Replay { cursor, playing } = mirror.state() else {
+            panic!("expected Replay, got {:?}", mirror.state());
+        };
+        assert!(playing);
+        assert_eq!(
+            cursor,
+            start_cursor + elapsed_samples,
+            "the cursor must extrapolate forward by exactly the elapsed samples while playing"
+        );
+        let vm = build_transport_strip(snap(mirror.state(), live_edge), RATE, WINDOW_SECS);
+        assert!(vm.in_replay);
+        // Now 9 s behind (10 s minus the 1 s that just elapsed).
+        assert_eq!(vm.cursor_label, "-00:09.0");
+    }
+
+    #[test]
+    fn transport_mirror_cursor_holds_still_while_paused_between_ticks() {
+        let mut mirror = Transport::new();
+        let live_edge = 10 * WINDOW;
+        // `TogglePlay` from Live enters replay *paused* at the live edge
+        // ("freeze now" — `TransportCommand::TogglePlay`'s own doc comment).
+        mirror.command(TransportCommand::TogglePlay, live_edge);
+        mirror.tick(0, live_edge);
+        mirror.tick(0, live_edge);
+        let paused_cursor = match mirror.state() {
+            TransportState::Replay { cursor, playing } => {
+                assert!(!playing);
+                cursor
+            }
+            other => panic!("expected paused Replay, got {other:?}"),
+        };
+
+        // Elapsed real time must not move a paused cursor.
+        mirror.tick(u64::from(RATE) * 3, live_edge);
+        assert_eq!(
+            mirror.state(),
+            TransportState::Replay {
+                cursor: paused_cursor,
+                playing: false
+            }
+        );
     }
 
     #[test]

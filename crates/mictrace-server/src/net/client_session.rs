@@ -50,6 +50,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use mictrace_engine::decimate::WAVEFORM_COLUMNS_PER_SEC;
 use mictrace_proto::{
     encode_frame, ClientKind, Command, DeltaPayload, DeniedPermission, Event, FrameDecoder,
     ListenSelection,
@@ -206,6 +207,34 @@ impl ClockSync {
     /// the next `Pong` lands.
     fn reset(&self) {
         self.0.lock().unwrap_or_else(|p| p.into_inner()).estimator = ClockEstimator::default();
+    }
+}
+
+/// This connection's actual replay window (spec/03 §3.2 "Per-client replay
+/// transport", TODO M4.14) — `Event::ReplayConfig`'s payload, `None` until
+/// it lands (in practice, immediately after `Welcome`). Same latest-wins-
+/// behind-a-`Mutex` shape as [`ClockSync`]; reset to `None` on every fresh
+/// `Welcome` (this module's own epoch-reset doc comment) alongside
+/// `network_waveforms`/`network_timeline` themselves, so a reconnect never
+/// leaves a client scrubbing against a previous connection's (possibly
+/// differently-configured) window.
+#[derive(Clone, Default)]
+pub struct ReplayWindow(Arc<Mutex<Option<u32>>>);
+
+impl ReplayWindow {
+    fn set(&self, window_secs: u32) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(window_secs);
+    }
+
+    /// `mictrace-desktop`'s TODO M4.14 client-mode Timeline Window reads
+    /// this to size its scrub geometry — `None` before the first
+    /// `Event::ReplayConfig` of this connection attempt has landed.
+    pub fn get(&self) -> Option<u32> {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn reset(&self) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = None;
     }
 }
 
@@ -644,6 +673,10 @@ pub struct ClientSession {
     /// M4.9) — same eager-allocation shape as `audio_out`/`clock_sync`,
     /// reset on every reconnect (`DenialState`'s own doc comment).
     denial: DenialTracker,
+    /// This connection's actual replay window (spec/03 §3.2, TODO M4.14) —
+    /// same eager-allocation shape as `clock_sync`/`denial`, reset on every
+    /// reconnect.
+    replay_window: ReplayWindow,
 }
 
 impl ClientSession {
@@ -694,6 +727,7 @@ impl ClientSession {
             client_audio::new_handles();
         let clock_sync = ClockSync::default();
         let denial = DenialTracker::default();
+        let replay_window = ReplayWindow::default();
         let (pair_tx, pair_rx) = mpsc::unbounded_channel();
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         let (cancel_tx, cancel_rx) = oneshot::channel();
@@ -707,6 +741,7 @@ impl ClientSession {
         let network_waveforms_for_task = network_waveforms.clone();
         let clock_sync_for_task = clock_sync.clone();
         let denial_for_task = denial.clone();
+        let replay_window_for_task = replay_window.clone();
         let join_handle = runtime.spawn(supervise(
             addr,
             identity,
@@ -724,6 +759,7 @@ impl ClientSession {
             network_waveforms_for_task,
             clock_sync_for_task,
             denial_for_task,
+            replay_window_for_task,
             pair_rx,
             command_rx,
             cancel_rx,
@@ -744,6 +780,7 @@ impl ClientSession {
             network_waveforms,
             clock_sync,
             denial,
+            replay_window,
         })
     }
 
@@ -815,6 +852,13 @@ impl ClientSession {
     /// of this connection attempt.
     pub fn denial_state(&self) -> DenialState {
         self.denial.snapshot()
+    }
+
+    /// This connection's actual replay window (spec/03 §3.2, TODO M4.14) —
+    /// `None` before the first `Event::ReplayConfig` of this connection
+    /// attempt has landed (in practice, immediately after `Welcome`).
+    pub fn replay_window_secs(&self) -> Option<u32> {
+        self.replay_window.get()
     }
 
     /// Submits an operator-typed pairing code (spec/03 §3.1). A no-op if
@@ -1053,6 +1097,9 @@ async fn connected_loop(
     mirror: &Arc<Mutex<Option<ClientMirror>>>,
     clock_sync: &ClockSync,
     denial: &DenialTracker,
+    network_timeline: &NetworkTimeline,
+    network_waveforms: &NetworkWaveforms,
+    replay_window: &ReplayWindow,
     sample_rate: u32,
     started: Instant,
     command_rx: &mut mpsc::UnboundedReceiver<Command>,
@@ -1149,6 +1196,20 @@ async fn connected_loop(
                         tracing::info!(?permission, %detail, "server denied our last command");
                         denial.record(permission, detail);
                     }
+                    Ok(Some(Event::ReplayConfig { window_secs })) => {
+                        // spec/03 §3.2, TODO M4.14: size the history rings
+                        // to the server's actual replay window instead of
+                        // the pre-`ReplayConfig` fixed-const fallback
+                        // (`NetworkTimeline`/`NetworkWaveforms`'s own doc
+                        // comments) -- both resizes clear whatever was
+                        // already buffered, but this arrives moments after
+                        // `Welcome`'s own epoch reset already cleared them,
+                        // so there is nothing to lose.
+                        replay_window.set(window_secs);
+                        network_timeline.resize(window_secs as usize);
+                        network_waveforms
+                            .resize((window_secs as usize) * (WAVEFORM_COLUMNS_PER_SEC as usize));
+                    }
                     Ok(Some(event)) => {
                         tracing::debug!(?event, "received event (consumption not yet wired, TODO M4.8)");
                     }
@@ -1195,6 +1256,7 @@ async fn run_once(
     network_waveforms: &NetworkWaveforms,
     clock_sync: &ClockSync,
     denial: &DenialTracker,
+    replay_window: &ReplayWindow,
     pair_rx: &mut mpsc::UnboundedReceiver<String>,
     command_rx: &mut mpsc::UnboundedReceiver<Command>,
     last_listen_selection: &mut Option<ListenSelection>,
@@ -1289,6 +1351,7 @@ async fn run_once(
             audio_stats.reset();
             clock_sync.reset();
             denial.reset();
+            replay_window.reset();
             // Mirrors this attempt's `started` reference (this module's
             // "started" doc comments) so `ClockSync::server_clock_now_live`
             // stays usable from outside this module for the (this
@@ -1350,6 +1413,9 @@ async fn run_once(
         mirror,
         clock_sync,
         denial,
+        network_timeline,
+        network_waveforms,
+        replay_window,
         sample_rate,
         started,
         command_rx,
@@ -1408,6 +1474,7 @@ async fn supervise(
     network_waveforms: NetworkWaveforms,
     clock_sync: ClockSync,
     denial: DenialTracker,
+    replay_window: ReplayWindow,
     mut pair_rx: mpsc::UnboundedReceiver<String>,
     mut command_rx: mpsc::UnboundedReceiver<Command>,
     mut cancel_rx: oneshot::Receiver<()>,
@@ -1434,6 +1501,7 @@ async fn supervise(
             &network_waveforms,
             &clock_sync,
             &denial,
+            &replay_window,
             &mut pair_rx,
             &mut command_rx,
             &mut last_listen_selection,
