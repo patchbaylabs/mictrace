@@ -15,7 +15,7 @@ Main Window
  ├─ Channel Grid (primary view)
  ├─ Sidebar: Groups / Alerts / Notebook (tabbed)
  └─ Transport strip: listen mode, replay scrubber, output device, LTC mini-display
-Timeline Window        (per channel, multiple may be open)
+Timeline Window        (per channel, at most one open at a time)
 Big LTC Window         (borderless, resizable to projector-size)
 Mic Check Overlay      (modal mode over the grid)
 Settings               (device, patch editor, network, alerts, telemetry sources)
@@ -75,10 +75,14 @@ Full card contents:
     the selection (exclusive); subsequent clicks are additive toggles.
   - **Solo mode off**: a single click on a card opens that channel's **Timeline
     Window** (5.3) — the replay buffer; rewind, playback, scrub, export live
-    there. Clicks are "inspect", not "listen".
+    there. Clicks are "inspect", not "listen". Only one Timeline Window may be
+    open at a time — clicking a different card's channel closes whichever one
+    is already open and opens the new one in its place, rather than stacking
+    a second window (cost: each is a live deferred viewport; intent: clicking
+    another channel means the operator is done inspecting the last one).
   - **Double-click always opens the Timeline Window**, even while solo mode is
     armed — an escape hatch so the operator never has to disarm just to inspect
-    a channel mid-listen.
+    a channel mid-listen. Same single-window rule applies.
   - The listen selection **persists when solo mode is toggled off** — the mode
     changes what clicks do, never what you hear. While solos are active the
     Solo toggle shows a count badge; ⌥-click the toggle (or `⇧S`) clears all
