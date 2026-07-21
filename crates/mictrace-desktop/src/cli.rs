@@ -54,8 +54,16 @@ impl Default for CliOptions {
     }
 }
 
-pub const USAGE: &str =
-    "usage: mictrace [--replay-seconds=N] [--port=N] [--no-network] [--connect=<host[:port]>]";
+pub const USAGE: &str = "usage: mictrace [--replay-seconds=N] [--port=N] [--no-network] \
+[--connect=<host[:port]>] [--version]";
+
+/// What `main` should do once the command line is parsed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    /// Print the version string and exit, without starting the app.
+    PrintVersion,
+    Run(CliOptions),
+}
 
 /// Splits `--connect=`'s value into `(host, port)`: `host:port` uses the
 /// given port; a bare `host` (no `:`) falls back to
@@ -98,10 +106,19 @@ fn parse_connect_target(value: &str) -> Result<(String, u16), String> {
 /// `--connect` conflicting with `--port`/`--no-network` (`CliOptions::
 /// connect`'s own doc comment) is likewise a hard usage error rather than a
 /// silently chosen precedence.
-pub fn parse<I>(args: I) -> Result<CliOptions, String>
+///
+/// `--version`/`-V` short-circuits before that validation — combined with
+/// garbage elsewhere on the line, it still just prints the version, the same
+/// way most CLIs treat it.
+pub fn parse<I>(args: I) -> Result<Action, String>
 where
     I: IntoIterator<Item = String>,
 {
+    let args: Vec<String> = args.into_iter().collect();
+    if args.iter().any(|arg| arg == "--version" || arg == "-V") {
+        return Ok(Action::PrintVersion);
+    }
+
     let mut options = CliOptions::default();
     let mut port_flag_given = false;
     let mut no_network_flag_given = false;
@@ -135,7 +152,7 @@ where
              server, spec/01's \"same picture minus capture\")\n{USAGE}"
         ));
     }
-    Ok(options)
+    Ok(Action::Run(options))
 }
 
 #[cfg(test)]
@@ -144,7 +161,7 @@ mod tests {
 
     #[test]
     fn no_args_parses_to_defaults() {
-        assert_eq!(parse([]), Ok(CliOptions::default()));
+        assert_eq!(parse([]), Ok(Action::Run(CliOptions::default())));
         assert_eq!(
             CliOptions::default().replay_window_secs,
             mictrace_engine::replay::REPLAY_SECONDS
@@ -155,10 +172,21 @@ mod tests {
     fn replay_seconds_flag_overrides_the_default() {
         assert_eq!(
             parse(["--replay-seconds=60".to_string()]),
-            Ok(CliOptions {
+            Ok(Action::Run(CliOptions {
                 replay_window_secs: 60,
                 ..CliOptions::default()
-            })
+            }))
+        );
+    }
+
+    #[test]
+    fn version_flag_short_circuits() {
+        assert_eq!(parse(["--version".to_string()]), Ok(Action::PrintVersion));
+        assert_eq!(parse(["-V".to_string()]), Ok(Action::PrintVersion));
+        // Even alongside other (otherwise-invalid) arguments.
+        assert_eq!(
+            parse(["--replay-ram".to_string(), "--version".to_string()]),
+            Ok(Action::PrintVersion)
         );
     }
 
@@ -174,10 +202,10 @@ mod tests {
     fn port_flag_overrides_the_default() {
         assert_eq!(
             parse(["--port=9999".to_string()]),
-            Ok(CliOptions {
+            Ok(Action::Run(CliOptions {
                 network_port: 9999,
                 ..CliOptions::default()
-            })
+            }))
         );
     }
 
@@ -193,10 +221,10 @@ mod tests {
     fn no_network_flag_disables_networking() {
         assert_eq!(
             parse(["--no-network".to_string()]),
-            Ok(CliOptions {
+            Ok(Action::Run(CliOptions {
                 network_enabled: false,
                 ..CliOptions::default()
-            })
+            }))
         );
     }
 
@@ -211,7 +239,10 @@ mod tests {
 
     #[test]
     fn connect_flag_with_explicit_port_parses_both_parts() {
-        let options = parse(["--connect=foh-server.local:9000".to_string()]).unwrap();
+        let Action::Run(options) = parse(["--connect=foh-server.local:9000".to_string()]).unwrap()
+        else {
+            panic!("expected Action::Run");
+        };
         assert_eq!(
             options.connect,
             Some(("foh-server.local".to_string(), 9000))
@@ -220,7 +251,9 @@ mod tests {
 
     #[test]
     fn connect_flag_without_a_port_falls_back_to_the_spec_default() {
-        let options = parse(["--connect=192.168.1.50".to_string()]).unwrap();
+        let Action::Run(options) = parse(["--connect=192.168.1.50".to_string()]).unwrap() else {
+            panic!("expected Action::Run");
+        };
         assert_eq!(
             options.connect,
             Some((

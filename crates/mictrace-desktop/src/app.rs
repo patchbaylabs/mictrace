@@ -5940,6 +5940,11 @@ impl eframe::App for MictraceApp {
                     });
                     egui::CentralPanel::default().show(ui, |ui| {
                         ui.heading("Diagnostics");
+                        ui.label(format!(
+                            "mictrace {} ({} build)",
+                            crate::version::VERSION,
+                            crate::version::BUILD_KIND
+                        ));
                         // TODO M4.8's client-mode Diagnostics section
                         // (design decision: "connection state, server
                         // name/addr, RTT stats, estimated server clock,
