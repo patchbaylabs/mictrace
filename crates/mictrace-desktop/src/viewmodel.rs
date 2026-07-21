@@ -186,25 +186,74 @@ pub fn listen_selection_to_wire(selection: &ListenSelection) -> mictrace_proto::
     }
 }
 
+/// A silent, no-fault [`TimelinePoint`] — what a rebuilt window position
+/// with no received `TimelineRow` reads as in
+/// [`timeline_points_from_network`]: a young connection/reconnection
+/// hasn't received that far back yet, or a 1 Hz `TimelineBatch` datagram
+/// was lost. Mirrors `mictrace_server::engine_thread::LatestTimeline`'s own
+/// `SILENT_TIMELINE_POINT` (`pub(crate)` to that crate, so spelled out
+/// locally here rather than reused) — same `FLOOR_DB`/`0.0` convention.
+const SILENT_TIMELINE_POINT: TimelinePoint = TimelinePoint {
+    rms_db: FLOOR_DB,
+    peak_db: FLOOR_DB,
+    fd_score: 0.0,
+};
+
 /// Re-shapes client-mode's received timeline rows
-/// (`mictrace_server::net::client_audio::TimelineRow`, wire-typed) into the
-/// engine's own [`TimelinePoint`] shape so client-mode's FD sparkline can
-/// reuse [`fd_amplitudes`] verbatim (spec/05 §5.2's client-mode design
-/// decision: "reuse the exact same `viewmodel::fd_amplitudes`
-/// re-decimation path the server mode uses") rather than a second,
-/// wire-typed copy of that re-decimation logic. `out` is cleared and
-/// refilled, oldest first — same reused-output-buffer convention every
-/// other decimation helper in this module follows.
+/// (`mictrace_server::net::client_audio::TimelineRow`, wire-typed) into a
+/// **fixed, index-aligned** window of the engine's own [`TimelinePoint`]
+/// shape, so client-mode's FD sparkline plots on the exact same time scale
+/// server mode's `LatestTimeline::snapshot_channel` does before either goes
+/// through [`fd_amplitudes`] (spec/05 §5.2's "client-mode card parity" —
+/// see TODO M4.11's root-cause writeup). `rows` need not be sorted or
+/// gap-free; only the highest `index` present matters. Always produces
+/// exactly `TIMELINE_RING_LEN` points, oldest first (right edge = now):
+/// `end` = the newest row's `index + 1` (0 if `rows` is empty), the window
+/// spans absolute indices `end - TIMELINE_RING_LEN..end`, each received row
+/// is placed at its index's position within that window, and every
+/// position with no matching row — including the young-session left pad
+/// and any lost-datagram gap — reads as [`SILENT_TIMELINE_POINT`]. A row
+/// whose index falls outside `[start, end)` (stale duplicate, or simply
+/// impossible given `NetworkTimeline`'s own bound) is ignored rather than
+/// panicking. `out` is cleared and refilled — same reused-output-buffer
+/// convention every other decimation helper in this module follows.
 pub fn timeline_points_from_network(
     rows: &[mictrace_server::net::client_audio::TimelineRow],
     out: &mut Vec<TimelinePoint>,
 ) {
+    use mictrace_server::net::client_audio::TIMELINE_RING_LEN;
+    let ring_len = TIMELINE_RING_LEN as u64;
+
     out.clear();
-    out.extend(rows.iter().map(|row| TimelinePoint {
-        rms_db: row.point.rms_db,
-        peak_db: row.point.peak_db,
-        fd_score: row.point.fd_score,
-    }));
+    out.resize(TIMELINE_RING_LEN, SILENT_TIMELINE_POINT);
+
+    let Some(end) = rows.iter().map(|row| row.index + 1).max() else {
+        return;
+    };
+    for row in rows {
+        // `age` = how many indices behind `end` (the just-past-newest
+        // index) this row is: 1 for the newest row itself, up to
+        // `ring_len` for the oldest row the window still holds. Working
+        // from `end` backward (rather than a `start = end - ring_len`
+        // that would underflow for a young session where `end <
+        // ring_len`) keeps the newest row pinned to the window's right
+        // edge — position `ring_len - 1` — regardless of how young the
+        // window is; positions below `ring_len - end` then simply never
+        // get written and stay the left-padding silent default.
+        if row.index >= end {
+            continue; // out-of-window / not-yet-newest: ignore rather than panic.
+        }
+        let age = end - row.index;
+        if age > ring_len {
+            continue; // older than the window: ignore rather than panic.
+        }
+        let pos = (ring_len - age) as usize;
+        out[pos] = TimelinePoint {
+            rms_db: row.point.rms_db,
+            peak_db: row.point.peak_db,
+            fd_score: row.point.fd_score,
+        };
+    }
 }
 
 /// Re-decimates the engine's signed min/max waveform columns to the card's
@@ -1344,8 +1393,8 @@ mod tests {
     }
 
     #[test]
-    fn timeline_points_from_network_maps_fields_and_drops_channel_index() {
-        use mictrace_server::net::client_audio::TimelineRow;
+    fn timeline_points_from_network_maps_fields_and_places_by_index() {
+        use mictrace_server::net::client_audio::{TimelineRow, TIMELINE_RING_LEN};
         let rows = vec![
             TimelineRow {
                 index: 3,
@@ -1370,48 +1419,155 @@ mod tests {
         ];
         let mut out = Vec::new();
         timeline_points_from_network(&rows, &mut out);
+        assert_eq!(out.len(), TIMELINE_RING_LEN);
+        // Newest index (4) is 1 behind `end` (5) so it lands on the right
+        // edge; index 3 is 2 behind, one slot to its left.
         assert_eq!(
-            out,
-            vec![
-                TimelinePoint {
-                    rms_db: -20.0,
-                    peak_db: -8.0,
-                    fd_score: 42.0,
-                },
-                TimelinePoint {
-                    rms_db: -10.0,
-                    peak_db: -2.0,
-                    fd_score: 90.0,
-                },
-            ]
+            out[TIMELINE_RING_LEN - 2],
+            TimelinePoint {
+                rms_db: -20.0,
+                peak_db: -8.0,
+                fd_score: 42.0,
+            }
+        );
+        assert_eq!(
+            out[TIMELINE_RING_LEN - 1],
+            TimelinePoint {
+                rms_db: -10.0,
+                peak_db: -2.0,
+                fd_score: 90.0,
+            }
         );
     }
 
     #[test]
-    fn timeline_points_from_network_reuses_fd_amplitudes_unchanged() {
-        // Proves the "reuse the exact same fd_amplitudes path" design
-        // decision actually holds: feeding the converted points through
-        // the existing server-mode decimator produces the same shape it
-        // always has.
-        use mictrace_server::net::client_audio::TimelineRow;
-        let rows: Vec<TimelineRow> = [5.0, 87.0, 0.0, 12.0, 30.0, 4.0]
-            .into_iter()
-            .enumerate()
-            .map(|(i, fd_score)| TimelineRow {
+    fn timeline_points_from_network_young_window_pads_left_and_keeps_newest_at_right_edge() {
+        // A freshly connected/reconnected client has only received a
+        // handful of rows — the window must still come back
+        // TIMELINE_RING_LEN long, with the unrecorded past on the left
+        // reading as silence and the newest row landing on the right edge
+        // (index end - 1), never compacted toward the left.
+        use mictrace_server::net::client_audio::{TimelineRow, TIMELINE_RING_LEN};
+        let rows: Vec<TimelineRow> = (0..3)
+            .map(|i| TimelineRow {
                 index: i as u64,
                 clock: i as u64,
                 point: mictrace_proto::TimelineChannelPoint {
                     channel: 0,
                     rms_db: -20.0,
                     peak_db: -10.0,
-                    fd_score,
+                    fd_score: 10.0 + i as f32,
                 },
             })
             .collect();
-        let mut points = Vec::new();
-        timeline_points_from_network(&rows, &mut points);
         let mut out = Vec::new();
-        fd_amplitudes(&points, 3, &mut out);
-        assert_eq!(out, vec![87.0, 12.0, 30.0]);
+        timeline_points_from_network(&rows, &mut out);
+        assert_eq!(out.len(), TIMELINE_RING_LEN);
+        assert!(out[..TIMELINE_RING_LEN - 3]
+            .iter()
+            .all(|p| *p == SILENT_TIMELINE_POINT));
+        assert_eq!(out[TIMELINE_RING_LEN - 3].fd_score, 10.0);
+        assert_eq!(out[TIMELINE_RING_LEN - 2].fd_score, 11.0);
+        assert_eq!(out[TIMELINE_RING_LEN - 1].fd_score, 12.0);
+    }
+
+    #[test]
+    fn timeline_points_from_network_index_gap_reads_as_silent_point_not_compacted() {
+        // A lost 1 Hz TimelineBatch datagram must show up as a silent gap
+        // at its own position in the window, not vanish and shift every
+        // later point one slot to the left (which would compact the time
+        // axis exactly like the bug this task fixes).
+        use mictrace_server::net::client_audio::{TimelineRow, TIMELINE_RING_LEN};
+        let missing_index = 150u64;
+        let rows: Vec<TimelineRow> = (1..=TIMELINE_RING_LEN as u64)
+            .filter(|&i| i != missing_index)
+            .map(|i| TimelineRow {
+                index: i,
+                clock: i,
+                point: mictrace_proto::TimelineChannelPoint {
+                    channel: 0,
+                    rms_db: -20.0,
+                    peak_db: -10.0,
+                    fd_score: i as f32,
+                },
+            })
+            .collect();
+        let mut out = Vec::new();
+        timeline_points_from_network(&rows, &mut out);
+        assert_eq!(out.len(), TIMELINE_RING_LEN);
+        // Window spans indices 1..=TIMELINE_RING_LEN, so index i sits at
+        // position i - 1.
+        assert_eq!(
+            out[(missing_index - 1) as usize],
+            SILENT_TIMELINE_POINT,
+            "lost datagram's slot must read silent, not be skipped"
+        );
+        assert_eq!(out[0].fd_score, 1.0);
+        assert_eq!(
+            out[TIMELINE_RING_LEN - 1].fd_score,
+            TIMELINE_RING_LEN as f32
+        );
+        assert_eq!(
+            out[(missing_index - 2) as usize].fd_score,
+            missing_index as f32 - 1.0
+        );
+        assert_eq!(
+            out[missing_index as usize].fd_score,
+            missing_index as f32 + 1.0
+        );
+    }
+
+    #[test]
+    fn timeline_points_from_network_empty_input_yields_full_silent_window() {
+        // Visually identical to a server session too young to have
+        // recorded anything yet (`LatestTimeline::new`'s all-silent init).
+        use mictrace_server::net::client_audio::TIMELINE_RING_LEN;
+        let mut out = Vec::new();
+        timeline_points_from_network(&[], &mut out);
+        assert_eq!(out, vec![SILENT_TIMELINE_POINT; TIMELINE_RING_LEN]);
+    }
+
+    #[test]
+    fn timeline_points_from_network_fd_amplitudes_matches_full_window_shape() {
+        // A full TIMELINE_RING_LEN of received rows with no gaps is the
+        // steady state `NetworkTimeline` reaches once connected that
+        // long — the exact same fixed length
+        // `LatestTimeline::snapshot_channel` always hands `fd_amplitudes`
+        // in server mode. Feeding the client-rebuilt window and an
+        // equivalent hand-built server-shaped window through
+        // `fd_amplitudes` at the same width must produce identical output
+        // — proving the client path is index-aligned and full-length, not
+        // a compacted stretch, once `fd_amplitudes` re-decimates it.
+        use mictrace_server::net::client_audio::{TimelineRow, TIMELINE_RING_LEN};
+        let rows: Vec<TimelineRow> = (0..TIMELINE_RING_LEN as u64)
+            .map(|i| TimelineRow {
+                index: i,
+                clock: i,
+                point: mictrace_proto::TimelineChannelPoint {
+                    channel: 0,
+                    rms_db: -20.0,
+                    peak_db: -10.0,
+                    fd_score: (i % 17) as f32,
+                },
+            })
+            .collect();
+        let mut client_points = Vec::new();
+        timeline_points_from_network(&rows, &mut client_points);
+
+        let server_points: Vec<TimelinePoint> = rows
+            .iter()
+            .map(|row| TimelinePoint {
+                rms_db: row.point.rms_db,
+                peak_db: row.point.peak_db,
+                fd_score: row.point.fd_score,
+            })
+            .collect();
+
+        let width_px = 64;
+        let mut client_out = Vec::new();
+        let mut server_out = Vec::new();
+        fd_amplitudes(&client_points, width_px, &mut client_out);
+        fd_amplitudes(&server_points, width_px, &mut server_out);
+        assert_eq!(client_out, server_out);
     }
 }

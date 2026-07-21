@@ -1294,7 +1294,7 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       Implemented by a Sonnet 5 subagent; reviewed by Fable.)_
 - [ ] **M4.10** ⛔ HUMAN WiFi soak: 4 clients, 30 min, show-grade WiFi — no desync,
       < 1 conceal/min, reconnect < 3 s
-- [ ] **M4.11** Client FD sparkline: fixed, index-aligned window matching server mode
+- [x] (2026-07-21) **M4.11** Client FD sparkline: fixed, index-aligned window matching server mode
       (05 §5.2's client-mode card parity)
       _(Bug found 2026-07-21: the painting code is shared, but the data windows
       differ. Server mode's `LatestTimeline::snapshot_channel` always returns the
@@ -1310,7 +1310,13 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       `TIMELINE_RING_LEN`-point window, placing each `TimelineRow` by its absolute
       `index` with unfilled positions reading as the silent point (fd 0), newest
       row at the right edge — after which `fd_amplitudes` renders identically in
-      both modes. Pure view-model change + tests; no wire change.)_
+      both modes. Pure view-model change + tests; no wire change.
+      Landed 2026-07-21: `timeline_points_from_network` now rebuilds a fixed
+      `TIMELINE_RING_LEN`-point window keyed by absolute row index (newest row
+      pinned to the right edge; index gaps and the young-session left pad read
+      as the silent point), with 5 tests incl. an `fd_amplitudes` parity check
+      against a server-shaped window. Implemented by a Sonnet 5 subagent;
+      reviewed by Fable agents (workflow).)_
 - [ ] **M4.12** Waveform streaming: `WAVEFORM = 4` datagrams (quantized i8 min/max
       columns, all channels), client-side column ring, card half-waveform row in
       client mode (03 §3.2 "Waveform streaming", 05 §5.2's client-mode card parity)
