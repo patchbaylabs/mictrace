@@ -263,7 +263,15 @@ pub async fn run(
     let mut jitter = JitterBuffer::new();
 
     let mut interval = tokio::time::interval(FRAME_INTERVAL);
-    interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    // Burst, not Delay — same reasoning as `audio_encode::run`'s interval:
+    // this loop must *average* 50 pops/s to keep pace with the 50 frames/s
+    // the server sends, or the jitter buffer overflows into a permanent
+    // late-drop/concealment storm on platforms with coarse timer
+    // granularity (Windows quantizes a 20 ms sleep to ~31 ms). `Burst`
+    // replays missed ticks back-to-back so the long-run consumption rate
+    // holds everywhere; a catch-up pop against an empty buffer just runs
+    // PLC, which is exactly what the output ring needs to stay fed.
+    interval.set_missed_tick_behavior(MissedTickBehavior::Burst);
 
     let mut datagram_state = DatagramState::default();
 

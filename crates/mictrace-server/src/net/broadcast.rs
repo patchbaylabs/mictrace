@@ -122,6 +122,12 @@ pub(crate) async fn run(
     timeline: LatestTimeline,
     clock: Arc<dyn ClockSource>,
 ) {
+    // `Delay` is deliberate here, unlike `audio_encode`/`client_audio`'s
+    // rate-critical `Burst` intervals: these sends are latest-wins
+    // *snapshots*, so a missed tick loses nothing that the next tick won't
+    // supersede anyway — bursting would just send back-to-back duplicates
+    // of the same snapshot. On a coarse-timer platform (Windows ~15.6 ms
+    // quantum) meters degrade gracefully to ~25–30 Hz; no backlog can build.
     let mut meters_tick = tokio::time::interval(METERS_INTERVAL);
     meters_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut timeline_tick = tokio::time::interval(TIMELINE_INTERVAL);
