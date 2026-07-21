@@ -1303,6 +1303,17 @@ fn active_channel_count(device_channel_count: u16, active_input_channels: Option
     active_input_channels.map_or(device_channel_count, |n| n.clamp(1, device_channel_count))
 }
 
+/// The pure mode-branch half of
+/// [`MictraceApp::apply_selection`](MictraceApp::apply_selection) (TODO
+/// M4.13), factored into a free function purely so the routing decision is
+/// unit-testable without constructing a live `ClientSession` — `true`
+/// (client mode) routes a selection over the wire
+/// (`set_client_selection`/`Command::Listen`); `false` (server mode) routes
+/// it through `SharedSelection` (`set_selection`).
+fn selection_route_is_wire(client_mode_active: bool) -> bool {
+    client_mode_active
+}
+
 /// Real app runs install the native menu; `cargo test`'s harness threads
 /// aren't `muda`'s required main thread and unit tests never drive `ui()`
 /// (where it'd be polled) anyway, so skip the real call under `cfg(test)`.
@@ -2184,6 +2195,39 @@ impl MictraceApp {
         }
     }
 
+    /// **The** mode-aware chokepoint every selection mutation must flow
+    /// through (spec/05 §5.2's "Client-mode interaction parity", TODO
+    /// M4.13's root-cause fix): server mode writes `SharedSelection` (the
+    /// engine-tick-thread path, [`set_selection`](Self::set_selection));
+    /// client mode sends `Command::Listen` over the wire
+    /// ([`set_client_selection`](Self::set_client_selection)) instead.
+    /// Every selection-mutating call site in this file — both card-click
+    /// paths (`handle_moded_card_click`), every selection-touching
+    /// `UiCommand` handler (`ClearAllSolos`/`ClearSelection`/
+    /// `ToggleSoloFocused`/`ToggleMultiFocused`/`SoloChannel`), and the
+    /// scrub window's solo+seek pairing — must call this, never
+    /// `set_selection`/`set_client_selection` directly. **There must be no
+    /// path that mutates `self.selection` in client mode without
+    /// transmitting it**: that exact gap (every keyboard selection command
+    /// routing straight to `set_selection`/`SharedSelection` even in client
+    /// mode, so `S`/`⇧S`/Space/Enter/⌘Space/Escape silently moved the local
+    /// accent ring without ever telling the server) is TODO M4.13's
+    /// documented root cause, and is the one failure mode this chokepoint
+    /// exists to make structurally impossible.
+    ///
+    /// The mode branch itself is factored out as the pure
+    /// [`selection_route_is_wire`] so it's unit-testable without a live
+    /// `ClientSession` — this method isn't pure (it mutates `self.selection`
+    /// and, in the wire case, sends over the network), so it's covered
+    /// instead by loopback tests that exercise a real `ClientSession`.
+    fn apply_selection(&mut self, selection: ListenSelection) {
+        if selection_route_is_wire(self.client_mode_active()) {
+            self.set_client_selection(selection);
+        } else {
+            self.set_selection(selection);
+        }
+    }
+
     /// Opens/closes the client-mode `cpal` output stream
     /// (`mictrace_server::client_output`) to track `self.client_session`'s
     /// live state (TODO M4.8, design decision #3: "Stream lifecycle tied
@@ -3011,7 +3055,12 @@ impl MictraceApp {
                 }
             }
             alerts_panel::AlertAction::ReplayJump { channel, .. } => {
-                self.set_client_selection(ListenSelection::solo(channel));
+                // Routes through the mode-aware chokepoint (TODO M4.13)
+                // like every other selection mutation in this file, even
+                // though this handler only ever runs in client mode (the
+                // `let Some(session) = ...` guard above) — see
+                // `apply_selection`'s doc comment.
+                self.apply_selection(ListenSelection::solo(channel));
             }
             alerts_panel::AlertAction::Close => {
                 self.show_alerts_panel = false;
@@ -3203,8 +3252,11 @@ impl MictraceApp {
             }
             // "⌥-click the toggle (or ⇧S) clears all solos" (spec/05 §5.2) —
             // clears the listen selection only, leaving armed state alone.
+            // Routes through the mode-aware chokepoint (TODO M4.13): in
+            // client mode this must reach the server as `Command::Listen`,
+            // not just move the local accent ring.
             UiCommand::ClearAllSolos => {
-                self.set_selection(ListenSelection::None);
+                self.apply_selection(ListenSelection::None);
                 return;
             }
             _ => {}
@@ -3222,14 +3274,14 @@ impl MictraceApp {
             UiCommand::ToggleSoloFocused => {
                 let channel = u32::from(focused_channel);
                 let next = apply_card_click(&self.selection, channel, false);
-                self.set_selection(next);
+                self.apply_selection(next);
             }
             UiCommand::ToggleMultiFocused => {
                 let channel = u32::from(focused_channel);
                 let next = apply_card_click(&self.selection, channel, true);
-                self.set_selection(next);
+                self.apply_selection(next);
             }
-            UiCommand::ClearSelection => self.set_selection(ListenSelection::None),
+            UiCommand::ClearSelection => self.apply_selection(ListenSelection::None),
             // A waveform window's scrub click (spec/05 §5.3): exclusive-
             // solos the channel that window belongs to. Unlike a card click
             // this never toggles off — every click in a channel's own scrub
@@ -3237,7 +3289,7 @@ impl MictraceApp {
             // an already-soloed channel (a card click's toggle-to-None
             // would otherwise silence the very channel being scrubbed).
             UiCommand::SoloChannel(channel) => {
-                self.set_selection(ListenSelection::solo(channel));
+                self.apply_selection(ListenSelection::solo(channel));
             }
             // Already dispatched (and returned) above.
             UiCommand::TransportLive
@@ -3543,6 +3595,109 @@ impl MictraceApp {
         }
     }
 
+    /// Moded grid-card click handling (spec/05 §5.2's global-Solo-toggle
+    /// semantics), shared verbatim between [`show_card`](Self::show_card)
+    /// (server mode) and [`show_network_card`](Self::show_network_card)
+    /// (client mode) as of TODO M4.13's "client-mode interaction parity":
+    /// armed/disarmed, first-click-exclusive-then-additive, and the
+    /// double-click-revert machinery all behave identically in both modes —
+    /// only *where* the resulting selection lands differs, and that's
+    /// [`apply_selection`](Self::apply_selection)'s job, not this one's.
+    ///
+    /// `channel` is the card that was interacted with; `is_double_click`/
+    /// `is_click` are that card's response's own `double_clicked()`/
+    /// `clicked()` for this frame (already gated by whichever caller-
+    /// specific precondition applies — `show_card`'s `audio_running`,
+    /// `show_network_card` has none); `now`/`max_double_click_delay` are
+    /// `ui.input(|i| i.time)`/`ui.ctx().options(|o|
+    /// o.input_options.max_double_click_delay)`. Taking these as plain
+    /// values rather than `&egui::Ui`/`&egui::Response` (TODO M4.13) keeps
+    /// this method's actual decision logic — the part worth regression-
+    /// testing — free of any live `egui::Context`, so tests can drive it
+    /// directly instead of fabricating UI input events.
+    ///
+    /// Disarmed-single-click and every double-click set
+    /// `open_waveform_window`, which is inert in client mode until M4.14
+    /// lands the client-mode Timeline Window (same PR per TODO.md's M4.13
+    /// entry) — the state is still correct to set now.
+    fn handle_moded_card_click(
+        &mut self,
+        channel: u32,
+        is_double_click: bool,
+        is_click: bool,
+        now: f64,
+        max_double_click_delay: f64,
+    ) {
+        if is_double_click {
+            // Double-click always opens the Timeline Window, even while
+            // Solo mode is armed (spec/05 §5.2: "an escape hatch so the
+            // operator never has to disarm just to inspect a channel
+            // mid-listen"). Never toggles it closed — closing is the
+            // window's own job (OS chrome / `CloseWaveformWindow`), same
+            // as the old Scrub button never closed on a second open
+            // elsewhere while multiple windows were open.
+            //
+            // egui 0.35 has no click delay, so the double-click's first
+            // raw click already ran through the `clicked()` branch below
+            // on its own frame, one frame before `double_clicked()` fires
+            // here — armed, that means this card's plain-click toggle
+            // already mutated (or exclusively replaced) the listen
+            // selection before the operator's actual intent ("just let
+            // me look") is known. Undo that leftover mutation here: if
+            // it was this same card's own *and still-fresh* click that
+            // did it — see `pending_solo_click`'s doc comment for why
+            // both the channel match and the timestamp check are
+            // required — restore the selection and
+            // `solo_awaiting_first_click` to what they were immediately
+            // beforehand.
+            let pending = self.pending_solo_click.take().map(|p| {
+                (
+                    p.channel,
+                    p.prior_selection,
+                    p.prior_awaiting_first_click,
+                    p.clicked_at,
+                )
+            });
+            if let Some((prior_selection, prior_awaiting_first_click)) =
+                resolve_double_click_revert(pending, channel, now, max_double_click_delay)
+            {
+                self.apply_selection(prior_selection);
+                self.solo_awaiting_first_click = prior_awaiting_first_click;
+            }
+            self.open_waveform_window = Some(channel);
+        } else if is_click {
+            if self.solo_mode_armed {
+                // First click after arming replaces the selection
+                // (exclusive); every click after that is an additive
+                // toggle (spec/05 §5.2) — see `apply_solo_mode_click`.
+                let first_click = self.solo_awaiting_first_click;
+                let prior_selection = self.selection.clone();
+                self.solo_awaiting_first_click = false;
+                let next = apply_solo_mode_click(&self.selection, channel, first_click);
+                self.apply_selection(next);
+                // Remember what this click overwrote in case it turns
+                // out to be the first half of a double-click — see
+                // `pending_solo_click`'s doc comment.
+                self.pending_solo_click = Some(PendingSoloClick {
+                    channel,
+                    prior_selection,
+                    prior_awaiting_first_click: first_click,
+                    clicked_at: now,
+                });
+            } else {
+                self.open_waveform_window = Some(channel);
+                // Disarmed clicks never write `pending_solo_click`, but
+                // one could still be sitting there from before the mode
+                // was disarmed if this frame raced the disarm somehow;
+                // any card click that isn't itself the armed toggle
+                // branch above should never leave a stale record behind
+                // for a later double-click to (mis)match against — see
+                // `pending_solo_click`'s doc comment.
+                self.pending_solo_click = None;
+            }
+        }
+    }
+
     fn show_card(&mut self, ui: &mut egui::Ui, card: &ChannelCardVm) {
         let audio_running = self.audio.is_some();
         // `egui::Frame::show` positions itself via `available_rect_before_wrap`
@@ -3733,77 +3888,16 @@ impl MictraceApp {
         let response = ui.interact(outer.response.rect, card_id, egui::Sense::click());
         if audio_running {
             let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-            if response.double_clicked() {
-                // Double-click always opens the Timeline Window, even while
-                // Solo mode is armed (spec/05 §5.2: "an escape hatch so the
-                // operator never has to disarm just to inspect a channel
-                // mid-listen"). Never toggles it closed — closing is the
-                // window's own job (OS chrome / `CloseWaveformWindow`), same
-                // as the old Scrub button never closed on a second open
-                // elsewhere while multiple windows were open.
-                //
-                // egui 0.35 has no click delay, so the double-click's first
-                // raw click already ran through the `clicked()` branch below
-                // on its own frame, one frame before `double_clicked()` fires
-                // here — armed, that means this card's plain-click toggle
-                // already mutated (or exclusively replaced) the listen
-                // selection before the operator's actual intent ("just let
-                // me look") is known. Undo that leftover mutation here: if
-                // it was this same card's own *and still-fresh* click that
-                // did it — see `pending_solo_click`'s doc comment for why
-                // both the channel match and the timestamp check are
-                // required — restore the selection and
-                // `solo_awaiting_first_click` to what they were immediately
-                // beforehand.
-                let pending = self.pending_solo_click.take().map(|p| {
-                    (
-                        p.channel,
-                        p.prior_selection,
-                        p.prior_awaiting_first_click,
-                        p.clicked_at,
-                    )
-                });
-                let now = ui.input(|i| i.time);
-                let max_double_click_delay =
-                    ui.ctx().options(|o| o.input_options.max_double_click_delay);
-                if let Some((prior_selection, prior_awaiting_first_click)) =
-                    resolve_double_click_revert(pending, card.channel, now, max_double_click_delay)
-                {
-                    self.set_selection(prior_selection);
-                    self.solo_awaiting_first_click = prior_awaiting_first_click;
-                }
-                self.open_waveform_window = Some(card.channel);
-            } else if response.clicked() {
-                if self.solo_mode_armed {
-                    // First click after arming replaces the selection
-                    // (exclusive); every click after that is an additive
-                    // toggle (spec/05 §5.2) — see `apply_solo_mode_click`.
-                    let first_click = self.solo_awaiting_first_click;
-                    let prior_selection = self.selection.clone();
-                    self.solo_awaiting_first_click = false;
-                    let next = apply_solo_mode_click(&self.selection, card.channel, first_click);
-                    self.set_selection(next);
-                    // Remember what this click overwrote in case it turns
-                    // out to be the first half of a double-click — see
-                    // `pending_solo_click`'s doc comment.
-                    self.pending_solo_click = Some(PendingSoloClick {
-                        channel: card.channel,
-                        prior_selection,
-                        prior_awaiting_first_click: first_click,
-                        clicked_at: ui.input(|i| i.time),
-                    });
-                } else {
-                    self.open_waveform_window = Some(card.channel);
-                    // Disarmed clicks never write `pending_solo_click`, but
-                    // one could still be sitting there from before the mode
-                    // was disarmed if this frame raced the disarm somehow;
-                    // any card click that isn't itself the armed toggle
-                    // branch above should never leave a stale record behind
-                    // for a later double-click to (mis)match against — see
-                    // `pending_solo_click`'s doc comment.
-                    self.pending_solo_click = None;
-                }
-            }
+            let now = ui.input(|i| i.time);
+            let max_double_click_delay =
+                ui.ctx().options(|o| o.input_options.max_double_click_delay);
+            self.handle_moded_card_click(
+                card.channel,
+                response.double_clicked(),
+                response.clicked(),
+                now,
+                max_double_click_delay,
+            );
         } else {
             response.on_hover_text("Start audio to listen or inspect this channel");
         }
@@ -3848,16 +3942,20 @@ impl MictraceApp {
     /// - The FD sparkline reuses `fd_amplitudes` fed from
     ///   `client_session.network_timeline()`, same painting code
     ///   [`show_card`] uses for the server-mode series.
-    /// - **Clicks always toggle the listen selection** — solo mode's
-    ///   armed/disarmed distinction ([`show_card`]'s doc comment) has
-    ///   nothing to disarm *into*: the Timeline Window it would otherwise
-    ///   open needs a local replay ring that doesn't exist client-side
-    ///   (spec/03's `RequestReplay`/replay-audio streaming isn't
-    ///   implemented yet, TODO.md's own scope note), so a plain click is
-    ///   always the multi/solo listen toggle (⌘/Ctrl for additive, plain
-    ///   for exclusive solo — [`apply_card_click`]'s existing semantics,
-    ///   reused unchanged), and double-click does nothing extra. Sends
-    ///   `Command::Listen` via [`set_client_selection`](Self::set_client_selection).
+    /// - **Clicks are moded identically to [`show_card`]'s** (TODO M4.13,
+    ///   spec/05 §5.2's "client-mode interaction parity" — this replaces an
+    ///   earlier, now-incorrect design that made every click an
+    ///   unconditional listen toggle with no armed/disarmed distinction and
+    ///   no double-click escape hatch; the client-mode Timeline Window it
+    ///   opens into renders once M4.14 lands network replay data, but the
+    ///   click state must be moded correctly starting now, same PR):
+    ///   [`handle_moded_card_click`](Self::handle_moded_card_click) drives
+    ///   both cards with the same armed/disarmed, first-click-exclusive-
+    ///   then-additive, and double-click-revert machinery. The only
+    ///   difference from server mode is where the resulting selection
+    ///   lands — [`apply_selection`](Self::apply_selection) sends
+    ///   `Command::Listen` over the wire here instead of writing
+    ///   `SharedSelection`.
     fn show_network_card(&mut self, ui: &mut egui::Ui, card: &ChannelCardVm) {
         let outer = ui.allocate_ui(egui::vec2(CARD_SIZE, CARD_SIZE), |ui| {
             let mut frame = egui::Frame::group(ui.style()).inner_margin(CARD_MARGIN);
@@ -4017,11 +4115,19 @@ impl MictraceApp {
         let response = ui
             .interact(outer.response.rect, card_id, egui::Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand);
-        if response.clicked() {
-            let multi = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
-            let next = apply_card_click(&self.selection, card.channel, multi);
-            self.set_client_selection(next);
-        }
+        // Moded identically to `show_card`'s click handling (TODO M4.13,
+        // spec/05 §5.2's "client-mode interaction parity") — no
+        // `audio_running`-style gate here, a client-mode card is always
+        // interactive once it exists.
+        let now = ui.input(|i| i.time);
+        let max_double_click_delay = ui.ctx().options(|o| o.input_options.max_double_click_delay);
+        self.handle_moded_card_click(
+            card.channel,
+            response.double_clicked(),
+            response.clicked(),
+            now,
+            max_double_click_delay,
+        );
 
         if card.listen != ListenState::None {
             let ring_color = match card.listen {
@@ -5280,17 +5386,23 @@ impl eframe::App for MictraceApp {
                 // M3.16's "global Solo toggle in the transport strip"): arms
                 // or disarms whether a plain card click toggles that
                 // channel's listen state or opens its Timeline Window — see
-                // `show_card`. Meaningless in client mode (`show_network_
-                // card`'s doc comment: every click is a listen toggle
-                // there, there's no Timeline Window to disarm into), so
-                // hidden rather than disabled — an armed-but-inert toggle
-                // would just be confusing. Fill color carries armed state
-                // (amber, matching the removed 🎧 button's old Soloed-state
-                // fill) rather than an appended glyph, the same font-
-                // coverage-safe convention every other stateful button in
-                // this row already uses; the active-solo count badges the
-                // label the same way `Alerts`'s open-alert count does.
-                if !client_mode {
+                // `handle_moded_card_click`. Renders in both modes as of
+                // TODO M4.13 (spec/05 §5.2 "Client-mode interaction
+                // parity"): the earlier `if !client_mode` gate's rationale
+                // ("meaningless in client mode ... there's no Timeline
+                // Window to disarm into") stopped being true the moment
+                // `show_network_card` adopted the same moded click handling
+                // `show_card` has always had — a client-mode card now has
+                // exactly the same armed/disarmed distinction to arm/disarm,
+                // so hiding the toggle would leave no way to reach "disarmed
+                // click opens the Timeline Window" there. Fill color
+                // carries armed state (amber, matching the removed 🎧
+                // button's old Soloed-state fill) rather than an appended
+                // glyph, the same font-coverage-safe convention every other
+                // stateful button in this row already uses; the active-solo
+                // count badges the label the same way `Alerts`'s open-alert
+                // count does.
+                {
                     let solo_count = match &self.selection {
                         ListenSelection::Solo(_) => 1,
                         ListenSelection::Multi(trims) => trims.len(),
@@ -5315,9 +5427,11 @@ impl eframe::App for MictraceApp {
                         // touching whether Solo mode is armed (spec/05
                         // §5.2's "⌥-click the toggle (or ⇧S) clears all
                         // solos" — a distinct action from arming/
-                        // disarming).
+                        // disarming). Routes through the mode-aware
+                        // chokepoint (TODO M4.13) so this reaches the
+                        // server as `Command::Listen` in client mode.
                         if ui.input(|i| i.modifiers.alt) {
-                            self.set_selection(ListenSelection::None);
+                            self.apply_selection(ListenSelection::None);
                         } else {
                             self.set_solo_mode_armed(!self.solo_mode_armed);
                         }
@@ -7185,5 +7299,451 @@ mod tests {
             mictrace_proto::Command::Listen(mictrace_proto::ListenSelection::solo(0)),
         );
         assert!(app.audio.is_none());
+    }
+
+    // --- M4.13: client solo parity — mode-aware selection chokepoint ---
+
+    /// The pure mode-branch decision [`apply_selection`] delegates to
+    /// (TODO M4.13) — server mode routes through `SharedSelection`, client
+    /// mode routes over the wire. Unit-testable without a live
+    /// `ClientSession` precisely because it's factored out as a plain
+    /// `bool -> bool` function; `apply_selection` itself is covered by the
+    /// loopback tests below instead, since it isn't pure.
+    #[test]
+    fn selection_route_is_wire_exactly_when_client_mode_is_active() {
+        assert!(
+            !selection_route_is_wire(false),
+            "server mode must route through SharedSelection"
+        );
+        assert!(
+            selection_route_is_wire(true),
+            "client mode must route over the wire"
+        );
+    }
+
+    /// `apply_selection` in server mode (no `client_session`) must still
+    /// land in `self.selection`/`SharedSelection` exactly like the old
+    /// direct `set_selection` call did — the chokepoint must not change
+    /// server-mode behavior, only add the client-mode branch.
+    #[test]
+    fn apply_selection_in_server_mode_writes_the_shared_selection_path() {
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        assert!(!app.client_mode_active(), "sanity: no client session");
+
+        app.apply_selection(ListenSelection::solo(4));
+
+        assert_eq!(app.selection, ListenSelection::solo(4));
+    }
+
+    /// [`MictraceApp::handle_moded_card_click`] is the single implementation
+    /// [`show_card`](MictraceApp::show_card) and
+    /// [`show_network_card`](MictraceApp::show_network_card) both drive
+    /// (TODO M4.13) — exercising it directly here covers the "moded
+    /// network-card click sequence" spec/05 §5.2 requires of *both* card
+    /// renderers at once: first click after arming is exclusive, every
+    /// click after that is an additive toggle, and a double-click reverts
+    /// whatever the plain-click half of it just did.
+    #[test]
+    fn handle_moded_card_click_first_click_exclusive_then_additive_toggle() {
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        app.set_solo_mode_armed(true);
+
+        // First click after arming replaces the selection (exclusive),
+        // discarding whatever was there before.
+        app.handle_moded_card_click(3, false, true, 0.0, 0.3);
+        assert_eq!(app.selection, ListenSelection::solo(3));
+
+        // Every click after that is an additive toggle (multi-listen).
+        app.handle_moded_card_click(5, false, true, 0.1, 0.3);
+        match &app.selection {
+            ListenSelection::Multi(trims) => {
+                assert_eq!(trims.len(), 2, "channels 3 and 5 should both be listening");
+                assert!(trims.contains_key(&3));
+                assert!(trims.contains_key(&5));
+            }
+            other => panic!("expected a multi-listen selection, got {other:?}"),
+        }
+
+        // Toggling both members back off returns to no selection at all
+        // (`apply_card_click`'s own toggle semantics — mirrors
+        // `viewmodel::tests::cmd_click_builds_and_toggles_multi_listen`; a
+        // single remaining member stays a one-entry `Multi`, it does not
+        // collapse back to a `Solo` variant).
+        app.handle_moded_card_click(3, false, true, 0.2, 0.3);
+        app.handle_moded_card_click(5, false, true, 0.3, 0.3);
+        assert_eq!(app.selection, ListenSelection::None);
+    }
+
+    /// A double-click on an armed card must undo the plain-click toggle
+    /// egui's lack of click delay ran one frame earlier, then open the
+    /// Timeline Window — spec/05 §5.2's "escape hatch" (`resolve_double_
+    /// click_revert`'s own doc comment covers the timestamp/channel
+    /// matching this leans on).
+    #[test]
+    fn handle_moded_card_click_double_click_reverts_the_plain_click_half() {
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        // A leftover selection from before arming — the spec: "the first
+        // click after arming replaces the whole listen selection ...
+        // discarding whatever the selection held before arming."
+        app.apply_selection(ListenSelection::solo(1));
+        app.set_solo_mode_armed(true);
+
+        let max_delay = 0.3;
+        // Plain-click half of the double-click: egui fires `clicked()` on
+        // this same frame first — the *first* click after arming, so it
+        // exclusively replaces the selection regardless of what was there.
+        app.handle_moded_card_click(9, false, true, 10.0, max_delay);
+        assert_eq!(app.selection, ListenSelection::solo(9));
+
+        // `double_clicked()` fires a moment later, still within the
+        // double-click window.
+        app.handle_moded_card_click(9, true, false, 10.05, max_delay);
+
+        assert_eq!(
+            app.selection,
+            ListenSelection::solo(1),
+            "the plain-click toggle must be undone"
+        );
+        assert_eq!(app.open_waveform_window, Some(9));
+        assert!(
+            app.solo_awaiting_first_click,
+            "the awaiting-first-click cycle must also be restored, not just the selection"
+        );
+    }
+
+    /// Arming/disarming Grid Solo mode is a pure local flip (TODO M4.13
+    /// item 4: "armed state is per-screen, not shared state") — it must
+    /// behave identically regardless of client/server mode, since nothing
+    /// about it depends on `client_mode_active()`.
+    #[test]
+    fn set_solo_mode_armed_resets_awaiting_first_click_the_same_way_every_time() {
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+
+        app.set_solo_mode_armed(true);
+        assert!(app.solo_mode_armed);
+        assert!(app.solo_awaiting_first_click);
+
+        app.solo_awaiting_first_click = false; // simulate a click having consumed it
+        app.set_solo_mode_armed(false);
+        assert!(!app.solo_mode_armed);
+
+        // Re-arming always starts a fresh "first click is exclusive" cycle.
+        app.set_solo_mode_armed(true);
+        assert!(app.solo_awaiting_first_click);
+    }
+
+    /// A unique-per-call throwaway file path under the OS temp dir — used
+    /// by the loopback tests below for `ServerIdentity`/`ClientIdentity`
+    /// key material (`load_or_generate_at`'s test-friendly seam) so
+    /// parallel `cargo test` runs never collide on the same key file.
+    fn unique_test_identity_path(label: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "mictrace-m4-13-test-{}-{n}-{label}.pem",
+            std::process::id()
+        ))
+    }
+
+    /// Spins up a real loopback `NetworkServer` (ephemeral port) and a
+    /// pre-paired `ClientIdentity` for it — TODO M4.13's client-mode
+    /// transmit tests need a genuine `ClientSession`, not a fake, so a
+    /// regression that silently stops sending `Command::Listen` (the exact
+    /// bug M4.13 fixes) actually fails one of these tests rather than
+    /// being invisible to a purely-local mock. Mirrors
+    /// `mictrace-server/tests/network.rs`'s own loopback test setup.
+    fn spawn_test_server_and_pair_client() -> (
+        mictrace_server::net::NetworkServer,
+        mictrace_server::net::client::ClientIdentity,
+    ) {
+        let server_identity = mictrace_server::net::ServerIdentity::load_or_generate_at(
+            &unique_test_identity_path("server-identity"),
+        )
+        .expect("build test server identity");
+        let paired = mictrace_server::net::pairing::PairedClientsStore::load_or_default_at(None);
+        let audio_taps = mictrace_server::audio_stream::ClientAudioTaps::new(240);
+        let clock: Arc<dyn mictrace_server::net::ClockSource> =
+            Arc::new(mictrace_server::net::PlaceholderClock::default());
+        let server = mictrace_server::net::NetworkServer::spawn(
+            mictrace_server::net::NetworkConfig {
+                port: 0,
+                ..mictrace_server::net::NetworkConfig::default()
+            },
+            &server_identity,
+            "M4.13 Test Server",
+            16,
+            48_000,
+            clock,
+            paired.clone(),
+            audio_taps,
+        )
+        .expect("server must bind on an OS-chosen ephemeral port");
+
+        let client_identity = mictrace_server::net::client::ClientIdentity::load_or_generate_at(
+            &unique_test_identity_path("client-identity"),
+        )
+        .expect("build test client identity");
+        paired.pair(
+            client_identity.fingerprint_hex(),
+            "M4.13 Test Client".to_string(),
+            mictrace_proto::ClientKind::Desktop,
+        );
+
+        (server, client_identity)
+    }
+
+    /// Connects a real `ClientSession` to `server`, pre-paired
+    /// trust-on-first-use (same shape `MictraceApp::start_client_connect`
+    /// uses for a manual connection — `advertised_fingerprint_hex: None`).
+    fn connect_test_client_session(
+        server: &mictrace_server::net::NetworkServer,
+        client_identity: mictrace_server::net::client::ClientIdentity,
+    ) -> mictrace_server::net::client_session::ClientSession {
+        let addr = SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            server.local_addr().port(),
+        );
+        let verifier = Arc::new(mictrace_server::net::client_session::resolve_verifier(
+            None,
+            &mictrace_server::net::tofu::TofuStore::load_or_default_at(None),
+        ));
+        mictrace_server::net::client_session::ClientSession::connect(
+            addr,
+            client_identity,
+            verifier,
+            None,
+            "M4.13 Test Client".to_string(),
+            None,
+            mictrace_proto::PROTO_VER,
+        )
+        .expect("client session connects")
+    }
+
+    /// Drains `server`'s command inbox and applies any `Command::Listen`
+    /// straight onto `server.audio_taps()` — the minimal stand-in for what
+    /// a full `MictraceApp` server session's `drain_inbound_commands`/
+    /// `dispatch_listen` do every UI frame in production
+    /// (`dispatch_listen`'s own doc comment: `taps.set_listen(id,
+    /// &selection)`). A bare `NetworkServer` on its own only ever *queues*
+    /// an incoming `Command` onto `ConnectionContext::inbox`
+    /// (`connection::control_loop`'s doc comment: "the network runtime
+    /// never mutates application state itself ... hand this off to the UI
+    /// thread's dispatcher") — these loopback tests have no local audio
+    /// session/UI loop to do that dispatching for them, so they do the one
+    /// line of it they need directly instead.
+    fn drain_listen_commands_into_audio_taps(server: &mictrace_server::net::NetworkServer) {
+        for (client_id, command) in server.command_inbox().drain() {
+            if let mictrace_proto::Command::Listen(selection) = command {
+                server.audio_taps().set_listen(client_id, &selection);
+            }
+        }
+    }
+
+    /// Polls `cond` until it's true or `timeout` elapses, sleeping briefly
+    /// between checks — the loopback connection/dispatch below happen on a
+    /// background tokio runtime, so the test thread can't just read state
+    /// once and expect it to already be there.
+    fn wait_until<F: Fn() -> bool>(timeout: Duration, cond: F) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if cond() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        cond()
+    }
+
+    const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+    /// The M4.13 root-cause regression test: a keyboard-originated
+    /// selection command (`UiCommand::SoloChannel`, standing in for the
+    /// scrub-window solo+seek pairing / any other selection-mutating
+    /// command) must reach the server as `Command::Listen` when a real
+    /// `ClientSession` is active — not just move `self.selection` locally.
+    /// Before M4.13, every keyboard handler called `set_selection`
+    /// unconditionally, so this exact assertion would have failed (the
+    /// server's audio tap would still show the default `None` selection).
+    #[test]
+    fn keyboard_command_in_client_mode_transmits_command_listen_to_the_server() {
+        let (server, client_identity) = spawn_test_server_and_pair_client();
+        let session = connect_test_client_session(&server, client_identity);
+
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        app.client_session = Some(session);
+        assert!(app.client_mode_active());
+
+        assert!(
+            wait_until(TEST_TIMEOUT, || matches!(
+                app.client_session
+                    .as_ref()
+                    .expect("session set above")
+                    .state(),
+                mictrace_server::net::client_session::ClientSessionState::Connected { .. }
+            )),
+            "client session must reach Connected"
+        );
+        let client_id = wait_until_client_registered(&server);
+        assert_eq!(
+            server.audio_taps().listen_selection(client_id),
+            Some(mictrace_proto::ListenSelection::None),
+            "sanity: freshly connected client starts unselected"
+        );
+
+        app.handle_command(UiCommand::SoloChannel(5));
+
+        assert!(
+            wait_until(TEST_TIMEOUT, || {
+                drain_listen_commands_into_audio_taps(&server);
+                server.audio_taps().listen_selection(client_id)
+                    == Some(mictrace_proto::ListenSelection::solo(5))
+            }),
+            "Command::Listen(Solo(5)) must reach the server's audio tap"
+        );
+        // The local accent ring updates too (`set_client_selection`'s doc
+        // comment: "that part IS kept locally").
+        assert_eq!(app.selection, ListenSelection::solo(5));
+
+        server.shutdown();
+    }
+
+    /// [`MictraceApp::apply_selection`]'s chokepoint routing exercised
+    /// end-to-end through a real `ClientSession`, covering `ClearAllSolos`
+    /// too (spec/05 §5.2's "⌥-click the toggle (or ⇧S) clears all solos"
+    /// must also transmit in client mode).
+    #[test]
+    fn clear_all_solos_in_client_mode_transmits_command_listen_none() {
+        let (server, client_identity) = spawn_test_server_and_pair_client();
+        let session = connect_test_client_session(&server, client_identity);
+
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        app.client_session = Some(session);
+        assert!(
+            wait_until(TEST_TIMEOUT, || matches!(
+                app.client_session
+                    .as_ref()
+                    .expect("session set above")
+                    .state(),
+                mictrace_server::net::client_session::ClientSessionState::Connected { .. }
+            )),
+            "client session must reach Connected"
+        );
+        let client_id = wait_until_client_registered(&server);
+
+        app.handle_command(UiCommand::SoloChannel(2));
+        assert!(wait_until(TEST_TIMEOUT, || {
+            drain_listen_commands_into_audio_taps(&server);
+            server.audio_taps().listen_selection(client_id)
+                == Some(mictrace_proto::ListenSelection::solo(2))
+        }));
+
+        app.handle_command(UiCommand::ClearAllSolos);
+
+        assert!(
+            wait_until(TEST_TIMEOUT, || {
+                drain_listen_commands_into_audio_taps(&server);
+                server.audio_taps().listen_selection(client_id)
+                    == Some(mictrace_proto::ListenSelection::None)
+            }),
+            "ClearAllSolos must reach the server as Command::Listen(None)"
+        );
+        assert_eq!(app.selection, ListenSelection::None);
+
+        server.shutdown();
+    }
+
+    /// The moded network-card click sequence (spec/05 §5.2) exercised
+    /// against a real `ClientSession`: first click after arming solos
+    /// exclusively over the wire, a second click on a different card is an
+    /// additive toggle over the wire — `handle_moded_card_click` is the
+    /// literal same method `show_network_card` calls, so this is that
+    /// click path end to end, just without fabricating `egui::Response`s.
+    #[test]
+    fn moded_network_card_click_sequence_transmits_over_the_wire() {
+        let (server, client_identity) = spawn_test_server_and_pair_client();
+        let session = connect_test_client_session(&server, client_identity);
+
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        app.client_session = Some(session);
+        assert!(
+            wait_until(TEST_TIMEOUT, || matches!(
+                app.client_session
+                    .as_ref()
+                    .expect("session set above")
+                    .state(),
+                mictrace_server::net::client_session::ClientSessionState::Connected { .. }
+            )),
+            "client session must reach Connected"
+        );
+        let client_id = wait_until_client_registered(&server);
+        app.set_solo_mode_armed(true);
+
+        // First click after arming: exclusive solo, sent over the wire.
+        app.handle_moded_card_click(7, false, true, 0.0, 0.3);
+        assert!(wait_until(TEST_TIMEOUT, || {
+            drain_listen_commands_into_audio_taps(&server);
+            server.audio_taps().listen_selection(client_id)
+                == Some(mictrace_proto::ListenSelection::solo(7))
+        }));
+
+        // Second click on a different card: additive, also over the wire.
+        app.handle_moded_card_click(11, false, true, 0.1, 0.3);
+        assert!(
+            wait_until(TEST_TIMEOUT, || {
+                drain_listen_commands_into_audio_taps(&server);
+                matches!(
+                    server.audio_taps().listen_selection(client_id),
+                    Some(mictrace_proto::ListenSelection::Multi(ref trims))
+                        if trims.len() == 2
+                            && trims.iter().any(|(ch, _)| *ch == 7)
+                            && trims.iter().any(|(ch, _)| *ch == 11)
+                )
+            }),
+            "the additive second click must reach the server as a two-channel Multi selection"
+        );
+
+        server.shutdown();
+    }
+
+    /// Server-mode regression guard: with no `client_session` at all, the
+    /// exact same moded click sequence must still land only in
+    /// `self.selection`/`SharedSelection`, never attempt a network send —
+    /// `apply_selection` must not have broken the pre-M4.13 behavior these
+    /// non-network tests already covered
+    /// (`handle_moded_card_click_first_click_exclusive_then_additive_toggle`
+    /// above is the primary regression guard for that; this one just
+    /// double-checks the `client_session.is_none()` case explicitly).
+    #[test]
+    fn moded_card_click_sequence_in_server_mode_never_touches_a_client_session() {
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        assert!(app.client_session.is_none());
+        app.set_solo_mode_armed(true);
+
+        app.handle_moded_card_click(7, false, true, 0.0, 0.3);
+        app.handle_moded_card_click(11, false, true, 0.1, 0.3);
+
+        assert!(app.client_session.is_none(), "server mode never opens one");
+        match &app.selection {
+            ListenSelection::Multi(trims) => assert_eq!(trims.len(), 2),
+            other => panic!("expected a multi-listen selection, got {other:?}"),
+        }
+    }
+
+    /// Waits for `server`'s registry to show a connected client, returning
+    /// its `ClientId` — same shape as `mictrace-server/tests/network.rs`'s
+    /// `wait_for_registered_client`, blocking instead of `async` since
+    /// these tests run on a plain test thread, not a `#[tokio::test]`.
+    fn wait_until_client_registered(
+        server: &mictrace_server::net::NetworkServer,
+    ) -> mictrace_server::net::ClientId {
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        loop {
+            if let Some(info) = server.registry().snapshot().into_iter().next() {
+                return info.id;
+            }
+            assert!(Instant::now() < deadline, "client never registered");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }

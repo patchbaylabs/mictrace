@@ -1362,7 +1362,7 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       parity check) plus waveform assertions added to the epoch-reset
       loopback. Implemented by a Sonnet 5 subagent; reviewed by a three-lens
       Fable panel (workflow).)_
-- [ ] **M4.13** Client solo parity: mode-aware selection chokepoint + moded Solo
+- [x] (2026-07-21) **M4.13** Client solo parity: mode-aware selection chokepoint + moded Solo
       toggle/count badge/keyboard in client mode (05 §5.2 "Client-mode interaction
       parity")
       _(Root cause of today's divergence, found 2026-07-21: client-mode card
@@ -1382,7 +1382,17 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       in both modes; disarmed single click / any double-click sets
       `open_waveform_window` in client mode too (renders once M4.14 lands; both
       land in this PR). Tests: chokepoint routing per mode, keyboard-transmits-
-      in-client-mode, moded network-card clicks, no server-mode regression.)_
+      in-client-mode, moded network-card clicks, no server-mode regression.
+      Landed 2026-07-21: `apply_selection` is now the single mode-aware
+      chokepoint every selection mutation flows through (SharedSelection in
+      server mode, `set_client_selection` → `Command::Listen` in client mode),
+      fixing the bug where keyboard selection commands moved the local accent
+      ring but never transmitted; `show_network_card` shares the full moded
+      click machinery via `handle_moded_card_click` and the Solo toggle +
+      count badge render in both modes. 12 new tests, including real-loopback
+      proofs that keyboard, clear-all, and moded card clicks reach the
+      server's audio tap. Implemented by a Sonnet 5 subagent; reviewed by a
+      2-lens Fable panel (workflow).)_
 - [ ] **M4.14** Per-client replay transport + client-mode Timeline Window: scrub the
       300 s buffer from a client (03 §3.2 "Per-client replay transport", 05 §5.3
       client mode)
