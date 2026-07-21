@@ -1,0 +1,249 @@
+//! `StateDelta`'s tagged-envelope wire format (spec/03-network-protocol.md
+//! §3.3: "unknown-variant tolerance via postcard's forward-compat pattern
+//! (wrap deltas in tagged bytes)").
+//!
+//! Postcard is **not** self-describing. An ordinary
+//! `#[derive(Serialize, Deserialize)] enum StateDelta { ... }` would make
+//! decoding a variant this build doesn't know about simply *fail* — there's
+//! no length/tag framing around a postcard enum's payload for a decoder to
+//! skip blindly, unlike (say) JSON where an unknown object key can just be
+//! ignored. So `StateDelta` on the wire is not that derived enum; it's a
+//! small, always-decodable envelope:
+//!
+//! ```text
+//! StateDelta { kind: u16, payload: Vec<u8> }
+//! ```
+//!
+//! `kind` is a stable numeric tag (see the [`delta_kind`] module)
+//! identifying what `payload` holds — itself independently postcard-encoded
+//! bytes for one [`DeltaPayload`] variant. Decoding the *envelope* never
+//! fails on an unrecognized `kind`: a `u16` plus a length-prefixed
+//! `Vec<u8>` decodes identically regardless of what number `kind` holds.
+//! Only decoding *inside* a recognized payload can fail (real corruption,
+//! not version skew). [`StateDelta::decode`] returns
+//! [`DeltaPayload::Unknown`] for any `kind` this build doesn't recognize —
+//! a receiver running an older `PROTO_VER` can skip it (drop it, log it,
+//! whatever the caller wants) instead of the whole control stream
+//! desyncing or erroring out.
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::ProtoError;
+use crate::types::{AlertEvent, ChannelSnapshot, MarkedEvent, PatchEntry};
+
+/// Stable numeric tags for [`DeltaPayload`] variants. Never renumber an
+/// existing constant — that would silently reinterpret old bytes on the
+/// wire as the wrong payload type instead of failing loudly; add a new
+/// constant (and a matching [`DeltaPayload`] variant) for a new delta kind
+/// instead.
+pub mod delta_kind {
+    pub const CHANNEL_UPDATED: u16 = 1;
+    pub const PATCH_CHANGED: u16 = 2;
+    pub const ALERT_UPDATED: u16 = 3;
+    pub const MARKED_EVENT_ADDED: u16 = 4;
+    pub const MIC_CHECK_RESET: u16 = 5;
+    /// TODO M4.5: the state-hash desync check (spec/03's "state-hash desync
+    /// check"). Purely additive — old readers already tolerate an unknown
+    /// `kind` via [`DeltaPayload::Unknown`], so this needs no `PROTO_VER`
+    /// bump (same "in-place amendment while v1 is unreleased" precedent
+    /// `Command::Pair`/`Event::PairRequired` set, though this one doesn't
+    /// even need that excuse — it's a genuinely new, additive `kind`, not a
+    /// renumbering).
+    pub const STATE_HASH: u16 = 6;
+}
+
+/// spec/04 §4.2: "Start mic check" resets channels to `Unchecked`, scoped
+/// to everything or one group. `Group` (spec/04 §4.1) doesn't exist in
+/// `mictrace-core` yet (lands M5.9, matching `mictrace_core::alerts`'s
+/// identical `GroupId`-placeholder deviation note) — v1 only ever sends
+/// `All`; `Group(GroupId)` is a natural non-breaking addition once groups
+/// exist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum MicCheckResetScope {
+    All,
+}
+
+/// A decoded [`StateDelta`]'s meaning, or [`DeltaPayload::Unknown`] if
+/// `kind` wasn't recognized by this build — see this module's doc comment.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum DeltaPayload {
+    /// A channel's editable fields changed (see [`crate::types::ChannelPatch`]'s
+    /// doc comment for what's edit-able today).
+    ChannelUpdated(ChannelSnapshot),
+    /// The whole patch table was replaced (spec/04's `Patch` is edited
+    /// atomically, not per-entry).
+    PatchChanged(Vec<PatchEntry>),
+    /// An alert fired, or transitioned status (Ack/Dismiss/Cleared).
+    AlertUpdated(AlertEvent),
+    /// A new manual fault label (spec/04 §4.8).
+    MarkedEventAdded(MarkedEvent),
+    /// Mic check was reset (spec/04 §4.2).
+    MicCheckReset(MicCheckResetScope),
+    /// The server's periodic state-hash broadcast (spec/03's desync check,
+    /// TODO M4.5) — a truncated SHA-256 over the postcard encoding of a
+    /// canonically-ordered `StateSnapshot`
+    /// (`mictrace_core::wire::state_hash`'s doc comment covers the exact
+    /// truncation/byte-order contract). A client recomputes the same hash
+    /// over its own mirrored state and flags a mismatch rather than trying
+    /// to reconcile it in place (v1's remedy is a full reconnect, M4.8).
+    StateHash(u64),
+    /// A delta kind this build doesn't recognize — skippable, see this
+    /// module's doc comment.
+    Unknown { kind: u16, payload: Vec<u8> },
+}
+
+/// Wire envelope: see this module's doc comment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateDelta {
+    pub kind: u16,
+    pub payload: Vec<u8>,
+}
+
+impl StateDelta {
+    /// Encodes a payload into its tagged envelope. Encoding
+    /// [`DeltaPayload::Unknown`] round-trips its `kind`/`payload` bytes
+    /// as-is (mainly useful for tests exercising the envelope itself,
+    /// since a real sender only ever constructs the known variants).
+    pub fn encode(payload: &DeltaPayload) -> Result<Self, ProtoError> {
+        let (kind, bytes) = match payload {
+            DeltaPayload::ChannelUpdated(v) => {
+                (delta_kind::CHANNEL_UPDATED, postcard::to_allocvec(v)?)
+            }
+            DeltaPayload::PatchChanged(v) => (delta_kind::PATCH_CHANGED, postcard::to_allocvec(v)?),
+            DeltaPayload::AlertUpdated(v) => (delta_kind::ALERT_UPDATED, postcard::to_allocvec(v)?),
+            DeltaPayload::MarkedEventAdded(v) => {
+                (delta_kind::MARKED_EVENT_ADDED, postcard::to_allocvec(v)?)
+            }
+            DeltaPayload::MicCheckReset(v) => {
+                (delta_kind::MIC_CHECK_RESET, postcard::to_allocvec(v)?)
+            }
+            DeltaPayload::StateHash(v) => (delta_kind::STATE_HASH, postcard::to_allocvec(v)?),
+            DeltaPayload::Unknown { kind, payload } => (*kind, payload.clone()),
+        };
+        Ok(Self {
+            kind,
+            payload: bytes,
+        })
+    }
+
+    /// Decodes the envelope's payload. Never errors on an unrecognized
+    /// `kind` (returns [`DeltaPayload::Unknown`] instead) — only a
+    /// recognized kind whose payload bytes don't actually decode as its
+    /// expected shape (real corruption, not version skew) returns `Err`.
+    pub fn decode(&self) -> Result<DeltaPayload, ProtoError> {
+        Ok(match self.kind {
+            delta_kind::CHANNEL_UPDATED => {
+                DeltaPayload::ChannelUpdated(postcard::from_bytes(&self.payload)?)
+            }
+            delta_kind::PATCH_CHANGED => {
+                DeltaPayload::PatchChanged(postcard::from_bytes(&self.payload)?)
+            }
+            delta_kind::ALERT_UPDATED => {
+                DeltaPayload::AlertUpdated(postcard::from_bytes(&self.payload)?)
+            }
+            delta_kind::MARKED_EVENT_ADDED => {
+                DeltaPayload::MarkedEventAdded(postcard::from_bytes(&self.payload)?)
+            }
+            delta_kind::MIC_CHECK_RESET => {
+                DeltaPayload::MicCheckReset(postcard::from_bytes(&self.payload)?)
+            }
+            delta_kind::STATE_HASH => DeltaPayload::StateHash(postcard::from_bytes(&self.payload)?),
+            kind => DeltaPayload::Unknown {
+                kind,
+                payload: self.payload.clone(),
+            },
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::CheckState;
+
+    fn sample_channel_snapshot() -> ChannelSnapshot {
+        ChannelSnapshot {
+            id: 5,
+            name: "Host Mic".into(),
+            mic_check: CheckState::Unchecked,
+        }
+    }
+
+    #[test]
+    fn known_kinds_round_trip_through_encode_and_decode() {
+        let payload = DeltaPayload::ChannelUpdated(sample_channel_snapshot());
+        let envelope = StateDelta::encode(&payload).expect("encode");
+        assert_eq!(envelope.kind, delta_kind::CHANNEL_UPDATED);
+        let decoded = envelope.decode().expect("decode");
+        assert_eq!(decoded, payload);
+    }
+
+    #[test]
+    fn patch_changed_round_trips() {
+        let payload = DeltaPayload::PatchChanged(vec![PatchEntry {
+            device_input: 1,
+            channel: 1,
+        }]);
+        let envelope = StateDelta::encode(&payload).expect("encode");
+        assert_eq!(envelope.decode().expect("decode"), payload);
+    }
+
+    #[test]
+    fn mic_check_reset_round_trips() {
+        let payload = DeltaPayload::MicCheckReset(MicCheckResetScope::All);
+        let envelope = StateDelta::encode(&payload).expect("encode");
+        assert_eq!(envelope.decode().expect("decode"), payload);
+    }
+
+    #[test]
+    fn state_hash_round_trips() {
+        let payload = DeltaPayload::StateHash(0xDEAD_BEEF_0BAD_F00D);
+        let envelope = StateDelta::encode(&payload).expect("encode");
+        assert_eq!(envelope.kind, delta_kind::STATE_HASH);
+        assert_eq!(envelope.decode().expect("decode"), payload);
+    }
+
+    /// The core forward-compat guarantee this module exists for: a
+    /// `StateDelta` whose `kind` this build has never heard of must still
+    /// decode the *envelope* successfully, surfacing as `Unknown` rather
+    /// than an error that would otherwise kill the whole control stream.
+    #[test]
+    fn unrecognized_kind_decodes_as_unknown_not_an_error() {
+        let envelope = StateDelta {
+            kind: 0xBEEF,
+            payload: vec![1, 2, 3, 4, 5],
+        };
+        let decoded = envelope.decode().expect("unknown kind must not error");
+        assert_eq!(
+            decoded,
+            DeltaPayload::Unknown {
+                kind: 0xBEEF,
+                payload: vec![1, 2, 3, 4, 5],
+            }
+        );
+    }
+
+    /// The envelope itself must also survive a raw postcard round trip
+    /// (as a receiver would actually encounter it off the wire, not just
+    /// via `StateDelta::encode`) even for an unknown kind, since a future
+    /// sender might genuinely emit one this build predates.
+    #[test]
+    fn envelope_with_unrecognized_kind_survives_a_raw_wire_round_trip() {
+        let envelope = StateDelta {
+            kind: 9999,
+            payload: vec![0xAA, 0xBB, 0xCC],
+        };
+        let bytes = postcard::to_allocvec(&envelope).expect("encode envelope");
+        let decoded_envelope: StateDelta = postcard::from_bytes(&bytes).expect("decode envelope");
+        assert_eq!(decoded_envelope, envelope);
+        assert_eq!(
+            decoded_envelope.decode().expect("decode payload"),
+            DeltaPayload::Unknown {
+                kind: 9999,
+                payload: vec![0xAA, 0xBB, 0xCC],
+            }
+        );
+    }
+}

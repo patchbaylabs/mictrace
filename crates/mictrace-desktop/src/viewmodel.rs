@@ -12,7 +12,7 @@ use mictrace_engine::decimate::{TimelinePoint, WaveformColumn};
 use mictrace_engine::meters::MeterFrame;
 use mictrace_engine::mixbus::ListenSelection;
 use mictrace_engine::transport::TransportState;
-use mictrace_server::engine_thread::TransportSnapshot;
+use mictrace_server::engine_thread::{TransportSnapshot, CARD_WAVEFORM_COLUMNS};
 
 use crate::alerts_panel::AlertTint;
 
@@ -39,6 +39,13 @@ pub struct ChannelCardVm {
     /// alert per channel wins by severity when several kinds are open at
     /// once).
     pub alert_tint: Option<AlertTint>,
+    /// Client mode only (TODO M4.8, spec/05 §5.2's design decision): the
+    /// latest received `MeterBatch`'s server-clock timestamp is more than
+    /// [`NETWORK_METERS_STALE_SECS`] behind the estimated server "now" —
+    /// see [`network_meters_stale`]. Always `false` in server mode
+    /// (`build_channel_cards`), where meters come straight off the live
+    /// engine tick with nothing in between to go stale.
+    pub stale: bool,
 }
 
 /// Snapshots the channel grid: one card per configured channel, joined
@@ -70,9 +77,217 @@ pub fn build_channel_cards(
                 clip: meter.is_some_and(|m| m.clip),
                 listen,
                 alert_tint: alert_tints.get(&u32::from(ch.id)).copied(),
+                stale: false,
             }
         })
         .collect()
+}
+
+/// spec/05 §5.2's client-mode design decision: a card's meters dim when the
+/// latest received `MeterBatch`'s server-clock timestamp is more than this
+/// many seconds behind the estimated server "now" (`ClockEstimator::
+/// server_clock_now`) — a stalled/slow network link, or the connection
+/// dropping without the UI having noticed yet. 1 s is generous relative to
+/// the 30 Hz broadcast cadence (spec/03 §3.2) — a healthy link is never
+/// more than a couple of frames behind — while still being fast enough
+/// that an operator sees the dim within about a second of a real stall.
+pub const NETWORK_METERS_STALE_SECS: f64 = 1.0;
+
+/// Client-mode card meter staleness predicate (spec/05 §5.2's design
+/// decision, see [`NETWORK_METERS_STALE_SECS`]): `true` when `meters_clock`
+/// (the latest `MeterBatch`'s own server-clock timestamp) is more than the
+/// threshold behind `estimated_server_now` (`ClockEstimator::
+/// server_clock_now`, `None` before the first `Pong` ever lands — treated
+/// as stale/unknown, same as a healthy-but-old reading, since there's no
+/// basis yet to call anything fresh).
+pub fn network_meters_stale(
+    meters_clock: u64,
+    estimated_server_now: Option<u64>,
+    sample_rate: u32,
+) -> bool {
+    let Some(now) = estimated_server_now else {
+        return true;
+    };
+    let threshold = (NETWORK_METERS_STALE_SECS * f64::from(sample_rate.max(1))) as u64;
+    now.saturating_sub(meters_clock) > threshold
+}
+
+/// Client-mode channel grid (TODO M4.8, spec/05 §5.2's client-mode design
+/// decision): one card per channel in the mirror's `StateSnapshot`, joined
+/// against the latest received `MeterBatch` (`None` — no batch has ever
+/// arrived yet — reads as silence and stale, same "missing data never
+/// panics" convention [`build_channel_cards`] follows for an unpatched
+/// server-mode channel) and this frame's alert tints
+/// (`alerts_panel::network_card_tints`, built from the mirror's own
+/// `StateSnapshot::alerts`). `selection` is the *client's own* locally
+/// chosen listen selection (spec/05 §5.2's design decision: "the accent
+/// ring reflects the locally-chosen selection... kept locally, not shared
+/// state") — never the server's, and never round-tripped through a
+/// `Command::Listen` echo (spec/03's `Command::Listen` has no corresponding
+/// broadcast `Event`, `client_session::dispatch_listen`'s own doc comment).
+#[allow(clippy::too_many_arguments)]
+pub fn build_network_channel_cards(
+    channels: &[mictrace_proto::ChannelSnapshot],
+    meters: Option<&mictrace_server::net::client_audio::MetersSnapshot>,
+    estimated_server_now: Option<u64>,
+    sample_rate: u32,
+    selection: &ListenSelection,
+    alert_tints: &HashMap<u32, AlertTint>,
+) -> Vec<ChannelCardVm> {
+    channels
+        .iter()
+        .map(|ch| {
+            let channel = u32::from(ch.id);
+            let frame = meters
+                .and_then(|snapshot| snapshot.batch.frames.iter().find(|f| f.channel == ch.id));
+            let listen = match selection {
+                ListenSelection::Solo(c) if *c == channel => ListenState::Soloed,
+                ListenSelection::Multi(trims) if trims.contains_key(&channel) => ListenState::Multi,
+                _ => ListenState::None,
+            };
+            let stale = match meters {
+                Some(snapshot) => {
+                    network_meters_stale(snapshot.clock, estimated_server_now, sample_rate)
+                }
+                None => true,
+            };
+            ChannelCardVm {
+                channel,
+                name: ch.name.clone(),
+                rms_db: frame.map_or(FLOOR_DB, |f| f.rms_db),
+                peak_db: frame.map_or(FLOOR_DB, |f| f.peak_db),
+                clip: frame.is_some_and(|f| f.clip),
+                listen,
+                alert_tint: alert_tints.get(&channel).copied(),
+                stale,
+            }
+        })
+        .collect()
+}
+
+/// `mictrace_engine::mixbus::ListenSelection` -> its wire mirror
+/// (`mictrace_proto::ListenSelection`) — what the client-mode grid's
+/// solo/multi-listen clicks actually send over the wire as
+/// `Command::Listen` (TODO M4.8, spec/05 §5.2's "solo/multi-listen clicks
+/// send `Command::Listen`"). The engine type's `u32` channel indices narrow
+/// to the wire's `u16` `ChannelId` — lossless at the spec's <=128-channel
+/// ceiling, same narrowing `mictrace_proto::types::ListenSelection`'s own
+/// doc comment already documents for the reverse direction (server-side).
+pub fn listen_selection_to_wire(selection: &ListenSelection) -> mictrace_proto::ListenSelection {
+    match selection {
+        ListenSelection::None => mictrace_proto::ListenSelection::None,
+        ListenSelection::Solo(channel) => mictrace_proto::ListenSelection::Solo(*channel as u16),
+        ListenSelection::Multi(trims) => mictrace_proto::ListenSelection::Multi(
+            trims
+                .iter()
+                .map(|(channel, trim)| (*channel as u16, *trim))
+                .collect(),
+        ),
+    }
+}
+
+/// A silent, no-fault [`TimelinePoint`] — what a rebuilt window position
+/// with no received `TimelineRow` reads as in
+/// [`timeline_points_from_network`]: a young connection/reconnection
+/// hasn't received that far back yet, or a 1 Hz `TimelineBatch` datagram
+/// was lost. Mirrors `mictrace_server::engine_thread::LatestTimeline`'s own
+/// `SILENT_TIMELINE_POINT` (`pub(crate)` to that crate, so spelled out
+/// locally here rather than reused) — same `FLOOR_DB`/`0.0` convention.
+const SILENT_TIMELINE_POINT: TimelinePoint = TimelinePoint {
+    rms_db: FLOOR_DB,
+    peak_db: FLOOR_DB,
+    fd_score: 0.0,
+};
+
+/// Re-shapes client-mode's received timeline rows
+/// (`mictrace_server::net::client_audio::TimelineRow`, wire-typed) into a
+/// **fixed, index-aligned** window of the engine's own [`TimelinePoint`]
+/// shape, so client-mode's FD sparkline plots on the exact same time scale
+/// server mode's `LatestTimeline::snapshot_channel` does before either goes
+/// through [`fd_amplitudes`] (spec/05 §5.2's "client-mode card parity" —
+/// see TODO M4.11's root-cause writeup). `rows` need not be sorted or
+/// gap-free; only the highest `index` present matters. Always produces
+/// exactly `TIMELINE_RING_LEN` points, oldest first (right edge = now):
+/// `end` = the newest row's `index + 1` (0 if `rows` is empty), the window
+/// spans absolute indices `end - TIMELINE_RING_LEN..end`, each received row
+/// is placed at its index's position within that window, and every
+/// position with no matching row — including the young-session left pad
+/// and any lost-datagram gap — reads as [`SILENT_TIMELINE_POINT`]. A row
+/// whose index falls outside `[start, end)` (stale duplicate, or simply
+/// impossible given `NetworkTimeline`'s own bound) is ignored rather than
+/// panicking. `out` is cleared and refilled — same reused-output-buffer
+/// convention every other decimation helper in this module follows.
+pub fn timeline_points_from_network(
+    rows: &[mictrace_server::net::client_audio::TimelineRow],
+    out: &mut Vec<TimelinePoint>,
+) {
+    use mictrace_server::net::client_audio::TIMELINE_RING_LEN;
+    timeline_points_from_network_windowed(rows, TIMELINE_RING_LEN, out);
+}
+
+/// [`timeline_points_from_network`], generalized to an arbitrary window
+/// width in points rather than the card's fixed [`TIMELINE_RING_LEN`] — the
+/// client-mode Timeline Window's FD lane (spec/05 §5.3, TODO M4.14) needs
+/// the session's *actual* configured replay window (`Event::ReplayConfig`'s
+/// `window_secs`, one point per second at the 1 Hz timeline cadence — spec/03
+/// §3.2), not the card's shorter fixed view. `ring_len` should match
+/// `NetworkTimeline`'s own currently-configured capacity
+/// (`NetworkTimeline::resize`'s doc comment) so every row the ring could
+/// possibly still hold has a slot to land in.
+pub fn timeline_points_from_network_windowed(
+    rows: &[mictrace_server::net::client_audio::TimelineRow],
+    ring_len: usize,
+    out: &mut Vec<TimelinePoint>,
+) {
+    let ring_len_u64 = ring_len.max(1) as u64;
+
+    out.clear();
+    out.resize(ring_len.max(1), SILENT_TIMELINE_POINT);
+
+    let Some(end) = rows.iter().map(|row| row.index + 1).max() else {
+        return;
+    };
+    let ring_len = ring_len_u64;
+    for row in rows {
+        // `age` = how many indices behind `end` (the just-past-newest
+        // index) this row is: 1 for the newest row itself, up to
+        // `ring_len` for the oldest row the window still holds. Working
+        // from `end` backward (rather than a `start = end - ring_len`
+        // that would underflow for a young session where `end <
+        // ring_len`) keeps the newest row pinned to the window's right
+        // edge — position `ring_len - 1` — regardless of how young the
+        // window is; positions below `ring_len - end` then simply never
+        // get written and stay the left-padding silent default.
+        if row.index >= end {
+            continue; // out-of-window / not-yet-newest: ignore rather than panic.
+        }
+        let age = end - row.index;
+        if age > ring_len {
+            continue; // older than the window: ignore rather than panic.
+        }
+        let pos = (ring_len - age) as usize;
+        out[pos] = TimelinePoint {
+            rms_db: row.point.rms_db,
+            peak_db: row.point.peak_db,
+            fd_score: row.point.fd_score,
+        };
+    }
+}
+
+/// The card's ~60 s view of a waveform snapshot (spec/05 §5.2 "Window ≈ last
+/// 60 s"): the newest [`CARD_WAVEFORM_COLUMNS`] columns, or the whole slice
+/// when it's shorter. Both card paint paths — server mode's `LatestWaveforms`
+/// snapshot and client mode's `NetworkWaveforms` one — must slice through
+/// this one helper before [`card_waveform_amplitudes`]: both rings are sized
+/// to the session's full replay window (server since M2.2's
+/// `--replay-seconds`, client since M4.14's `ReplayConfig` resize), so
+/// feeding an unsliced snapshot silently time-zooms that mode's card out
+/// relative to the other's — the exact misreading spec/05 §5.2's client-mode
+/// card parity block forbids. This bug shipped twice from the two call sites
+/// slicing independently (caught server-side at M4.12 review, reintroduced
+/// client-side by M4.14's resize) — hence one shared definition.
+pub fn card_window(columns: &[WaveformColumn]) -> &[WaveformColumn] {
+    &columns[columns.len().saturating_sub(CARD_WAVEFORM_COLUMNS)..]
 }
 
 /// Re-decimates the engine's signed min/max waveform columns to the card's
@@ -494,6 +709,7 @@ pub fn resolve_double_click_revert(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mictrace_engine::transport::{Transport, TransportCommand};
 
     fn channels() -> Vec<ChannelEntry> {
         vec![
@@ -595,6 +811,35 @@ mod tests {
     }
 
     #[test]
+    fn card_window_takes_exactly_the_newest_card_columns_of_a_full_ring() {
+        // A full-replay-window snapshot (300 s @ 60 col/s, the shape both
+        // modes' rings hold — server since M2.2, client since M4.14's
+        // ReplayConfig resize) must shrink to the card's ~60 s view, keeping
+        // the NEWEST columns: this is the twice-shipped time-zoom parity bug
+        // (spec/05 §5.2) the helper exists to pin.
+        let full: Vec<WaveformColumn> = (0..CARD_WAVEFORM_COLUMNS + 10)
+            .map(|i| column(0.0, i as f32))
+            .collect();
+        let window = card_window(&full);
+        assert_eq!(window.len(), CARD_WAVEFORM_COLUMNS);
+        assert_eq!(window[0].max, 10.0);
+        assert_eq!(
+            window.last().unwrap().max,
+            (CARD_WAVEFORM_COLUMNS + 9) as f32
+        );
+    }
+
+    #[test]
+    fn card_window_passes_a_younger_than_sixty_seconds_snapshot_through() {
+        // A young session/connection with fewer columns than the card view
+        // renders everything it has — no panic, no padding here (the flat
+        // left pad is card_waveform_amplitudes' empty-input job).
+        let young: Vec<WaveformColumn> = (0..5).map(|i| column(0.0, i as f32)).collect();
+        assert_eq!(card_window(&young).len(), 5);
+        assert!(card_window(&[]).is_empty());
+    }
+
+    #[test]
     fn waveform_amplitude_is_unipolar_max_of_abs_min_and_abs_max() {
         // A negative-dominated column must read at |min| (spec/05 §5.2:
         // unipolar max(|min|, |max|)), not at its smaller positive peak.
@@ -641,6 +886,75 @@ mod tests {
 
         card_waveform_amplitudes(&silent, 0, &mut out);
         assert!(out.is_empty());
+    }
+
+    /// TODO M4.12, spec/05 §5.2's "client-mode card parity": unlike
+    /// `NetworkTimeline` (a compacting `VecDeque`, TODO M4.11's own
+    /// root-cause bug), `NetworkWaveforms` is a fixed, index-addressed ring
+    /// — the exact shape `engine_thread::LatestWaveforms::snapshot_channel`
+    /// itself is (oldest column first, right edge = now, unwritten/evicted
+    /// positions read `{0.0, 0.0}`) — so there's no reshaping function to
+    /// test here the way `timeline_points_from_network` needed one; the
+    /// parity claim is that a real, populated `NetworkWaveforms` snapshot
+    /// feeds `card_waveform_amplitudes` identically to a hand-built
+    /// window shaped exactly the way the server-side ring's own tests
+    /// (`engine_thread::tests::latest_waveforms_snapshot_is_oldest_first_
+    /// with_silent_left_padding`) already establish it behaves.
+    #[test]
+    fn network_waveforms_snapshot_feeds_card_waveform_amplitudes_with_the_same_shape_a_server_side_snapshot_does(
+    ) {
+        use mictrace_server::net::client_audio::{NetworkWaveforms, WAVEFORM_RING_LEN};
+
+        // A young connection: only a handful of columns received so far,
+        // starting partway into the ring (absolute index 10, not 0) --
+        // exercises the same "silent left padding" shape a young
+        // server-side session's `LatestWaveforms::snapshot_channel` window
+        // has.
+        let received: Vec<WaveformColumn> = (0..5)
+            .map(|i| column(-0.1 * (i as f32 + 1.0), 0.1 * (i as f32 + 1.0)))
+            .collect();
+        let mut data = Vec::new();
+        for c in &received {
+            data.push(mictrace_proto::quantize_waveform_sample(c.min));
+            data.push(mictrace_proto::quantize_waveform_sample(c.max));
+        }
+        let batch = mictrace_proto::WaveformBatch::new(10, 1, received.len() as u8, data);
+
+        let network = NetworkWaveforms::default();
+        network.push(&batch);
+        let mut client_columns = Vec::new();
+        let end = network.snapshot_channel(0, &mut client_columns);
+        assert_eq!(end, 15);
+        assert_eq!(client_columns.len(), WAVEFORM_RING_LEN);
+
+        // The equivalent server-shaped window: same fixed length, silent
+        // left padding, the same 5 received columns (dequantized through
+        // the identical lossy round trip) pinned to the right edge --
+        // exactly `LatestWaveforms::snapshot_channel`'s own documented
+        // contract.
+        let mut server_columns = vec![column(0.0, 0.0); WAVEFORM_RING_LEN];
+        for (i, c) in received.iter().enumerate() {
+            let dequantized = column(
+                mictrace_proto::dequantize_waveform_sample(
+                    mictrace_proto::quantize_waveform_sample(c.min),
+                ),
+                mictrace_proto::dequantize_waveform_sample(
+                    mictrace_proto::quantize_waveform_sample(c.max),
+                ),
+            );
+            server_columns[WAVEFORM_RING_LEN - received.len() + i] = dequantized;
+        }
+        assert_eq!(
+            client_columns, server_columns,
+            "a NetworkWaveforms snapshot must be shaped exactly like a server-side LatestWaveforms one"
+        );
+
+        let width_px = 64;
+        let mut client_amps = Vec::new();
+        let mut server_amps = Vec::new();
+        card_waveform_amplitudes(&client_columns, width_px, &mut client_amps);
+        card_waveform_amplitudes(&server_columns, width_px, &mut server_amps);
+        assert_eq!(client_amps, server_amps);
     }
 
     #[test]
@@ -751,6 +1065,97 @@ mod tests {
         let vm = build_transport_strip(snap(state, 3 * WINDOW), RATE, WINDOW_SECS);
         assert_eq!(vm.cursor_fraction, 0.0);
         assert!(!vm.playing);
+    }
+
+    // --- Client-mode transport-mirror tests (spec/03 §3.2 "client-side
+    // mirror, no server feedback in v1", TODO M4.14) ----------------------
+    //
+    // `MictraceApp::client_transport` is a plain `mictrace_engine::
+    // transport::Transport` (the exact type these tests drive directly),
+    // ticked once per frame by `MictraceApp::advance_client_transport` with
+    // however many samples elapsed in real time since the last tick — these
+    // tests prove that same mechanism (command -> tick -> build_transport_
+    // strip) independent of any live `egui`/`ClientSession`, matching every
+    // other viewmodel test in this module's "pure function, no UI" shape.
+
+    #[test]
+    fn transport_mirror_strip_renders_replay_after_a_seek_settles() {
+        let mut mirror = Transport::new();
+        let live_edge = 10 * WINDOW;
+        mirror.command(
+            TransportCommand::Seek(live_edge - RATE as u64 * 5),
+            live_edge,
+        );
+        // Two ticks: the click-free fade protocol
+        // (`mictrace_engine::transport`'s own module doc comment) stages a
+        // seek across a ramp-down tick and a ramp-up tick before `state()`
+        // reflects it — the same two-tick settle
+        // `advance_client_transport`'s per-frame ticking naturally produces
+        // across two UI frames.
+        mirror.tick(0, live_edge);
+        mirror.tick(0, live_edge);
+        let vm = build_transport_strip(snap(mirror.state(), live_edge), RATE, WINDOW_SECS);
+        assert!(vm.in_replay, "a settled seek must render as REPLAY");
+        assert!(vm.playing, "a fresh seek from live starts playing");
+        assert_eq!(vm.cursor_label, "-00:05.0");
+    }
+
+    #[test]
+    fn transport_mirror_cursor_extrapolates_forward_while_playing_between_ticks() {
+        let mut mirror = Transport::new();
+        let live_edge = 10 * WINDOW;
+        let start_cursor = live_edge - RATE as u64 * 10; // 10 s behind
+        mirror.command(TransportCommand::Seek(start_cursor), live_edge);
+        mirror.tick(0, live_edge);
+        mirror.tick(0, live_edge); // settled into Replay { playing: true }
+
+        // A later frame's tick, `elapsed_samples` standing in for
+        // `advance_client_transport`'s real-time-derived block length —
+        // one second's worth at this connection's sample rate.
+        let elapsed_samples = u64::from(RATE);
+        mirror.tick(elapsed_samples, live_edge);
+
+        let TransportState::Replay { cursor, playing } = mirror.state() else {
+            panic!("expected Replay, got {:?}", mirror.state());
+        };
+        assert!(playing);
+        assert_eq!(
+            cursor,
+            start_cursor + elapsed_samples,
+            "the cursor must extrapolate forward by exactly the elapsed samples while playing"
+        );
+        let vm = build_transport_strip(snap(mirror.state(), live_edge), RATE, WINDOW_SECS);
+        assert!(vm.in_replay);
+        // Now 9 s behind (10 s minus the 1 s that just elapsed).
+        assert_eq!(vm.cursor_label, "-00:09.0");
+    }
+
+    #[test]
+    fn transport_mirror_cursor_holds_still_while_paused_between_ticks() {
+        let mut mirror = Transport::new();
+        let live_edge = 10 * WINDOW;
+        // `TogglePlay` from Live enters replay *paused* at the live edge
+        // ("freeze now" — `TransportCommand::TogglePlay`'s own doc comment).
+        mirror.command(TransportCommand::TogglePlay, live_edge);
+        mirror.tick(0, live_edge);
+        mirror.tick(0, live_edge);
+        let paused_cursor = match mirror.state() {
+            TransportState::Replay { cursor, playing } => {
+                assert!(!playing);
+                cursor
+            }
+            other => panic!("expected paused Replay, got {other:?}"),
+        };
+
+        // Elapsed real time must not move a paused cursor.
+        mirror.tick(u64::from(RATE) * 3, live_edge);
+        assert_eq!(
+            mirror.state(),
+            TransportState::Replay {
+                cursor: paused_cursor,
+                playing: false
+            }
+        );
     }
 
     #[test]
@@ -1032,5 +1437,361 @@ mod tests {
         assert_eq!(trims.len(), 2);
         assert!(trims.contains_key(&3));
         assert!(trims.contains_key(&9));
+    }
+
+    // --- TODO M4.8: client-mode network-fed view-model tests ---------------
+
+    #[test]
+    fn network_meters_stale_is_true_before_any_clock_estimate() {
+        assert!(network_meters_stale(1_000, None, 48_000));
+    }
+
+    #[test]
+    fn network_meters_stale_boundary_is_exactly_the_threshold_in_samples() {
+        let sample_rate = 48_000u32;
+        let threshold_samples = (NETWORK_METERS_STALE_SECS * f64::from(sample_rate)) as u64;
+        let now = 10_000_000u64;
+        // Exactly at the threshold: not yet stale ("more than" the doc
+        // comment's own wording).
+        assert!(!network_meters_stale(
+            now - threshold_samples,
+            Some(now),
+            sample_rate
+        ));
+        // One sample past it: stale.
+        assert!(network_meters_stale(
+            now - threshold_samples - 1,
+            Some(now),
+            sample_rate
+        ));
+    }
+
+    #[test]
+    fn network_meters_stale_is_false_for_a_fresh_batch() {
+        assert!(!network_meters_stale(999_900, Some(1_000_000), 48_000));
+    }
+
+    fn wire_channels() -> Vec<mictrace_proto::ChannelSnapshot> {
+        vec![
+            mictrace_proto::ChannelSnapshot::new(
+                1,
+                "Anna".into(),
+                mictrace_proto::CheckState::Unchecked,
+            ),
+            mictrace_proto::ChannelSnapshot::new(
+                2,
+                "Ben".into(),
+                mictrace_proto::CheckState::Unchecked,
+            ),
+        ]
+    }
+
+    fn meters_snapshot(
+        clock: u64,
+        frames: Vec<mictrace_proto::MeterFrame>,
+    ) -> mictrace_server::net::client_audio::MetersSnapshot {
+        mictrace_server::net::client_audio::MetersSnapshot {
+            clock,
+            batch: mictrace_proto::MeterBatch::new(frames),
+        }
+    }
+
+    #[test]
+    fn network_card_reads_silent_and_stale_with_no_meters_batch_at_all() {
+        let cards = build_network_channel_cards(
+            &wire_channels(),
+            None,
+            None,
+            48_000,
+            &ListenSelection::None,
+            &no_tints(),
+        );
+        assert_eq!(cards.len(), 2);
+        assert_eq!(cards[0].rms_db, FLOOR_DB);
+        assert!(cards[0].stale);
+    }
+
+    #[test]
+    fn network_card_joins_matching_meter_frame_by_wire_channel_id() {
+        let frames = vec![mictrace_proto::MeterFrame {
+            channel: 2,
+            rms_db: -18.2,
+            peak_db: -6.1,
+            clip: true,
+        }];
+        let snapshot = meters_snapshot(1_000_000, frames);
+        let cards = build_network_channel_cards(
+            &wire_channels(),
+            Some(&snapshot),
+            Some(1_000_000),
+            48_000,
+            &ListenSelection::None,
+            &no_tints(),
+        );
+        assert_eq!(cards[1].rms_db, -18.2);
+        assert_eq!(cards[1].peak_db, -6.1);
+        assert!(cards[1].clip);
+        assert!(!cards[1].stale);
+        // Unmatched channel 1 stays silent, not cross-contaminated.
+        assert_eq!(cards[0].rms_db, FLOOR_DB);
+    }
+
+    #[test]
+    fn network_card_dims_when_the_batch_is_older_than_the_stale_threshold() {
+        let snapshot = meters_snapshot(0, vec![]);
+        let cards = build_network_channel_cards(
+            &wire_channels(),
+            Some(&snapshot),
+            Some(10_000_000), // ~208ms of samples at 48kHz behind clock=0... use a bigger gap
+            48_000,
+            &ListenSelection::None,
+            &no_tints(),
+        );
+        // clock=0, estimated now = 10_000_000 samples (~208s) later --
+        // comfortably past the 1s threshold.
+        assert!(cards[0].stale);
+    }
+
+    #[test]
+    fn network_card_listen_state_reflects_the_local_selection() {
+        let cards = build_network_channel_cards(
+            &wire_channels(),
+            None,
+            None,
+            48_000,
+            &ListenSelection::solo(2),
+            &no_tints(),
+        );
+        assert_eq!(cards[0].listen, ListenState::None);
+        assert_eq!(cards[1].listen, ListenState::Soloed);
+    }
+
+    #[test]
+    fn network_card_carries_its_channels_alert_tint() {
+        let mut tints = HashMap::new();
+        tints.insert(2, AlertTint::Peak);
+        let cards = build_network_channel_cards(
+            &wire_channels(),
+            None,
+            None,
+            48_000,
+            &ListenSelection::None,
+            &tints,
+        );
+        assert_eq!(cards[0].alert_tint, None);
+        assert_eq!(cards[1].alert_tint, Some(AlertTint::Peak));
+    }
+
+    #[test]
+    fn listen_selection_to_wire_round_trips_every_shape() {
+        assert_eq!(
+            listen_selection_to_wire(&ListenSelection::None),
+            mictrace_proto::ListenSelection::None
+        );
+        assert_eq!(
+            listen_selection_to_wire(&ListenSelection::solo(12)),
+            mictrace_proto::ListenSelection::Solo(12)
+        );
+        let multi = ListenSelection::multi([(1, 1.0), (2, 0.5)]);
+        let wire = listen_selection_to_wire(&multi);
+        let mictrace_proto::ListenSelection::Multi(mut pairs) = wire else {
+            panic!("expected Multi");
+        };
+        pairs.sort_by_key(|(channel, _)| *channel);
+        assert_eq!(pairs, vec![(1, 1.0), (2, 0.5)]);
+    }
+
+    /// The "wire-selection round-trip" pure-part acceptance (TODO M4.8's
+    /// test list): a grid solo click, run through the exact same
+    /// `apply_solo_mode_click`/`apply_card_click` path server mode already
+    /// uses, produces the `mictrace_proto::Command::Listen` payload the
+    /// client would actually send.
+    #[test]
+    fn solo_click_path_produces_the_right_listen_command_payload() {
+        let selection = apply_solo_mode_click(&ListenSelection::None, 5, true);
+        let command = mictrace_proto::Command::Listen(listen_selection_to_wire(&selection));
+        assert_eq!(
+            command,
+            mictrace_proto::Command::Listen(mictrace_proto::ListenSelection::Solo(5))
+        );
+    }
+
+    #[test]
+    fn timeline_points_from_network_maps_fields_and_places_by_index() {
+        use mictrace_server::net::client_audio::{TimelineRow, TIMELINE_RING_LEN};
+        let rows = vec![
+            TimelineRow {
+                index: 3,
+                clock: 100,
+                point: mictrace_proto::TimelineChannelPoint {
+                    channel: 0,
+                    rms_db: -20.0,
+                    peak_db: -8.0,
+                    fd_score: 42.0,
+                },
+            },
+            TimelineRow {
+                index: 4,
+                clock: 200,
+                point: mictrace_proto::TimelineChannelPoint {
+                    channel: 0,
+                    rms_db: -10.0,
+                    peak_db: -2.0,
+                    fd_score: 90.0,
+                },
+            },
+        ];
+        let mut out = Vec::new();
+        timeline_points_from_network(&rows, &mut out);
+        assert_eq!(out.len(), TIMELINE_RING_LEN);
+        // Newest index (4) is 1 behind `end` (5) so it lands on the right
+        // edge; index 3 is 2 behind, one slot to its left.
+        assert_eq!(
+            out[TIMELINE_RING_LEN - 2],
+            TimelinePoint {
+                rms_db: -20.0,
+                peak_db: -8.0,
+                fd_score: 42.0,
+            }
+        );
+        assert_eq!(
+            out[TIMELINE_RING_LEN - 1],
+            TimelinePoint {
+                rms_db: -10.0,
+                peak_db: -2.0,
+                fd_score: 90.0,
+            }
+        );
+    }
+
+    #[test]
+    fn timeline_points_from_network_young_window_pads_left_and_keeps_newest_at_right_edge() {
+        // A freshly connected/reconnected client has only received a
+        // handful of rows — the window must still come back
+        // TIMELINE_RING_LEN long, with the unrecorded past on the left
+        // reading as silence and the newest row landing on the right edge
+        // (index end - 1), never compacted toward the left.
+        use mictrace_server::net::client_audio::{TimelineRow, TIMELINE_RING_LEN};
+        let rows: Vec<TimelineRow> = (0..3)
+            .map(|i| TimelineRow {
+                index: i as u64,
+                clock: i as u64,
+                point: mictrace_proto::TimelineChannelPoint {
+                    channel: 0,
+                    rms_db: -20.0,
+                    peak_db: -10.0,
+                    fd_score: 10.0 + i as f32,
+                },
+            })
+            .collect();
+        let mut out = Vec::new();
+        timeline_points_from_network(&rows, &mut out);
+        assert_eq!(out.len(), TIMELINE_RING_LEN);
+        assert!(out[..TIMELINE_RING_LEN - 3]
+            .iter()
+            .all(|p| *p == SILENT_TIMELINE_POINT));
+        assert_eq!(out[TIMELINE_RING_LEN - 3].fd_score, 10.0);
+        assert_eq!(out[TIMELINE_RING_LEN - 2].fd_score, 11.0);
+        assert_eq!(out[TIMELINE_RING_LEN - 1].fd_score, 12.0);
+    }
+
+    #[test]
+    fn timeline_points_from_network_index_gap_reads_as_silent_point_not_compacted() {
+        // A lost 1 Hz TimelineBatch datagram must show up as a silent gap
+        // at its own position in the window, not vanish and shift every
+        // later point one slot to the left (which would compact the time
+        // axis exactly like the bug this task fixes).
+        use mictrace_server::net::client_audio::{TimelineRow, TIMELINE_RING_LEN};
+        let missing_index = 150u64;
+        let rows: Vec<TimelineRow> = (1..=TIMELINE_RING_LEN as u64)
+            .filter(|&i| i != missing_index)
+            .map(|i| TimelineRow {
+                index: i,
+                clock: i,
+                point: mictrace_proto::TimelineChannelPoint {
+                    channel: 0,
+                    rms_db: -20.0,
+                    peak_db: -10.0,
+                    fd_score: i as f32,
+                },
+            })
+            .collect();
+        let mut out = Vec::new();
+        timeline_points_from_network(&rows, &mut out);
+        assert_eq!(out.len(), TIMELINE_RING_LEN);
+        // Window spans indices 1..=TIMELINE_RING_LEN, so index i sits at
+        // position i - 1.
+        assert_eq!(
+            out[(missing_index - 1) as usize],
+            SILENT_TIMELINE_POINT,
+            "lost datagram's slot must read silent, not be skipped"
+        );
+        assert_eq!(out[0].fd_score, 1.0);
+        assert_eq!(
+            out[TIMELINE_RING_LEN - 1].fd_score,
+            TIMELINE_RING_LEN as f32
+        );
+        assert_eq!(
+            out[(missing_index - 2) as usize].fd_score,
+            missing_index as f32 - 1.0
+        );
+        assert_eq!(
+            out[missing_index as usize].fd_score,
+            missing_index as f32 + 1.0
+        );
+    }
+
+    #[test]
+    fn timeline_points_from_network_empty_input_yields_full_silent_window() {
+        // Visually identical to a server session too young to have
+        // recorded anything yet (`LatestTimeline::new`'s all-silent init).
+        use mictrace_server::net::client_audio::TIMELINE_RING_LEN;
+        let mut out = Vec::new();
+        timeline_points_from_network(&[], &mut out);
+        assert_eq!(out, vec![SILENT_TIMELINE_POINT; TIMELINE_RING_LEN]);
+    }
+
+    #[test]
+    fn timeline_points_from_network_fd_amplitudes_matches_full_window_shape() {
+        // A full TIMELINE_RING_LEN of received rows with no gaps is the
+        // steady state `NetworkTimeline` reaches once connected that
+        // long — the exact same fixed length
+        // `LatestTimeline::snapshot_channel` always hands `fd_amplitudes`
+        // in server mode. Feeding the client-rebuilt window and an
+        // equivalent hand-built server-shaped window through
+        // `fd_amplitudes` at the same width must produce identical output
+        // — proving the client path is index-aligned and full-length, not
+        // a compacted stretch, once `fd_amplitudes` re-decimates it.
+        use mictrace_server::net::client_audio::{TimelineRow, TIMELINE_RING_LEN};
+        let rows: Vec<TimelineRow> = (0..TIMELINE_RING_LEN as u64)
+            .map(|i| TimelineRow {
+                index: i,
+                clock: i,
+                point: mictrace_proto::TimelineChannelPoint {
+                    channel: 0,
+                    rms_db: -20.0,
+                    peak_db: -10.0,
+                    fd_score: (i % 17) as f32,
+                },
+            })
+            .collect();
+        let mut client_points = Vec::new();
+        timeline_points_from_network(&rows, &mut client_points);
+
+        let server_points: Vec<TimelinePoint> = rows
+            .iter()
+            .map(|row| TimelinePoint {
+                rms_db: row.point.rms_db,
+                peak_db: row.point.peak_db,
+                fd_score: row.point.fd_score,
+            })
+            .collect();
+
+        let width_px = 64;
+        let mut client_out = Vec::new();
+        let mut server_out = Vec::new();
+        fd_amplitudes(&client_points, width_px, &mut client_out);
+        fd_amplitudes(&server_points, width_px, &mut server_out);
+        assert_eq!(client_out, server_out);
     }
 }

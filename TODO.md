@@ -900,25 +900,593 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
 
 ## M4 — Network: server + desktop clients (spec/07 §M4, spec/03)
 
-- [ ] **M4.1** `proto`: `Command`/`Event` enums (03 §3.3 incl. `AckAlert` verdict +
+- [x] (2026-07-20) **M4.1** `proto`: `Command`/`Event` enums (03 §3.3 incl. `AckAlert` verdict +
       `MarkFault`), postcard codecs, `proto_ver`, round-trip + backward-compat tests
-- [ ] **M4.2** QUIC server (quinn): control streams + unreliable datagrams, one port
+      _(New modules `error`/`framing`/`types`/`delta`/`command`/`event` in
+      `mictrace-proto`; deps stay serde + postcard + thiserror only (dep tree
+      verified clean). Because proto is a leaf, `types.rs` defines wire mirrors of
+      the engine/core domain types rather than importing them — each doc comment
+      names exactly what it mirrors (`ChannelId = u16`, `SampleTime`/`AlertId` =
+      u64, all matching core; `ListenSelection::Multi` is `Vec<(ChannelId, f32)>`
+      instead of the engine's `HashMap<u32, f32>` for deterministic wire bytes;
+      engine's `u32` channel indices narrow to the wire `u16`, lossless at ≤128
+      ch); `From`/`TryFrom` glue to the real types is deliberately M4.5's job.
+      Placeholder ids (`SnapshotId`, `ActorId`, `MicAssetId`, `NotebookEntryId`,
+      `ClientName = String`) follow `mictrace_core::alerts`/`marked_events`'s
+      established convention for entities that land M5.x. `PROTO_VER: u16 = 1`.
+      Every public enum `#[non_exhaustive]`; growth-prone wire structs too (each
+      with a `new()` since the attribute blocks external struct literals).
+      Framing per 03 §3.2: 4-byte LE u32 length prefix + `FrameDecoder`
+      tolerating arbitrary chunk boundaries, 16 MiB cap rejected before
+      allocation; datagrams are a postcard `DatagramHeader{seq, clock}` +
+      payload, with wrapping serial-number `is_stale` (full jitter policy is
+      M4.6). `StateDelta` is a tagged envelope `{kind: u16, payload: Vec<u8>}` —
+      postcard isn't self-describing, so the envelope always decodes and an
+      unrecognized `kind` surfaces as skippable `DeltaPayload::Unknown` instead
+      of a stream-killing error (spec/03's "wrap deltas in tagged bytes").
+      `StateSnapshot` v1 scoped to what core has today (channels/patch/open
+      alerts/marked events), each absence documented with the M5.x task that
+      lands it. spec/03 §3.3 gained a "Wire details (v1)" block documenting the
+      concretized framing/envelope/snapshot scope (X.5). 43 proto tests:
+      per-variant round-trips, framing split/partial/oversize cases, wraparound
+      staleness, unknown-delta-kind tolerance, and frozen golden-byte tests for
+      representative Command/Event encodings (a diff there = wire break =
+      `PROTO_VER` bump). Unused pre-staged `serde_json` dev-dep dropped.
+      Implemented by a Sonnet 5 subagent; wire-mirror claims verified against
+      the real engine/core types at review.)_
+- [x] (2026-07-20) **M4.2** QUIC server (quinn): control streams + unreliable datagrams, one port
       (03); TLS self-signed + TOFU
-- [ ] **M4.3** Pairing: 6-digit code display, client TOFU store, paired-clients list +
+      _(New `mictrace_server::net` module tree (`mod`/`identity`/`registry`/
+      `connection`/`error`): `NetworkServer` owns a dedicated 2-worker tokio
+      runtime (spec/01's [T3]) spawned/shut down as an opaque handle from the
+      UI thread, same convention as `CaptureHost`; binds one UDP port (default
+      48620, `--port=N`/`--no-network` CLI flags), bind failure surfaced, never
+      a panic. `ServerIdentity` persists only the *keypair* (PEM, platform
+      config dir via `directories` — spec/01 §Configuration's documented
+      location, first actual use; owner-only 0600 on unix) and mints a fresh
+      self-signed cert from it each start — the TOFU/mDNS pin is the SHA-256
+      *SPKI* fingerprint (public key alone), stable across restarts by
+      construction; a corrupt persisted key is a hard error, never silently
+      regenerated (that would invalidate every paired client's pin with no
+      signal). Per-connection task: first frame must be Hello, proto_ver
+      gate, refusals via QUIC application close codes (1 = version too old,
+      2 = protocol violation — no new Event variant needed, keeping M4.1's
+      wire frozen); accepted clients get `Welcome` with an empty-but-valid
+      `StateSnapshot::default()` (population is M4.5) + real session
+      sample_rate; Ping→Pong wired through a `ClockSource` trait
+      (`PlaceholderClock` today, real tick-thread sample clock lands M4.7);
+      other commands decode + log, dispatch is M4.5/M4.9; the M4.3 pairing
+      gate's exact insertion point is doc-marked between the proto_ver check
+      and Welcome. A malformed frame from a peer can never panic the server —
+      it logs and drops that one connection. `ClientRegistry`
+      (`Arc<Mutex<HashMap>>`, id-sorted snapshots) feeds X.4's Diagnostics
+      client-list slot live (count + name/kind/addr, or an honest status line
+      for --no-network/identity-failure/bind-failure), and carries the
+      datagram send path (`send_datagram`/`broadcast_datagram` with proto's
+      `DatagramHeader`; broadcast is best-effort per §3.7's "a slow client
+      only hurts itself"). Deps added to workspace/server only: tokio, quinn,
+      rustls(ring), rcgen, directories, bytes, sha2 — engine/proto dep trees
+      verified still clean. 6 loopback integration tests over real QUIC
+      (Hello→Welcome, version refusal, non-Hello refusal, Ping→Pong,
+      datagram round-trip, disconnect-clears-registry; ephemeral ports, no
+      sleeps for correctness) + 12 unit tests (fingerprint
+      stability/uniqueness/corruption, registry edges, clock). Implemented by
+      a Sonnet 5 subagent; review added the 0600 key-file permission
+      hardening and a clippy manual_map fix.)_
+- [x] (2026-07-20) **M4.3** Pairing: 6-digit code display, client TOFU store, paired-clients list +
       revoke + per-client permissions (listen/mark/edit) in Settings (03, 05 §5.9)
-- [ ] **M4.4** mDNS announce (`_mictrace._udp.local`) + client-side browse/connect UI
-- [ ] **M4.5** State sync: `Welcome{StateSnapshot}` + `StateDelta` broadcast; server's
+      _(Design decision the spec left open, made at review: **client identity is a
+      client-side TLS certificate** (mutual self-signed TLS) — `Hello{proto_ver,
+      name, kind}` deliberately carries no identifier and a name string is
+      spoofable, so the revocable paired-clients list is keyed by the SHA-256
+      SPKI fingerprint of the client's cert, reusing M4.2's exact
+      restart-stable-keypair mechanism (factored into a shared
+      `net/tls_identity.rs`; client side is `net/client.rs::ClientIdentity`,
+      `client_identity.pem`). The server's TLS layer accepts *any* client cert
+      (dangerous-verifier pattern, doc-marked as the design, not an oversight);
+      trust is decided at the application layer against the store. Wire:
+      `Command::Pair{code}` + `Event::PairRequired` appended at the END of their
+      enums — v1 is unreleased (one branch, never shipped) so this is an
+      in-place amendment, PROTO_VER stays 1, and M4.1's frozen golden-byte
+      tests pass UNMODIFIED (all prior variant indices untouched); rationale
+      recorded in spec/03's wire-details block. Pairing gate (connection.rs, at
+      M4.2's doc-marked insertion point): known fingerprint → `touch`
+      (name/kind/last-seen refreshed, operator permission edits preserved) →
+      silent Welcome; unknown → 6-digit code (`rand::random_range`, zero-padded)
+      + `PendingPairing` published for the UI + parked wait — 60 s timeout, 3
+      attempts, `oneshot` operator-cancel — then `pair()` + Welcome or close
+      `PAIRING_FAILED=3`; pending entry removed on every exit path. Revocation
+      effective at next connect AND proactively closes a live revoked client
+      (`ClientRegistry::close_by_fingerprint`, close code `REVOKED=4`; the
+      non-atomic revoke/handshake race is doc-noted as acceptable v1). Stores:
+      `net/pairing.rs` (`paired_clients.json`) + `net/tofu.rs`
+      (`tofu_servers.json`) over a shared `net/persist.rs` atomic temp+rename
+      JSON helper, `#[serde(default)]` forward-tolerant; `Permissions{mark,
+      edit}` — listen is not even a stored field, `listen()` returns
+      `const true` (nothing, including a hand-edited file, can flip it).
+      `TofuVerifier` pins the server SPKI on reconnect (mismatch = hard TLS
+      failure before any app data; real signature verification retained, so a
+      MITM can't claim a pinned SPKI without the key) or trust-on-first-use
+      for a first connect, with `observed_fingerprint_hex` persisted only
+      after successful *pairing*, never after a mere handshake. Desktop:
+      new `network_settings.rs` (alerts_panel-style pure view-model +
+      `Vec<NetworkAction>` return) rendering pending requests (code in large
+      monospace + Cancel), paired rows (fingerprint prefix, last-seen,
+      listen-disabled-checked/mark/edit, Revoke), and the server's own
+      fingerprint; store loaded once at app startup so the list works with no
+      session running. Permission ENFORCEMENT deliberately not wired — M4.9.
+      spec/03 §3.1/§3.3 + spec/05 §5.9 updated in the same PR (X.5). 39 new
+      tests (proto round-trips, persist/pairing/tofu/peer-cert/client units,
+      5 loopback integration: pair-success, wrong-code×3, pre-seeded silent
+      welcome, revoked re-prompt, TOFU-mismatch handshake failure, 6 desktop
+      view-model); M4.2's 6 loopback tests updated for require-client-cert.
+      Implemented by a Sonnet 5 subagent (resumed once after a mid-task
+      connection drop); security-path review (gate exit paths, verifier
+      signature checks, TOFU-persist timing) by Fable.)_
+- [x] (2026-07-20) **M4.4** mDNS announce (`_mictrace._udp.local`) + client-side browse/connect UI
+      _(New `net/mdns.rs`: `MdnsAnnounce` wraps `mdns_sd::ServiceDaemon` (own
+      background thread, no tokio needed — held alongside `NetworkServer`'s
+      runtime, registered in `spawn`, unregistered first in `shutdown`); TXT
+      records ver/name/chn/cert per spec/03 §3.1, built/parsed by pure
+      unit-tested helpers shared with the desktop browse UI, garbage-tolerant
+      so a hostile/out-of-date LAN peer can't crash discovery. Announce
+      failure is surfaced-but-nonfatal (`MdnsStatus` in Diagnostics), same
+      convention as a bind failure. `name` = machine hostname
+      (`sysinfo::System::host_name`, already a dep) — no show/project-name
+      concept exists in core yet; doc-noted scope cut, as is no live TXT
+      re-announce when the channel count changes mid-session.
+      New `net/client_session.rs` (deliberately M4.8's foundation):
+      `ClientSession` owns its own tokio runtime as an opaque UI-thread
+      handle (the `NetworkServer` shape), drives Hello → (PairRequired →
+      operator-typed `Command::Pair` →) Welcome, exposes
+      Connecting/PairingRequired/Connected/Failed/Closed snapshots; QUIC
+      app-close codes 1–4 mapped to operator-readable reasons, with a real
+      select!-race fix — a read error can beat `connection.closed()`, so it
+      falls back to `close_reason()` rather than losing the close code to a
+      generic "connection lost". TOFU pin policy in one place
+      (`resolve_verifier`): pinned only when the mDNS-advertised cert
+      fingerprint is already in the store; manual host:port entry never
+      consults the store (no advertised cert); observed fingerprint persisted
+      via `TofuStore::remember` only after a genuine first *pairing* (state
+      passed through PairingRequired), honoring tofu.rs's contract — a
+      manual-entry MITM can't get trusted because it can never show the
+      operator its pairing code. Disconnect = drop (bounded runtime
+      shutdown). Events past Welcome/PairRequired logged + dropped
+      (M4.5/M4.8 consume them). New desktop `connect_window.rs` (+ Connect
+      toolbar button, deferred viewport per §5.1): live mDNS browse list
+      (name/address/channels + version-mismatch warning per spec's
+      "warn before connecting"), manual host:port fallback, pairing-code
+      entry when PairingRequired, Connected info + Disconnect, Failed +
+      reason; one `ClientSession` at a time, new connect drops the old. 29
+      new tests: 11 mdns unit (TXT build/parse/garbage/mismatch/hostname
+      sanitize), 5 client_session unit (close-code map, verifier policy), 4
+      loopback integration via real `ClientSession` (pair-success + TOFU
+      persist, wrong-code-exhausted, pre-paired pinned, version-refusal
+      reason), 8 connect-window view-model, 1 #[ignore]d real-multicast
+      round-trip (CI containers often block multicast — manual run only).
+      spec/05 §5.1/§5.9 updated; spec/03 untouched (already accurate).
+      Implemented by a Sonnet 5 subagent; reviewed by Fable.)_
+- [x] (2026-07-20) **M4.5** State sync: `Welcome{StateSnapshot}` + `StateDelta` broadcast; server's
       own UI uses the identical command path (04 §4.6); state-hash desync check
-- [ ] **M4.6** Audio streaming: per-listener Opus encode (48 kHz, RESTRICTED_LOWDELAY,
+      _(Design decision at review: state sync rides the **control stream** in v1
+      (spec/03 §3.2 table amended per X.5, with the original server-initiated
+      uni stream noted as a future optimization once the snapshot grows) —
+      control traffic is a handful of KB even at 128 channels. The M4.1-deferred
+      conversion glue landed in a new `mictrace_core::wire` module (core already
+      depended on proto since M0's workspace wiring, so every consumer of both
+      type systems gets it for free): per-field core→proto conversions for
+      alerts/marked events/channels/patch, `fault_class_from_proto` returning
+      `Option` for future wire variants, `build_state_snapshot` with canonical
+      id-sorted ordering so logically-equal states produce byte-identical
+      postcard encodings, and `state_hash` = SHA-256 over that encoding
+      truncated to a LE u64 (a change detector, not a security boundary —
+      doc'd, with a golden-value test pinning it). Ownership stays on the UI
+      thread: connection.rs pushes decoded Commands into a bounded
+      `CommandInbox` (cap 256, drop-newest-with-warn, never blocks the
+      runtime); `MictraceApp::dispatch_command(CommandOrigin::{Server,
+      Client(id)}, Command)` drains it every frame — the ONE chokepoint,
+      with M4.9's permission-check insertion point doc-marked at its top.
+      Server UI now routes its own mutations through the identical path per 04
+      §4.6: alerts-panel Ack/Dismiss/Ack-all → `Command::AckAlert`, timeline
+      Create-mark → `Command::MarkFault`, patch-editor rename →
+      `Command::EditChannel` (eager text-field mutation kept for
+      responsiveness + lagged command trail, doc'd); patch-table edits have no
+      Command in spec's excerpt (device-input mapping is server-hardware-bound
+      — doc'd) so they broadcast `PatchChanged` directly; server-side alert
+      lifecycle transitions from `evaluate_alerts` broadcast `AlertUpdated` so
+      every fire/ack/dismiss/clear reaches clients. Apply semantics: illegal
+      alert transitions are logged no-ops toward the network (no failure-reply
+      variant in v1); MarkFault's `note` dropped until Notebook (M5.11);
+      Listen stored per-client on the registry entry for M4.6's per-listener
+      encode, no delta (another client's selection isn't shared state);
+      SetMicCheck/AddNote/RecallSnapshot/RequestReplay decode + log with their
+      landing milestones named. Broadcast: per-client bounded outbound
+      `mpsc::Sender<Event>` (cap 256) on the registry entry, drained by a new
+      control_loop select! arm; a full queue closes that client
+      (PROTOCOL_VIOLATION) per §3.7's "a slow client only hurts itself".
+      `Welcome` now carries the real snapshot via a `SharedSnapshot`
+      latest-wins mailbox the app republishes every frame (cheap at ≤128 ch,
+      doc'd); `DeltaPayload::StateHash` (new `delta_kind::STATE_HASH = 6`,
+      purely additive — M4.1 golden-byte tests pass unmodified) broadcast
+      every 5 s. `ClientSession` grew a `ClientMirror`: applies
+      Welcome/Delta to a mirrored snapshot, recomputes the hash on every
+      StateHash delta, sets a `desynced` flag + warn on mismatch (v1 remedy =
+      M4.8's reconnect logic, doc'd); meters/timeline datagrams stay
+      M4.6/M4.8. ~49 new tests: 15 wire-conversion (incl. canonical-ordering
+      and hash determinism/sensitivity/golden), 21 loopback integration
+      (Welcome carries seeded state, cross-client AlertUpdated broadcast,
+      mirror equality, hash match + deliberate-corruption desync, listen
+      storage), 12 pure dispatcher units, proto StateHash round-trip. 682
+      workspace tests green. Implemented by a Sonnet 5 subagent; reviewed by
+      Fable.)_
+- [x] (2026-07-20) **M4.6** Audio streaming: per-listener Opus encode (48 kHz, RESTRICTED_LOWDELAY,
       64 kbps default) over datagrams; client jitter buffer (2–4 frames adaptive) +
       concealment counting (03)
-- [ ] **M4.7** Clock sync: Ping/Pong EWMA offset; client renders meter/timeline frames
+      _(`DatagramHeader` gained `kind: u8` (`datagram_kind::{AUDIO=1, METERS=2,
+      TIMELINE=3}` — the latter two reserved for M4.7); another in-place
+      amendment of unreleased v1, recorded in spec/03's wire details (X.5);
+      M4.1 golden-byte tests byte-for-byte unmodified. New
+      `mictrace-server::audio_stream` (deliberately at the crate root, NOT
+      under `net/` — net's own doc bars the tick thread from touching it):
+      `ClientAudioTaps`, one tap per Welcome'd client = `ListenSelection` (now
+      the single source of truth — the registry's duplicate storage removed) +
+      pre-allocated mix scratch + a reused `mictrace_engine::ring::SampleRing`
+      (4096 frames ≈ 85 ms headroom, 16 KiB/client). `mix_tick` runs on the
+      engine tick right after blocks drain: brief O(taps) lock (the M1.6
+      patch-fan-out precedent), per-tap mono sum per selection through the
+      exact `mixbus::soft_clip` kernel the local mix uses (reused, not
+      re-derived; mono per spec §3.4's downmix), zero allocation on the tick
+      thread (all buffers created in `insert` on the connection task's tokio
+      worker), empty-table sessions pay one cheap lock. `mictrace-engine`
+      itself untouched — no bench/miri re-run needed. Encoder
+      (`net/audio_encode.rs`): one T3 task per client, 20 ms cadence, pops
+      960 samples (silence-padding short reads), `opus` crate (isolated in
+      `audio_codec.rs`; `audiopus_sys` vendors libopus via cmake —
+      `.cargo/config.toml` sets `CMAKE_POLICY_VERSION_MINIMUM=3.5` since
+      libopus's bundled CMakeLists predates CMake 4's floor), 48 kHz mono
+      RESTRICTED_LOWDELAY, bitrate from `NetworkConfig::bitrate_bps` (default
+      64 000, clamped 32k–128k; Settings-UI knob deferred, doc-noted); send
+      failures logged-and-dropped per §3.7 ("its Opus stream pauses"); clock
+      is a per-connection monotonic sample counter until M4.7 unifies with
+      the real engine clock (doc'd). Client (`net/jitter.rs` +
+      `net/client_audio.rs`): pure seq-keyed `JitterBuffer` — target depth 2,
+      grows by 1 (cap 6) when an arrival's reorder distance exceeds current
+      depth, shrinks by 1 (floor 2) after 50 consecutive concealment-free
+      pops; `Frame`/`Missing`/`Empty` pop outcomes, stale/duplicate drops via
+      the wrapping-seq check, counters (concealments/late drops/depth)
+      surfaced in session stats for M4.10's "< 1 conceal/min" gate and M4.8's
+      UI. One receive+decode task per session (20 ms paced pop → Opus decode,
+      PLC via `decode(None)` on Missing/Empty) filling an `AudioOut`
+      `SampleRing` pull API — nothing plays it yet (M4.8 wires cpal output).
+      Unknown datagram kinds logged + dropped. Tests: mix-parity vs mixbus
+      reference (trim + soft-clip cases), live tick-loop tap-fill integration
+      (M3.15's convention), encoder round-trip (sine encode→decode
+      correlation) + bitrate clamp, jitter-buffer unit suite (reorder, gap →
+      conceal count, underrun, duplicate/stale, adaptation, wrap), and a full
+      loopback end-to-end (real engine_thread → NetworkServer → ClientSession
+      → non-silent decoded PCM, zero conceals once steady; suite re-run 8×
+      for flakiness). One pre-existing datagram test fixed for the now-always-on
+      encoder traffic. 137 server lib + 22 integration tests. Implemented by
+      a Sonnet 5 subagent; reviewed by Fable.)_
+- [x] (2026-07-20) **M4.7** Clock sync: Ping/Pong EWMA offset; client renders meter/timeline frames
       on the server sample clock (03)
-- [ ] **M4.8** Desktop client mode: `--connect <host>`, engine-fed views render
+      _(Real server sample clock: `engine_thread::EngineClock` (`Arc<AtomicU64>`,
+      Relaxed — doc'd why no happens-before is needed) publishing the tick
+      loop's existing `live_edge` every tick; implements `net::ClockSource`,
+      replacing `PlaceholderClock` in app.rs (placeholder kept as a test/dev
+      stand-in). M4.6's audio-encoder monotonic counter unified onto it:
+      audio datagram `clock` = `now - FRAME_SAMPLES` (documented one-frame
+      back-off approximating the frame's first-sample time; monotone by
+      construction, verified in a loopback test averaging ~960/frame).
+      Meter/timeline broadcast: new `net::broadcast` T3 task
+      (`spawn_meter_timeline_broadcast`, a separate call from `spawn` so
+      loopback tests without live meter handles are unaffected — doc'd):
+      kind=METERS every ~33 ms from `LatestMeters`, kind=TIMELINE every 1 s
+      from `LatestTimeline`, both skipped entirely when the registry is
+      empty; payload is the BARE postcard `MeterBatch`/`TimelineBatch`
+      (reviewer's call — the datagram kind byte already discriminates, the
+      Event wrapper would waste bytes; recorded in spec/03's wire details per
+      X.5). Client: `net::clock_sync::ClockEstimator` (pure) — RTT +
+      symmetric-latency midpoint anchor `(local_micros, server_samples)`,
+      EWMA α=1/8 (RFC 6298 convention), first-sample fast start, and the
+      subtle-but-load-bearing detail that the prior anchor is extrapolated
+      forward to the new exchange's midpoint before blending (so the EWMA
+      compares two readings of the same instant); `server_clock_now`
+      extrapolates at sample_rate between heartbeats. `ClientSession` sends
+      `Ping` every 2 s (one timer serves both §3.7's heartbeat and §3.5's
+      clock sync, doc'd); 3 consecutive missed pongs → `link_lost: bool` on
+      the Connected state (reconnect flow itself is M4.8, doc-noted).
+      Client-side consumption in the existing datagram loop: per-kind
+      last-seen seq + `is_stale` drop, `NetworkMeters` (latest-wins) +
+      `NetworkTimeline` (bounded 300 rows/channel ≈ 5 min @ 1 Hz — fixed
+      constant since Welcome carries no window field, doc-noted scope cut),
+      every row carrying its server-clock timestamp for M4.8's UI to render
+      via the estimator. No UI painting in this task. ~25 new tests incl. the
+      genuinely rigorous asymmetric-jitter EWMA-damping test (alternating
+      slow-leg direction, asserting per-step error movement stays under a raw
+      re-estimate's full flip), live tick-loop clock advancement, loopback
+      meters/timeline reception with clock sanity, audio-clock monotonicity
+      (re-run 5×). `mictrace-engine` untouched (no bench needed).
+      Implemented by a Sonnet 5 subagent; reviewed by Fable.)_
+- [x] (2026-07-20) **M4.8** Desktop client mode: `--connect <host>`, engine-fed views render
       network frames; reconnect restores selection < 3 s (05 §5.1, 07 §M4)
-- [ ] **M4.9** Command permission enforcement server-side + graceful deny UX
+      _(Mode model: client mode is presentation state driven by an active
+      `ClientSession` (`--connect host[:port]` is CLI sugar starting one at
+      launch); server-mode start and client-mode connect each refuse while
+      the other runs — one mode at a time in v1, enforced at both
+      chokepoints. Views: channel grid renders from `ClientMirror` (names) +
+      `NetworkMeters` (rms/peak/clip, dimmed when the latest batch's clock
+      falls > 1 s behind the estimated server now) + `NetworkTimeline` fd
+      sparkline through the same `viewmodel::fd_amplitudes` path server mode
+      uses (reverse wire→core conversions added to `core::wire`); no
+      waveform row (not streamed, doc'd); alerts panel reuses
+      `alerts_panel::show` against mirror alerts with Ack/Dismiss sending
+      `Command::AckAlert` and NO optimistic local mutation (spec/04 §4.6's
+      "optimistic edits are dropped" philosophy — the row updates when the
+      broadcast AlertUpdated lands); solo clicks send `Command::Listen`
+      (accent ring reflects the locally-owned selection); Timeline/scrub/
+      mark/patch-editor stay server-mode-only (no client-side replay ring;
+      RequestReplay/uni-stream unimplemented — doc'd); Diagnostics shows
+      connection state, RTT, estimated server clock, jitter stats
+      (concealments visible for M4.10's < 1 conceal/min gate), desync flag.
+      Audio: new `client_output.rs` opens a cpal output stream
+      (thread-local, capture.rs's !Send convention) pulling `AudioOut`
+      dual-mono, silence on underrun, 48 kHz required (resampling out of
+      scope, doc'd). Reconnect: `ClientSession` rewritten around a
+      `supervise()` loop — attempts classified
+      OperatorDisconnect/Terminal (close codes 1–4)/Retryable (code 0 =
+      server restart, read errors, link_lost, desync — the last two
+      proactively close and retry, giving M4.5's desync flag and M4.7's
+      link_lost their spec'd remedies); retry only after having reached
+      Connected at least once (a first-connect failure still fails fast),
+      backoff 250 ms→500 ms→1 s capped, TOFU-pinned silent reconnects; last
+      Listen selection preserved and re-sent right after the fresh Welcome.
+      Epoch guard: every fresh Welcome re-seeds the mirror and resets
+      meters/timeline/clock-estimator/jitter state ("a fresh Welcome IS the
+      epoch signal" — Welcome has no explicit epoch field; doc'd).
+      **Measured reconnect: ~262–269 ms over 5 runs** (dominated by the
+      250 ms first backoff), far under the 3 s acceptance; server-side tap
+      selection verified equal to the pre-kill selection after restart.
+      Also fixed a latent pre-existing bug: `ClientSession::drop` now
+      actively joins the background task instead of relying on
+      `shutdown_timeout` to let cancellation be observed. Accepted minor
+      gap: `AudioOut`'s ring isn't cleared on reconnect (≤ tens of ms of
+      stale audio), doc'd. 50 new tests (view-model mapping, wire-selection
+      round-trip, reconnect-restores-selection, operator-disconnect stays
+      closed, revoked-reconnect stays Failed, epoch reset, dual-mono fill);
+      real audible playback needs M4.10's human soak. ~787 workspace tests
+      green. Implemented by a Sonnet 5 subagent; reviewed by Fable.)_
+- [x] (2026-07-20) **M4.9** Command permission enforcement server-side + graceful deny UX
+      _(Wire: `Event::Denied{permission, detail}` + `#[non_exhaustive]
+      DeniedPermission{Mark, Edit}` appended to unreleased v1 (M4.3/M4.6's
+      amendment precedent, spec/03 updated per X.5; golden-byte tests
+      byte-for-byte unmodified, one new golden added). Deliberately no
+      `Listen` variant — spec §3.6's "listen (always)", structurally
+      unrevocable since M4.3. Decision logic is pure
+      `net/permissions.rs`: `required_permission` maps every Command per
+      §3.6 (listen-level: Listen/RequestReplay/Ping/Hello/Pair; mark:
+      SetMicCheck/AddNote/AckAlert/MarkFault; edit:
+      EditChannel/RecallSnapshot) with unknown future variants failing
+      CLOSED to Edit; `check` treats "permissions unresolvable" (connection
+      just ended, or revoked mid-session) as deny-everything-gated — "can't
+      tell" and "not allowed" get the same answer. Enforcement sits at the
+      top of `dispatch_command` (M4.5's doc-marked insertion point):
+      Server origin bypasses; Client(id) resolves fingerprint →
+      `PairedClientsStore` LIVE at every dispatch (never cached — a
+      Settings→Network permission edit bites on the very next command,
+      loopback-tested); denial sends `Event::Denied` to just that client
+      through its existing outbound queue and returns before any state
+      mutation. Client UX: `DenialTracker` on the session (message +
+      monotonic count + per-kind allowed flags, reset on every fresh
+      Welcome/reconnect); desktop `deny_toast.rs` pure view-model (~5 s
+      auto-expiry, count-driven so rapid denials aren't missed) rendered in
+      the client-mode grid; after the first Mark denial, alert rows hide
+      Ack/Dismiss via the existing `ackable` mechanism (optimistic until
+      first denial; a mid-session grant re-enables on next reconnect —
+      doc'd v1 tradeoff). 30 new tests incl. 5 loopback integration (live
+      store lookup, mid-session permission flip, revoked-mid-session
+      fail-closed, real ClientSession receiving Denied over real QUIC);
+      the "EditChannel produces no server state change" guarantee is
+      covered by app-level mutation tests (Server bypasses, unresolvable
+      Client denied — proven by actual rename/no-rename) since a full
+      network+audio end-to-end needs a real cpal device (doc'd, consistent
+      with M4.5/M4.8's own test split). 822 workspace tests green.
+      Implemented by a Sonnet 5 subagent; reviewed by Fable.)_
 - [ ] **M4.10** ⛔ HUMAN WiFi soak: 4 clients, 30 min, show-grade WiFi — no desync,
       < 1 conceal/min, reconnect < 3 s
+- [x] (2026-07-21) **M4.11** Client FD sparkline: fixed, index-aligned window matching server mode
+      (05 §5.2's client-mode card parity)
+      _(Bug found 2026-07-21: the painting code is shared, but the data windows
+      differ. Server mode's `LatestTimeline::snapshot_channel` always returns the
+      full fixed window (`--replay-seconds` points, silent-filled where history
+      hasn't been recorded), so the card FD sparkline has a constant time scale
+      with now at the right edge. Client mode's `NetworkTimeline` is a compacting
+      `VecDeque` of only the rows actually received — `fd_amplitudes` then
+      stretches however many rows exist across the full row width, so for the
+      first 5 min after connect/reconnect (epoch reset clears the ring) the
+      client's sparkline is time-zoomed relative to the server's, and lost 1 Hz
+      datagrams silently compact the time axis. Fix in the view-model layer
+      (`timeline_points_from_network` or a successor): rebuild a fixed
+      `TIMELINE_RING_LEN`-point window, placing each `TimelineRow` by its absolute
+      `index` with unfilled positions reading as the silent point (fd 0), newest
+      row at the right edge — after which `fd_amplitudes` renders identically in
+      both modes. Pure view-model change + tests; no wire change.
+      Landed 2026-07-21: `timeline_points_from_network` now rebuilds a fixed
+      `TIMELINE_RING_LEN`-point window keyed by absolute row index (newest row
+      pinned to the right edge; index gaps and the young-session left pad read
+      as the silent point), with 5 tests incl. an `fd_amplitudes` parity check
+      against a server-shaped window. Implemented by a Sonnet 5 subagent;
+      reviewed by Fable agents (workflow).)_
+- [x] (2026-07-21) **M4.12** Waveform streaming: `WAVEFORM = 4` datagrams (quantized i8 min/max
+      columns, all channels), client-side column ring, card half-waveform row in
+      client mode (03 §3.2 "Waveform streaming", 05 §5.2's client-mode card parity)
+      _(Closes M4.8's doc'd "no waveform row (not streamed)" gap. Design is fixed
+      in spec/03 §3.2: bare `WaveformBatch { first_column: u64, channels: u16,
+      cols: u8, data: Vec<i8> }` payload (channel-major, dense channel ids,
+      `q = round(clamp(x,−1,1)·127)`), ≤ 2 columns per datagram to stay under the
+      QUIC datagram MTU at 128 channels (~130 kbps/client), per-kind seq, no
+      backfill — fresh Welcome resets the ring and the ~60 s window fills in real
+      time. Pieces: proto (`datagram_kind::WAVEFORM`, `WaveformBatch` +
+      encode/decode + golden-byte tests — in-place v1 amendment, `PROTO_VER`
+      stays 1 per the M4.3/M4.6 precedent, spec/03 already updated per X.5);
+      server (`net/broadcast.rs` third arm polling `LatestWaveforms` newly
+      completed columns by absolute index at the existing ≥30 Hz cadence);
+      client (`net/client_audio.rs` datagram loop handles the kind into a new
+      `NetworkWaveforms` — fixed 60 s per-channel ring addressed by absolute
+      column index like `LatestWaveforms`, NOT a compacting deque (M4.11's
+      lesson), unwritten/lost columns read `{0, 0}`, reset on fresh Welcome);
+      desktop (client-mode grid replaces the "no waveform (remote)" placeholder
+      with the same `card_waveform_amplitudes` paint path server mode uses,
+      dimmed by the meters' > 1 s staleness rule). Tests: proto round-trip +
+      golden bytes + quantization bounds, loopback integration (real
+      engine_thread → NetworkServer → ClientSession, columns arrive
+      index-aligned), epoch-reset case. Timeline/scrub windows stay
+      server-mode-only — replay needs `RequestReplay`, out of scope.
+      Landed 2026-07-21 exactly per the spec/03 §3.2 wire design: proto grew
+      `datagram_kind::WAVEFORM = 4`, bare `WaveformBatch` encode/decode, and
+      `quantize/dequantize_waveform_sample`, with `Event::Waveform` appended
+      last (existing goldens untouched, two new ones added); the server got
+      `LatestWaveforms::columns_since` (short lock hold, end = min across
+      channels, evicted columns read silent) feeding a third ~33 ms broadcast
+      arm with the > 60-column catch-up jump and ≤ 2-column datagrams; the
+      client got `NetworkWaveforms` — a fixed 3600-column (60 s) per-channel
+      ring addressed by absolute index, not a compacting deque (M4.11's
+      lesson) — reset on every fresh Welcome; and the client-mode card's
+      "no waveform (remote)" placeholder became the real half-waveform row on
+      the server-mode paint path, dimmed when stale. Doc-worthy deviations:
+      `NetworkWaveforms::push` is `pub` (unlike its Network* siblings) so the
+      desktop parity test can feed a real instance, and the ring is fixed at
+      60 s to match the card window regardless of the server's
+      `--replay-seconds`. 25 new tests (proto goldens/quantization, server
+      `columns_since`, client ring, an index-alignment loopback, a desktop
+      parity check) plus waveform assertions added to the epoch-reset
+      loopback. Implemented by a Sonnet 5 subagent; reviewed by a three-lens
+      Fable panel (workflow).)_
+- [x] (2026-07-21) **M4.13** Client solo parity: mode-aware selection chokepoint + moded Solo
+      toggle/count badge/keyboard in client mode (05 §5.2 "Client-mode interaction
+      parity")
+      _(Root cause of today's divergence, found 2026-07-21: client-mode card
+      clicks use plain `apply_card_click` (no armed mode, no first-click-
+      exclusive, no double-click revert), the Solo toggle/count-badge block is
+      gated `if !client_mode`, and — worst — every keyboard selection command
+      (`S`, `⇧S`, Space/Enter, ⌘Space, Escape) routes through `set_selection` →
+      `SharedSelection` (the server-engine path) in BOTH modes, so in client mode
+      the keys move the local accent ring but never send `Command::Listen`: the
+      client silently diverges from what the server plays. Fix: one mode-aware
+      chokepoint (e.g. `apply_selection`) that every selection mutation — card
+      clicks, keyboard handlers, the scrub solo+seek pairing — flows through,
+      writing `SharedSelection` in server mode and `set_client_selection` →
+      `Command::Listen` in client mode; `show_network_card` adopts
+      `apply_solo_mode_click` + `resolve_double_click_revert` + the
+      `solo_awaiting_first_click` machinery; the Solo toggle/count badge renders
+      in both modes; disarmed single click / any double-click sets
+      `open_waveform_window` in client mode too (renders once M4.14 lands; both
+      land in this PR). Tests: chokepoint routing per mode, keyboard-transmits-
+      in-client-mode, moded network-card clicks, no server-mode regression.
+      Landed 2026-07-21: `apply_selection` is now the single mode-aware
+      chokepoint every selection mutation flows through (SharedSelection in
+      server mode, `set_client_selection` → `Command::Listen` in client mode),
+      fixing the bug where keyboard selection commands moved the local accent
+      ring but never transmitted; `show_network_card` shares the full moded
+      click machinery via `handle_moded_card_click` and the Solo toggle +
+      count badge render in both modes. 12 new tests, including real-loopback
+      proofs that keyboard, clear-all, and moded card clicks reach the
+      server's audio tap. Implemented by a Sonnet 5 subagent; reviewed by a
+      2-lens Fable panel (workflow).)_
+- [x] (2026-07-21) **M4.14** Per-client replay transport + client-mode Timeline Window: scrub the
+      300 s buffer from a client (03 §3.2 "Per-client replay transport", 05 §5.3
+      client mode)
+      _(Design fixed in spec/03: wire `Command::Transport(TransportCommand)` +
+      `Event::ReplayConfig{window_secs}` (both appended, PROTO_VER stays 1,
+      existing goldens untouched; TransportCommand mirrors the engine type like
+      ListenSelection does); listen-level permission (`permissions.rs` gains an
+      explicit arm — the fail-closed unknown→Edit default must not eat it).
+      Server: NO engine-tick changes — each client's 20 ms encode task (T3) owns
+      a `mictrace_engine::transport::Transport`, drains wire commands queued onto
+      its tap (registry plumbing like Listen's), and per firing sources PCM by
+      `Transport::tick(960, live_edge)` plan: Live → existing tap-ring pop;
+      Replay{start} → `ReplayReader::read_at` per channel of the client's current
+      selection, mixed solo/multi-trim + `soft_clip` (torn seqlock read ⇒ silent
+      frame, doc'd); fades per plan; `NetworkServer::spawn` grows replay-handle
+      plumbing (`ReplayHandle`/reader opener per channel) alongside the clock.
+      Replay audio rides the existing AUDIO datagram path/jitter buffer; header
+      clock stamping unchanged. Client: local `Transport` mirror driven by the
+      same commands against the `ClockEstimator`'s estimated server clock (no
+      server feedback in v1, drift cosmetic, doc'd); `NetworkWaveforms`/
+      `NetworkTimeline` resize to `ReplayConfig.window_secs` on every fresh
+      Welcome (retires M4.7's fixed-const scope cut); `show_waveform_windows`
+      reworked to render from either the server session or the client stores
+      (transport strip from the mirror via `build_transport_strip`; alert/mark
+      markers from the state mirror; scrub click = `Command::Listen` +
+      `Command::Transport(Seek)` through M4.13's chokepoint; Export hidden until
+      M4.15 wires it; drag-select Mark sends `Command::MarkFault`). Tests: proto
+      round-trips + new goldens; encode-task transport unit tests (plan→source
+      selection, replay mix correctness against a scripted ring); loopback
+      seek-and-hear (client seeks, decoded PCM matches a known pattern written
+      into the server replay ring, then Live returns to the live tap); ring
+      resize on ReplayConfig; transport-strip mirror viewmodel tests.
+      Landed 2026-07-21 per the spec/03 design: proto grew `TransportCommand`
+      (ChannelId-free engine mirror) with `Command::Transport` and
+      `Event::ReplayConfig{window_secs}` appended at the enum ends (PROTO_VER
+      stays 1, existing goldens untouched, three new ones added);
+      `permissions.rs` gained the explicit listen-level Transport arm ahead of
+      the fail-closed wildcard. The engine tick is untouched — each client's
+      20 ms encode task owns its own `mictrace_engine::transport::Transport`
+      on the tap (drain-then-tick `plan_frame`), sourcing PCM per plan from
+      the live tap ring or `ReplayReader`-fed `mix_replay_mono`/`_channel`
+      (solo/multi-trim + soft_clip, mirroring `mix_mono`) with the plan's
+      fade applied as a linear in-frame ramp. `NetworkWaveforms`/
+      `NetworkTimeline` resize to `ReplayConfig.window_secs` on every fresh
+      Welcome (fixed consts remain the pre-ReplayConfig fallback). Client
+      mode gets a real Timeline Window (`show_network_waveform_window`)
+      reusing the server closure's pure viewmodel helpers, driven by a local
+      `Transport` mirror ticked per-frame against the `ClockEstimator`'s
+      estimated live edge, with scrub/transport routed through the mode-aware
+      `apply_transport` chokepoint (Export hidden until M4.15). The loopback
+      seek-and-hear test passes end to end: a client seeks back into a
+      tone-then-silence feed, hears loud decoded PCM from the server replay
+      ring, and Live returns it to the (now silent) live tap. 27 new tests.
+      Implemented by a Sonnet 5 subagent; reviewed by a 3-lens Fable panel
+      (workflow).)_
+- [x] (2026-07-21) **M4.15** `RequestReplay` uni streams: lossless replay export + one-shot history
+      backfill (03 §3.2 "Replay bulk transfer + history backfill", 05 §5.3 client
+      mode)
+      _(First uni streams in the codebase. Wire: `UniStreamHeader`
+      `#[non_exhaustive]` proto enum behind a 4-byte LE u32 length prefix —
+      `ReplayAudio{channel, start, samples, sample_rate}` (payload: raw i16 LE
+      mono, the ring's native format, lossless for export) and
+      `HistoryBackfill{window_secs}` (payload: postcard `HistoryBackfillBody` —
+      every channel's retained quantized waveform columns + 1 Hz timeline points
+      with absolute indices); goldens for both. Server: `dispatch_command`'s
+      `RequestReplay` no-op becomes real — clamp to `ReplayReader::valid_range`,
+      stream on a T3 task via `open_uni` (never the tick thread), header reflects
+      the clamped truth, one in-flight request per channel per client (newer
+      supersedes); `HistoryBackfill` sent once right after Welcome/ReplayConfig
+      (retires M4.12's "starts flat" note). Client: one `accept_uni` loop per
+      connection; backfill merges under live datagrams (datagrams win on index
+      collision); replay audio routes to a pending-request table; unknown header
+      kinds drained + dropped (StateDelta-Unknown philosophy). Desktop: Timeline
+      Window Export in client mode pulls the drag-selected range and writes the
+      WAV locally (mono i16 — reuse/factor the engine's WAV writing or hand-roll
+      the 44-byte header). Tests: header goldens; loopback RequestReplay
+      round-trip (received samples byte-equal to a pattern written into the
+      server ring, clamping verified); backfill-populates-rings-on-connect
+      loopback (late joiner sees full history); client WAV export golden file;
+      supersede case.
+      Landed 2026-07-21 per the design above: `UniStreamHeader`
+      (`#[non_exhaustive]`, 4-byte LE length prefix) carries `ReplayAudio`
+      (raw i16 LE mono, lossless) and `HistoryBackfill` (postcard body) as
+      the codebase's first uni streams, goldens for both. `RequestReplay` is
+      real end to end — clamped to `ReplayReader::valid_range`, streamed
+      from a T3 task via `open_uni`, one in-flight request per channel per
+      client with newer superseding via abort. `HistoryBackfill` goes out
+      once right after Welcome/ReplayConfig, merging under live datagrams
+      (live wins on index collision) so late joiners see the full retained
+      window — retiring M4.12's "starts flat" note. The client Timeline
+      Window's Export button pulls the drag-selected range and writes the
+      WAV locally (hand-rolled 44-byte header, engine untouched). 31 new
+      tests. Implemented by a Sonnet 5 subagent; reviewed by a 3-lens Fable
+      panel (workflow).)_
 
 **Gate:** 07 §M4 acceptance (M4.10).
 

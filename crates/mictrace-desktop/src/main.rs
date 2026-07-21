@@ -1,11 +1,14 @@
 mod alerts_panel;
 mod app;
 mod cli;
+mod connect_window;
+mod deny_toast;
 mod fd_capture_store;
 mod keymap;
 mod ltc_window;
 #[cfg(target_os = "macos")]
 mod native_menu;
+mod network_settings;
 mod patch_editor;
 mod settings;
 mod show_file;

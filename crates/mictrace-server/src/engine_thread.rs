@@ -40,6 +40,7 @@ use mictrace_engine::ring::SampleRing;
 use mictrace_engine::tick::{EngineTick, MixTap};
 use mictrace_engine::transport::{TapSource, Transport, TransportCommand, TransportState};
 
+use crate::audio_stream::ClientAudioTaps;
 use crate::capture::OutputRings;
 
 /// Live-editable patch, shared between whatever UI thread owns the patch
@@ -193,6 +194,71 @@ impl LatestWaveforms {
         }
         slot.end
     }
+
+    /// Channel count this window was sized for — `net::broadcast`'s
+    /// `WAVEFORM` arm (TODO M4.12) needs this to reshape [`columns_since`]'s
+    /// flat channel-major `out` buffer back into per-channel slices before
+    /// chunking it into datagrams: the encoded `mictrace_proto::
+    /// WaveformBatch` doesn't carry per-channel ids (spec/03 §3.2), so
+    /// sender and receiver must agree on the same dense `0..channels`
+    /// indexing [`new`](Self::new) established.
+    pub fn channel_count(&self) -> usize {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).len()
+    }
+
+    /// Broadcast-task reader (TODO M4.12, spec/03 §3.2 "Waveform
+    /// streaming"): copies up to `max_cols` newly completed columns
+    /// starting at absolute index `first_column`, for **every** channel,
+    /// channel-major (channel 0's columns, then channel 1's, …), into `out`
+    /// — the exact layout `mictrace_proto::WaveformBatch::data` wants.
+    /// Returns the current end: one past the newest column index every
+    /// channel has completed (the *min* of each channel's own `end`, not
+    /// the max — a column isn't "ready to send" until every channel has
+    /// actually published it; in practice every channel's decimator
+    /// advances on the same tick, so this is exact, not an approximation,
+    /// mirroring [`LatestTimeline::latest_row`]'s identical "channels roll
+    /// over together" note). `max_cols` bounds how many columns are
+    /// actually copied — the caller (`net::broadcast`) chunks those into
+    /// multiple ≤2-column datagrams per spec/03's MTU rule — but the
+    /// returned end reflects the true current end regardless of how much
+    /// `max_cols` truncated, so a caller can still detect (and catch up on)
+    /// a large backlog with a small `max_cols`. `first_column` older than
+    /// what any channel's ring still retains reads as the silent baseline
+    /// `{0.0, 0.0}` (this struct's own eviction convention, same as
+    /// [`snapshot_channel`](Self::snapshot_channel)'s unwritten-slot
+    /// reading) rather than stale wrapped-around ring contents. The lock
+    /// brackets only this O(channels · min(max_cols, pending)) copy — no
+    /// encoding happens while it's held, same short-hold discipline
+    /// [`append`](Self::append) already follows.
+    pub fn columns_since(
+        &self,
+        first_column: u64,
+        max_cols: usize,
+        out: &mut Vec<WaveformColumn>,
+    ) -> u64 {
+        out.clear();
+        let slots = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let end = slots.iter().map(|slot| slot.end).min().unwrap_or(0);
+        let take = end.saturating_sub(first_column).min(max_cols as u64);
+        for slot in slots.iter() {
+            let len = slot.columns.len() as u64;
+            for k in 0..take {
+                let index = first_column + k;
+                // Valid only inside this channel's retained window,
+                // [slot.end - len, slot.end) -- anything else (not yet
+                // published by this channel, or evicted by wraparound)
+                // reads as silence rather than stale ring contents from a
+                // completely different absolute index.
+                let column = if index < slot.end && slot.end - index <= len {
+                    slot.columns[(index % len) as usize]
+                } else {
+                    WaveformColumn { min: 0.0, max: 0.0 }
+                };
+                out.push(column);
+            }
+        }
+        end
+    }
 }
 
 /// A silent, no-fault `TimelinePoint` — what an unwritten [`TimelineSlot`]
@@ -277,6 +343,37 @@ impl LatestTimeline {
         }
         slot.end
     }
+
+    /// The single most-recently-completed 1 Hz row across every channel —
+    /// TODO M4.7's TIMELINE datagram broadcast (`net::broadcast`) wants only
+    /// this one row every second, not a copy of each channel's whole
+    /// retained window (`snapshot_channel`'s cost, worth paying once per
+    /// opened scrub window, not once a second regardless of whether anyone's
+    /// looking). Each channel contributes its own newest point independent
+    /// of the others; a channel that hasn't published anything yet (`end ==
+    /// 0` — never actually reachable once the tick loop is running, since
+    /// every channel's decimator advances every tick, kept here only so this
+    /// can't panic on a session younger than one tick) reads as
+    /// [`SILENT_TIMELINE_POINT`]. The returned index is the highest `end`
+    /// seen across channels — in practice they roll over on the same tick
+    /// (every channel processes the identical block cadence), so this is
+    /// exact, not an approximation.
+    pub fn latest_row(&self) -> (u64, Vec<TimelinePoint>) {
+        let slots = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let index = slots.iter().map(|slot| slot.end).max().unwrap_or(0);
+        let points = slots
+            .iter()
+            .map(|slot| {
+                if slot.end == 0 {
+                    SILENT_TIMELINE_POINT
+                } else {
+                    let len = slot.points.len() as u64;
+                    slot.points[((slot.end - 1) % len) as usize]
+                }
+            })
+            .collect();
+        (index, points)
+    }
 }
 
 /// The local operator's live listen selection. The UI's `UiCommand` path
@@ -295,6 +392,43 @@ impl SharedSelection {
 
     fn get(&self) -> ListenSelection {
         self.0.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+}
+
+/// The server's real sample clock (spec/03-network-protocol.md §3.5: "samples
+/// since engine start," the universal timestamp meters/alerts/timeline/replay/
+/// LTC are all relative to; TODO M4.7 replaces `net::PlaceholderClock` with
+/// this). Publishes the exact same quantity the tick loop already tracks as
+/// `live_edge` (see `spawn`'s loop body) — a lock-free `AtomicU64` mirror of
+/// it rather than a second, independently-incremented counter, so there's
+/// only one definition of "samples since engine start" to keep consistent.
+///
+/// Published every tick, unlike [`LatestTransport`] (which republishes
+/// `live_edge` too, but only at the 30 Hz [`METER_EMIT_INTERVAL`] cadence,
+/// behind a `Mutex`): `net::client_session`'s Pong replies and the
+/// meters/timeline broadcast task (TODO M4.7) both want the freshest
+/// possible reading, not one up to 33 ms stale, and an atomic load is cheap
+/// enough to pay every ~5 ms tick unconditionally.
+#[derive(Clone, Default)]
+pub struct EngineClock(Arc<AtomicU64>);
+
+impl EngineClock {
+    /// Tick-thread side.
+    fn publish(&self, samples: u64) {
+        self.0.store(samples, Ordering::Relaxed);
+    }
+
+    /// `Relaxed` is enough on both sides of this atomic: every reader only
+    /// ever wants "roughly the current sample count for a timestamp" —
+    /// nothing here needs to establish a happens-before relationship with
+    /// any *other* memory this touches, unlike `ring.rs`'s hand-rolled
+    /// index+data pair, where ordering is load-bearing for correctness, not
+    /// just freshness. `net::mod.rs` implements `net::ClockSource` for this
+    /// type (kept out of this module so `engine_thread` doesn't need to
+    /// know `net` exists at all, matching this crate's `net`-module doc
+    /// comment's "tick thread never touches `net`, directly or indirectly").
+    pub fn samples(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
     }
 }
 
@@ -562,6 +696,13 @@ pub fn spawn(
     selection: SharedSelection,
     replay_writers: Vec<Option<ReplayWriter>>,
     transport_control: TransportControl,
+    // Per-client audio taps (spec/01 §threads, TODO M4.6) — moved into
+    // this thread; the caller keeps its own clone (`ClientAudioTaps` is a
+    // shared `Arc`-backed handle) to hand to `NetworkServer::spawn` and to
+    // `net::connection`'s insert/remove path. A session with no connected
+    // clients (or `--no-network`) still passes an empty table here — see
+    // `ClientAudioTaps::mix_tick`'s doc comment for why that's cheap.
+    audio_taps: ClientAudioTaps,
 ) -> (
     EngineThreadHandle,
     LatestMeters,
@@ -571,6 +712,7 @@ pub fn spawn(
     LatestWaveforms,
     LatestFd,
     LatestTimeline,
+    EngineClock,
 ) {
     let meters = LatestMeters::default();
     let meters_for_thread = meters.clone();
@@ -586,6 +728,8 @@ pub fn spawn(
     let pending_impulse_for_thread = pending_impulse.clone();
     let latest_transport = LatestTransport::default();
     let latest_transport_for_thread = latest_transport.clone();
+    let engine_clock = EngineClock::default();
+    let engine_clock_for_thread = engine_clock.clone();
     let stop = Arc::new(AtomicBool::new(false));
     let stop_for_thread = stop.clone();
 
@@ -729,6 +873,17 @@ pub fn spawn(
                 }
                 tick_load_for_thread.record(tick_start.elapsed());
 
+                // Per-client audio taps (spec/01 §threads, spec/02 §2.8,
+                // spec/03 §3.4, TODO M4.6): mix this tick's freshly drained
+                // live blocks into each connected client's mono monitor mix
+                // and push it into that client's ring for the T3 encoder
+                // task to pop. `frames`/`mix`'s borrow of `tick` has already
+                // ended above (their last use was the meter publish/output
+                // loop just before this), so `&tick` is free to reborrow
+                // here -- same pattern the replay-write and FD/decimation
+                // loops below rely on.
+                audio_taps.mix_tick(&tick);
+
                 // Replay write path (spec/02 §2.1): append each channel's
                 // just-drained block. After `run_with` returns, its borrows
                 // have ended, so `channel_block` is free to re-borrow.
@@ -768,6 +923,11 @@ pub fn spawn(
                 }
                 latest_fd_for_thread.publish(&fd_scores);
                 live_edge += block_len as u64;
+                // Published every tick, unconditionally — see
+                // `EngineClock`'s own doc comment for why this doesn't wait
+                // for the 30 Hz `next_meter_emit` gate the way
+                // `LatestTransport` does.
+                engine_clock_for_thread.publish(live_edge);
 
                 next_tick += TICK_INTERVAL;
                 let now = Instant::now();
@@ -794,6 +954,7 @@ pub fn spawn(
         waveforms,
         latest_fd,
         timeline,
+        engine_clock,
     )
 }
 
@@ -909,6 +1070,91 @@ mod tests {
         assert!(out.is_empty());
     }
 
+    #[test]
+    fn latest_waveforms_channel_count_matches_new() {
+        let waveforms = LatestWaveforms::new(5, CARD_WAVEFORM_SECS);
+        assert_eq!(waveforms.channel_count(), 5);
+    }
+
+    #[test]
+    fn columns_since_returns_channel_major_layout_and_end() {
+        let waveforms = LatestWaveforms::new(2, CARD_WAVEFORM_SECS);
+        waveforms.append(0, 0, &[column(-0.1, 0.1), column(-0.2, 0.2)]);
+        waveforms.append(1, 0, &[column(-0.3, 0.3), column(-0.4, 0.4)]);
+
+        let mut out = Vec::new();
+        let end = waveforms.columns_since(0, 10, &mut out);
+        assert_eq!(end, 2);
+        // Channel-major: channel 0's 2 columns, then channel 1's 2.
+        assert_eq!(
+            out,
+            vec![
+                column(-0.1, 0.1),
+                column(-0.2, 0.2),
+                column(-0.3, 0.3),
+                column(-0.4, 0.4),
+            ]
+        );
+    }
+
+    #[test]
+    fn columns_since_caps_the_copy_at_max_cols_but_still_reports_the_true_end() {
+        let waveforms = LatestWaveforms::new(1, CARD_WAVEFORM_SECS);
+        for i in 0..10u64 {
+            waveforms.append(0, i, &[column(-(i as f32), i as f32)]);
+        }
+
+        let mut out = Vec::new();
+        let end = waveforms.columns_since(0, 3, &mut out);
+        assert_eq!(end, 10, "end reflects the true backlog, not the copy cap");
+        assert_eq!(
+            out,
+            vec![column(0.0, 0.0), column(-1.0, 1.0), column(-2.0, 2.0)]
+        );
+    }
+
+    #[test]
+    fn columns_since_reads_evicted_columns_as_silent() {
+        // A 1 s window (60 columns) so eviction is reachable without a huge loop.
+        let waveforms = LatestWaveforms::new(1, 1);
+        let total = 70u64;
+        for i in 0..total {
+            waveforms.append(0, i, &[column(-1.0, 1.0)]);
+        }
+
+        // Column 0 is long since evicted (window only retains the newest 60).
+        let mut out = Vec::new();
+        let end = waveforms.columns_since(0, 5, &mut out);
+        assert_eq!(end, total);
+        assert_eq!(
+            out,
+            vec![column(0.0, 0.0); 5],
+            "columns older than the retained window must read as silent, not stale wrapped data"
+        );
+    }
+
+    #[test]
+    fn columns_since_end_is_the_min_across_channels_not_the_max() {
+        let waveforms = LatestWaveforms::new(2, CARD_WAVEFORM_SECS);
+        waveforms.append(0, 0, &[column(-1.0, 1.0); 10]);
+        waveforms.append(1, 0, &[column(-1.0, 1.0); 4]);
+
+        let mut out = Vec::new();
+        let end = waveforms.columns_since(0, 100, &mut out);
+        assert_eq!(end, 4, "a column isn't ready until every channel has it");
+        // Only 4 columns' worth per channel should have been copied.
+        assert_eq!(out.len(), 2 * 4);
+    }
+
+    #[test]
+    fn columns_since_before_any_publish_returns_empty_with_zero_end() {
+        let waveforms = LatestWaveforms::new(2, CARD_WAVEFORM_SECS);
+        let mut out = vec![column(1.0, 1.0)];
+        let end = waveforms.columns_since(0, 10, &mut out);
+        assert_eq!(end, 0);
+        assert!(out.is_empty());
+    }
+
     fn fd_score(channel: u32, score: f32) -> FdScore {
         FdScore {
             channel,
@@ -987,6 +1233,31 @@ mod tests {
     }
 
     #[test]
+    fn latest_timeline_latest_row_reads_silent_before_anything_publishes() {
+        let timeline = LatestTimeline::new(2, 4);
+        let (index, points) = timeline.latest_row();
+        assert_eq!(index, 0);
+        assert_eq!(points, vec![SILENT_TIMELINE_POINT; 2]);
+    }
+
+    #[test]
+    fn latest_timeline_latest_row_returns_each_channels_newest_point_only() {
+        let timeline = LatestTimeline::new(2, 4);
+        timeline.append(0, 0, &[point(-10.0, -5.0, 1.0), point(-9.0, -4.0, 2.0)]);
+        timeline.append(1, 0, &[point(-20.0, -15.0, 3.0)]);
+
+        let (index, points) = timeline.latest_row();
+        // Channel 0 published through absolute index 2, channel 1 only
+        // through index 1 -- the row's index is the highest of the two, and
+        // each channel still contributes only its own newest point.
+        assert_eq!(index, 2);
+        assert_eq!(
+            points,
+            vec![point(-9.0, -4.0, 2.0), point(-20.0, -15.0, 3.0)]
+        );
+    }
+
+    #[test]
     fn spawn_publishes_card_waveform_columns() {
         // A loud alternating signal: the first completed column (800 drained
         // samples at 48 kHz) must show both extremes.
@@ -999,19 +1270,29 @@ mod tests {
         let patch = Arc::new(Mutex::new(patch));
         let output = Arc::new(OutputRings::new(4096));
 
-        let (handle, _meters, _tick_load, _pending_impulse, _transport, waveforms, _fd, _timeline) =
-            spawn(
-                device_rings,
-                patch,
-                1,
-                output,
-                48_000,
-                240,
-                CARD_WAVEFORM_SECS,
-                SharedSelection::default(),
-                vec![],
-                TransportControl::default(),
-            );
+        let (
+            handle,
+            _meters,
+            _tick_load,
+            _pending_impulse,
+            _transport,
+            waveforms,
+            _fd,
+            _timeline,
+            _engine_clock,
+        ) = spawn(
+            device_rings,
+            patch,
+            1,
+            output,
+            48_000,
+            240,
+            CARD_WAVEFORM_SECS,
+            SharedSelection::default(),
+            vec![],
+            TransportControl::default(),
+            ClientAudioTaps::new(240),
+        );
 
         // Wait (bounded) for the tick thread to complete and publish a column.
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -1052,19 +1333,29 @@ mod tests {
         let patch = Arc::new(Mutex::new(patch));
         let output = Arc::new(OutputRings::new(4096));
 
-        let (handle, _meters, _tick_load, _pending_impulse, _transport, _waveforms, fd, timeline) =
-            spawn(
-                device_rings,
-                patch,
-                1,
-                output,
-                48_000,
-                240,
-                2,
-                SharedSelection::default(),
-                vec![],
-                TransportControl::default(),
-            );
+        let (
+            handle,
+            _meters,
+            _tick_load,
+            _pending_impulse,
+            _transport,
+            _waveforms,
+            fd,
+            timeline,
+            _engine_clock,
+        ) = spawn(
+            device_rings,
+            patch,
+            1,
+            output,
+            48_000,
+            240,
+            2,
+            SharedSelection::default(),
+            vec![],
+            TransportControl::default(),
+            ClientAudioTaps::new(240),
+        );
 
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut points = Vec::new();
@@ -1111,19 +1402,29 @@ mod tests {
         let selection = SharedSelection::default();
         selection.set(ListenSelection::solo(0));
 
-        let (handle, meters, _tick_load, _pending_impulse, _transport, _waveforms, _fd, _timeline) =
-            spawn(
-                device_rings,
-                patch,
-                2,
-                output.clone(),
-                48_000,
-                240,
-                CARD_WAVEFORM_SECS,
-                selection,
-                vec![],
-                TransportControl::default(),
-            );
+        let (
+            handle,
+            meters,
+            _tick_load,
+            _pending_impulse,
+            _transport,
+            _waveforms,
+            _fd,
+            _timeline,
+            _engine_clock,
+        ) = spawn(
+            device_rings,
+            patch,
+            2,
+            output.clone(),
+            48_000,
+            240,
+            CARD_WAVEFORM_SECS,
+            selection,
+            vec![],
+            TransportControl::default(),
+            ClientAudioTaps::new(240),
+        );
 
         // Give it a few tick intervals to actually run.
         std::thread::sleep(TICK_INTERVAL * 10);
@@ -1131,6 +1432,156 @@ mod tests {
 
         // Something must have made it to the output ring and/or the meters.
         assert!(output.pop_frame() != [0.0, 0.0] || !meters.snapshot().is_empty());
+    }
+
+    /// TODO M4.7's own tick-thread wiring test (M3.15's "live tick loop"
+    /// convention): `EngineClock` must actually advance by `block_len` per
+    /// tick, not just sit at its `Default` zero forever -- the same "prove
+    /// the wiring, not just the type" bar every other `spawn`-returned
+    /// handle in this module gets.
+    #[test]
+    fn engine_clock_advances_by_block_len_per_tick() {
+        let device_rings: Vec<Arc<SampleRing>> = vec![Arc::new(SampleRing::new(1 << 17))];
+        for i in 0..96_000u32 {
+            device_rings[0].push((i as f32 * 0.01).sin() * 0.2);
+        }
+        let mut patch = Patch::new();
+        patch.map_one_to_one(1);
+        let patch = Arc::new(Mutex::new(patch));
+        let output = Arc::new(OutputRings::new(4096));
+        let block_len = 240;
+
+        let (
+            handle,
+            _meters,
+            _tick_load,
+            _pending_impulse,
+            _transport,
+            _waveforms,
+            _fd,
+            _timeline,
+            engine_clock,
+        ) = spawn(
+            device_rings,
+            patch,
+            1,
+            output,
+            48_000,
+            block_len,
+            CARD_WAVEFORM_SECS,
+            SharedSelection::default(),
+            vec![],
+            TransportControl::default(),
+            ClientAudioTaps::new(block_len),
+        );
+
+        // No assertion on the clock's value here: the tick thread starts
+        // ticking immediately after `spawn` returns, with no synchronization
+        // point guaranteeing this thread observes it before the first tick
+        // lands, so an "== 0" check would be racy against thread scheduling
+        // (flaked on a loaded CI runner as `left: 240, right: 0`).
+
+        // Wait (bounded) for at least one tick to publish.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while engine_clock.samples() == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let first = engine_clock.samples();
+        assert!(first > 0, "engine clock never advanced past zero");
+        assert_eq!(
+            first % block_len as u64,
+            0,
+            "engine clock must always be a whole number of blocks, got {first}"
+        );
+
+        // A further bounded wait must show real forward progress, exactly
+        // mirroring `live_edge`'s own per-tick advance.
+        std::thread::sleep(TICK_INTERVAL * 10);
+        let second = engine_clock.samples();
+        handle.stop();
+
+        assert!(
+            second > first,
+            "engine clock should keep advancing tick over tick, got {first} then {second}"
+        );
+        assert_eq!(
+            second % block_len as u64,
+            0,
+            "engine clock must always be a whole number of blocks, got {second}"
+        );
+    }
+
+    /// TODO M4.6's own tick-thread wiring test (M3.15's "live tick loop"
+    /// convention, same as `spawn_publishes_a_nonzero_fd_score_and_a_
+    /// matching_timeline_point` above): a registered client tap must have
+    /// its ring filled with the client's selected channel's live signal
+    /// every tick, and a session with no taps registered at all must run
+    /// exactly as before (the empty-table case every other test in this
+    /// module already exercises implicitly by passing `ClientAudioTaps::
+    /// new(_)` with nothing ever inserted into it).
+    #[test]
+    fn spawn_mixes_registered_client_taps_from_the_live_tick_loop() {
+        let device_rings: Vec<Arc<SampleRing>> = vec![Arc::new(SampleRing::new(1 << 17))];
+        // A loud, sustained tone -- long enough that it's still arriving
+        // throughout the bounded wait below, so whenever the tap ring is
+        // checked it should have *something* recent to show.
+        for i in 0..96_000u32 {
+            device_rings[0].push(if i % 2 == 0 { 0.6 } else { -0.6 });
+        }
+        let mut patch = Patch::new();
+        patch.map_one_to_one(1);
+        let patch = Arc::new(Mutex::new(patch));
+        let output = Arc::new(OutputRings::new(4096));
+
+        let audio_taps = ClientAudioTaps::new(240);
+        // A tap the local operator's own `selection` never touches (kept at
+        // `ListenSelection::None` for the grid) -- proves the tap's mix is
+        // independent of the local monitor mix, per spec/02 §2.8
+        // ("selections are fully independent").
+        let tap = audio_taps.insert(1);
+        audio_taps.set_listen(1, &mictrace_proto::ListenSelection::solo(0));
+
+        let (
+            handle,
+            _meters,
+            _tick_load,
+            _pending_impulse,
+            _transport,
+            _waveforms,
+            _fd,
+            _timeline,
+            _engine_clock,
+        ) = spawn(
+            device_rings,
+            patch,
+            1,
+            output,
+            48_000,
+            240,
+            CARD_WAVEFORM_SECS,
+            SharedSelection::default(),
+            vec![],
+            TransportControl::default(),
+            audio_taps,
+        );
+
+        // Wait (bounded) for the tap's ring to actually fill with loud
+        // samples -- proves the tick loop's `ClientAudioTaps::mix_tick`
+        // call is really wired in, not just present and never reached.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut got_loud_samples = false;
+        while !got_loud_samples && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            let mut buf = [0.0f32; 64];
+            let n = tap.pop_into(&mut buf);
+            got_loud_samples = buf[..n].iter().any(|s| s.abs() > 0.3);
+        }
+        handle.stop();
+
+        assert!(
+            got_loud_samples,
+            "a registered tap's ring should fill with the client's selected channel's live signal"
+        );
     }
 
     #[test]
@@ -1159,6 +1610,7 @@ mod tests {
             _waveforms,
             _fd,
             _timeline,
+            _engine_clock,
         ) = spawn(
             device_rings,
             patch,
@@ -1170,6 +1622,7 @@ mod tests {
             selection,
             vec![Some(writer)],
             control.clone(),
+            ClientAudioTaps::new(240),
         );
 
         // Let a few ticks record, then scrub back to the start.
@@ -1252,6 +1705,7 @@ mod tests {
             _waveforms,
             _fd,
             _timeline,
+            _engine_clock,
         ) = spawn(
             device_rings,
             patch,
@@ -1263,6 +1717,7 @@ mod tests {
             selection,
             vec![Some(writer)],
             control.clone(),
+            ClientAudioTaps::new(240),
         );
 
         // Let a few ticks record silence, then make the live input loud:
@@ -1360,19 +1815,29 @@ mod tests {
         let selection = SharedSelection::default();
         selection.set(ListenSelection::solo(0));
 
-        let (handle, meters, _tick_load, _pending_impulse, _transport, _waveforms, _fd, _timeline) =
-            spawn(
-                device_rings,
-                patch,
-                2,
-                output.clone(),
-                48_000,
-                240,
-                CARD_WAVEFORM_SECS,
-                selection,
-                vec![],
-                TransportControl::default(),
-            );
+        let (
+            handle,
+            meters,
+            _tick_load,
+            _pending_impulse,
+            _transport,
+            _waveforms,
+            _fd,
+            _timeline,
+            _engine_clock,
+        ) = spawn(
+            device_rings,
+            patch,
+            2,
+            output.clone(),
+            48_000,
+            240,
+            CARD_WAVEFORM_SECS,
+            selection,
+            vec![],
+            TransportControl::default(),
+            ClientAudioTaps::new(240),
+        );
         std::thread::sleep(TICK_INTERVAL * 10);
         handle.stop();
 
