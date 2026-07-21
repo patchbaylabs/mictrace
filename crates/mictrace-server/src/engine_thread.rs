@@ -1325,11 +1325,11 @@ mod tests {
             ClientAudioTaps::new(block_len),
         );
 
-        assert_eq!(
-            engine_clock.samples(),
-            0,
-            "nothing published before the first tick"
-        );
+        // No assertion on the clock's value here: the tick thread starts
+        // ticking immediately after `spawn` returns, with no synchronization
+        // point guaranteeing this thread observes it before the first tick
+        // lands, so an "== 0" check would be racy against thread scheduling
+        // (flaked on a loaded CI runner as `left: 240, right: 0`).
 
         // Wait (bounded) for at least one tick to publish.
         let deadline = Instant::now() + Duration::from_secs(5);
