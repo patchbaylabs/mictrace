@@ -114,6 +114,10 @@ pub fn status_line(state: Option<&ClientSessionState>) -> String {
             "Connected to {} ({sample_rate} Hz)",
             server_name.as_deref().unwrap_or("server")
         ),
+        Some(ClientSessionState::Reconnecting {
+            attempt,
+            last_error,
+        }) => format!("Reconnecting… (attempt {attempt}, last error: {last_error})"),
         Some(ClientSessionState::Failed { reason }) => format!("Connection failed: {reason}"),
         Some(ClientSessionState::Closed) => "Disconnected.".to_string(),
     }
@@ -225,6 +229,17 @@ pub fn show(
         }
         Some(ClientSessionState::Connected { .. }) => {
             if ui.button("Disconnect").clicked() {
+                actions.push(ConnectAction::Disconnect);
+            }
+        }
+        // TODO M4.8: the reconnect supervisor is mid-backoff — "Cancel"
+        // here is the same `Disconnect` action (dropping the
+        // `ClientSession`), which the supervisor checks for at every await
+        // point including mid-backoff-sleep (`ClientSession::drop`'s doc
+        // comment), so this stops the retry loop immediately rather than
+        // waiting out the current backoff.
+        Some(ClientSessionState::Reconnecting { .. }) => {
+            if ui.button("Cancel").clicked() {
                 actions.push(ConnectAction::Disconnect);
             }
         }
@@ -418,6 +433,13 @@ mod tests {
                 link_lost: false,
             })),
             "Connected to server (48000 Hz)"
+        );
+        assert_eq!(
+            status_line(Some(&ClientSessionState::Reconnecting {
+                attempt: 2,
+                last_error: "link lost".to_string(),
+            })),
+            "Reconnecting… (attempt 2, last error: link lost)"
         );
         assert_eq!(
             status_line(Some(&ClientSessionState::Failed {

@@ -4,6 +4,7 @@
 pub mod audio_codec;
 pub mod audio_stream;
 pub mod capture;
+pub mod client_output;
 pub mod device;
 pub mod engine_thread;
 pub mod latency;

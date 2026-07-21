@@ -39,6 +39,13 @@ pub struct ChannelCardVm {
     /// alert per channel wins by severity when several kinds are open at
     /// once).
     pub alert_tint: Option<AlertTint>,
+    /// Client mode only (TODO M4.8, spec/05 §5.2's design decision): the
+    /// latest received `MeterBatch`'s server-clock timestamp is more than
+    /// [`NETWORK_METERS_STALE_SECS`] behind the estimated server "now" —
+    /// see [`network_meters_stale`]. Always `false` in server mode
+    /// (`build_channel_cards`), where meters come straight off the live
+    /// engine tick with nothing in between to go stale.
+    pub stale: bool,
 }
 
 /// Snapshots the channel grid: one card per configured channel, joined
@@ -70,9 +77,134 @@ pub fn build_channel_cards(
                 clip: meter.is_some_and(|m| m.clip),
                 listen,
                 alert_tint: alert_tints.get(&u32::from(ch.id)).copied(),
+                stale: false,
             }
         })
         .collect()
+}
+
+/// spec/05 §5.2's client-mode design decision: a card's meters dim when the
+/// latest received `MeterBatch`'s server-clock timestamp is more than this
+/// many seconds behind the estimated server "now" (`ClockEstimator::
+/// server_clock_now`) — a stalled/slow network link, or the connection
+/// dropping without the UI having noticed yet. 1 s is generous relative to
+/// the 30 Hz broadcast cadence (spec/03 §3.2) — a healthy link is never
+/// more than a couple of frames behind — while still being fast enough
+/// that an operator sees the dim within about a second of a real stall.
+pub const NETWORK_METERS_STALE_SECS: f64 = 1.0;
+
+/// Client-mode card meter staleness predicate (spec/05 §5.2's design
+/// decision, see [`NETWORK_METERS_STALE_SECS`]): `true` when `meters_clock`
+/// (the latest `MeterBatch`'s own server-clock timestamp) is more than the
+/// threshold behind `estimated_server_now` (`ClockEstimator::
+/// server_clock_now`, `None` before the first `Pong` ever lands — treated
+/// as stale/unknown, same as a healthy-but-old reading, since there's no
+/// basis yet to call anything fresh).
+pub fn network_meters_stale(
+    meters_clock: u64,
+    estimated_server_now: Option<u64>,
+    sample_rate: u32,
+) -> bool {
+    let Some(now) = estimated_server_now else {
+        return true;
+    };
+    let threshold = (NETWORK_METERS_STALE_SECS * f64::from(sample_rate.max(1))) as u64;
+    now.saturating_sub(meters_clock) > threshold
+}
+
+/// Client-mode channel grid (TODO M4.8, spec/05 §5.2's client-mode design
+/// decision): one card per channel in the mirror's `StateSnapshot`, joined
+/// against the latest received `MeterBatch` (`None` — no batch has ever
+/// arrived yet — reads as silence and stale, same "missing data never
+/// panics" convention [`build_channel_cards`] follows for an unpatched
+/// server-mode channel) and this frame's alert tints
+/// (`alerts_panel::network_card_tints`, built from the mirror's own
+/// `StateSnapshot::alerts`). `selection` is the *client's own* locally
+/// chosen listen selection (spec/05 §5.2's design decision: "the accent
+/// ring reflects the locally-chosen selection... kept locally, not shared
+/// state") — never the server's, and never round-tripped through a
+/// `Command::Listen` echo (spec/03's `Command::Listen` has no corresponding
+/// broadcast `Event`, `client_session::dispatch_listen`'s own doc comment).
+#[allow(clippy::too_many_arguments)]
+pub fn build_network_channel_cards(
+    channels: &[mictrace_proto::ChannelSnapshot],
+    meters: Option<&mictrace_server::net::client_audio::MetersSnapshot>,
+    estimated_server_now: Option<u64>,
+    sample_rate: u32,
+    selection: &ListenSelection,
+    alert_tints: &HashMap<u32, AlertTint>,
+) -> Vec<ChannelCardVm> {
+    channels
+        .iter()
+        .map(|ch| {
+            let channel = u32::from(ch.id);
+            let frame = meters
+                .and_then(|snapshot| snapshot.batch.frames.iter().find(|f| f.channel == ch.id));
+            let listen = match selection {
+                ListenSelection::Solo(c) if *c == channel => ListenState::Soloed,
+                ListenSelection::Multi(trims) if trims.contains_key(&channel) => ListenState::Multi,
+                _ => ListenState::None,
+            };
+            let stale = match meters {
+                Some(snapshot) => {
+                    network_meters_stale(snapshot.clock, estimated_server_now, sample_rate)
+                }
+                None => true,
+            };
+            ChannelCardVm {
+                channel,
+                name: ch.name.clone(),
+                rms_db: frame.map_or(FLOOR_DB, |f| f.rms_db),
+                peak_db: frame.map_or(FLOOR_DB, |f| f.peak_db),
+                clip: frame.is_some_and(|f| f.clip),
+                listen,
+                alert_tint: alert_tints.get(&channel).copied(),
+                stale,
+            }
+        })
+        .collect()
+}
+
+/// `mictrace_engine::mixbus::ListenSelection` -> its wire mirror
+/// (`mictrace_proto::ListenSelection`) — what the client-mode grid's
+/// solo/multi-listen clicks actually send over the wire as
+/// `Command::Listen` (TODO M4.8, spec/05 §5.2's "solo/multi-listen clicks
+/// send `Command::Listen`"). The engine type's `u32` channel indices narrow
+/// to the wire's `u16` `ChannelId` — lossless at the spec's <=128-channel
+/// ceiling, same narrowing `mictrace_proto::types::ListenSelection`'s own
+/// doc comment already documents for the reverse direction (server-side).
+pub fn listen_selection_to_wire(selection: &ListenSelection) -> mictrace_proto::ListenSelection {
+    match selection {
+        ListenSelection::None => mictrace_proto::ListenSelection::None,
+        ListenSelection::Solo(channel) => mictrace_proto::ListenSelection::Solo(*channel as u16),
+        ListenSelection::Multi(trims) => mictrace_proto::ListenSelection::Multi(
+            trims
+                .iter()
+                .map(|(channel, trim)| (*channel as u16, *trim))
+                .collect(),
+        ),
+    }
+}
+
+/// Re-shapes client-mode's received timeline rows
+/// (`mictrace_server::net::client_audio::TimelineRow`, wire-typed) into the
+/// engine's own [`TimelinePoint`] shape so client-mode's FD sparkline can
+/// reuse [`fd_amplitudes`] verbatim (spec/05 §5.2's client-mode design
+/// decision: "reuse the exact same `viewmodel::fd_amplitudes`
+/// re-decimation path the server mode uses") rather than a second,
+/// wire-typed copy of that re-decimation logic. `out` is cleared and
+/// refilled, oldest first — same reused-output-buffer convention every
+/// other decimation helper in this module follows.
+pub fn timeline_points_from_network(
+    rows: &[mictrace_server::net::client_audio::TimelineRow],
+    out: &mut Vec<TimelinePoint>,
+) {
+    out.clear();
+    out.extend(rows.iter().map(|row| TimelinePoint {
+        rms_db: row.point.rms_db,
+        peak_db: row.point.peak_db,
+        fd_score: row.point.fd_score,
+    }));
 }
 
 /// Re-decimates the engine's signed min/max waveform columns to the card's
@@ -1032,5 +1164,254 @@ mod tests {
         assert_eq!(trims.len(), 2);
         assert!(trims.contains_key(&3));
         assert!(trims.contains_key(&9));
+    }
+
+    // --- TODO M4.8: client-mode network-fed view-model tests ---------------
+
+    #[test]
+    fn network_meters_stale_is_true_before_any_clock_estimate() {
+        assert!(network_meters_stale(1_000, None, 48_000));
+    }
+
+    #[test]
+    fn network_meters_stale_boundary_is_exactly_the_threshold_in_samples() {
+        let sample_rate = 48_000u32;
+        let threshold_samples = (NETWORK_METERS_STALE_SECS * f64::from(sample_rate)) as u64;
+        let now = 10_000_000u64;
+        // Exactly at the threshold: not yet stale ("more than" the doc
+        // comment's own wording).
+        assert!(!network_meters_stale(
+            now - threshold_samples,
+            Some(now),
+            sample_rate
+        ));
+        // One sample past it: stale.
+        assert!(network_meters_stale(
+            now - threshold_samples - 1,
+            Some(now),
+            sample_rate
+        ));
+    }
+
+    #[test]
+    fn network_meters_stale_is_false_for_a_fresh_batch() {
+        assert!(!network_meters_stale(999_900, Some(1_000_000), 48_000));
+    }
+
+    fn wire_channels() -> Vec<mictrace_proto::ChannelSnapshot> {
+        vec![
+            mictrace_proto::ChannelSnapshot::new(
+                1,
+                "Anna".into(),
+                mictrace_proto::CheckState::Unchecked,
+            ),
+            mictrace_proto::ChannelSnapshot::new(
+                2,
+                "Ben".into(),
+                mictrace_proto::CheckState::Unchecked,
+            ),
+        ]
+    }
+
+    fn meters_snapshot(
+        clock: u64,
+        frames: Vec<mictrace_proto::MeterFrame>,
+    ) -> mictrace_server::net::client_audio::MetersSnapshot {
+        mictrace_server::net::client_audio::MetersSnapshot {
+            clock,
+            batch: mictrace_proto::MeterBatch::new(frames),
+        }
+    }
+
+    #[test]
+    fn network_card_reads_silent_and_stale_with_no_meters_batch_at_all() {
+        let cards = build_network_channel_cards(
+            &wire_channels(),
+            None,
+            None,
+            48_000,
+            &ListenSelection::None,
+            &no_tints(),
+        );
+        assert_eq!(cards.len(), 2);
+        assert_eq!(cards[0].rms_db, FLOOR_DB);
+        assert!(cards[0].stale);
+    }
+
+    #[test]
+    fn network_card_joins_matching_meter_frame_by_wire_channel_id() {
+        let frames = vec![mictrace_proto::MeterFrame {
+            channel: 2,
+            rms_db: -18.2,
+            peak_db: -6.1,
+            clip: true,
+        }];
+        let snapshot = meters_snapshot(1_000_000, frames);
+        let cards = build_network_channel_cards(
+            &wire_channels(),
+            Some(&snapshot),
+            Some(1_000_000),
+            48_000,
+            &ListenSelection::None,
+            &no_tints(),
+        );
+        assert_eq!(cards[1].rms_db, -18.2);
+        assert_eq!(cards[1].peak_db, -6.1);
+        assert!(cards[1].clip);
+        assert!(!cards[1].stale);
+        // Unmatched channel 1 stays silent, not cross-contaminated.
+        assert_eq!(cards[0].rms_db, FLOOR_DB);
+    }
+
+    #[test]
+    fn network_card_dims_when_the_batch_is_older_than_the_stale_threshold() {
+        let snapshot = meters_snapshot(0, vec![]);
+        let cards = build_network_channel_cards(
+            &wire_channels(),
+            Some(&snapshot),
+            Some(10_000_000), // ~208ms of samples at 48kHz behind clock=0... use a bigger gap
+            48_000,
+            &ListenSelection::None,
+            &no_tints(),
+        );
+        // clock=0, estimated now = 10_000_000 samples (~208s) later --
+        // comfortably past the 1s threshold.
+        assert!(cards[0].stale);
+    }
+
+    #[test]
+    fn network_card_listen_state_reflects_the_local_selection() {
+        let cards = build_network_channel_cards(
+            &wire_channels(),
+            None,
+            None,
+            48_000,
+            &ListenSelection::solo(2),
+            &no_tints(),
+        );
+        assert_eq!(cards[0].listen, ListenState::None);
+        assert_eq!(cards[1].listen, ListenState::Soloed);
+    }
+
+    #[test]
+    fn network_card_carries_its_channels_alert_tint() {
+        let mut tints = HashMap::new();
+        tints.insert(2, AlertTint::Peak);
+        let cards = build_network_channel_cards(
+            &wire_channels(),
+            None,
+            None,
+            48_000,
+            &ListenSelection::None,
+            &tints,
+        );
+        assert_eq!(cards[0].alert_tint, None);
+        assert_eq!(cards[1].alert_tint, Some(AlertTint::Peak));
+    }
+
+    #[test]
+    fn listen_selection_to_wire_round_trips_every_shape() {
+        assert_eq!(
+            listen_selection_to_wire(&ListenSelection::None),
+            mictrace_proto::ListenSelection::None
+        );
+        assert_eq!(
+            listen_selection_to_wire(&ListenSelection::solo(12)),
+            mictrace_proto::ListenSelection::Solo(12)
+        );
+        let multi = ListenSelection::multi([(1, 1.0), (2, 0.5)]);
+        let wire = listen_selection_to_wire(&multi);
+        let mictrace_proto::ListenSelection::Multi(mut pairs) = wire else {
+            panic!("expected Multi");
+        };
+        pairs.sort_by_key(|(channel, _)| *channel);
+        assert_eq!(pairs, vec![(1, 1.0), (2, 0.5)]);
+    }
+
+    /// The "wire-selection round-trip" pure-part acceptance (TODO M4.8's
+    /// test list): a grid solo click, run through the exact same
+    /// `apply_solo_mode_click`/`apply_card_click` path server mode already
+    /// uses, produces the `mictrace_proto::Command::Listen` payload the
+    /// client would actually send.
+    #[test]
+    fn solo_click_path_produces_the_right_listen_command_payload() {
+        let selection = apply_solo_mode_click(&ListenSelection::None, 5, true);
+        let command = mictrace_proto::Command::Listen(listen_selection_to_wire(&selection));
+        assert_eq!(
+            command,
+            mictrace_proto::Command::Listen(mictrace_proto::ListenSelection::Solo(5))
+        );
+    }
+
+    #[test]
+    fn timeline_points_from_network_maps_fields_and_drops_channel_index() {
+        use mictrace_server::net::client_audio::TimelineRow;
+        let rows = vec![
+            TimelineRow {
+                index: 3,
+                clock: 100,
+                point: mictrace_proto::TimelineChannelPoint {
+                    channel: 0,
+                    rms_db: -20.0,
+                    peak_db: -8.0,
+                    fd_score: 42.0,
+                },
+            },
+            TimelineRow {
+                index: 4,
+                clock: 200,
+                point: mictrace_proto::TimelineChannelPoint {
+                    channel: 0,
+                    rms_db: -10.0,
+                    peak_db: -2.0,
+                    fd_score: 90.0,
+                },
+            },
+        ];
+        let mut out = Vec::new();
+        timeline_points_from_network(&rows, &mut out);
+        assert_eq!(
+            out,
+            vec![
+                TimelinePoint {
+                    rms_db: -20.0,
+                    peak_db: -8.0,
+                    fd_score: 42.0,
+                },
+                TimelinePoint {
+                    rms_db: -10.0,
+                    peak_db: -2.0,
+                    fd_score: 90.0,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn timeline_points_from_network_reuses_fd_amplitudes_unchanged() {
+        // Proves the "reuse the exact same fd_amplitudes path" design
+        // decision actually holds: feeding the converted points through
+        // the existing server-mode decimator produces the same shape it
+        // always has.
+        use mictrace_server::net::client_audio::TimelineRow;
+        let rows: Vec<TimelineRow> = [5.0, 87.0, 0.0, 12.0, 30.0, 4.0]
+            .into_iter()
+            .enumerate()
+            .map(|(i, fd_score)| TimelineRow {
+                index: i as u64,
+                clock: i as u64,
+                point: mictrace_proto::TimelineChannelPoint {
+                    channel: 0,
+                    rms_db: -20.0,
+                    peak_db: -10.0,
+                    fd_score,
+                },
+            })
+            .collect();
+        let mut points = Vec::new();
+        timeline_points_from_network(&rows, &mut points);
+        let mut out = Vec::new();
+        fd_amplitudes(&points, 3, &mut out);
+        assert_eq!(out, vec![87.0, 12.0, 30.0]);
     }
 }
