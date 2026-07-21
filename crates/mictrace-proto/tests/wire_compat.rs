@@ -17,8 +17,8 @@
 //! from outside this crate.
 
 use mictrace_proto::{
-    AckVerdict, AlertEvent, AlertKind, AlertStatus, ChannelPatch, Command, Event, FaultClass,
-    LikelyCause, TimeRange,
+    AckVerdict, AlertEvent, AlertKind, AlertStatus, ChannelPatch, Command, DeniedPermission, Event,
+    FaultClass, LikelyCause, TimeRange,
 };
 
 /// `Command::Ping { t: 42 }`, postcard-encoded: variant index `9` (`Ping` is
@@ -104,6 +104,22 @@ fn golden_command_ack_alert_matches_frozen_bytes() {
     };
     assert_eq!(command.encode().expect("encode"), BYTES);
     assert_eq!(Command::decode(&BYTES).expect("decode"), command);
+}
+
+#[test]
+fn golden_event_denied_matches_frozen_bytes() {
+    // variant index 8 (`Denied` is the 9th, zero-indexed, `Event` variant —
+    // appended after `PairRequired`, TODO M4.9), `permission` discriminant 0
+    // (`DeniedPermission::Mark`, the first variant), then `detail`'s byte
+    // length `2` (one-byte varint) and its 2 UTF-8 bytes. Frozen wire format
+    // v1.
+    const BYTES: [u8; 5] = [8, 0, 2, b'n', b'o'];
+    let event = Event::Denied {
+        permission: DeniedPermission::Mark,
+        detail: "no".into(),
+    };
+    assert_eq!(event.encode().expect("encode"), BYTES);
+    assert_eq!(Event::decode(&BYTES).expect("decode"), event);
 }
 
 #[test]

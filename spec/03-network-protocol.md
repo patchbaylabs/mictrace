@@ -89,7 +89,10 @@ enum Event {                         // server → client
     Alert(AlertEvent),
     Pong { t: u64, server_clock: u64 },
     PairRequired,                    // unpaired client: show the code prompt (§3.1)
+    Denied { permission: DeniedPermission, detail: String },  // command refused, §3.6
 }
+
+enum DeniedPermission { Mark, Edit }  // no `Listen` — listen can never be denied (§3.6)
 ```
 
 Versioning: `proto_ver` handshake; server refuses clients older than its minimum and
@@ -155,6 +158,20 @@ Wire details (v1, `mictrace-proto`):
   every subsequent `StateDelta` applied, same canonical ordering) and compares its
   own computed hash on receipt; a mismatch sets a `desynced` flag + logs a warning.
   v1's remedy is a full reconnect (M4.8); nothing auto-recovers a desync in place.
+- **Permission enforcement (TODO M4.9)**: `Event::Denied { permission, detail }` and
+  `enum DeniedPermission { Mark, Edit }` were appended to the ends of their enums —
+  same in-place-v1-amendment rationale as `Pair`/`PairRequired`/the datagram `kind`
+  field above; `PROTO_VER` stays 1, `tests/wire_compat.rs`'s golden bytes are
+  unaffected. `dispatch_command` checks a `Client`-origin command's *live*
+  permissions (registry `ClientId` → TLS fingerprint → `PairedClientsStore`, looked
+  up fresh on every command, never cached — an operator's Settings→Network edit
+  takes effect on that client's very next command) against the pure
+  `mictrace-server::net::permissions::required_permission`/`check` mapping below;
+  denied → `Event::Denied` to just that client (not a close) and the command is
+  dropped before it mutates anything. A client whose fingerprint has dropped out of
+  the paired store entirely (revoked mid-session) is treated as denied for
+  everything above listen-level. `Server`-origin commands (the operator's own local
+  UI) bypass the gate entirely.
 - QUIC application close codes (server → refused client): 0 shutdown, 1 version too
   old, 2 protocol violation, 3 pairing failed, 4 revoked.
 
@@ -289,6 +306,18 @@ timeline displays and replay requests. No attempt at inter-device _audio_ sync i
 Per paired client, set on the server: `listen` (always), `mark` (mic check, notes,
 ack alerts), `edit` (patch, groups, thresholds, snapshots). Defaults: desktop clients
 get `listen+mark+edit`, iOS remotes `listen+mark`.
+
+**Enforcement (TODO M4.9)**: `listen` is structurally unrevocable (never a stored
+bit, always `true`) so it can never be denied. `mark` gates `SetMicCheck`/`AddNote`/
+`AckAlert`/`MarkFault`; `edit` gates `EditChannel`/`RecallSnapshot`; everything else
+(`Listen`/`RequestReplay`/`Ping`/`Hello`/`Pair`, plus any future `Command` this build
+predates — fail-closed to `edit`) is listen-level and never denied. A denied command
+never applies and never mutates state; the offending client alone receives
+`Event::Denied` (§3.3's wire details) — client-side, the technician sees a brief,
+auto-expiring (~5 s) toast with `detail`, and the affordance for that permission kind
+grays out for the rest of that connection (optimistic-until-first-denial; a
+mid-session permission grant is only picked back up on reconnect, not automatically —
+documented v1 tradeoff, not a bug).
 
 ## 3.7 Failure behavior
 

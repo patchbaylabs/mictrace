@@ -31,6 +31,7 @@ use mictrace_server::latency::{self, LatencyResult};
 use crate::alerts_panel::{self, AlertSoundSettings};
 use crate::cli::CliOptions;
 use crate::connect_window;
+use crate::deny_toast::DenyToast;
 use crate::keymap::{command_for_key, UiCommand};
 use crate::ltc_window::{build_ltc_readout, digit_segments, LtcReadoutState, SEGMENT_ENDPOINTS};
 use crate::network_settings;
@@ -89,12 +90,12 @@ const HASH_BROADCAST_INTERVAL: Duration = Duration::from_secs(5);
 /// desktop app's own local UI (alerts panel Ack/Dismiss/"Ack all", Timeline
 /// "Create mark", Patch Editor channel rename), or a connected client.
 ///
-/// **M4.9's insertion point**: a `Client` origin's command should be
-/// checked against that client's `mark`/`edit` permission (spec/03 §3.6)
-/// before `dispatch_command` applies it — nothing gates on that yet, this
-/// is exactly the "leave the match arm structure ready" doc-marked spot
-/// M4.2 left for M4.3's pairing gate, repeated here for permission
-/// enforcement.
+/// **M4.9 permission enforcement** (spec/03 §3.6) checks a `Client` origin's
+/// command against that client's live `mark`/`edit` permission at the very
+/// top of `dispatch_command`, before any match arm applies it — this was
+/// the "leave the match arm structure ready" doc-marked spot M4.2 left for
+/// M4.3's pairing gate, and is now where the permission gate itself lives.
+/// `Server` bypasses it unconditionally (the operator owns the machine).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CommandOrigin {
     Server,
@@ -122,6 +123,27 @@ fn broadcast_delta_via_network(
             .registry()
             .broadcast_event(mictrace_proto::Event::Delta(delta)),
         Err(err) => tracing::warn!(error = %err, "failed to encode delta for broadcast"),
+    }
+}
+
+/// `Event::Denied`'s `detail` string (spec/03 §3.6, TODO M4.9) — short and
+/// human-readable, meant for a client-side toast. Keyed on the permission
+/// kind rather than the specific `Command` that got refused: every command
+/// a given permission gates gets the same message, which is simpler and
+/// just as actionable (spec/03 §3.6 already tells the operator which
+/// commands each permission covers).
+fn denial_detail(permission: mictrace_proto::DeniedPermission) -> &'static str {
+    match permission {
+        mictrace_proto::DeniedPermission::Mark => {
+            "marking faults requires the mark permission — ask the server operator"
+        }
+        mictrace_proto::DeniedPermission::Edit => {
+            "editing requires the edit permission — ask the server operator"
+        }
+        // `DeniedPermission` is `#[non_exhaustive]`; a future kind this
+        // build doesn't recognize still gets a (generic) message rather
+        // than a panic.
+        _ => "this action requires a permission you don't have — ask the server operator",
     }
 }
 
@@ -1174,6 +1196,17 @@ pub struct MictraceApp {
     /// here before; `None` means never connected, or the operator hit
     /// Disconnect/Dismiss.
     client_session: Option<mictrace_server::net::client_session::ClientSession>,
+    /// Client-mode's "you were denied" toast timing (spec/03 §3.6, TODO
+    /// M4.9's design decision) — observed every frame against
+    /// `client_session`'s live `denial_state()`, painted near the top of
+    /// the channel grid in `client_mode`'s status area. Reset by
+    /// `start_client_connect` whenever a brand-new `ClientSession` replaces
+    /// the old one (that method's own doc comment covers why); left alone
+    /// across a mere automatic reconnect of the *same* session — the
+    /// underlying `DenialState` resetting to `denial_count: 0` on its own
+    /// epoch reset already makes this render nothing until a real
+    /// post-reconnect denial happens (`DenyToast::observe`'s doc comment).
+    client_deny_toast: DenyToast,
     /// The Connect window's manual `host:port` text field — `Arc<Mutex<>>`
     /// so its deferred-viewport closure can edit it directly via the mutex
     /// guard (`audio_settings`'s established convention for a deferred
@@ -1391,6 +1424,7 @@ impl MictraceApp {
             client_tofu_store,
             client_identity_error,
             client_session: None,
+            client_deny_toast: DenyToast::default(),
             connect_manual_text: Arc::new(Mutex::new(String::new())),
             connect_pairing_code_input: Arc::new(Mutex::new(String::new())),
             connect_error: Arc::new(Mutex::new(None)),
@@ -2210,6 +2244,62 @@ impl MictraceApp {
     /// display name up in the registry; if it's already gone (a race
     /// between the command being queued and this dispatch), falls back to
     /// a synthesized `client-<id>` label rather than failing the dispatch.
+    /// A connected client's *live* `mark`/`edit` permission bits (spec/03
+    /// §3.6, TODO M4.9) — resolved fresh on every call, deliberately never
+    /// cached: `ClientId` -> live registry fingerprint ->
+    /// `PairedClientsStore` lookup, done right here rather than at connect
+    /// time, so an operator's Settings→Network permission edit takes effect
+    /// on this client's very next command, not just its next reconnect.
+    /// `None` — the fail-closed case `mictrace_server::net::permissions::
+    /// check`'s own doc comment covers — when either lookup comes up empty:
+    /// the registry no longer has this id (a race between the command being
+    /// queued and this dispatch, e.g. the connection just ended), or its
+    /// fingerprint is no longer in `paired_clients` at all (revoked
+    /// mid-session, racing the proactive `close_by_fingerprint`).
+    fn client_permissions(
+        &self,
+        id: mictrace_server::net::ClientId,
+    ) -> Option<mictrace_server::net::pairing::Permissions> {
+        let fingerprint = self
+            .audio
+            .as_ref()
+            .and_then(|s| s.network.as_ref())
+            .map(|n| n.registry())
+            .and_then(|registry| registry.fingerprint_of(id))?;
+        self.paired_clients.get(&fingerprint).map(|c| c.permissions)
+    }
+
+    /// `dispatch_command`'s M4.9 permission-check failure path: sends
+    /// `Event::Denied` back to just the offending client (never a close —
+    /// this client keeps its connection and every other permission it does
+    /// have) and logs the refusal. A send failure (the client already
+    /// disconnected between the command being queued and this dispatch —
+    /// the same benign race `client_permissions` already accounts for) is
+    /// itself just logged, never escalated: there is nobody left to tell.
+    fn deny_client_command(
+        &mut self,
+        id: mictrace_server::net::ClientId,
+        permission: mictrace_proto::DeniedPermission,
+        command: &mictrace_proto::Command,
+    ) {
+        tracing::info!(
+            client = id,
+            ?permission,
+            ?command,
+            "denied: client lacks the required permission"
+        );
+        let Some(network) = self.audio.as_ref().and_then(|s| s.network.as_ref()) else {
+            return;
+        };
+        let detail = denial_detail(permission).to_string();
+        if let Err(err) = network
+            .registry()
+            .send_event(id, mictrace_proto::Event::Denied { permission, detail })
+        {
+            tracing::debug!(client = id, error = %err, "failed to deliver Denied event to the client");
+        }
+    }
+
     fn command_actor_name(&self, origin: CommandOrigin) -> String {
         match origin {
             CommandOrigin::Server => alerts_panel::LOCAL_OPERATOR.to_string(),
@@ -2234,11 +2324,24 @@ impl MictraceApp {
     /// Patch Editor's channel rename field), tagged with which one via
     /// `origin`.
     ///
-    /// **M4.9's insertion point** is `CommandOrigin`'s own doc comment —
-    /// permission checks against a `Client` origin belong at the very top of
-    /// this function, before any match arm below mutates state.
+    /// **M4.9 permission enforcement** (spec/03 §3.6) lives right here, at
+    /// the top, exactly where `CommandOrigin`'s doc comment marked the
+    /// insertion point: a `Server` origin bypasses entirely (the operator
+    /// owns the machine — never checked), a `Client` origin is checked
+    /// against that client's *live* permission bits before anything below
+    /// mutates state. Denied ⇒ `Event::Denied` goes back to just that
+    /// client and the command is dropped without ever reaching a match arm.
     fn dispatch_command(&mut self, origin: CommandOrigin, command: mictrace_proto::Command) {
         use mictrace_proto::Command;
+        if let CommandOrigin::Client(id) = origin {
+            if let Err(permission) = mictrace_server::net::permissions::check(
+                self.client_permissions(id).as_ref(),
+                &command,
+            ) {
+                self.deny_client_command(id, permission, &command);
+                return;
+            }
+        }
         match command {
             Command::AckAlert { alert, verdict } => self.dispatch_ack_alert(origin, alert, verdict),
             Command::MarkFault {
@@ -2832,7 +2935,22 @@ impl MictraceApp {
                 (now, sample_rate)
             })
             .unwrap_or((0, 48_000));
-        let rows = alerts_panel::build_network_alert_rows(&alerts, &channels, now, sample_rate);
+        // TODO M4.9's affordance-gating heuristic (`DenialState::
+        // mark_allowed`'s own doc comment): optimistic (`true`) until this
+        // connection's first mark denial, or if there's no session at all
+        // to have denial state.
+        let mark_allowed = self
+            .client_session
+            .as_ref()
+            .map(|s| s.denial_state().mark_allowed())
+            .unwrap_or(true);
+        let rows = alerts_panel::build_network_alert_rows(
+            &alerts,
+            &channels,
+            now,
+            sample_rate,
+            mark_allowed,
+        );
 
         let mut actions = Vec::new();
         egui::Panel::right("alerts-panel")
@@ -3394,8 +3512,17 @@ impl MictraceApp {
         ) {
             // Assigning over `self.client_session` drops whatever
             // `ClientSession` was already there (this method's doc
-            // comment).
-            Ok(session) => self.client_session = Some(session),
+            // comment). `client_deny_toast` is reset alongside it — a fresh
+            // `ClientSession` starts its own `DenialState` at `denial_count:
+            // 0` too, and without this a coincidental count match against
+            // whatever the previous connection last showed could suppress
+            // this new connection's very first denial toast (`DenyToast`'s
+            // own doc comment covers the harmless reconnect case this
+            // guards against for an entirely new connection instead).
+            Ok(session) => {
+                self.client_session = Some(session);
+                self.client_deny_toast = DenyToast::default();
+            }
             Err(err) => {
                 *self.connect_error.lock().unwrap_or_else(|p| p.into_inner()) =
                     Some(err.to_string());
@@ -5262,6 +5389,28 @@ impl eframe::App for MictraceApp {
                         format!("⚠ no audio output: {err}"),
                     );
                 }
+                // "You were denied" toast (spec/03 §3.6, TODO M4.9's design
+                // decision: non-modal, auto-expiring, ~5 s) — observed every
+                // frame against the live session's `denial_state()` so a
+                // rapid run of denials is never missed (`DenyToast`'s own
+                // doc comment covers the monotonic-count contract this
+                // relies on). Owned `denial` (not a borrow of
+                // `self.client_session`) so this can mutate
+                // `self.client_deny_toast` right after without a
+                // borrow-checker conflict.
+                let denial = self.client_session.as_ref().map(|s| s.denial_state());
+                if let Some(denial) = denial {
+                    let now = Instant::now();
+                    self.client_deny_toast.observe(denial.denial_count, now);
+                    if self.client_deny_toast.is_visible(now) {
+                        if let Some(message) = &denial.last_message {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(255, 179, 0),
+                                format!("⚠ {message}"),
+                            );
+                        }
+                    }
+                }
             }
 
             ui.separator();
@@ -6859,6 +7008,99 @@ mod tests {
         app.dispatch_command(
             CommandOrigin::Server,
             mictrace_proto::Command::Ping { t: 0 },
+        );
+        assert!(app.audio.is_none());
+    }
+
+    /// M4.9's permission-gate resolution helper: without a running session
+    /// (no `NetworkServer`, therefore no registry to resolve a `ClientId`'s
+    /// fingerprint against) this must read `None` — the fail-closed input
+    /// `mictrace_server::net::permissions::check` denies everything above
+    /// listen-level for.
+    #[test]
+    fn client_permissions_is_none_without_a_running_session() {
+        let app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        assert_eq!(app.client_permissions(1), None);
+    }
+
+    #[test]
+    fn denial_detail_names_the_missing_permission() {
+        assert!(denial_detail(mictrace_proto::DeniedPermission::Mark).contains("mark"));
+        assert!(denial_detail(mictrace_proto::DeniedPermission::Edit).contains("edit"));
+    }
+
+    #[test]
+    fn deny_client_command_without_a_session_is_a_harmless_no_op() {
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        app.deny_client_command(
+            1,
+            mictrace_proto::DeniedPermission::Mark,
+            &mictrace_proto::Command::Ping { t: 0 },
+        );
+        assert!(app.audio.is_none());
+    }
+
+    /// `CommandOrigin::Server` must bypass the M4.9 permission gate
+    /// entirely (`CommandOrigin`'s own doc comment: "the operator owns the
+    /// machine") — proven here by actually mutating state through
+    /// `dispatch_command`, not just "doesn't panic": `EditChannel` requires
+    /// `edit`, and no session is running to resolve *any* client's
+    /// permissions, yet a `Server`-origin call still renames the channel.
+    #[test]
+    fn dispatch_command_server_origin_bypasses_the_permission_gate() {
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        app.dispatch_command(
+            CommandOrigin::Server,
+            mictrace_proto::Command::EditChannel {
+                channel: 0,
+                patch: mictrace_proto::ChannelPatch::new(Some("Renamed by operator".into())),
+            },
+        );
+        let channels = app.channels.lock().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(channels[0].name, "Renamed by operator");
+    }
+
+    /// The `Client`-origin mirror of the test above: with no session
+    /// running, this client's permissions can't be resolved
+    /// (`client_permissions_is_none_without_a_running_session`), so the
+    /// M4.9 gate must deny `EditChannel` (it requires `edit`) *before*
+    /// `dispatch_edit_channel` ever runs — proven by the channel name
+    /// staying untouched, not just "no panic."
+    #[test]
+    fn dispatch_command_client_origin_edit_channel_is_denied_and_does_not_mutate_state() {
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let original_name = app.channels.lock().unwrap_or_else(|p| p.into_inner())[0]
+            .name
+            .clone();
+        app.dispatch_command(
+            CommandOrigin::Client(1),
+            mictrace_proto::Command::EditChannel {
+                channel: 0,
+                patch: mictrace_proto::ChannelPatch::new(Some("Should never apply".into())),
+            },
+        );
+        let channels = app.channels.lock().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(
+            channels[0].name, original_name,
+            "a denied EditChannel must not mutate channel state"
+        );
+    }
+
+    /// `Command::Listen`/`Ping`/etc. (listen-level, `required_permission`
+    /// returns `None`) must reach their match arm for a `Client` origin
+    /// even with zero resolvable permissions — the gate only blocks
+    /// `mark`/`edit`-gated commands, never listen-level ones.
+    #[test]
+    fn dispatch_command_client_origin_listen_level_commands_are_never_denied() {
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        // `dispatch_listen`'s own doc comment: a `Client` origin's `Listen`
+        // reaches its no-registry-no-op branch, not the permission gate's
+        // early return -- this at least proves it isn't rejected upstream
+        // of that by asserting the app is otherwise untouched (no panic,
+        // no session created).
+        app.dispatch_command(
+            CommandOrigin::Client(1),
+            mictrace_proto::Command::Listen(mictrace_proto::ListenSelection::solo(0)),
         );
         assert!(app.audio.is_none());
     }

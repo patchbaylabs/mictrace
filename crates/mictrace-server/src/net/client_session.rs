@@ -51,7 +51,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use mictrace_proto::{
-    encode_frame, ClientKind, Command, DeltaPayload, Event, FrameDecoder, ListenSelection,
+    encode_frame, ClientKind, Command, DeltaPayload, DeniedPermission, Event, FrameDecoder,
+    ListenSelection,
 };
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
@@ -217,6 +218,91 @@ impl ClockSync {
 /// started").
 fn local_micros(started: Instant) -> u64 {
     started.elapsed().as_micros() as u64
+}
+
+/// Session-side tracking of `Event::Denied` notifications (spec/03 §3.6,
+/// TODO M4.9) — the pure half `mictrace-desktop`'s toast/affordance-gating
+/// view-model logic is built on. Two things live here:
+/// - the "last denial" surfaced to the UI: a message plus a monotonically
+///   increasing count, so a polling view-model can detect a *new* denial
+///   (even a rapid run of them) purely by watching the count change, never
+///   losing one the way comparing just the message text could if two
+///   denials landed between two UI frames.
+/// - `mark_denied`/`edit_denied`: "has this connection attempt seen at
+///   least one denial of this kind" — the documented v1 affordance-gating
+///   heuristic (TODO.md M4.9's design decision): optimistic until the
+///   first denial of a given kind, then that affordance stays disabled for
+///   the rest of *this* connection attempt. A permission GRANT mid-session
+///   isn't picked up automatically (the operator tells the technician to
+///   just try again); only a fresh `Welcome` re-enables it — see
+///   [`DenialTracker::reset`], called from `run_once`'s epoch-reset block
+///   alongside `ClientMirror`/`NetworkMeters`/`ClockSync`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DenialState {
+    pub last_message: Option<String>,
+    pub denial_count: u64,
+    mark_denied: bool,
+    edit_denied: bool,
+}
+
+impl DenialState {
+    fn record(&mut self, permission: DeniedPermission, detail: String) {
+        self.last_message = Some(detail);
+        self.denial_count += 1;
+        match permission {
+            DeniedPermission::Mark => self.mark_denied = true,
+            DeniedPermission::Edit => self.edit_denied = true,
+            // `DeniedPermission` is `#[non_exhaustive]`; a future kind this
+            // build doesn't recognize still bumps `denial_count`/
+            // `last_message` (the toast still fires) but has no known
+            // affordance to gray out yet.
+            _ => {}
+        }
+    }
+
+    /// Whether the mark-gated affordances (client-mode alerts panel's
+    /// Ack/Dismiss) should still be offered this connection attempt.
+    pub fn mark_allowed(&self) -> bool {
+        !self.mark_denied
+    }
+
+    /// Whether the edit-gated affordances should still be offered — no
+    /// client-mode UI sends an edit-gated command yet (the Patch Editor and
+    /// `RecallSnapshot` are both server-mode-only, TODO M4.8's scope cut),
+    /// so nothing reads this today; it exists for the same reason
+    /// `mark_allowed` does, ready for whichever client-mode affordance
+    /// eventually needs it.
+    pub fn edit_allowed(&self) -> bool {
+        !self.edit_denied
+    }
+}
+
+/// Shared, pollable handle for [`DenialState`] (spec/03 §3.6, TODO M4.9) —
+/// same latest-wins-behind-a-`Mutex` shape as [`ClockSync`].
+#[derive(Clone, Default)]
+pub struct DenialTracker(Arc<Mutex<DenialState>>);
+
+impl DenialTracker {
+    fn record(&self, permission: DeniedPermission, detail: String) {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .record(permission, detail);
+    }
+
+    /// A point-in-time snapshot — cheap to call every UI frame, same
+    /// convention as [`ClientSession::state`].
+    pub fn snapshot(&self) -> DenialState {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// Back to a fresh, all-allowed [`DenialState`] (TODO M4.9's
+    /// reconnect-re-enables-affordances heuristic, [`DenialState`]'s own doc
+    /// comment) — called from `run_once`'s epoch-reset block on every fresh
+    /// `Welcome`, first connect or reconnect alike.
+    fn reset(&self) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = DenialState::default();
+    }
 }
 
 /// This client's local mirror of the server's state (spec/03's `Welcome` +
@@ -548,6 +634,10 @@ pub struct ClientSession {
     /// same eager-allocation shape as `audio_out`, reset on every
     /// reconnect.
     clock_sync: ClockSync,
+    /// This connection's `Event::Denied` tracking (spec/03 §3.6, TODO
+    /// M4.9) — same eager-allocation shape as `audio_out`/`clock_sync`,
+    /// reset on every reconnect (`DenialState`'s own doc comment).
+    denial: DenialTracker,
 }
 
 impl ClientSession {
@@ -597,6 +687,7 @@ impl ClientSession {
         let (audio_out, audio_stats, network_meters, network_timeline) =
             client_audio::new_handles();
         let clock_sync = ClockSync::default();
+        let denial = DenialTracker::default();
         let (pair_tx, pair_rx) = mpsc::unbounded_channel();
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         let (cancel_tx, cancel_rx) = oneshot::channel();
@@ -608,6 +699,7 @@ impl ClientSession {
         let network_meters_for_task = network_meters.clone();
         let network_timeline_for_task = network_timeline.clone();
         let clock_sync_for_task = clock_sync.clone();
+        let denial_for_task = denial.clone();
         let join_handle = runtime.spawn(supervise(
             addr,
             identity,
@@ -623,6 +715,7 @@ impl ClientSession {
             network_meters_for_task,
             network_timeline_for_task,
             clock_sync_for_task,
+            denial_for_task,
             pair_rx,
             command_rx,
             cancel_rx,
@@ -641,6 +734,7 @@ impl ClientSession {
             network_meters,
             network_timeline,
             clock_sync,
+            denial,
         })
     }
 
@@ -693,6 +787,16 @@ impl ClientSession {
     /// `Pong` lands.
     pub fn clock_sync(&self) -> ClockSync {
         self.clock_sync.clone()
+    }
+
+    /// This connection's `Event::Denied` tracking (spec/03 §3.6, TODO
+    /// M4.9) — the last denial message + monotonically-increasing count for
+    /// a toast view-model, and the mark/edit affordance-gating heuristic
+    /// (`DenialState`'s own doc comment). Reads as `DenialState::default()`
+    /// (nothing denied, everything allowed) before the first `Event::Denied`
+    /// of this connection attempt.
+    pub fn denial_state(&self) -> DenialState {
+        self.denial.snapshot()
     }
 
     /// Submits an operator-typed pairing code (spec/03 §3.1). A no-op if
@@ -918,6 +1022,7 @@ async fn connected_loop(
     state: &Arc<Mutex<ClientSessionState>>,
     mirror: &Arc<Mutex<Option<ClientMirror>>>,
     clock_sync: &ClockSync,
+    denial: &DenialTracker,
     sample_rate: u32,
     started: Instant,
     command_rx: &mut mpsc::UnboundedReceiver<Command>,
@@ -1010,6 +1115,10 @@ async fn connected_loop(
                         clock_sync.record_pong(t, now, server_clock, sample_rate);
                         set_link_lost(state, clock_sync.link_lost());
                     }
+                    Ok(Some(Event::Denied { permission, detail })) => {
+                        tracing::info!(?permission, %detail, "server denied our last command");
+                        denial.record(permission, detail);
+                    }
                     Ok(Some(event)) => {
                         tracing::debug!(?event, "received event (consumption not yet wired, TODO M4.8)");
                     }
@@ -1054,6 +1163,7 @@ async fn run_once(
     network_meters: &NetworkMeters,
     network_timeline: &NetworkTimeline,
     clock_sync: &ClockSync,
+    denial: &DenialTracker,
     pair_rx: &mut mpsc::UnboundedReceiver<String>,
     command_rx: &mut mpsc::UnboundedReceiver<Command>,
     last_listen_selection: &mut Option<ListenSelection>,
@@ -1146,6 +1256,7 @@ async fn run_once(
             network_timeline.reset();
             audio_stats.reset();
             clock_sync.reset();
+            denial.reset();
             // Mirrors this attempt's `started` reference (this module's
             // "started" doc comments) so `ClockSync::server_clock_now_live`
             // stays usable from outside this module for the (this
@@ -1205,6 +1316,7 @@ async fn run_once(
         state,
         mirror,
         clock_sync,
+        denial,
         sample_rate,
         started,
         command_rx,
@@ -1261,6 +1373,7 @@ async fn supervise(
     network_meters: NetworkMeters,
     network_timeline: NetworkTimeline,
     clock_sync: ClockSync,
+    denial: DenialTracker,
     mut pair_rx: mpsc::UnboundedReceiver<String>,
     mut command_rx: mpsc::UnboundedReceiver<Command>,
     mut cancel_rx: oneshot::Receiver<()>,
@@ -1285,6 +1398,7 @@ async fn supervise(
             &network_meters,
             &network_timeline,
             &clock_sync,
+            &denial,
             &mut pair_rx,
             &mut command_rx,
             &mut last_listen_selection,
@@ -1526,6 +1640,70 @@ mod tests {
         let store = TofuStore::load_or_default_at(None);
         let verifier = resolve_verifier(Some("never-seen"), &store);
         assert!(!verifier.is_pinned());
+    }
+
+    #[test]
+    fn denial_state_starts_with_nothing_denied() {
+        let state = DenialState::default();
+        assert_eq!(state.last_message, None);
+        assert_eq!(state.denial_count, 0);
+        assert!(state.mark_allowed());
+        assert!(state.edit_allowed());
+    }
+
+    #[test]
+    fn denial_state_record_bumps_the_count_and_stores_the_message() {
+        let mut state = DenialState::default();
+        state.record(DeniedPermission::Mark, "no mark".to_string());
+        assert_eq!(state.denial_count, 1);
+        assert_eq!(state.last_message.as_deref(), Some("no mark"));
+        state.record(DeniedPermission::Mark, "still no mark".to_string());
+        assert_eq!(
+            state.denial_count, 2,
+            "the count must increase on every denial, even the same kind twice"
+        );
+        assert_eq!(state.last_message.as_deref(), Some("still no mark"));
+    }
+
+    #[test]
+    fn denial_state_record_only_disables_the_denied_kinds_affordance() {
+        let mut state = DenialState::default();
+        state.record(DeniedPermission::Mark, "no mark".to_string());
+        assert!(!state.mark_allowed());
+        assert!(
+            state.edit_allowed(),
+            "an edit-affordance must stay enabled until an edit denial actually happens"
+        );
+
+        state.record(DeniedPermission::Edit, "no edit".to_string());
+        assert!(!state.mark_allowed());
+        assert!(!state.edit_allowed());
+    }
+
+    #[test]
+    fn denial_tracker_snapshot_reflects_recorded_denials() {
+        let tracker = DenialTracker::default();
+        assert_eq!(tracker.snapshot(), DenialState::default());
+        tracker.record(DeniedPermission::Edit, "no edit".to_string());
+        let snap = tracker.snapshot();
+        assert_eq!(snap.denial_count, 1);
+        assert!(!snap.edit_allowed());
+        assert!(snap.mark_allowed());
+    }
+
+    #[test]
+    fn denial_tracker_reset_clears_back_to_a_fresh_all_allowed_state() {
+        let tracker = DenialTracker::default();
+        tracker.record(DeniedPermission::Mark, "no mark".to_string());
+        tracker.record(DeniedPermission::Edit, "no edit".to_string());
+        assert_eq!(tracker.snapshot().denial_count, 2);
+
+        tracker.reset();
+        assert_eq!(
+            tracker.snapshot(),
+            DenialState::default(),
+            "reset must clear the count/message/both affordance flags back to a brand-new connection's state"
+        );
     }
 
     #[test]

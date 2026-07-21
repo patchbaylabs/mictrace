@@ -1256,7 +1256,42 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       closed, revoked-reconnect stays Failed, epoch reset, dual-mono fill);
       real audible playback needs M4.10's human soak. ~787 workspace tests
       green. Implemented by a Sonnet 5 subagent; reviewed by Fable.)_
-- [ ] **M4.9** Command permission enforcement server-side + graceful deny UX
+- [x] (2026-07-20) **M4.9** Command permission enforcement server-side + graceful deny UX
+      _(Wire: `Event::Denied{permission, detail}` + `#[non_exhaustive]
+      DeniedPermission{Mark, Edit}` appended to unreleased v1 (M4.3/M4.6's
+      amendment precedent, spec/03 updated per X.5; golden-byte tests
+      byte-for-byte unmodified, one new golden added). Deliberately no
+      `Listen` variant — spec §3.6's "listen (always)", structurally
+      unrevocable since M4.3. Decision logic is pure
+      `net/permissions.rs`: `required_permission` maps every Command per
+      §3.6 (listen-level: Listen/RequestReplay/Ping/Hello/Pair; mark:
+      SetMicCheck/AddNote/AckAlert/MarkFault; edit:
+      EditChannel/RecallSnapshot) with unknown future variants failing
+      CLOSED to Edit; `check` treats "permissions unresolvable" (connection
+      just ended, or revoked mid-session) as deny-everything-gated — "can't
+      tell" and "not allowed" get the same answer. Enforcement sits at the
+      top of `dispatch_command` (M4.5's doc-marked insertion point):
+      Server origin bypasses; Client(id) resolves fingerprint →
+      `PairedClientsStore` LIVE at every dispatch (never cached — a
+      Settings→Network permission edit bites on the very next command,
+      loopback-tested); denial sends `Event::Denied` to just that client
+      through its existing outbound queue and returns before any state
+      mutation. Client UX: `DenialTracker` on the session (message +
+      monotonic count + per-kind allowed flags, reset on every fresh
+      Welcome/reconnect); desktop `deny_toast.rs` pure view-model (~5 s
+      auto-expiry, count-driven so rapid denials aren't missed) rendered in
+      the client-mode grid; after the first Mark denial, alert rows hide
+      Ack/Dismiss via the existing `ackable` mechanism (optimistic until
+      first denial; a mid-session grant re-enables on next reconnect —
+      doc'd v1 tradeoff). 30 new tests incl. 5 loopback integration (live
+      store lookup, mid-session permission flip, revoked-mid-session
+      fail-closed, real ClientSession receiving Denied over real QUIC);
+      the "EditChannel produces no server state change" guarantee is
+      covered by app-level mutation tests (Server bypasses, unresolvable
+      Client denied — proven by actual rename/no-rename) since a full
+      network+audio end-to-end needs a real cpal device (doc'd, consistent
+      with M4.5/M4.8's own test split). 822 workspace tests green.
+      Implemented by a Sonnet 5 subagent; reviewed by Fable.)_
 - [ ] **M4.10** ⛔ HUMAN WiFi soak: 4 clients, 30 min, show-grade WiFi — no desync,
       < 1 conceal/min, reconnect < 3 s
 

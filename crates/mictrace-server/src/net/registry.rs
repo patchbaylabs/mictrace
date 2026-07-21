@@ -143,6 +143,23 @@ impl ClientRegistry {
         clients
     }
 
+    /// This client's TLS-certificate SPKI fingerprint (`ClientInfo::
+    /// fingerprint_hex`'s doc comment), or `None` if it's already
+    /// disconnected — the same "already gone" race every other per-`id`
+    /// lookup on this registry can hit. `mictrace-desktop`'s M4.9 permission
+    /// gate (`dispatch_command`'s doc-marked insertion point) calls this to
+    /// resolve a `CommandOrigin::Client(id)`'s *live* fingerprint, then
+    /// looks that up in `pairing::PairedClientsStore` fresh on every
+    /// command — see that call site's doc comment for why it's never
+    /// cached.
+    pub fn fingerprint_of(&self, id: ClientId) -> Option<String> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&id)
+            .map(|entry| entry.info.fingerprint_hex.clone())
+    }
+
     pub fn len(&self) -> usize {
         self.inner.lock().unwrap_or_else(|p| p.into_inner()).len()
     }
@@ -311,6 +328,12 @@ mod tests {
         let first = registry.next_id.fetch_add(1, Ordering::Relaxed);
         let second = registry.next_id.fetch_add(1, Ordering::Relaxed);
         assert_eq!(second, first + 1);
+    }
+
+    #[test]
+    fn fingerprint_of_an_unknown_client_is_none() {
+        let registry = ClientRegistry::default();
+        assert_eq!(registry.fingerprint_of(999), None);
     }
 
     #[test]
