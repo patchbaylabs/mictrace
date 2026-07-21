@@ -41,6 +41,7 @@ pairing-code trust (see § Security).
 | --------------- | ---------------------------- | --------- | --------------------------------------------------------------------- |
 | Control         | bidi stream 0                | both      | handshake, commands, acks, `Welcome` + `StateDelta`s (postcard-encoded, length-prefixed) |
 | Meters/timeline | datagrams                    | S→C       | `MeterBatch` 30 Hz, `TimelineBatch` 1 Hz — loss-tolerant, latest-wins |
+| Waveform        | datagrams                    | S→C       | `WaveformBatch` ~60 col/s — quantized min/max columns, every channel  |
 | Audio           | datagrams                    | S→C       | Opus frames for that client's listen selection                        |
 | Replay audio    | uni stream per request       | S→C       | reliable bulk transfer for scrub/export (not latency-sensitive)       |
 
@@ -59,6 +60,38 @@ flows through the same per-connection outbound queue (`ClientRegistry`'s bounded
 a plausible future optimization (e.g. once `StateSnapshot` grows enough — Groups,
 Notebook, Mic inventory, spec/04 §4.1 — that isolating it from command/ack latency
 actually matters) but isn't warranted yet.
+
+**Waveform streaming (TODO M4.12)**: the card half-waveform (05 §5.2) renders from
+the engine decimator's ~60 col/s signed min/max columns (02 §2.7); client mode gets
+the same data via `WAVEFORM` datagrams so a remote card looks identical to the
+server's. Design, chosen for the 128-channel ceiling:
+
+- **Quantization**: each column's `min`/`max` (engine `f32`, bounded in −1..1) is
+  sent as `i8` — `round(clamp(x, −1, 1) · 127)`, decoded as `q / 127.0`. At card
+  size the ±1/127 error is invisible, and it cuts wire cost 4× vs. raw `f32`
+  pairs (~130 kbps/client for all 128 channels vs. ~500 kbps — for comparison, the
+  Opus listen stream is 64 kbps).
+- **`WaveformBatch` payload** (bare struct, same no-`Event`-wrapper convention as
+  `MeterBatch`/`TimelineBatch`): `{ first_column: u64, channels: u16, cols: u8,
+  data: Vec<i8> }` — `data.len() == channels · cols · 2`, channel-major (channel
+  0's `cols` min/max pairs, then channel 1's, …), channels dense `0..channels` so
+  no per-channel ids are spent. `first_column` is the decimator's **absolute
+  column index** (02 §2.7's same indexing `LatestWaveforms` uses); receivers place
+  columns by index, never by arrival order.
+- **Cadence / MTU**: the broadcast task polls newly completed columns at its
+  existing ≥30 Hz cadence and sends them in batches of **at most 2 columns per
+  datagram** — 128 ch × 2 cols × 2 B = 512 B payload, comfortably inside the
+  ~1200 B QUIC datagram floor (chunk further, never fragment, if a future config
+  would exceed the connection's `max_datagram_size`).
+- **Loss tolerance**: per-kind `seq` staleness (§3.2) as usual; a lost datagram is
+  a hole in the client's column ring that reads as silence `{0, 0}` — the card
+  shows a one-column flat gap rather than a time-compacted or reordered plot.
+  No retransmit, no backfill: a client that connects (or reconnects — fresh
+  `Welcome` resets the ring, M4.8's epoch rule) starts flat and fills in real time
+  over the card's ~60 s window. A one-shot reliable backfill over a uni stream is
+  a plausible later nicety, not v1.
+- **Always on, all channels**: like `METERS`, waveform is view-level data every
+  client gets (§3.6's "listen (always)") — no subscription machinery in v1.
 
 ## 3.3 Message model (excerpt)
 
@@ -85,6 +118,7 @@ enum Event {                         // server → client
     Delta(StateDelta),               // channels, groups, notes, mic-check, alerts…
     Meters(MeterBatch),              // datagram
     Timeline(TimelineBatch),         // datagram
+    Waveform(WaveformBatch),         // datagram — quantized min/max columns (§3.2)
     Ltc(LtcFrame),
     Alert(AlertEvent),
     Pong { t: u64, server_clock: u64 },
@@ -108,7 +142,9 @@ Wire details (v1, `mictrace-proto`):
   the wire) directly followed by the payload — no length prefix, QUIC datagrams
   self-frame. `kind` (TODO M4.6, additive — see below) discriminates which of §3.2's
   datagram rows a given packet belongs to: 1 `AUDIO`, 2 `METERS`, 3 `TIMELINE`
-  (`METERS`/`TIMELINE` reserved, wired up at TODO M4.7). `seq` is scoped per `kind`
+  (`METERS`/`TIMELINE` reserved, wired up at TODO M4.7), 4 `WAVEFORM` (TODO M4.12,
+  same in-place-v1-amendment precedent as the additions below — `PROTO_VER` stays
+  1 while v1 is unreleased). `seq` is scoped per `kind`
   per connection — a receiver's "last seen sequence" staleness check (§3.2: "receivers
   drop stale packets rather than reorder") must never compare sequence numbers across
   two different kinds.
