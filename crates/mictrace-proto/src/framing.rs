@@ -117,6 +117,12 @@ pub mod datagram_kind {
     pub const METERS: u8 = 2;
     /// `TimelineBatch` @ 1 Hz (spec/03 §3.2). Reserved — wired up at TODO M4.7.
     pub const TIMELINE: u8 = 3;
+    /// `WaveformBatch` @ ~60 col/s, quantized min/max columns for every
+    /// channel (spec/03 §3.2 "Waveform streaming"). Added at TODO M4.12 —
+    /// same in-place-v1-amendment rationale as this module's own doc
+    /// comment already gives for `kind` itself: v1 has never shipped, so
+    /// this isn't a compatible-evolution event, `PROTO_VER` stays 1.
+    pub const WAVEFORM: u8 = 4;
 }
 
 /// Every datagram (meters/timeline/audio, spec/03 §3.2) is prefixed with
@@ -291,6 +297,7 @@ mod tests {
         assert_eq!(datagram_kind::AUDIO, 1);
         assert_eq!(datagram_kind::METERS, 2);
         assert_eq!(datagram_kind::TIMELINE, 3);
+        assert_eq!(datagram_kind::WAVEFORM, 4);
     }
 
     #[test]

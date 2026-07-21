@@ -364,30 +364,33 @@ impl NetworkServer {
         })
     }
 
-    /// Starts the meters/timeline datagram broadcast task (spec/03 §3.2,
-    /// TODO M4.7) on this server's own runtime — a separate call rather
-    /// than folding into [`spawn`](Self::spawn) itself, so callers that
-    /// don't have live [`LatestMeters`](crate::engine_thread::LatestMeters)/
-    /// [`LatestTimeline`](crate::engine_thread::LatestTimeline) handles yet
-    /// (this crate's own loopback tests, most of which exercise handshake/
-    /// pairing/audio in isolation) don't have to construct throwaway ones
-    /// just to satisfy `spawn`'s signature. `mictrace-desktop`'s
-    /// `poll_audio_start` calls this immediately after `spawn` succeeds,
-    /// passing the exact same `LatestMeters`/`LatestTimeline` handles
-    /// `engine_thread::spawn` returned. The task isn't tracked as a field —
-    /// like `accept_loop`, it just runs on `self.runtime` until
-    /// [`shutdown`](Self::shutdown) tears that runtime down, the same
-    /// "no explicit stop signal" lifecycle `audio_encode::run`'s per-client
-    /// tasks get from their connection.
+    /// Starts the meters/timeline/waveform datagram broadcast task (spec/03
+    /// §3.2, TODO M4.7 + M4.12) on this server's own runtime — a separate
+    /// call rather than folding into [`spawn`](Self::spawn) itself, so
+    /// callers that don't have live [`LatestMeters`](crate::engine_thread::
+    /// LatestMeters)/[`LatestTimeline`](crate::engine_thread::
+    /// LatestTimeline)/[`LatestWaveforms`](crate::engine_thread::
+    /// LatestWaveforms) handles yet (this crate's own loopback tests, most
+    /// of which exercise handshake/pairing/audio in isolation) don't have
+    /// to construct throwaway ones just to satisfy `spawn`'s signature.
+    /// `mictrace-desktop`'s `poll_audio_start` calls this immediately after
+    /// `spawn` succeeds, passing the exact same `LatestMeters`/
+    /// `LatestTimeline`/`LatestWaveforms` handles `engine_thread::spawn`
+    /// returned. The task isn't tracked as a field — like `accept_loop`, it
+    /// just runs on `self.runtime` until [`shutdown`](Self::shutdown) tears
+    /// that runtime down, the same "no explicit stop signal" lifecycle
+    /// `audio_encode::run`'s per-client tasks get from their connection.
     pub fn spawn_meter_timeline_broadcast(
         &self,
         meters: crate::engine_thread::LatestMeters,
         timeline: crate::engine_thread::LatestTimeline,
+        waveforms: crate::engine_thread::LatestWaveforms,
     ) {
         self.runtime.spawn(broadcast::run(
             self.registry.clone(),
             meters,
             timeline,
+            waveforms,
             self.clock.clone(),
         ));
     }
