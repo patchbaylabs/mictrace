@@ -3974,6 +3974,11 @@ impl eframe::App for MictraceApp {
                     });
                     egui::CentralPanel::default().show(ui, |ui| {
                         ui.heading("Diagnostics");
+                        ui.label(format!(
+                            "mictrace {} ({} build)",
+                            crate::version::VERSION,
+                            crate::version::BUILD_KIND
+                        ));
                         // The app's own footprint — meaningful whether or
                         // not an audio session is running, unlike the
                         // session-scoped "Replay RAM" figure below.

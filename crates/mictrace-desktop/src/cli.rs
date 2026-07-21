@@ -19,16 +19,33 @@ impl Default for CliOptions {
     }
 }
 
-pub const USAGE: &str = "usage: mictrace [--replay-seconds=N]";
+pub const USAGE: &str = "usage: mictrace [--replay-seconds=N] [--version]";
+
+/// What `main` should do once the command line is parsed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    /// Print the version string and exit, without starting the app.
+    PrintVersion,
+    Run(CliOptions),
+}
 
 /// Parses the arguments *after* the program name (`std::env::args().skip(1)`).
 /// Unknown arguments — and a non-positive `--replay-seconds` — are an error,
 /// not a warning: a tech who typos a flag before a show must find out at
 /// launch, not after replay silently isn't the length they expected.
-pub fn parse<I>(args: I) -> Result<CliOptions, String>
+///
+/// `--version`/`-V` short-circuits before that validation — combined with
+/// garbage elsewhere on the line, it still just prints the version, the same
+/// way most CLIs treat it.
+pub fn parse<I>(args: I) -> Result<Action, String>
 where
     I: IntoIterator<Item = String>,
 {
+    let args: Vec<String> = args.into_iter().collect();
+    if args.iter().any(|arg| arg == "--version" || arg == "-V") {
+        return Ok(Action::PrintVersion);
+    }
+
     let mut options = CliOptions::default();
     for arg in args {
         if let Some(value) = arg.strip_prefix("--replay-seconds=") {
@@ -43,7 +60,7 @@ where
             return Err(format!("unknown argument `{arg}`\n{USAGE}"));
         }
     }
-    Ok(options)
+    Ok(Action::Run(options))
 }
 
 #[cfg(test)]
@@ -52,7 +69,7 @@ mod tests {
 
     #[test]
     fn no_args_parses_to_defaults() {
-        assert_eq!(parse([]), Ok(CliOptions::default()));
+        assert_eq!(parse([]), Ok(Action::Run(CliOptions::default())));
         assert_eq!(
             CliOptions::default().replay_window_secs,
             mictrace_engine::replay::REPLAY_SECONDS
@@ -63,9 +80,20 @@ mod tests {
     fn replay_seconds_flag_overrides_the_default() {
         assert_eq!(
             parse(["--replay-seconds=60".to_string()]),
-            Ok(CliOptions {
+            Ok(Action::Run(CliOptions {
                 replay_window_secs: 60
-            })
+            }))
+        );
+    }
+
+    #[test]
+    fn version_flag_short_circuits() {
+        assert_eq!(parse(["--version".to_string()]), Ok(Action::PrintVersion));
+        assert_eq!(parse(["-V".to_string()]), Ok(Action::PrintVersion));
+        // Even alongside other (otherwise-invalid) arguments.
+        assert_eq!(
+            parse(["--replay-ram".to_string(), "--version".to_string()]),
+            Ok(Action::PrintVersion)
         );
     }
 
