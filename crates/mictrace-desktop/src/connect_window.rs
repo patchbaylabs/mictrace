@@ -406,6 +406,7 @@ mod tests {
                 server_name: Some("FOH Server".to_string()),
                 sample_rate: 48_000,
                 clock: 0,
+                link_lost: false,
             })),
             "Connected to FOH Server (48000 Hz)"
         );
@@ -414,6 +415,7 @@ mod tests {
                 server_name: None,
                 sample_rate: 48_000,
                 clock: 0,
+                link_lost: false,
             })),
             "Connected to server (48000 Hz)"
         );

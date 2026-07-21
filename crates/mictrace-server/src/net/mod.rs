@@ -64,14 +64,16 @@
 //!   clients, doc-noted rather than engineered around.
 //! - Every other [`mictrace_proto::Command`] still just decodes and logs
 //!   (M4.5/M4.9's job to dispatch), matching M4.2's original scope cut.
-//! - `Welcome`'s `sample_rate`/`clock` and `Pong`'s `server_clock` still
-//!   come from a caller-supplied [`ClockSource`] rather than the real
-//!   engine tick clock — M4.7's job, see that trait's doc comment.
+//! - `Welcome`'s `sample_rate`/`clock` and `Pong`'s `server_clock` come from
+//!   a caller-supplied [`ClockSource`] — `engine_thread::EngineClock` in
+//!   production since TODO M4.7 landed (see that trait's doc comment).
 
 pub mod audio_encode;
+pub mod broadcast;
 pub mod client;
 pub mod client_audio;
 pub mod client_session;
+pub mod clock_sync;
 pub mod connection;
 pub mod error;
 pub mod identity;
@@ -156,10 +158,25 @@ impl<F: Fn() -> u64 + Send + Sync> ClockSource for F {
     }
 }
 
-/// M4.2's placeholder [`ClockSource`]: milliseconds elapsed since this was
-/// constructed. Explicitly *not* a real sample clock (no sample-rate
-/// awareness, not tied to the engine tick thread at all) — every use of
-/// this gets replaced with the real tick-thread sample count at M4.7.
+/// TODO M4.7's real wiring: the engine tick thread's own sample clock
+/// (`engine_thread::EngineClock`, spec/03 §3.5) *is* the server's sample
+/// clock. `mictrace-desktop`'s `poll_audio_start` passes
+/// `engine_thread::spawn`'s returned `EngineClock` straight into
+/// `NetworkServer::spawn` as this `ClockSource` — no adapter struct needed
+/// beyond this one blanket impl.
+impl ClockSource for crate::engine_thread::EngineClock {
+    fn now(&self) -> u64 {
+        self.samples()
+    }
+}
+
+/// A fixed test/dev [`ClockSource`]: milliseconds elapsed since this was
+/// constructed. Not a real sample clock (no sample-rate awareness, not tied
+/// to any engine tick thread) — production wiring uses `engine_thread::
+/// EngineClock` (see the impl just above) since TODO M4.7 landed; this type
+/// remains for this crate's own loopback tests and any caller that doesn't
+/// have a live engine session to hand (e.g. a connection-handling test that
+/// only cares about the handshake, not clock values).
 pub struct PlaceholderClock {
     started: std::time::Instant,
 }
@@ -210,6 +227,12 @@ pub struct NetworkServer {
     /// and this server's per-connection insert/remove/encoder-spawn path
     /// (`connection::handle_connection_inner`) operate on one table.
     audio_taps: ClientAudioTaps,
+    /// This session's [`ClockSource`] (TODO M4.7) — kept here too (in
+    /// addition to living inside every connection's `ConnectionContext`,
+    /// spec/03 §3.3's `Welcome`/`Pong`) so
+    /// [`spawn_meter_timeline_broadcast`](Self::spawn_meter_timeline_broadcast)
+    /// doesn't need the caller to pass it a second time.
+    clock: Arc<dyn ClockSource>,
 }
 
 impl NetworkServer {
@@ -286,7 +309,7 @@ impl NetworkServer {
         let latest_snapshot = SharedSnapshot::default();
         let ctx = Arc::new(connection::ConnectionContext {
             sample_rate,
-            clock,
+            clock: clock.clone(),
             paired,
             pending: pending_pairings.clone(),
             inbox: command_inbox.clone(),
@@ -327,7 +350,36 @@ impl NetworkServer {
             mdns,
             mdns_error,
             audio_taps,
+            clock,
         })
+    }
+
+    /// Starts the meters/timeline datagram broadcast task (spec/03 §3.2,
+    /// TODO M4.7) on this server's own runtime — a separate call rather
+    /// than folding into [`spawn`](Self::spawn) itself, so callers that
+    /// don't have live [`LatestMeters`](crate::engine_thread::LatestMeters)/
+    /// [`LatestTimeline`](crate::engine_thread::LatestTimeline) handles yet
+    /// (this crate's own loopback tests, most of which exercise handshake/
+    /// pairing/audio in isolation) don't have to construct throwaway ones
+    /// just to satisfy `spawn`'s signature. `mictrace-desktop`'s
+    /// `poll_audio_start` calls this immediately after `spawn` succeeds,
+    /// passing the exact same `LatestMeters`/`LatestTimeline` handles
+    /// `engine_thread::spawn` returned. The task isn't tracked as a field —
+    /// like `accept_loop`, it just runs on `self.runtime` until
+    /// [`shutdown`](Self::shutdown) tears that runtime down, the same
+    /// "no explicit stop signal" lifecycle `audio_encode::run`'s per-client
+    /// tasks get from their connection.
+    pub fn spawn_meter_timeline_broadcast(
+        &self,
+        meters: crate::engine_thread::LatestMeters,
+        timeline: crate::engine_thread::LatestTimeline,
+    ) {
+        self.runtime.spawn(broadcast::run(
+            self.registry.clone(),
+            meters,
+            timeline,
+            self.clock.clone(),
+        ));
     }
 
     /// This session's mDNS announce status (TODO M4.4) — what

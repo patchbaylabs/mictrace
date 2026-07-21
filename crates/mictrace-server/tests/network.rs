@@ -54,9 +54,10 @@ fn fresh_client_identity() -> ClientIdentity {
 }
 
 /// Starts a server bound to an ephemeral port (`port: 0`) so parallel test
-/// runs never collide, with a fixed sample rate, a `PlaceholderClock` (the
-/// real engine clock is M4.7's job, see `net::ClockSource`'s doc comment),
-/// and `paired` as its paired-clients store (in-memory only — tests pass
+/// runs never collide, with a fixed sample rate, a `PlaceholderClock` (most
+/// tests here don't care about real clock values — see
+/// `start_test_server_with_audio_taps_and_clock` for the ones that do), and
+/// `paired` as its paired-clients store (in-memory only — tests pass
 /// `PairedClientsStore::load_or_default_at(None)` unless they need to
 /// pre-seed or later inspect entries).
 fn start_test_server(paired: PairedClientsStore) -> NetworkServer {
@@ -74,8 +75,22 @@ fn start_test_server_with_audio_taps(
     paired: PairedClientsStore,
     audio_taps: ClientAudioTaps,
 ) -> NetworkServer {
-    let identity = fresh_identity().expect("build test identity");
     let clock: Arc<dyn ClockSource> = Arc::new(PlaceholderClock::default());
+    start_test_server_with_audio_taps_and_clock(paired, audio_taps, clock)
+}
+
+/// Like `start_test_server_with_audio_taps`, but lets the caller supply the
+/// `ClockSource` too (TODO M4.7) — the clock-sync/meters/timeline loopback
+/// tests need the *same* `engine_thread::EngineClock` handle a synthetic
+/// `engine_thread::spawn` also returned, exactly like real production wiring
+/// (`mictrace-desktop::app::poll_audio_start`), rather than the fixed
+/// wall-clock `PlaceholderClock` most other tests here don't care about.
+fn start_test_server_with_audio_taps_and_clock(
+    paired: PairedClientsStore,
+    audio_taps: ClientAudioTaps,
+    clock: Arc<dyn ClockSource>,
+) -> NetworkServer {
+    let identity = fresh_identity().expect("build test identity");
     NetworkServer::spawn(
         NetworkConfig {
             port: 0,
@@ -1468,4 +1483,263 @@ async fn a_state_hash_mismatch_sets_the_mirrors_desynced_flag() {
     tokio::task::spawn_blocking(move || server.shutdown())
         .await
         .expect("shutdown must not panic");
+}
+
+// --- M4.7 clock-sync / meters+timeline broadcast loopback tests ------------
+//
+// Same "nothing mocked out below the synthetic input signal" convention as
+// the M4.6 audio test above: a real `engine_thread::spawn` tick thread,
+// wired into a real `NetworkServer` (this time with its real `EngineClock`
+// as the `ClockSource`, not `PlaceholderClock`) and the meters/timeline
+// broadcast task, received by a real `ClientSession`.
+
+#[tokio::test]
+async fn meters_and_timeline_broadcast_reach_a_connected_client_session() {
+    let store = PairedClientsStore::load_or_default_at(None);
+    let identity = paired_client_identity(&store, "Meters Tester", ClientKind::Desktop);
+
+    // A loud, sustained tone so the meter/timeline rows this test waits for
+    // are non-silent -- same signal shape as the M4.6 audio test's.
+    let device_rings: Vec<Arc<mictrace_engine::ring::SampleRing>> =
+        vec![Arc::new(mictrace_engine::ring::SampleRing::new(1 << 21))];
+    for i in 0..960_000u32 {
+        let sample = (std::f32::consts::TAU * 220.0 * i as f32 / 48_000.0).sin() * 0.6;
+        device_rings[0].push(sample);
+    }
+    let mut patch = mictrace_core::patch::Patch::new();
+    patch.map_one_to_one(1);
+    let patch = Arc::new(Mutex::new(patch));
+    let output = Arc::new(mictrace_server::capture::OutputRings::new(4096));
+    let block_len = 240;
+    let audio_taps = ClientAudioTaps::new(block_len);
+
+    let (engine_handle, meters, .., timeline, engine_clock) = mictrace_server::engine_thread::spawn(
+        device_rings,
+        patch,
+        1,
+        output,
+        48_000,
+        block_len,
+        mictrace_server::engine_thread::CARD_WAVEFORM_SECS,
+        mictrace_server::engine_thread::SharedSelection::default(),
+        vec![],
+        mictrace_server::engine_thread::TransportControl::default(),
+        audio_taps.clone(),
+    );
+
+    let clock: Arc<dyn ClockSource> = Arc::new(engine_clock);
+    let server = start_test_server_with_audio_taps_and_clock(store.clone(), audio_taps, clock);
+    // The T3 broadcast task (TODO M4.7) -- separate call from `spawn`
+    // itself, per `NetworkServer::spawn_meter_timeline_broadcast`'s doc
+    // comment.
+    server.spawn_meter_timeline_broadcast(meters, timeline);
+
+    let session = ClientSession::connect(
+        loopback_addr(&server),
+        identity,
+        Arc::new(resolve_verifier(None, &TofuStore::load_or_default_at(None))),
+        None,
+        "Meters Tester".into(),
+        None,
+        PROTO_VER,
+    )
+    .expect("build client session");
+
+    let state = wait_for_state(&session, |s| {
+        matches!(
+            s,
+            ClientSessionState::Connected { .. } | ClientSessionState::Failed { .. }
+        )
+    })
+    .await;
+    assert!(
+        matches!(state, ClientSessionState::Connected { .. }),
+        "expected Connected, got {state:?}"
+    );
+
+    // Meters: ~30 Hz, so a bounded wait well under a second should already
+    // see one -- generous relative to that for a loaded CI box.
+    let network_meters = session.network_meters();
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    let mut got_meters = None;
+    while got_meters.is_none() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        got_meters = network_meters.snapshot();
+    }
+    let snapshot = got_meters.expect("expected a MeterBatch datagram within the timeout");
+    assert!(
+        !snapshot.batch.frames.is_empty(),
+        "expected at least one channel's meter frame"
+    );
+    assert!(
+        snapshot.clock > 0,
+        "expected a nonzero server-clock timestamp, got {}",
+        snapshot.clock
+    );
+
+    // The clock must keep advancing across successive broadcasts, not sit
+    // frozen at whatever the first one happened to read (spec/03 §3.5's
+    // "universal timestamp" is the live engine clock, not a snapshot of it).
+    let first_clock = snapshot.clock;
+    let mut second_clock = first_clock;
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    while second_clock <= first_clock && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        if let Some(s) = network_meters.snapshot() {
+            second_clock = s.clock;
+        }
+    }
+    assert!(
+        second_clock > first_clock,
+        "meters clock should keep advancing, stayed at {first_clock}"
+    );
+
+    // Timeline: 1 Hz, spec/03 §3.2 -- a generous bound past that cadence.
+    let network_timeline = session.network_timeline();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut rows = Vec::new();
+    let mut got_timeline = false;
+    while !got_timeline && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        network_timeline.snapshot_channel(0, &mut rows);
+        got_timeline = !rows.is_empty();
+    }
+    assert!(got_timeline, "expected a TIMELINE datagram within ~2s");
+    assert!(
+        rows[0].clock > 0,
+        "expected a nonzero server-clock timestamp on the timeline row"
+    );
+
+    tokio::task::spawn_blocking(move || drop(session))
+        .await
+        .expect("ClientSession drop must not panic");
+    tokio::task::spawn_blocking(move || server.shutdown())
+        .await
+        .expect("shutdown must not panic");
+    engine_handle.stop();
+}
+
+/// spec/03 §3.2: "no clients connected" is the cheap check the broadcast
+/// loop gates both cadences on (`net::broadcast`'s own doc comment) — a
+/// live registry-emptiness assertion is `ClientRegistry`'s own unit-test
+/// coverage (`net::registry::tests::new_registry_is_empty` and
+/// `broadcast_datagram_on_an_empty_registry_is_a_harmless_no_op`); spinning
+/// up a whole server here just to prove *this* task's loop never panics
+/// with nobody connected would be redundant with those, so this loopback
+/// suite doesn't duplicate it — doc-noted per the task's own "test the
+/// cheap check if feasible, else doc" allowance.
+#[test]
+fn no_clients_connected_broadcast_skip_check_is_covered_by_registry_unit_tests() {
+    // Intentionally empty -- see this test's own doc comment.
+}
+
+#[tokio::test]
+async fn audio_datagram_clock_is_monotonic_and_advances_about_one_frame_per_send() {
+    let store = PairedClientsStore::load_or_default_at(None);
+    let identity = paired_client_identity(&store, "Clock Tester", ClientKind::Desktop);
+
+    let device_rings: Vec<Arc<mictrace_engine::ring::SampleRing>> =
+        vec![Arc::new(mictrace_engine::ring::SampleRing::new(1 << 21))];
+    for i in 0..960_000u32 {
+        let sample = (std::f32::consts::TAU * 220.0 * i as f32 / 48_000.0).sin() * 0.6;
+        device_rings[0].push(sample);
+    }
+    let mut patch = mictrace_core::patch::Patch::new();
+    patch.map_one_to_one(1);
+    let patch = Arc::new(Mutex::new(patch));
+    let output = Arc::new(mictrace_server::capture::OutputRings::new(4096));
+    let block_len = 240;
+    let audio_taps = ClientAudioTaps::new(block_len);
+
+    let (engine_handle, .., engine_clock) = mictrace_server::engine_thread::spawn(
+        device_rings,
+        patch,
+        1,
+        output,
+        48_000,
+        block_len,
+        mictrace_server::engine_thread::CARD_WAVEFORM_SECS,
+        mictrace_server::engine_thread::SharedSelection::default(),
+        vec![],
+        mictrace_server::engine_thread::TransportControl::default(),
+        audio_taps.clone(),
+    );
+
+    let clock: Arc<dyn ClockSource> = Arc::new(engine_clock);
+    let server = start_test_server_with_audio_taps_and_clock(store.clone(), audio_taps, clock);
+
+    let (endpoint, connection) = connect(loopback_addr(&server), &identity).await;
+    let (mut send, mut recv) = connection.open_bi().await.expect("open control stream");
+    send_command(
+        &mut send,
+        &Command::Hello {
+            proto_ver: PROTO_VER,
+            name: "Clock Tester".into(),
+            kind: ClientKind::Desktop,
+        },
+    )
+    .await;
+    let mut decoder = FrameDecoder::new();
+    let welcome = recv_event(&mut recv, &mut decoder).await;
+    assert!(matches!(welcome, Some(Event::Welcome { .. })));
+
+    let client_id = wait_for_registered_client(&server).await;
+    server
+        .audio_taps()
+        .set_listen(client_id, &mictrace_proto::ListenSelection::solo(0));
+
+    // Collect a run of consecutive AUDIO datagram clocks. Anything read
+    // while `header.clock == 0` is still inside `audio_encode::run`'s
+    // documented startup `saturating_sub` clamp region (right after the
+    // tick thread starts, before the shared clock has advanced past one
+    // frame's worth of samples) -- skipped rather than treated as the real
+    // sequence start.
+    let mut clocks: Vec<u64> = Vec::new();
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    while clocks.len() < 20 && Instant::now() < deadline {
+        let datagram = tokio::time::timeout(TEST_TIMEOUT, connection.read_datagram())
+            .await
+            .expect("read_datagram must not hang")
+            .expect("datagram read must not error");
+        let (header, _payload) = decode_datagram(&datagram).expect("decode datagram header");
+        if header.kind != datagram_kind::AUDIO || header.clock == 0 {
+            continue;
+        }
+        clocks.push(header.clock);
+    }
+    assert!(
+        clocks.len() >= 10,
+        "expected a steady run of AUDIO datagrams, got {}",
+        clocks.len()
+    );
+
+    // Monotone nondecreasing across frames (spec/03 §3.2's jitter-buffer
+    // ordering depends on this).
+    for pair in clocks.windows(2) {
+        assert!(
+            pair[1] >= pair[0],
+            "audio datagram clock went backwards: {pair:?}"
+        );
+    }
+
+    // Advances ~960 samples/frame (`audio_codec::FRAME_SAMPLES`) on average
+    // in steady state -- a generous tolerance either side, since this is
+    // real tick-thread scheduling, not a fixed-rate simulator.
+    let deltas: Vec<i64> = clocks
+        .windows(2)
+        .map(|w| w[1] as i64 - w[0] as i64)
+        .collect();
+    let avg_delta = deltas.iter().sum::<i64>() as f64 / deltas.len() as f64;
+    assert!(
+        (avg_delta - mictrace_server::audio_codec::FRAME_SAMPLES as f64).abs() < 200.0,
+        "expected ~{} samples/frame on average, got {avg_delta}",
+        mictrace_server::audio_codec::FRAME_SAMPLES
+    );
+
+    drop((send, recv));
+    endpoint.close(0u32.into(), b"test done");
+    tokio::task::spawn_blocking(move || server.shutdown())
+        .await
+        .expect("shutdown must not panic");
+    engine_handle.stop();
 }

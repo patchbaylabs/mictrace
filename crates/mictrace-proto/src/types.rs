@@ -37,6 +37,8 @@ use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
+use crate::error::ProtoError;
+
 /// `mictrace_core::patch::ChannelId`.
 pub type ChannelId = u16;
 
@@ -415,6 +417,23 @@ impl MeterBatch {
     pub fn new(frames: Vec<MeterFrame>) -> Self {
         Self { frames }
     }
+
+    /// TODO M4.7's datagram payload encoding: the **bare** batch struct,
+    /// postcard-encoded directly — not wrapped in `Event::Meters(...)`. The
+    /// `DatagramHeader.kind` byte already discriminates which struct
+    /// follows a given datagram (spec/03 §3.2's "Wire details" block), so
+    /// wrapping this in `Event`'s own enum tag on a path sent ~30 times a
+    /// second per client would just add bytes to say something the header
+    /// already said. Mirrors `Command`/`Event::encode`/`decode`'s shape so
+    /// callers (`net::broadcast`, `net::client_audio`) don't need their own
+    /// `postcard` dependency for this.
+    pub fn encode(&self) -> Result<Vec<u8>, ProtoError> {
+        Ok(postcard::to_allocvec(self)?)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        Ok(postcard::from_bytes(bytes)?)
+    }
 }
 
 /// One channel's 1 Hz point inside a [`TimelineBatch`] —
@@ -443,6 +462,16 @@ pub struct TimelineBatch {
 impl TimelineBatch {
     pub fn new(index: u64, points: Vec<TimelineChannelPoint>) -> Self {
         Self { index, points }
+    }
+
+    /// See [`MeterBatch::encode`]'s doc comment — identical bare-struct
+    /// datagram-payload convention, kept consistent between the two kinds.
+    pub fn encode(&self) -> Result<Vec<u8>, ProtoError> {
+        Ok(postcard::to_allocvec(self)?)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        Ok(postcard::from_bytes(bytes)?)
     }
 }
 
@@ -563,6 +592,44 @@ mod tests {
     #[test]
     fn likely_cause_default_is_unknown() {
         assert_eq!(LikelyCause::default(), LikelyCause::Unknown);
+    }
+
+    #[test]
+    fn meter_batch_encode_decode_round_trips_bare_not_event_wrapped() {
+        let batch = MeterBatch::new(vec![MeterFrame {
+            channel: 4,
+            rms_db: -22.0,
+            peak_db: -6.0,
+            clip: true,
+        }]);
+        let bytes = batch.encode().expect("encode");
+        // Bare-struct encoding (TODO M4.7's datagram payload decision): the
+        // same bytes `postcard::to_allocvec` produces directly, with no
+        // `Event` enum discriminant prepended.
+        assert_eq!(
+            bytes,
+            postcard::to_allocvec(&batch).expect("postcard encode")
+        );
+        assert_eq!(MeterBatch::decode(&bytes).expect("decode"), batch);
+    }
+
+    #[test]
+    fn timeline_batch_encode_decode_round_trips_bare_not_event_wrapped() {
+        let batch = TimelineBatch::new(
+            42,
+            vec![TimelineChannelPoint {
+                channel: 4,
+                rms_db: -22.0,
+                peak_db: -6.0,
+                fd_score: 12.0,
+            }],
+        );
+        let bytes = batch.encode().expect("encode");
+        assert_eq!(
+            bytes,
+            postcard::to_allocvec(&batch).expect("postcard encode")
+        );
+        assert_eq!(TimelineBatch::decode(&bytes).expect("decode"), batch);
     }
 
     #[test]

@@ -321,6 +321,7 @@ async fn handle_connection_inner(
         id,
         connection.clone(),
         ctx.audio_bitrate_bps,
+        ctx.clock.clone(),
     ));
 
     let result = control_loop(
@@ -418,7 +419,8 @@ fn generate_pairing_code() -> String {
 }
 
 /// Runs after a successful handshake: replies to `Ping` directly (clock
-/// sync, M4.7's job to make the clock itself real), hands every other
+/// sync — `ctx.clock` is the real engine tick clock since TODO M4.7), hands
+/// every other
 /// decoded `Command` to `ctx.inbox` for the UI thread to dispatch (spec/04
 /// §4.6, TODO M4.5 — permission checks against `client_id` land M4.9, see
 /// `MictraceApp::dispatch_command`'s `CommandOrigin` doc comment for the

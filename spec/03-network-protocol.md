@@ -125,6 +125,16 @@ Wire details (v1, `mictrace-proto`):
   `seq`/`clock` — same "v1 has never shipped" in-place-amendment rationale as
   `Pair`/`PairRequired` above; `PROTO_VER` stays 1. `Command`/`Event` golden-byte
   tests (`tests/wire_compat.rs`) are unaffected — they don't touch `DatagramHeader`.
+- **Meters/timeline datagram payload encoding (TODO M4.7)**: the payload following a
+  `METERS`/`TIMELINE` `DatagramHeader` is the **bare** `MeterBatch`/`TimelineBatch`
+  struct, postcard-encoded directly (`MeterBatch::encode`/`TimelineBatch::encode`) —
+  *not* wrapped in `Event::Meters(...)`/`Event::Timeline(...)`. `DatagramHeader.kind`
+  already discriminates which struct follows a given datagram, so an `Event` wrapper
+  on a path sent up to ~30 times a second per client would only add its own enum-tag
+  bytes to say something the header already said. `Event::Meters`/`Event::Timeline`
+  stay defined (control-stream `Event` is still "the shared message vocabulary either
+  transport carries," §3.3's excerpt) but nothing on the wire ever constructs one —
+  the same bare-struct convention applies to both kinds, not just one.
 - **State sync (TODO M4.5)**: `Welcome`'s `snapshot` field is the live,
   canonically-ordered `StateSnapshot` the server's UI thread last published (channels/
   patch/alerts/marked-events each sorted by id — `mictrace_core::wire::
@@ -185,10 +195,19 @@ Wire details (v1, `mictrace-proto`):
   20 ms. Fewer than 960 samples ready (engine not running yet, or the task fell
   briefly behind the ~5 ms tick thread) is padded with silence rather than skipped —
   simpler than a catch-up state machine, and correct (a silent frame is what a client
-  should hear before its mix has anything real to say). `clock` is a per-connection
-  monotonic sample counter (960 added per frame sent, real or padded) rather than the
-  engine's real sample clock — TODO M4.7 unifies the two. A send failure (client
-  gone, congested) is logged and dropped, never fatal to the task (§3.7).
+  should hear before its mix has anything real to say). **`clock` (TODO M4.7)**: the
+  shared engine sample clock (§3.5) at encode time, backed off by exactly `FRAME_SAMPLES`
+  (960) — a documented close approximation of "the sample-time of this frame's first
+  sample," not exact per-connection buffer-depth accounting (`SampleRing` deliberately
+  doesn't expose its own fill level, keeping its RT-safe surface minimal). The samples
+  just popped were mixed into the tap's ring by the tick thread roughly one frame
+  interval earlier, so the live clock reading overstates this frame's true sample-time
+  by about one buffered frame's worth of samples; subtracting `FRAME_SAMPLES` corrects
+  for that. Monotonic nondecreasing across frames either way (the shared clock only
+  ever advances, and subtracting a fixed constant preserves that), which is what the
+  jitter buffer's ordering actually depends on — precision beyond that doesn't matter
+  in v1. A send failure (client gone, congested) is logged and dropped, never fatal to
+  the task (§3.7).
 - **Jitter buffer** (`net::jitter::JitterBuffer`, pure — no tokio/Opus inside):
   buffers arrivals keyed by sequence; once `target_depth` distinct frames are
   buffered it starts playing out from the oldest, advancing one sequence number per
@@ -209,9 +228,10 @@ Wire details (v1, `mictrace-proto`):
   `JitterBuffer`, and it isn't shared across tasks, so one task owns the whole
   pipeline rather than splitting it behind a lock. Decoded PCM lands in a
   pre-allocated `SampleRing`-backed `AudioOut`, exposed as a pull API; nothing plays
-  it yet (TODO M4.8 wires it to `cpal` output). Datagrams whose `kind` isn't `AUDIO`
-  are logged at most once per connection and dropped (forward-compat with TODO
-  M4.7's `METERS`/`TIMELINE`).
+  it yet (TODO M4.8 wires it to `cpal` output). The same task's datagram loop also
+  handles `METERS`/`TIMELINE` as of TODO M4.7 (see §3.5's implementation notes); a
+  datagram whose `kind` this build still doesn't recognize at all is logged at most
+  once per connection and dropped.
 
 ## 3.5 Clock & timeline alignment
 
@@ -219,6 +239,50 @@ The server's **sample clock** (u64 samples since engine start) is the universal
 timestamp for meters, alerts, timeline, replay, and LTC. Clients maintain an offset
 estimate via Ping/Pong (EWMA of RTT/2) — good to a few ms, which is ample for aligning
 timeline displays and replay requests. No attempt at inter-device _audio_ sync in v1.
+
+**Implementation (TODO M4.7):**
+
+- **Server clock**: `engine_thread::EngineClock`, an `Arc<AtomicU64>` the tick loop
+  publishes every tick (`Relaxed` ordering — every reader only wants "roughly the
+  current sample count for a timestamp," nothing here needs a happens-before
+  relationship with any other memory the tick touches). Mirrors the exact same
+  quantity the tick loop already tracks as `live_edge` for the replay cursor, so
+  there's only one definition of "samples since engine start" — not a second,
+  independently-incremented counter. `mictrace-server::net::ClockSource` is
+  implemented for it directly; `mictrace-desktop`'s `poll_audio_start` passes it into
+  `NetworkServer::spawn`, replacing the M4.2-era `PlaceholderClock` (which remains,
+  for tests/dev use only, as a fixed wall-clock-elapsed stand-in).
+- **Heartbeat / Ping cadence**: `net::client_session::ClientSession` sends
+  `Command::Ping{t: local_monotonic_micros}` every 2 s — §3.7's heartbeat timer,
+  reused for both purposes (failure detection *and* this clock-sync exchange) rather
+  than running two separate timers for the same wire message.
+- **`ClockEstimator`** (`net::clock_sync`, pure — no tokio/I/O): on each `Pong{t,
+  server_clock}`, computes `rtt = now - t` and assumes (§3.5's symmetric-latency
+  model) the server read `server_clock` at the exchange's midpoint, `now - rtt/2`.
+  Keeps an EWMA-blended `(local_time, server_samples)` anchor — not a bare scalar
+  offset — so `server_clock_now(local_now)` can extrapolate forward from it at the
+  connection's `sample_rate` between heartbeats. EWMA smoothing factor **α = 1/8**
+  for both the RTT estimate and the anchor (the same weight RFC 6298's TCP `SRTT`
+  smoothing popularized) — responsive to a real link change without chasing every
+  heartbeat's individual jitter. The very first sample is a **fast start**: taken
+  outright, not damped toward zero by blending against a nonexistent prior estimate.
+- **Missed-heartbeat tracking**: a `Ping` that gets no `Pong` before the next
+  heartbeat fires counts as a miss; **3 consecutive misses** sets `link_lost` (both on
+  `ClockEstimator` and mirrored onto the live `ClientSessionState::Connected.link_lost`
+  field the UI polls) — §3.7's "3 misses ⇒ client shows reconnecting." A subsequent
+  `Pong` resets the streak. The actual reconnect flow this is meant to trigger is TODO
+  M4.8's job; v1 only tracks and surfaces the signal.
+- **Client-side meter/timeline consumption**: `net::client_audio`'s datagram loop
+  (already handling `AUDIO`) now also handles `METERS`/`TIMELINE` — each kind checked
+  against its own last-seen sequence (`DatagramHeader::is_stale`, never compared
+  across kinds) before decoding the bare batch payload into `NetworkMeters`
+  (latest-wins) or `NetworkTimeline` (a bounded per-channel ring, 300 points/5 min at
+  the 1 Hz cadence, mirroring `engine_thread::LatestTimeline`'s shape client-side).
+  Every stored row carries the datagram header's server-clock timestamp, so
+  `mictrace-desktop`'s eventual (TODO M4.8) rendering can map it onto local time via
+  `ClockEstimator` — this is the whole point of a shared sample clock in the first
+  place. No UI painting happens below M4.8; this crate only stores data plus the
+  clock-mapping input the UI will need.
 
 ## 3.6 Permissions
 

@@ -29,6 +29,7 @@ use tokio::time::MissedTickBehavior;
 use crate::audio_codec::{AudioEncoder, FRAME_SAMPLES};
 use crate::audio_stream::ClientAudioTap;
 use crate::net::registry::{ClientId, ClientRegistry};
+use crate::net::ClockSource;
 
 /// spec/03 §3.4's frame cadence.
 const FRAME_INTERVAL: Duration = Duration::from_millis(20);
@@ -48,6 +49,7 @@ pub async fn run(
     client_id: ClientId,
     connection: quinn::Connection,
     bitrate_bps: u32,
+    clock: Arc<dyn ClockSource>,
 ) {
     let mut encoder = match AudioEncoder::new(bitrate_bps) {
         Ok(encoder) => encoder,
@@ -66,17 +68,6 @@ pub async fn run(
 
     let mut pcm = vec![0f32; FRAME_SAMPLES];
     let mut seq: u32 = 0;
-    // Documented monotonic sample counter (spec/03 §3.5's universal sample
-    // clock is the tick thread's real one; M4.7 unifies the two) rather
-    // than reading the tap ring's internal read/write cursor —
-    // `mictrace_engine::ring::SampleRing` deliberately doesn't expose that
-    // (spec/01 AGENTS.md: rings only expose push/pop, not their internal
-    // position, to keep the RT-safe surface minimal). Every frame sent —
-    // real or silence-padded — advances this by exactly `FRAME_SAMPLES`,
-    // so it's at least internally consistent and monotonic for one
-    // connection's lifetime, satisfying spec/03 §3.2's "sample-clock
-    // timestamp" contract without depending on the real engine clock yet.
-    let mut sample_clock: u64 = 0;
 
     loop {
         tokio::select! {
@@ -91,6 +82,29 @@ pub async fn run(
         for s in pcm[n..].iter_mut() {
             *s = 0.0;
         }
+
+        // TODO M4.7: the sample-time of this frame's *first* sample,
+        // derived from the shared engine clock (spec/03 §3.5's universal
+        // sample-clock timestamp) rather than a per-connection counter.
+        // Documented close approximation: the samples just popped were
+        // mixed into this tap's ring by the tick thread roughly one frame
+        // interval ago (spec/01 §threads' per-client SPSC tap, `audio_
+        // stream::TAP_RING_CAPACITY_FRAMES`'s ~85 ms of headroom), so the
+        // shared clock's *current* reading overstates this frame's true
+        // sample-time by about one buffered frame's worth of samples —
+        // backing off by exactly `FRAME_SAMPLES` corrects for that.
+        // `SampleRing` deliberately doesn't expose its own fill level
+        // (spec/01 AGENTS.md: rings only expose push/pop, minimal RT-safe
+        // surface), so this is an approximation, not exact per-connection
+        // buffer-depth accounting — but the shared clock only ever
+        // advances, so `clock.now()` is monotonic nondecreasing and
+        // subtracting a fixed constant preserves that: this stays
+        // monotonic across frames the way spec/03 §3.2's jitter-buffer
+        // ordering needs, even though it isn't perfectly exact.
+        // `saturating_sub` covers the first frame or two right after the
+        // engine tick thread starts, before the shared clock has advanced
+        // past `FRAME_SAMPLES` itself.
+        let sample_clock = clock.now().saturating_sub(FRAME_SAMPLES as u64);
 
         match encoder.encode(&pcm) {
             Ok(payload) => {
@@ -112,6 +126,5 @@ pub async fn run(
         }
 
         seq = seq.wrapping_add(1);
-        sample_clock += FRAME_SAMPLES as u64;
     }
 }
