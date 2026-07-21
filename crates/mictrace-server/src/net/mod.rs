@@ -85,6 +85,7 @@ pub mod client_session;
 pub mod clock_sync;
 pub mod connection;
 pub mod error;
+pub(crate) mod history;
 pub mod identity;
 pub mod inbox;
 pub mod jitter;
@@ -97,12 +98,15 @@ pub mod registry;
 pub mod snapshot;
 pub(crate) mod tls_identity;
 pub mod tofu;
+pub(crate) mod uni_stream;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
 use mictrace_engine::replay::ReplayReader;
+use mictrace_proto::ChannelId;
 
 pub use error::NetworkError;
 pub use identity::{IdentityError, ServerIdentity};
@@ -112,6 +116,7 @@ pub use registry::{ClientId, ClientInfo, ClientRegistry};
 pub use snapshot::SharedSnapshot;
 
 use crate::audio_stream::ClientAudioTaps;
+use crate::net::history::HistorySources;
 
 /// spec/03-network-protocol.md's default QUIC port.
 pub const DEFAULT_PORT: u16 = 48620;
@@ -245,6 +250,19 @@ pub struct NetworkServer {
     /// [`spawn_meter_timeline_broadcast`](Self::spawn_meter_timeline_broadcast)
     /// doesn't need the caller to pass it a second time.
     clock: Arc<dyn ClockSource>,
+    /// Per-channel replay readers (spec/03 §3.2, TODO M4.14/M4.15) — the
+    /// same shared table every connection's `ConnectionContext` also holds
+    /// (`connection::ConnectionContext::replay_readers`'s doc comment),
+    /// kept here too so [`request_replay`](Self::request_replay) can look
+    /// one up without needing a live `ConnectionContext` (this call comes
+    /// from `mictrace-desktop`'s `dispatch_command`, outside any one
+    /// connection's task).
+    replay_readers: Arc<Vec<Option<ReplayReader>>>,
+    /// This session's history-backfill snapshot source (spec/03 §3.2, TODO
+    /// M4.15) — see [`HistorySources`]'s own doc comment for why this is a
+    /// `None`-until-set cell rather than a value `spawn` can construct
+    /// directly.
+    history_sources: HistorySources,
 }
 
 impl NetworkServer {
@@ -333,6 +351,8 @@ impl NetworkServer {
         let pending_pairings = pairing::PendingPairings::default();
         let command_inbox = CommandInbox::default();
         let latest_snapshot = SharedSnapshot::default();
+        let replay_readers = Arc::new(replay_readers);
+        let history_sources = HistorySources::default();
         let ctx = Arc::new(connection::ConnectionContext {
             sample_rate,
             clock: clock.clone(),
@@ -342,8 +362,9 @@ impl NetworkServer {
             latest_snapshot: latest_snapshot.clone(),
             audio_taps: audio_taps.clone(),
             audio_bitrate_bps: config.bitrate_bps,
-            replay_readers: Arc::new(replay_readers),
+            replay_readers: replay_readers.clone(),
             replay_window_secs,
+            history_sources: history_sources.clone(),
         });
 
         runtime.spawn(accept_loop(endpoint.clone(), registry.clone(), ctx));
@@ -379,6 +400,8 @@ impl NetworkServer {
             mdns_error,
             audio_taps,
             clock,
+            replay_readers,
+            history_sources,
         })
     }
 
@@ -404,6 +427,14 @@ impl NetworkServer {
         timeline: crate::engine_thread::LatestTimeline,
         waveforms: crate::engine_thread::LatestWaveforms,
     ) {
+        // Unblocks `history_sources.build_backfill()` for every connection
+        // from this point on (`HistorySources`'s own doc comment) — the
+        // *same* handles the broadcast arms below poll on their own
+        // cadence, so a client's one-shot backfill and the ongoing
+        // datagram stream are always reading the identical snapshot
+        // sources, never two independently-drifting copies.
+        self.history_sources
+            .set(waveforms.clone(), timeline.clone());
         self.runtime.spawn(broadcast::run(
             self.registry.clone(),
             meters,
@@ -411,6 +442,61 @@ impl NetworkServer {
             waveforms,
             self.clock.clone(),
         ));
+    }
+
+    /// Spawns a T3 task (this server's own runtime, never the tick thread —
+    /// `net::uni_stream::send_replay_audio`'s doc comment) that streams
+    /// `channel`'s replay ring over `range` to `client_id` as a lossless
+    /// `ReplayAudio` uni stream, in reply to `Command::RequestReplay`
+    /// (spec/03 §3.2 "Replay bulk transfer + history backfill", TODO
+    /// M4.15). Clamping to `ReplayReader::valid_range` and every read
+    /// happen inside the spawned task, not here, so this call itself never
+    /// blocks its caller (`mictrace-desktop`'s `dispatch_command`, on the
+    /// UI thread).
+    ///
+    /// One in-flight `ReplayAudio` stream per channel per client: a newer
+    /// request for the same channel cooperatively cancels this client's
+    /// previous still-running stream for that channel
+    /// (`ClientRegistry::supersede_replay_task`) — spec/03's "a newer
+    /// request for the same channel supersedes." A `channel` index with no
+    /// replay reader (out of range, or that channel's ring failed to
+    /// create at session start — `replay_readers`'s own doc comment) or an
+    /// already-disconnected `client_id` is a logged no-op: there's nothing
+    /// to stream, or nobody left to stream it to.
+    pub fn request_replay(&self, client_id: ClientId, channel: ChannelId, range: Range<u64>) {
+        let Some(connection) = self.registry.connection_of(client_id) else {
+            tracing::debug!(
+                client_id,
+                channel,
+                "RequestReplay for an already-disconnected client; skipping"
+            );
+            return;
+        };
+        let Some(reader) = self
+            .replay_readers
+            .get(channel as usize)
+            .and_then(|reader| reader.clone())
+        else {
+            tracing::debug!(
+                client_id,
+                channel,
+                "RequestReplay for a channel with no replay ring; skipping"
+            );
+            return;
+        };
+        let registry = self.registry.clone();
+        // Cooperative-cancellation flag (`registry::ReplayTask`'s doc
+        // comment) — set by `ClientRegistry::supersede_replay_task` the
+        // moment a newer request for this same channel lands, checked by
+        // `send_replay_audio` at its own checkpoints so a superseded
+        // stream resets instead of quietly finishing short.
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_for_task = cancel.clone();
+        let handle = self.runtime.spawn(async move {
+            uni_stream::send_replay_audio(connection, channel, range, &reader, cancel_for_task)
+                .await;
+        });
+        registry.supersede_replay_task(client_id, channel, handle, cancel);
     }
 
     /// This session's mDNS announce status (TODO M4.4) — what

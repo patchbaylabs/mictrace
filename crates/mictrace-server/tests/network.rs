@@ -1867,18 +1867,26 @@ async fn meters_and_timeline_broadcast_reach_a_connected_client_session() {
     );
 
     // Timeline: 1 Hz, spec/03 §3.2 -- a generous bound past that cadence.
+    // Waits specifically for a row with a nonzero `clock` -- i.e. one that
+    // actually arrived via a live `TIMELINE` datagram, not the one-shot
+    // `HistoryBackfill` (TODO M4.15) that also populates this ring right at
+    // connect time: a backfilled row's `clock` is always `0` (`Network
+    // Timeline::merge_backfill`'s own doc comment -- the wire's
+    // `TimelineHistoryPoint` carries no per-point clock), so `rows[0]`
+    // alone is no longer a reliable "a real datagram landed" signal now
+    // that backfill can populate the ring first.
     let network_timeline = session.network_timeline();
     let deadline = Instant::now() + Duration::from_secs(3);
     let mut rows = Vec::new();
-    let mut got_timeline = false;
-    while !got_timeline && Instant::now() < deadline {
+    let mut live_row = None;
+    while live_row.is_none() && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(50)).await;
         network_timeline.snapshot_channel(0, &mut rows);
-        got_timeline = !rows.is_empty();
+        live_row = rows.iter().find(|r| r.clock > 0).copied();
     }
-    assert!(got_timeline, "expected a TIMELINE datagram within ~2s");
+    let live_row = live_row.expect("expected a live TIMELINE datagram (nonzero clock) within ~2s");
     assert!(
-        rows[0].clock > 0,
+        live_row.clock > 0,
         "expected a nonzero server-clock timestamp on the timeline row"
     );
 
@@ -2908,4 +2916,336 @@ async fn a_real_client_session_surfaces_a_server_sent_denied_event_in_its_denial
     tokio::task::spawn_blocking(move || server.shutdown())
         .await
         .expect("shutdown must not panic");
+}
+
+// --- M4.15 loopback tests: RequestReplay uni streams + history backfill ----
+
+/// Polls `session.replay_exports()` for `channel`'s completed `ReplayAudio`
+/// reply, same bounded-wait convention as this file's other `wait_for_*`
+/// helpers — `None` means nothing arrived within [`TEST_TIMEOUT`].
+async fn wait_for_replay_export(
+    session: &ClientSession,
+    channel: mictrace_proto::ChannelId,
+) -> Option<mictrace_server::net::client_audio::ReplayAudioResult> {
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    loop {
+        if let Some(result) = session.replay_exports().take(channel) {
+            return Some(result);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// `NetworkServer::request_replay`'s round trip end to end: a pattern
+/// written straight into the server's replay ring (bypassing any engine
+/// tick thread — `ReplayWriter::append`/`ReplayReader::open`, the same
+/// direct-ring-construction convention `mictrace-engine`'s own replay.rs
+/// tests use) arrives at a real `ClientSession` byte-for-byte, and a
+/// requested range that runs past the ring's `valid_range` is clamped —
+/// the reply's `start`/`samples.len()` reflect the *clamped* truth, not an
+/// echo of what was asked for (spec/03 §3.2).
+#[tokio::test]
+async fn request_replay_round_trip_delivers_clamped_samples_from_the_ring() {
+    let store = PairedClientsStore::load_or_default_at(None);
+    let identity = paired_client_identity(&store, "Replay Export Tester", ClientKind::Desktop);
+
+    const SAMPLE_RATE: u32 = 48_000;
+    const CAPACITY: u64 = SAMPLE_RATE as u64 * 5; // A 5 s ring, filled exactly full below.
+    let (mut writer, handle) =
+        mictrace_engine::replay::ReplayWriter::create_with_capacity(SAMPLE_RATE, CAPACITY)
+            .expect("build test replay ring");
+    // A deterministic, non-constant pattern (a repeating ramp) so a
+    // byte-for-byte comparison is meaningful, not just "any nonzero data
+    // came back."
+    let source: Vec<f32> = (0..CAPACITY)
+        .map(|i| ((i % 2_000) as f32 / 1_000.0) - 1.0)
+        .collect();
+    writer.append(&source);
+    let expected: Vec<i16> = source[100_000..]
+        .iter()
+        .map(|&s| mictrace_engine::replay::f32_to_i16(s))
+        .collect();
+
+    let reader = mictrace_engine::replay::ReplayReader::open(&handle);
+    let server = start_test_server_with_audio_taps_clock_and_replay(
+        store.clone(),
+        ClientAudioTaps::new(240),
+        Arc::new(PlaceholderClock::default()),
+        vec![Some(reader)],
+        5,
+    );
+
+    let session = ClientSession::connect(
+        loopback_addr(&server),
+        identity,
+        Arc::new(resolve_verifier(None, &TofuStore::load_or_default_at(None))),
+        None,
+        "Replay Export Tester".into(),
+        None,
+        PROTO_VER,
+    )
+    .expect("build client session");
+
+    let state = wait_for_state(&session, |s| {
+        matches!(
+            s,
+            ClientSessionState::Connected { .. } | ClientSessionState::Failed { .. }
+        )
+    })
+    .await;
+    assert!(
+        matches!(state, ClientSessionState::Connected { .. }),
+        "expected Connected, got {state:?}"
+    );
+    let client_id = wait_for_registered_client(&server).await;
+
+    // Requested range runs 60_000 samples past the ring's valid end
+    // (240_000) -- clamping must kick in.
+    server.request_replay(client_id, 0, 100_000..300_000);
+
+    let result = wait_for_replay_export(&session, 0)
+        .await
+        .expect("expected a ReplayAudio reply within the timeout");
+    assert_eq!(result.channel, 0);
+    assert_eq!(result.sample_rate, SAMPLE_RATE);
+    assert_eq!(
+        result.start, 100_000,
+        "start must reflect the clamped truth, not an echo of what was requested"
+    );
+    assert_eq!(result.samples.len(), expected.len());
+    assert_eq!(
+        result.samples, expected,
+        "received samples must be byte-for-byte the pattern written into the server ring"
+    );
+
+    tokio::task::spawn_blocking(move || drop(session))
+        .await
+        .expect("ClientSession drop must not panic");
+    tokio::task::spawn_blocking(move || server.shutdown())
+        .await
+        .expect("shutdown must not panic");
+}
+
+/// spec/03 §3.2's "a newer request for the same channel supersedes": a
+/// large, slow-to-stream first request is immediately followed by a small
+/// second request for the same channel — the client must only ever see the
+/// *second* request's result, and even waiting well past when the first
+/// (aborted) stream would have finished if it hadn't been canceled, nothing
+/// further ever arrives to overwrite it.
+#[tokio::test]
+async fn request_replay_for_the_same_channel_is_superseded_by_a_newer_request() {
+    let store = PairedClientsStore::load_or_default_at(None);
+    let identity = paired_client_identity(&store, "Supersede Tester", ClientKind::Desktop);
+
+    const SAMPLE_RATE: u32 = 48_000;
+    // A generous 30 s ring for the first (soon-superseded) request -- large
+    // enough that streaming it takes many chunked writes, giving the
+    // supersede below ample opportunity to actually cancel it mid-flight
+    // rather than racing it to completion.
+    const CAPACITY: u64 = SAMPLE_RATE as u64 * 30;
+    let (mut writer, handle) =
+        mictrace_engine::replay::ReplayWriter::create_with_capacity(SAMPLE_RATE, CAPACITY)
+            .expect("build test replay ring");
+    writer.append(&vec![0.4f32; CAPACITY as usize]);
+    let reader = mictrace_engine::replay::ReplayReader::open(&handle);
+
+    let server = start_test_server_with_audio_taps_clock_and_replay(
+        store.clone(),
+        ClientAudioTaps::new(240),
+        Arc::new(PlaceholderClock::default()),
+        vec![Some(reader)],
+        30,
+    );
+
+    let session = ClientSession::connect(
+        loopback_addr(&server),
+        identity,
+        Arc::new(resolve_verifier(None, &TofuStore::load_or_default_at(None))),
+        None,
+        "Supersede Tester".into(),
+        None,
+        PROTO_VER,
+    )
+    .expect("build client session");
+
+    let state = wait_for_state(&session, |s| {
+        matches!(
+            s,
+            ClientSessionState::Connected { .. } | ClientSessionState::Failed { .. }
+        )
+    })
+    .await;
+    assert!(
+        matches!(state, ClientSessionState::Connected { .. }),
+        "expected Connected, got {state:?}"
+    );
+    let client_id = wait_for_registered_client(&server).await;
+
+    // The whole 30 s ring, then immediately a tiny, distinguishable
+    // request for the same channel -- comfortably clear of the ring's
+    // oldest edge (`uni_stream::send_replay_audio`'s start-safety-margin
+    // doc comment) so this test exercises supersession, not clamping.
+    server.request_replay(client_id, 0, 0..CAPACITY);
+    server.request_replay(client_id, 0, 500_000..500_480);
+
+    let result = wait_for_replay_export(&session, 0)
+        .await
+        .expect("expected a ReplayAudio reply within the timeout");
+    assert_eq!(result.start, 500_000);
+    assert_eq!(
+        result.samples.len(),
+        480,
+        "the superseding (second, smaller) request's range must be what's delivered"
+    );
+
+    // Comfortably longer than the aborted first request could plausibly
+    // still need to finish streaming its 30 s payload over loopback --
+    // nothing further must ever arrive for this channel, proof the first
+    // stream was actually canceled rather than merely racing (and losing)
+    // against the second.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        session.replay_exports().take(0).is_none(),
+        "the superseded request's stream must never complete and overwrite the newer result"
+    );
+
+    tokio::task::spawn_blocking(move || drop(session))
+        .await
+        .expect("ClientSession drop must not panic");
+    tokio::task::spawn_blocking(move || server.shutdown())
+        .await
+        .expect("shutdown must not panic");
+}
+
+/// spec/03 §3.2 "Replay bulk transfer + history backfill": a late-joining
+/// client's waveform/timeline rings show pre-connect history immediately,
+/// not just whatever a handful of live datagrams happen to deliver after
+/// the fact. Proven without relying on timing at all: `net::broadcast`'s
+/// `WAVEFORM`/`TIMELINE` arms only ever catch a *newly* connected client up
+/// from at-or-near the current live edge (`net::broadcast`'s own "waveform
+/// catch-up" doc comment — old, already-elapsed history is explicitly
+/// skipped, never replayed), so a low, old absolute index reading non-
+/// silent after connect could only have come from the one-shot
+/// `HistoryBackfill` this test is exercising, regardless of how long the
+/// test waits.
+#[tokio::test]
+async fn history_backfill_populates_a_late_joining_clients_rings_with_pre_connect_history() {
+    let store = PairedClientsStore::load_or_default_at(None);
+    let identity = paired_client_identity(&store, "Late Joiner", ClientKind::Desktop);
+
+    let device_rings: Vec<Arc<mictrace_engine::ring::SampleRing>> =
+        vec![Arc::new(mictrace_engine::ring::SampleRing::new(1 << 21))];
+    for i in 0..960_000u32 {
+        let sample = (std::f32::consts::TAU * 220.0 * i as f32 / 48_000.0).sin() * 0.6;
+        device_rings[0].push(sample);
+    }
+    let mut patch = mictrace_core::patch::Patch::new();
+    patch.map_one_to_one(1);
+    let patch = Arc::new(Mutex::new(patch));
+    let output = Arc::new(mictrace_server::capture::OutputRings::new(4096));
+    let block_len = 240;
+    let audio_taps = ClientAudioTaps::new(block_len);
+
+    let (engine_handle, meters, _, _, _, waveforms, _, timeline, engine_clock) =
+        mictrace_server::engine_thread::spawn(
+            device_rings,
+            patch,
+            1,
+            output,
+            48_000,
+            block_len,
+            mictrace_server::engine_thread::CARD_WAVEFORM_SECS,
+            mictrace_server::engine_thread::SharedSelection::default(),
+            vec![],
+            mictrace_server::engine_thread::TransportControl::default(),
+            audio_taps.clone(),
+        );
+
+    let clock: Arc<dyn ClockSource> = Arc::new(engine_clock);
+    let server = start_test_server_with_audio_taps_and_clock(store.clone(), audio_taps, clock);
+    // Unblocks `HistorySources` (this crate's own doc comment on that type)
+    // *before* any client ever connects -- required for a connecting
+    // client's `Welcome` to trigger a real backfill at all.
+    server.spawn_meter_timeline_broadcast(meters, timeline, waveforms);
+
+    // Let real history accumulate with nobody connected -- long enough that
+    // `net::broadcast`'s WAVEFORM/TIMELINE catch-up would, if it were the
+    // only source, jump straight past this and never send it (this test's
+    // own doc comment).
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+
+    let session = ClientSession::connect(
+        loopback_addr(&server),
+        identity,
+        Arc::new(resolve_verifier(None, &TofuStore::load_or_default_at(None))),
+        None,
+        "Late Joiner".into(),
+        None,
+        PROTO_VER,
+    )
+    .expect("build client session");
+
+    let state = wait_for_state(&session, |s| {
+        matches!(
+            s,
+            ClientSessionState::Connected { .. } | ClientSessionState::Failed { .. }
+        )
+    })
+    .await;
+    assert!(
+        matches!(state, ClientSessionState::Connected { .. }),
+        "expected Connected, got {state:?}"
+    );
+
+    let network_waveforms = session.network_waveforms();
+    let mut columns = Vec::new();
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    let mut end = 0u64;
+    while end == 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        end = network_waveforms.snapshot_channel(0, &mut columns);
+    }
+    assert!(
+        end > 0,
+        "expected backfilled waveform columns within the timeout"
+    );
+
+    // Absolute index 10 is deep in the pre-connect history -- only the
+    // one-shot backfill could ever have delivered it (this test's own doc
+    // comment).
+    let len = columns.len() as u64;
+    assert!(
+        end > 10,
+        "expected the engine to have published well past column 10 before the client ever connected"
+    );
+    let pos = (10 + len - end) as usize;
+    let column = columns[pos];
+    assert!(
+        column.max - column.min > 0.01,
+        "expected non-silent backfilled waveform data at absolute index 10 (pre-connect history)"
+    );
+
+    // Same check one level up: a 1 Hz timeline point at absolute index 0
+    // (the very first published point, long superseded by the time this
+    // client connects -- `net::broadcast`'s TIMELINE arm only ever sends
+    // the single *current* row, never a backlog) must also have arrived.
+    let network_timeline = session.network_timeline();
+    let mut rows = Vec::new();
+    network_timeline.snapshot_channel(0, &mut rows);
+    let backfilled_zero = rows.iter().find(|r| r.index == 0);
+    assert!(
+        backfilled_zero.is_some_and(|r| r.point.fd_score > 0.0 || r.point.rms_db > -120.0),
+        "expected a non-silent backfilled timeline point at absolute index 0, got {rows:?}"
+    );
+
+    tokio::task::spawn_blocking(move || drop(session))
+        .await
+        .expect("ClientSession drop must not panic");
+    tokio::task::spawn_blocking(move || server.shutdown())
+        .await
+        .expect("shutdown must not panic");
+    engine_handle.stop();
 }

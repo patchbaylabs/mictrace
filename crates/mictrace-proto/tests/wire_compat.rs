@@ -18,7 +18,7 @@
 
 use mictrace_proto::{
     AckVerdict, AlertEvent, AlertKind, AlertStatus, ChannelPatch, Command, DeniedPermission, Event,
-    FaultClass, LikelyCause, TimeRange, TransportCommand, WaveformBatch,
+    FaultClass, LikelyCause, TimeRange, TransportCommand, UniStreamHeader, WaveformBatch,
 };
 
 /// `Command::Ping { t: 42 }`, postcard-encoded: variant index `9` (`Ping` is
@@ -222,4 +222,54 @@ fn golden_event_replay_config_matches_frozen_bytes() {
     let event = Event::ReplayConfig { window_secs: 300 };
     assert_eq!(event.encode().expect("encode"), REPLAY_CONFIG_BYTES);
     assert_eq!(Event::decode(&REPLAY_CONFIG_BYTES).expect("decode"), event);
+}
+
+/// `UniStreamHeader::ReplayAudio { channel: 9, start: 48_000, samples: 960,
+/// sample_rate: 48_000 }`, postcard-encoded: variant index `0`
+/// (`ReplayAudio` is the first `UniStreamHeader` variant), `channel = 9`
+/// (one-byte varint), `start = 48_000` (three-byte varint, `128, 247, 2` —
+/// the same encoding `golden_command_mark_fault_matches_frozen_bytes`'s
+/// `range.start` uses for the identical value), `samples = 960` (two-byte
+/// varint, `192, 7`), then `sample_rate = 48_000` (also a three-byte
+/// varint — `128, 247, 2`, postcard's LEB128 varint depends only on the
+/// value's magnitude, not `u32` vs `u64`). Frozen wire format v1 (TODO
+/// M4.15).
+const UNI_STREAM_REPLAY_AUDIO_BYTES: [u8; 10] = [0, 9, 128, 247, 2, 192, 7, 128, 247, 2];
+
+/// `UniStreamHeader::HistoryBackfill { window_secs: 300 }`, postcard-
+/// encoded: variant index `1` (`HistoryBackfill` is the second
+/// `UniStreamHeader` variant), then `window_secs = 300` as a two-byte
+/// varint (`172, 2` — the same encoding `REPLAY_CONFIG_BYTES` uses for the
+/// identical value). Frozen wire format v1 (TODO M4.15).
+const UNI_STREAM_HISTORY_BACKFILL_BYTES: [u8; 3] = [1, 172, 2];
+
+#[test]
+fn golden_uni_stream_header_replay_audio_matches_frozen_bytes() {
+    let header = UniStreamHeader::ReplayAudio {
+        channel: 9,
+        start: 48_000,
+        samples: 960,
+        sample_rate: 48_000,
+    };
+    assert_eq!(
+        header.encode().expect("encode"),
+        UNI_STREAM_REPLAY_AUDIO_BYTES
+    );
+    assert_eq!(
+        UniStreamHeader::decode(&UNI_STREAM_REPLAY_AUDIO_BYTES).expect("decode"),
+        header
+    );
+}
+
+#[test]
+fn golden_uni_stream_header_history_backfill_matches_frozen_bytes() {
+    let header = UniStreamHeader::HistoryBackfill { window_secs: 300 };
+    assert_eq!(
+        header.encode().expect("encode"),
+        UNI_STREAM_HISTORY_BACKFILL_BYTES
+    );
+    assert_eq!(
+        UniStreamHeader::decode(&UNI_STREAM_HISTORY_BACKFILL_BYTES).expect("decode"),
+        header
+    );
 }

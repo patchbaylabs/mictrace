@@ -16,6 +16,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::ProtoError;
+use crate::types::ChannelId;
 
 /// Ceiling on a single control-stream frame's payload size. Generous
 /// headroom over a worst-case `Welcome{StateSnapshot}` at 128 channels with
@@ -92,6 +93,27 @@ impl FrameDecoder {
         let payload = self.buf[LEN_PREFIX_BYTES..total].to_vec();
         self.buf.drain(0..total);
         Ok(Some(payload))
+    }
+
+    /// Drains and returns every byte currently buffered but not yet
+    /// consumed by [`next_frame`](Self::next_frame) — bytes that happened
+    /// to arrive in the same read (or a subsequent one) as a frame this
+    /// decoder already yielded, but aren't themselves another
+    /// length-prefixed frame.
+    ///
+    /// The uni-stream receive path (spec/03 §3.2 "Replay bulk transfer +
+    /// history backfill", TODO M4.15) uses this exactly once per stream:
+    /// [`UniStreamHeader`] rides the same 4-byte-length-prefix framing as a
+    /// control-stream frame, but everything *after* it on the stream is a
+    /// raw, un-prefixed payload that runs to the stream's own EOF (spec/03
+    /// §3.2's "then raw payload"). Once `next_frame` yields the header
+    /// frame, whatever bytes this decoder had already buffered past it are
+    /// the *start* of that raw payload — a caller that just discarded them
+    /// and started a fresh read loop would silently truncate the front of
+    /// every uni-stream payload by however many bytes happened to land in
+    /// the same read as the header's tail.
+    pub fn take_remaining(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.buf)
     }
 }
 
@@ -171,6 +193,64 @@ pub fn encode_datagram(header: DatagramHeader, payload: &[u8]) -> Result<Vec<u8>
 pub fn decode_datagram(bytes: &[u8]) -> Result<(DatagramHeader, &[u8]), ProtoError> {
     let (header, rest) = postcard::take_from_bytes::<DatagramHeader>(bytes)?;
     Ok((header, rest))
+}
+
+/// Every server→client uni stream (spec/03 §3.2 "Replay bulk transfer +
+/// history backfill", TODO M4.15 — the first uni streams in the protocol)
+/// starts with one of these, framed exactly like a control-stream message
+/// ([`encode_uni_stream_header`]/[`encode_frame`]: a 4-byte LE `u32` length
+/// prefix + postcard bytes), immediately followed by a raw payload this
+/// header describes — *not* itself length-prefixed, since a uni stream's
+/// own EOF is the payload's natural end.
+///
+/// - [`ReplayAudio`](Self::ReplayAudio): reply to
+///   `Command::RequestReplay`. Payload is `samples` raw **i16 LE mono**
+///   samples — the replay ring's native format, lossless for export
+///   (unlike the Opus listen path). The server clamps the requested range
+///   to `ReplayReader::valid_range` before streaming, so `start`/`samples`
+///   here are the *clamped* truth, not an echo of what was asked for.
+/// - [`HistoryBackfill`](Self::HistoryBackfill): server-initiated, once,
+///   right after `Welcome`/`Event::ReplayConfig` — payload is a postcard
+///   [`crate::HistoryBackfillBody`]: every channel's retained quantized
+///   waveform columns and 1 Hz timeline points, absolute indices, so a
+///   late-joining client's cards/Timeline show full retained history
+///   immediately instead of starting flat (retiring TODO M4.12's
+///   "starts flat" note).
+///
+/// `#[non_exhaustive]`: an unrecognized kind is drained and dropped
+/// client-side (forward-compat, the same philosophy `StateDelta::Unknown`
+/// already established for control-stream deltas), never a hard error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum UniStreamHeader {
+    ReplayAudio {
+        channel: ChannelId,
+        start: u64,
+        samples: u64,
+        sample_rate: u32,
+    },
+    HistoryBackfill {
+        window_secs: u32,
+    },
+}
+
+impl UniStreamHeader {
+    pub fn encode(&self) -> Result<Vec<u8>, ProtoError> {
+        Ok(postcard::to_allocvec(self)?)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        Ok(postcard::from_bytes(bytes)?)
+    }
+}
+
+/// Frames a [`UniStreamHeader`] exactly the way [`FrameDecoder`] expects to
+/// read it back off a uni stream (this module's own doc comment): postcard-
+/// encode, then [`encode_frame`]'s 4-byte length prefix. The raw payload
+/// the header describes is appended by the caller directly afterward — not
+/// this function's concern, since it isn't itself length-prefixed.
+pub fn encode_uni_stream_header(header: &UniStreamHeader) -> Result<Vec<u8>, ProtoError> {
+    encode_frame(&header.encode()?)
 }
 
 #[cfg(test)]
@@ -319,6 +399,80 @@ mod tests {
             !DatagramHeader::new(datagram_kind::AUDIO, 200, 0).is_stale(last_seen),
             "well ahead"
         );
+    }
+
+    #[test]
+    fn take_remaining_returns_bytes_buffered_past_a_yielded_frame() {
+        let framed = encode_frame(b"header").expect("encode");
+        let mut decoder = FrameDecoder::new();
+        let mut combined = framed;
+        combined.extend_from_slice(b"raw payload tail");
+        decoder.push(&combined);
+        assert_eq!(
+            decoder.next_frame().expect("decode").as_deref(),
+            Some(&b"header"[..])
+        );
+        assert_eq!(decoder.take_remaining(), b"raw payload tail".to_vec());
+        // Draining leaves the decoder's buffer empty, not still holding a
+        // stale copy.
+        assert_eq!(decoder.take_remaining(), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn take_remaining_is_empty_when_nothing_is_buffered() {
+        let mut decoder = FrameDecoder::new();
+        assert_eq!(decoder.take_remaining(), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn uni_stream_header_replay_audio_round_trips() {
+        let header = UniStreamHeader::ReplayAudio {
+            channel: 9,
+            start: 48_000,
+            samples: 960,
+            sample_rate: 48_000,
+        };
+        let bytes = header.encode().expect("encode");
+        assert_eq!(UniStreamHeader::decode(&bytes).expect("decode"), header);
+    }
+
+    #[test]
+    fn uni_stream_header_history_backfill_round_trips() {
+        let header = UniStreamHeader::HistoryBackfill { window_secs: 300 };
+        let bytes = header.encode().expect("encode");
+        assert_eq!(UniStreamHeader::decode(&bytes).expect("decode"), header);
+    }
+
+    #[test]
+    fn encode_uni_stream_header_is_length_prefixed_and_decodes_back_through_frame_decoder() {
+        let header = UniStreamHeader::ReplayAudio {
+            channel: 3,
+            start: 0,
+            samples: 2,
+            sample_rate: 48_000,
+        };
+        let mut framed = encode_uni_stream_header(&header).expect("encode");
+        // Simulate a raw (un-prefixed) payload immediately following the
+        // header on the wire, exactly as a real uni stream carries it.
+        let payload = [1i16, -1i16];
+        for sample in payload {
+            framed.extend_from_slice(&sample.to_le_bytes());
+        }
+
+        let mut decoder = FrameDecoder::new();
+        decoder.push(&framed);
+        let decoded_header_bytes = decoder
+            .next_frame()
+            .expect("decode header frame")
+            .expect("one frame");
+        assert_eq!(
+            UniStreamHeader::decode(&decoded_header_bytes).unwrap(),
+            header
+        );
+        let remaining = decoder.take_remaining();
+        assert_eq!(remaining.len(), 4);
+        assert_eq!(i16::from_le_bytes([remaining[0], remaining[1]]), 1);
+        assert_eq!(i16::from_le_bytes([remaining[2], remaining[3]]), -1);
     }
 
     #[test]
