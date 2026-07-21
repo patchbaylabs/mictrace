@@ -1362,6 +1362,84 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       parity check) plus waveform assertions added to the epoch-reset
       loopback. Implemented by a Sonnet 5 subagent; reviewed by a three-lens
       Fable panel (workflow).)_
+- [ ] **M4.13** Client solo parity: mode-aware selection chokepoint + moded Solo
+      toggle/count badge/keyboard in client mode (05 §5.2 "Client-mode interaction
+      parity")
+      _(Root cause of today's divergence, found 2026-07-21: client-mode card
+      clicks use plain `apply_card_click` (no armed mode, no first-click-
+      exclusive, no double-click revert), the Solo toggle/count-badge block is
+      gated `if !client_mode`, and — worst — every keyboard selection command
+      (`S`, `⇧S`, Space/Enter, ⌘Space, Escape) routes through `set_selection` →
+      `SharedSelection` (the server-engine path) in BOTH modes, so in client mode
+      the keys move the local accent ring but never send `Command::Listen`: the
+      client silently diverges from what the server plays. Fix: one mode-aware
+      chokepoint (e.g. `apply_selection`) that every selection mutation — card
+      clicks, keyboard handlers, the scrub solo+seek pairing — flows through,
+      writing `SharedSelection` in server mode and `set_client_selection` →
+      `Command::Listen` in client mode; `show_network_card` adopts
+      `apply_solo_mode_click` + `resolve_double_click_revert` + the
+      `solo_awaiting_first_click` machinery; the Solo toggle/count badge renders
+      in both modes; disarmed single click / any double-click sets
+      `open_waveform_window` in client mode too (renders once M4.14 lands; both
+      land in this PR). Tests: chokepoint routing per mode, keyboard-transmits-
+      in-client-mode, moded network-card clicks, no server-mode regression.)_
+- [ ] **M4.14** Per-client replay transport + client-mode Timeline Window: scrub the
+      300 s buffer from a client (03 §3.2 "Per-client replay transport", 05 §5.3
+      client mode)
+      _(Design fixed in spec/03: wire `Command::Transport(TransportCommand)` +
+      `Event::ReplayConfig{window_secs}` (both appended, PROTO_VER stays 1,
+      existing goldens untouched; TransportCommand mirrors the engine type like
+      ListenSelection does); listen-level permission (`permissions.rs` gains an
+      explicit arm — the fail-closed unknown→Edit default must not eat it).
+      Server: NO engine-tick changes — each client's 20 ms encode task (T3) owns
+      a `mictrace_engine::transport::Transport`, drains wire commands queued onto
+      its tap (registry plumbing like Listen's), and per firing sources PCM by
+      `Transport::tick(960, live_edge)` plan: Live → existing tap-ring pop;
+      Replay{start} → `ReplayReader::read_at` per channel of the client's current
+      selection, mixed solo/multi-trim + `soft_clip` (torn seqlock read ⇒ silent
+      frame, doc'd); fades per plan; `NetworkServer::spawn` grows replay-handle
+      plumbing (`ReplayHandle`/reader opener per channel) alongside the clock.
+      Replay audio rides the existing AUDIO datagram path/jitter buffer; header
+      clock stamping unchanged. Client: local `Transport` mirror driven by the
+      same commands against the `ClockEstimator`'s estimated server clock (no
+      server feedback in v1, drift cosmetic, doc'd); `NetworkWaveforms`/
+      `NetworkTimeline` resize to `ReplayConfig.window_secs` on every fresh
+      Welcome (retires M4.7's fixed-const scope cut); `show_waveform_windows`
+      reworked to render from either the server session or the client stores
+      (transport strip from the mirror via `build_transport_strip`; alert/mark
+      markers from the state mirror; scrub click = `Command::Listen` +
+      `Command::Transport(Seek)` through M4.13's chokepoint; Export hidden until
+      M4.15 wires it; drag-select Mark sends `Command::MarkFault`). Tests: proto
+      round-trips + new goldens; encode-task transport unit tests (plan→source
+      selection, replay mix correctness against a scripted ring); loopback
+      seek-and-hear (client seeks, decoded PCM matches a known pattern written
+      into the server replay ring, then Live returns to the live tap); ring
+      resize on ReplayConfig; transport-strip mirror viewmodel tests.)_
+- [ ] **M4.15** `RequestReplay` uni streams: lossless replay export + one-shot history
+      backfill (03 §3.2 "Replay bulk transfer + history backfill", 05 §5.3 client
+      mode)
+      _(First uni streams in the codebase. Wire: `UniStreamHeader`
+      `#[non_exhaustive]` proto enum behind a 4-byte LE u32 length prefix —
+      `ReplayAudio{channel, start, samples, sample_rate}` (payload: raw i16 LE
+      mono, the ring's native format, lossless for export) and
+      `HistoryBackfill{window_secs}` (payload: postcard `HistoryBackfillBody` —
+      every channel's retained quantized waveform columns + 1 Hz timeline points
+      with absolute indices); goldens for both. Server: `dispatch_command`'s
+      `RequestReplay` no-op becomes real — clamp to `ReplayReader::valid_range`,
+      stream on a T3 task via `open_uni` (never the tick thread), header reflects
+      the clamped truth, one in-flight request per channel per client (newer
+      supersedes); `HistoryBackfill` sent once right after Welcome/ReplayConfig
+      (retires M4.12's "starts flat" note). Client: one `accept_uni` loop per
+      connection; backfill merges under live datagrams (datagrams win on index
+      collision); replay audio routes to a pending-request table; unknown header
+      kinds drained + dropped (StateDelta-Unknown philosophy). Desktop: Timeline
+      Window Export in client mode pulls the drag-selected range and writes the
+      WAV locally (mono i16 — reuse/factor the engine's WAV writing or hand-roll
+      the 44-byte header). Tests: header goldens; loopback RequestReplay
+      round-trip (received samples byte-equal to a pattern written into the
+      server ring, clamping verified); backfill-populates-rings-on-connect
+      loopback (late joiner sees full history); client WAV export golden file;
+      supersede case.)_
 
 **Gate:** 07 §M4 acceptance (M4.10).
 

@@ -75,6 +75,16 @@ Full card contents:
   the server shows, which misreads at a glance (a card must look the same on every
   screen in the booth). Staleness dims the row (same > 1 s-behind-server-clock
   rule as the meter bar).
+- **Client-mode interaction parity (TODO M4.13)**: the moded Solo toggle, count
+  badge, `S`/`⇧S` bindings, first-click-exclusive-then-additive semantics,
+  double-click revert, and the disarmed-click/double-click → Timeline Window
+  behaviors above apply **identically in client mode** — the only difference is
+  where the selection lands: every selection mutation (card click, keyboard,
+  scrub-click pairing) flows through one mode-aware chokepoint that writes the
+  engine's `SharedSelection` in server mode and sends `Command::Listen` in client
+  mode. There must be no path that mutates the local selection without
+  transmitting it in client mode (keyboard commands silently diverging from what
+  the server hears is exactly the failure this rule exists to prevent).
 - Colors: group color on the edge + name chip; alert states tint the whole card
   (peak = red flash, FD = amber, silence = blue-grey, battery/RF = badge icons).
 - **Card clicks are moded by a global Solo toggle** (lives in the transport strip,
@@ -126,7 +136,20 @@ and start replaying that channel from that moment (transport strip shows replay 
 drag-select = **export range to WAV** or **Mark as fault** — the mark action pops a
 fault-class picker (taxonomy from [08-fault-detection.md](08-fault-detection.md) §8.1,
 plus "unclassified") and an optional note, creating a `MarkedEvent`
-([04-data-model.md](04-data-model.md) §4.8). Marked events render as their own
+([04-data-model.md](04-data-model.md) §4.8).
+
+**Client mode (TODO M4.14–M4.15)**: the Timeline Window opens and behaves
+identically on a client. Data sources swap, behavior doesn't: lanes render from the
+network history rings (waveform columns + 1 Hz points, sized to
+`Event::ReplayConfig`'s `window_secs` and backfilled on connect per 03 §3.2's
+`HistoryBackfill`, so a late joiner sees the full window immediately); alert/mark
+markers join from the state mirror; the scrub click sends the same solo-then-seek
+pairing over the wire (`Command::Listen` + `Command::Transport(Seek)`), and replay
+audio arrives on the ordinary listen stream (03 §3.2 "Per-client replay
+transport"); the transport strip renders from the client's local `Transport`
+mirror against the estimated server clock. Drag-select Mark sends
+`Command::MarkFault` (mark permission, deny toast on refusal); drag-select Export
+pulls the range via `Command::RequestReplay` and writes the WAV locally. Marked events render as their own
 markers alongside alert markers; both are clickable, jump the cursor, and offer
 [Contribute…] while their audio is still inside the replay window.
 
