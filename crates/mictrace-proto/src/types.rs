@@ -291,6 +291,33 @@ impl ListenSelection {
     }
 }
 
+/// `mictrace_engine::transport::TransportCommand` (spec/03 §3.2 "Per-client
+/// replay transport", TODO M4.14) — mirrors the engine type variant-for-
+/// variant, the same engine-mirroring convention [`ListenSelection`]'s own
+/// doc comment establishes. Every variant's payload is already a plain
+/// `u64` absolute sample time on the engine-start clock shared with
+/// meters/timeline/alerts (`mictrace_engine::transport`'s module doc
+/// comment), so there is nothing to narrow here the way `ListenSelection`'s
+/// channel ids need to be — this wire type carries the engine enum's fields
+/// unchanged. Wire<->engine conversion lives server/desktop-side (mirroring
+/// `to_engine_selection`/`from_engine_selection`, `mictrace-server::
+/// audio_stream`'s doc comment), never in this leaf crate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum TransportCommand {
+    /// Snap back to the live tap.
+    Live,
+    /// Seek to an absolute sample time (clamped to the live edge
+    /// server/client-side, same as the engine type).
+    Seek(u64),
+    /// Step the cursor back `n` samples.
+    JumpBack(u64),
+    /// Step the cursor forward `n` samples.
+    JumpForward(u64),
+    /// Toggle play/pause.
+    TogglePlay,
+}
+
 /// `mictrace_core::patch::PatchEntry`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PatchEntry {

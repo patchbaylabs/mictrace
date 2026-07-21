@@ -174,6 +174,24 @@ pub struct TimelineRow {
     pub point: TimelineChannelPoint,
 }
 
+/// [`NetworkTimeline`]'s inner state: the per-channel rings plus the
+/// currently configured capacity (points per channel) — a plain `usize`
+/// rather than a second `HashMap` field per channel, since every channel
+/// shares the one server-wide replay window (spec/03 §3.2, TODO M4.14).
+struct TimelineInner {
+    map: HashMap<u16, VecDeque<TimelineRow>>,
+    capacity: usize,
+}
+
+impl Default for TimelineInner {
+    fn default() -> Self {
+        Self {
+            map: HashMap::new(),
+            capacity: TIMELINE_RING_LEN,
+        }
+    }
+}
+
 /// Bounded per-channel 1 Hz timeline history (TODO M4.7) — client-side
 /// mirror of `engine_thread::LatestTimeline`'s per-channel-ring shape, keyed
 /// by a `HashMap` rather than a pre-sized `Vec` since (unlike the server,
@@ -183,21 +201,25 @@ pub struct TimelineRow {
 /// datagrams. Never RT-adjacent (this is a tokio task, not the engine tick
 /// thread), so a `HashMap` plus a bounded `VecDeque` per entry is the
 /// simplest correct shape rather than the server's fixed-size, allocation-
-/// free ring.
+/// free ring. Capacity defaults to [`TIMELINE_RING_LEN`] (this struct's own
+/// pre-`Event::ReplayConfig` fallback, TODO M4.14's doc'd default) and grows
+/// or shrinks to the server's actual window once `Event::ReplayConfig`
+/// lands ([`resize`](Self::resize)).
 #[derive(Clone, Default)]
-pub struct NetworkTimeline(Arc<Mutex<HashMap<u16, VecDeque<TimelineRow>>>>);
+pub struct NetworkTimeline(Arc<Mutex<TimelineInner>>);
 
 impl NetworkTimeline {
     fn push(&self, clock: u64, batch: &TimelineBatch) {
-        let mut map = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let mut inner = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let capacity = inner.capacity;
         for point in &batch.points {
-            let ring = map.entry(point.channel).or_default();
+            let ring = inner.map.entry(point.channel).or_default();
             ring.push_back(TimelineRow {
                 index: batch.index,
                 clock,
                 point: *point,
             });
-            while ring.len() > TIMELINE_RING_LEN {
+            while ring.len() > capacity {
                 ring.pop_front();
             }
         }
@@ -210,8 +232,8 @@ impl NetworkTimeline {
     /// snapshot_channel` uses.
     pub fn snapshot_channel(&self, channel: u16, out: &mut Vec<TimelineRow>) {
         out.clear();
-        let map = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(ring) = map.get(&channel) {
+        let inner = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(ring) = inner.map.get(&channel) {
             out.extend(ring.iter().copied());
         }
     }
@@ -221,20 +243,42 @@ impl NetworkTimeline {
     /// applied here). Rings a client reconnects into afterward start empty
     /// and re-fill from the fresh connection's own `TimelineBatch`
     /// datagrams, so a Timeline/card sparkline can never straddle two
-    /// different sample-clock epochs.
+    /// different sample-clock epochs. Capacity is left as-is — `resize` (a
+    /// fresh `Event::ReplayConfig`, sent right after the `Welcome` that also
+    /// triggers this reset) sets it back explicitly.
     pub fn reset(&self) {
-        self.0.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).map.clear();
+    }
+
+    /// Sets every channel's retained-points capacity to `points` and drops
+    /// whatever was already buffered (spec/03 §3.2, TODO M4.14: `Event::
+    /// ReplayConfig`'s `window_secs`, called right after the epoch-reset
+    /// [`reset`](Self::reset) that already cleared every ring, so there is
+    /// nothing to preserve) — clearing rather than truncating keeps this
+    /// simple and correct: the fresh connection's own `TimelineBatch`
+    /// datagrams re-fill the new capacity in real time, same as a reconnect
+    /// already does. `points.max(1)` guards the same degenerate-zero case
+    /// [`crate::engine_thread::LatestWaveforms::new`]'s own `.max(1)` guards.
+    pub fn resize(&self, points: usize) {
+        let mut inner = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        inner.capacity = points.max(1);
+        inner.map.clear();
     }
 }
 
-/// Columns retained per channel in [`NetworkWaveforms`]'s ring (TODO
-/// M4.12, spec/03 §3.2 "Waveform streaming") — 60 s at the decimator's 60
-/// col/s (`mictrace_engine::decimate::WAVEFORM_COLUMNS_PER_SEC`), matching
-/// the server-mode card's own window (`crate::engine_thread::
-/// CARD_WAVEFORM_SECS`) so a client-mode card's ring never has to stretch a
-/// shorter or longer history across the same pixel width — same "fixed
-/// local constant, `Event::Welcome` doesn't carry the server's real
-/// window" rationale [`TIMELINE_RING_LEN`]'s own doc comment gives.
+/// Columns retained per channel in [`NetworkWaveforms`]'s ring before
+/// `Event::ReplayConfig` ever lands (TODO M4.12, spec/03 §3.2 "Waveform
+/// streaming") — 60 s at the decimator's 60 col/s
+/// (`mictrace_engine::decimate::WAVEFORM_COLUMNS_PER_SEC`), matching the
+/// server-mode card's own window (`crate::engine_thread::
+/// CARD_WAVEFORM_SECS`). TODO M4.14 grows this ring to the server's actual
+/// replay window once `Event::ReplayConfig` arrives
+/// ([`NetworkWaveforms::resize`]) — `mictrace-desktop`'s client-mode card
+/// render slices the newest `CARD_WAVEFORM_COLUMNS` back out of that larger
+/// window before painting, the same way the server-mode card already slices
+/// its own full-window `LatestWaveforms` snapshot (spec/05 §5.2's
+/// "client-mode card parity"), so this constant now only describes the
+/// *pre-`ReplayConfig`* fallback size, not the card's display width.
 pub const WAVEFORM_RING_LEN: usize = 3600;
 
 /// One channel's received waveform window: a fixed ring addressed by the
@@ -250,11 +294,29 @@ struct WaveformRing {
     end: u64,
 }
 
-impl Default for WaveformRing {
+impl WaveformRing {
+    fn new(len: usize) -> Self {
+        Self {
+            columns: vec![WaveformColumn { min: 0.0, max: 0.0 }; len.max(1)],
+            end: 0,
+        }
+    }
+}
+
+/// [`NetworkWaveforms`]'s inner state: the per-channel rings plus the
+/// currently configured per-channel column capacity — every channel shares
+/// the one server-wide replay window (spec/03 §3.2, TODO M4.14), same shape
+/// as [`TimelineInner`].
+struct WaveformsInner {
+    map: HashMap<u16, WaveformRing>,
+    columns: usize,
+}
+
+impl Default for WaveformsInner {
     fn default() -> Self {
         Self {
-            columns: vec![WaveformColumn { min: 0.0, max: 0.0 }; WAVEFORM_RING_LEN],
-            end: 0,
+            map: HashMap::new(),
+            columns: WAVEFORM_RING_LEN,
         }
     }
 }
@@ -273,7 +335,7 @@ impl Default for WaveformRing {
 /// index-addressed shape [`snapshot_channel`](Self::snapshot_channel)'s
 /// contract depends on. Cheap to clone (`Arc` inside).
 #[derive(Clone, Default)]
-pub struct NetworkWaveforms(Arc<Mutex<HashMap<u16, WaveformRing>>>);
+pub struct NetworkWaveforms(Arc<Mutex<WaveformsInner>>);
 
 impl NetworkWaveforms {
     /// Decodes and stores one `WaveformBatch`'s columns (dequantized —
@@ -300,13 +362,17 @@ impl NetworkWaveforms {
         if cols == 0 {
             return;
         }
-        let mut map = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let mut inner = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let ring_columns = inner.columns;
         for channel in 0..batch.channels {
             let base = (channel as usize) * cols * 2;
             let Some(pairs) = batch.data.get(base..base + cols * 2) else {
                 break;
             };
-            let ring = map.entry(channel).or_default();
+            let ring = inner
+                .map
+                .entry(channel)
+                .or_insert_with(|| WaveformRing::new(ring_columns));
             let len = ring.columns.len() as u64;
             // A gap between the ring's current end and this batch's first
             // column (a lost datagram, or the server's catch-up jump in
@@ -354,8 +420,8 @@ impl NetworkWaveforms {
     /// card parity").
     pub fn snapshot_channel(&self, channel: u16, out: &mut Vec<WaveformColumn>) -> u64 {
         out.clear();
-        let map = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(ring) = map.get(&channel) else {
+        let inner = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(ring) = inner.map.get(&channel) else {
             return 0;
         };
         let len = ring.columns.len() as u64;
@@ -370,9 +436,28 @@ impl NetworkWaveforms {
     /// A client reconnecting afterward starts every channel's half-waveform
     /// flat and re-fills in real time from the fresh connection's own
     /// `WaveformBatch` datagrams, matching spec/03 §3.2's own "no backfill"
-    /// design.
+    /// design. Capacity is left as-is — [`resize`](Self::resize) (a fresh
+    /// `Event::ReplayConfig`, sent right after the `Welcome` that also
+    /// triggers this reset) sets it back explicitly.
     pub fn reset(&self) {
-        self.0.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).map.clear();
+    }
+
+    /// Sets every channel's retained-columns capacity to `columns` and
+    /// drops whatever was already buffered (spec/03 §3.2, TODO M4.14:
+    /// `Event::ReplayConfig`'s `window_secs * WAVEFORM_COLUMNS_PER_SEC`,
+    /// called right after the epoch-reset [`reset`](Self::reset) that
+    /// already cleared every ring, so there is nothing to preserve) —
+    /// clearing rather than resizing each existing ring in place keeps this
+    /// simple and correct: the fresh connection's own `WaveformBatch`
+    /// datagrams re-fill the new capacity in real time, same as a reconnect
+    /// already does (this struct's own "no backfill" design note).
+    /// `columns.max(1)` guards the same degenerate-zero case
+    /// [`WaveformRing::new`] itself already guards.
+    pub fn resize(&self, columns: usize) {
+        let mut inner = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        inner.columns = columns.max(1);
+        inner.map.clear();
     }
 }
 
@@ -879,6 +964,25 @@ mod tests {
         assert!(rows.is_empty());
     }
 
+    /// spec/03 §3.2, TODO M4.14: `Event::ReplayConfig`'s ring-resize path —
+    /// a smaller capacity is respected by subsequent pushes (bounded to the
+    /// new size, not the old default) and existing content is dropped.
+    #[test]
+    fn network_timeline_resize_clears_and_rebounds_the_ring() {
+        let timeline = NetworkTimeline::default();
+        timeline.push(0, &TimelineBatch::new(0, vec![timeline_point(1, 5.0)]));
+        timeline.resize(3);
+        let mut rows = Vec::new();
+        timeline.snapshot_channel(1, &mut rows);
+        assert!(rows.is_empty(), "resize must drop existing content");
+
+        for i in 0..10u64 {
+            timeline.push(i, &TimelineBatch::new(i, vec![timeline_point(1, i as f32)]));
+        }
+        timeline.snapshot_channel(1, &mut rows);
+        assert_eq!(rows.len(), 3, "ring must respect the new, smaller capacity");
+    }
+
     #[test]
     fn network_timeline_ring_is_bounded_and_evicts_oldest_first() {
         let timeline = NetworkTimeline::default();
@@ -1045,6 +1149,37 @@ mod tests {
         let mut out = Vec::new();
         assert_eq!(waveforms.snapshot_channel(0, &mut out), 0);
         assert!(out.is_empty());
+    }
+
+    /// spec/03 §3.2, TODO M4.14: `Event::ReplayConfig`'s ring-resize path —
+    /// a channel ring created *after* `resize` picks up the new column
+    /// count, and any content buffered before the resize is dropped.
+    #[test]
+    fn network_waveforms_resize_clears_existing_rings_and_changes_future_ring_size() {
+        let waveforms = NetworkWaveforms::default();
+        waveforms.push(&WaveformBatch::new(
+            0,
+            1,
+            1,
+            quantized_pair(-1.0, 1.0).to_vec(),
+        ));
+        waveforms.resize(5);
+        let mut out = Vec::new();
+        assert_eq!(
+            waveforms.snapshot_channel(0, &mut out),
+            0,
+            "resize must drop existing content"
+        );
+        assert!(out.is_empty());
+
+        waveforms.push(&WaveformBatch::new(
+            0,
+            1,
+            1,
+            quantized_pair(-0.5, 0.5).to_vec(),
+        ));
+        waveforms.snapshot_channel(0, &mut out);
+        assert_eq!(out.len(), 5, "new ring must use the resized column count");
     }
 
     #[test]

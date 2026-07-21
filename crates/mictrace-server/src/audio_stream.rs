@@ -47,8 +47,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use mictrace_engine::mixbus::{self, ListenSelection};
+use mictrace_engine::replay::{i16_to_f32, ReplayReader};
 use mictrace_engine::ring::SampleRing;
 use mictrace_engine::tick::EngineTick;
+use mictrace_engine::transport::{TapSource, TickPlan, Transport, TransportCommand};
 
 pub type ClientId = u64;
 
@@ -66,6 +68,21 @@ struct TapState {
     /// Pre-allocated in [`ClientAudioTaps::insert`] — the engine tick
     /// thread only ever writes into slots that already exist here.
     mix_scratch: Vec<f32>,
+    /// This client's own replay transport (spec/03 §3.2 "Per-client replay
+    /// transport", TODO M4.14) — a pure per-listener state machine, exactly
+    /// like the local operator's `engine_thread::TransportControl` wraps,
+    /// but owned by the tap rather than the tick thread: this client's
+    /// scrub never affects anyone else's audio, live mix included. Driven
+    /// by [`ClientAudioTap::plan_frame`] on the T3 encode task's 20 ms
+    /// cadence (`net::audio_encode::run`), never the engine tick thread.
+    transport: Transport,
+    /// Wire `TransportCommand`s queued by `dispatch_command`'s
+    /// `Command::Transport` arm, drained into `transport` by
+    /// [`ClientAudioTap::plan_frame`] — same drain-per-firing pattern as
+    /// `engine_thread::TransportControl::apply_to`, just queued per-tap
+    /// instead of on a shared control handle (this client's commands only
+    /// ever touch this client's own transport).
+    pending_transport: Vec<TransportCommand>,
 }
 
 /// One connected client's live monitor-mix feed. Cheap to clone (`Arc`
@@ -116,6 +133,96 @@ impl ClientAudioTap {
     pub fn pop_into(&self, out: &mut [f32]) -> usize {
         self.ring.pop_into(out)
     }
+
+    /// T3 side (`net::audio_encode`): discards every sample currently
+    /// buffered in this tap's live ring without copying it anywhere.
+    /// `mix_tick` (the engine tick thread) pushes fresh 240-sample live
+    /// blocks into every tap's ring every ~5 ms *unconditionally*, whether
+    /// or not this frame's `TickPlan::source` is actually `Live` (this
+    /// module's own doc comment: the tick thread never looks at a tap's
+    /// transport). While the plan is `Replay`/`Silence`, `net::audio_encode`
+    /// never calls [`pop_into`](Self::pop_into), so without this the ring
+    /// pins at capacity (overwrite-oldest silently dropping the *oldest*
+    /// live samples, not the newest) and stays exactly that full forever:
+    /// when the plan later returns to `Live`, `pop_into` resumes at
+    /// whatever position `push`'s overwrite-oldest last force-advanced
+    /// `read` to, which is permanently `TAP_RING_CAPACITY_FRAMES` samples
+    /// (~85 ms) behind the write cursor — the client never catches back up
+    /// to the true live edge, and phase jitter between the ~5 ms tick and
+    /// this task's 20 ms cadence keeps the ring pinned at capacity, so
+    /// overwrite-oldest keeps firing indefinitely (periodic 240-sample
+    /// glitches), not just once at the seek. Calling this every firing
+    /// while the plan isn't `Live` keeps the ring near-empty, so a snap
+    /// back to `Live` resumes `pop_into` at (approximately) the true live
+    /// edge instead of a fixed ~85 ms-stale offset. Loops `SampleRing::pop`
+    /// directly rather than through `pop_into` so there's no scratch buffer
+    /// to size against the ring's capacity.
+    pub fn drain_stale(&self) {
+        while self.ring.pop().is_some() {}
+    }
+
+    /// This tap's live ring's overrun count (`SampleRing::overruns`) —
+    /// Diagnostics/test surface (mirrors [`ClientAudioTaps::len`]'s own
+    /// "diagnostics and tests" framing): a healthy, flowing tap should show
+    /// this staying flat once connected, the same "no more concealments
+    /// once flowing" invariant `net::audio_encode`'s loopback tests already
+    /// check for decode-side drops, just at the tick→tap boundary instead.
+    pub fn ring_overruns(&self) -> u64 {
+        self.ring.overruns()
+    }
+
+    /// Queues a wire `Command::Transport` (spec/03 §3.2, TODO M4.14) onto
+    /// this tap for [`plan_frame`](Self::plan_frame) to drain on the next
+    /// 20 ms firing — called from `mictrace-desktop`'s `dispatch_command`
+    /// chokepoint (`Command::Transport` arm) via
+    /// [`ClientAudioTaps::queue_transport`].
+    pub fn queue_transport(&self, cmd: mictrace_proto::TransportCommand) {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pending_transport
+            .push(to_engine_transport_command(cmd));
+    }
+
+    /// T3 side (`net::audio_encode`): drains every queued
+    /// [`queue_transport`](Self::queue_transport) command into this tap's
+    /// `Transport` (in order, so a seek-then-pause pair still composes
+    /// correctly) and then ticks it exactly once for a `block_len`-sample
+    /// frame at `live_edge` — one call per 20 ms encoder firing, mirroring
+    /// `engine_thread::TransportControl::apply_to` + `Transport::tick`'s own
+    /// per-engine-tick pairing, just at this task's coarser cadence
+    /// (spec/03 §3.2's "the engine tick thread is untouched"). Returns the
+    /// resulting [`TickPlan`] plus a snapshot of this tap's current
+    /// `ListenSelection` (engine type, not narrowed to the wire's `u16`) —
+    /// *only* when `plan.source` is [`TapSource::Replay`], the one arm
+    /// `net::audio_encode::run`'s caller actually reads it in
+    /// (`TapSource::Live` pops straight off the ring, `TapSource::Silence`
+    /// zero-fills; neither ever looks at the selection). Skipping the clone
+    /// on those two arms avoids a `HashMap` allocation (`Multi` selections)
+    /// on every 20 ms firing while this tap's state mutex — the same lock
+    /// the engine tick thread's `mix_tick` contends every ~5 ms — is held.
+    /// Both the plan and the (possibly cloned) selection are still taken
+    /// under that one lock, so the caller never mixes a `TickPlan` against a
+    /// selection that changed in between.
+    pub fn plan_frame(
+        &self,
+        block_len: u64,
+        live_edge: u64,
+    ) -> (TickPlan, Option<ListenSelection>) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let TapState {
+            transport,
+            pending_transport,
+            selection,
+            ..
+        } = &mut *state;
+        for cmd in pending_transport.drain(..) {
+            transport.command(cmd, live_edge);
+        }
+        let plan = transport.tick(block_len, live_edge);
+        let selection = matches!(plan.source, TapSource::Replay { .. }).then(|| selection.clone());
+        (plan, selection)
+    }
 }
 
 /// Shared handle: every clone refers to the same underlying tap table
@@ -149,6 +256,8 @@ impl ClientAudioTaps {
             state: Mutex::new(TapState {
                 selection: ListenSelection::None,
                 mix_scratch: vec![0.0; self.block_len],
+                transport: Transport::new(),
+                pending_transport: Vec::new(),
             }),
             ring: SampleRing::new(TAP_RING_CAPACITY_FRAMES),
         });
@@ -188,6 +297,32 @@ impl ClientAudioTaps {
             .map(|tap| tap.listen_selection())
     }
 
+    /// `id`'s tap's [`ClientAudioTap::ring_overruns`] — `None` if `id` was
+    /// never registered or has already disconnected, same convention as
+    /// [`listen_selection`](Self::listen_selection).
+    pub fn ring_overruns(&self, id: ClientId) -> Option<u64> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&id)
+            .map(|tap| tap.ring_overruns())
+    }
+
+    /// Queues `id`'s `Command::Transport` onto its tap (spec/03 §3.2, TODO
+    /// M4.14) — a no-op if `id` was never registered or has already
+    /// disconnected, same harmless-if-gone convention as
+    /// [`set_listen`](Self::set_listen).
+    pub fn queue_transport(&self, id: ClientId, cmd: mictrace_proto::TransportCommand) {
+        if let Some(tap) = self
+            .inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&id)
+        {
+            tap.queue_transport(cmd);
+        }
+    }
+
     /// How many taps are currently registered — Diagnostics/test surface,
     /// same shape as `ClientRegistry::len`.
     pub fn len(&self) -> usize {
@@ -207,6 +342,7 @@ impl ClientAudioTaps {
             let TapState {
                 selection,
                 mix_scratch,
+                ..
             } = &mut *state;
             mix_mono(tick, selection, mix_scratch);
             tap.ring.push_slice(mix_scratch);
@@ -296,6 +432,89 @@ pub fn from_engine_selection(selection: &ListenSelection) -> mictrace_proto::Lis
                 .map(|(channel, trim)| (u16::try_from(*channel).unwrap_or(u16::MAX), *trim))
                 .collect(),
         ),
+    }
+}
+
+/// `mictrace_proto::TransportCommand` (wire) → `mictrace_engine::transport::
+/// TransportCommand` (engine) — same field-for-field, no-narrowing shape as
+/// `TransportCommand`'s own doc comment describes (every payload is already
+/// a plain `u64`). Lives here rather than `mictrace_core::wire` for the same
+/// reason [`to_engine_selection`]'s doc comment gives: per-listener
+/// transient session state, not part of `StateSnapshot`.
+pub fn to_engine_transport_command(cmd: mictrace_proto::TransportCommand) -> TransportCommand {
+    match cmd {
+        mictrace_proto::TransportCommand::Live => TransportCommand::Live,
+        mictrace_proto::TransportCommand::Seek(t) => TransportCommand::Seek(t),
+        mictrace_proto::TransportCommand::JumpBack(n) => TransportCommand::JumpBack(n),
+        mictrace_proto::TransportCommand::JumpForward(n) => TransportCommand::JumpForward(n),
+        mictrace_proto::TransportCommand::TogglePlay => TransportCommand::TogglePlay,
+        // `TransportCommand` is `#[non_exhaustive]` — a wire variant this
+        // build predates reads as `Live` (the least surprising fallback:
+        // "do nothing to the currently-playing state" isn't available here
+        // since every variant *does* something, so snapping to live is the
+        // safest no-op-ish default) rather than failing to compile against
+        // a future addition.
+        _ => TransportCommand::Live,
+    }
+}
+
+/// Sources one client tap's replay frame (spec/03 §3.2 "Per-client replay
+/// transport", TODO M4.14): per `selection`'s solo/multi-trim channels,
+/// [`ReplayReader::read_at`] at absolute time `start` — the same wait-free
+/// seqlock read `engine_thread::fill_replay_block` uses server-side for the
+/// local operator's own replay, safely callable cross-thread
+/// (`ReplayReader`'s own doc comment) from this T3 encode task rather than
+/// the engine tick thread — then the identical solo/multi-trim +
+/// `mixbus::soft_clip` mix semantics [`mix_mono`] uses for the live tap.
+/// `out` is cleared (zeroed) first. A channel with no reader (that ring
+/// failed to create) or a torn/short read (the seek aged out of the window,
+/// or a concurrent writer overwrote a copied slot mid-read) contributes
+/// silence for that channel rather than panicking — the exact same
+/// missing-writer/short-read tolerance `fill_replay_block` documents.
+/// `i16_scratch` is reused across channels within one call (each channel's
+/// read is fully accumulated into `out` before the next channel's read
+/// reuses it), so its length only needs to cover one channel's block, not
+/// every selected channel's.
+pub fn mix_replay_mono(
+    selection: &ListenSelection,
+    readers: &[Option<ReplayReader>],
+    start: u64,
+    i16_scratch: &mut [i16],
+    out: &mut [f32],
+) {
+    for s in out.iter_mut() {
+        *s = 0.0;
+    }
+    match selection {
+        ListenSelection::None => {}
+        ListenSelection::Solo(channel) => {
+            mix_replay_channel(readers, *channel, start, 1.0, i16_scratch, out);
+        }
+        ListenSelection::Multi(trims) => {
+            for (&channel, &trim) in trims {
+                mix_replay_channel(readers, channel, start, trim, i16_scratch, out);
+            }
+        }
+    }
+    for s in out.iter_mut() {
+        *s = mixbus::soft_clip(*s);
+    }
+}
+
+fn mix_replay_channel(
+    readers: &[Option<ReplayReader>],
+    channel: u32,
+    start: u64,
+    trim: f32,
+    i16_scratch: &mut [i16],
+    out: &mut [f32],
+) {
+    let Some(reader) = readers.get(channel as usize).and_then(Option::as_ref) else {
+        return;
+    };
+    let n = reader.read_at(start, i16_scratch);
+    for (slot, &sample) in out.iter_mut().zip(i16_scratch[..n].iter()) {
+        *slot += i16_to_f32(sample) * trim;
     }
 }
 
@@ -498,5 +717,210 @@ mod tests {
         let taps = ClientAudioTaps::new(block_len);
         taps.mix_tick(&tick); // must not panic
         assert!(taps.is_empty());
+    }
+
+    #[test]
+    fn to_engine_transport_command_mirrors_every_wire_shape() {
+        assert_eq!(
+            to_engine_transport_command(mictrace_proto::TransportCommand::Live),
+            TransportCommand::Live
+        );
+        assert_eq!(
+            to_engine_transport_command(mictrace_proto::TransportCommand::Seek(42)),
+            TransportCommand::Seek(42)
+        );
+        assert_eq!(
+            to_engine_transport_command(mictrace_proto::TransportCommand::JumpBack(10)),
+            TransportCommand::JumpBack(10)
+        );
+        assert_eq!(
+            to_engine_transport_command(mictrace_proto::TransportCommand::JumpForward(10)),
+            TransportCommand::JumpForward(10)
+        );
+        assert_eq!(
+            to_engine_transport_command(mictrace_proto::TransportCommand::TogglePlay),
+            TransportCommand::TogglePlay
+        );
+    }
+
+    #[test]
+    fn plan_frame_defaults_to_live_with_no_fade() {
+        let taps = ClientAudioTaps::new(4);
+        let tap = taps.insert(1);
+        let (plan, selection) = tap.plan_frame(240, 10_000);
+        assert_eq!(plan.source, mictrace_engine::transport::TapSource::Live);
+        assert_eq!(plan.fade, (1.0, 1.0));
+        // `Live` never reads the selection back -- `plan_frame` skips the
+        // clone entirely on this arm.
+        assert_eq!(selection, None);
+    }
+
+    #[test]
+    fn plan_frame_drains_queued_transport_commands_in_order() {
+        let taps = ClientAudioTaps::new(4);
+        let tap = taps.insert(1);
+        taps.queue_transport(1, mictrace_proto::TransportCommand::Seek(48_000));
+        // First tick after a seek: the ramp-down of the old (Live) source.
+        // Still ramping down `Live` -- no selection clone yet.
+        let (plan1, selection1) = tap.plan_frame(240, 100_000);
+        assert_eq!(plan1.fade, (1.0, 0.0));
+        assert_eq!(selection1, None);
+        // Second tick: the new Replay source ramps in and the selection is
+        // now cloned out for the caller.
+        let (plan2, selection2) = tap.plan_frame(240, 100_000);
+        assert_eq!(
+            plan2.source,
+            mictrace_engine::transport::TapSource::Replay { start: 48_000 }
+        );
+        assert_eq!(plan2.fade, (0.0, 1.0));
+        assert_eq!(selection2, Some(ListenSelection::None));
+    }
+
+    #[test]
+    fn plan_frame_only_clones_the_selection_on_the_replay_arm() {
+        let taps = ClientAudioTaps::new(4);
+        let tap = taps.insert(1);
+        taps.set_listen(1, &mictrace_proto::ListenSelection::solo(3));
+        // Still Live (no transport command queued): selection stays `None`.
+        let (plan, selection) = tap.plan_frame(240, 10_000);
+        assert_eq!(plan.source, mictrace_engine::transport::TapSource::Live);
+        assert_eq!(selection, None);
+    }
+
+    #[test]
+    fn drain_stale_empties_the_ring_without_returning_anything() {
+        let taps = ClientAudioTaps::new(4);
+        let tap = taps.insert(1);
+        let block_len = 4;
+        let ch0 = vec![0.4f32; block_len];
+        let tick = tick_with_blocks(&[(0, &ch0)], block_len);
+        taps.set_listen(1, &mictrace_proto::ListenSelection::solo(0));
+        taps.mix_tick(&tick);
+        taps.mix_tick(&tick);
+
+        tap.drain_stale();
+
+        let mut out = vec![-1.0f32; 16];
+        assert_eq!(
+            tap.pop_into(&mut out),
+            0,
+            "ring must be empty after drain_stale"
+        );
+    }
+
+    /// The bug this guards against: `mix_tick` keeps pushing fresh live
+    /// blocks into the ring every tick regardless of the transport plan's
+    /// source, so if a caller (like `net::audio_encode::run`) stops calling
+    /// `pop_into` while replaying/silent without draining, the ring pins at
+    /// `TAP_RING_CAPACITY_FRAMES` and every further push overruns
+    /// (overwrite-oldest). Calling `drain_stale` every firing instead
+    /// (this test's own loop) must keep the overrun counter flat.
+    #[test]
+    fn drain_stale_called_every_tick_prevents_the_ring_from_ever_overrunning() {
+        let taps = ClientAudioTaps::new(4);
+        let tap = taps.insert(1);
+        let block_len = 4;
+        let ch0 = vec![0.4f32; block_len];
+        let tick = tick_with_blocks(&[(0, &ch0)], block_len);
+        taps.set_listen(1, &mictrace_proto::ListenSelection::solo(0));
+
+        // Many more ticks than the ring's capacity could ever hold -- if
+        // nothing drained the ring, this would overrun many times over.
+        for _ in 0..(TAP_RING_CAPACITY_FRAMES / block_len) * 4 {
+            taps.mix_tick(&tick);
+            tap.drain_stale();
+        }
+
+        assert_eq!(
+            tap.ring_overruns(),
+            0,
+            "draining every tick must keep the ring from ever pinning at capacity"
+        );
+    }
+
+    #[test]
+    fn queue_transport_on_unknown_id_is_a_harmless_no_op() {
+        let taps = ClientAudioTaps::new(4);
+        taps.queue_transport(999, mictrace_proto::TransportCommand::Live); // must not panic
+        assert!(taps.is_empty());
+    }
+
+    /// Scripted-ring replay mix correctness (M4.14's test list): writes a
+    /// known per-channel pattern into real `ReplayWriter`s (the same test
+    /// seam `mictrace_engine::replay`'s own tests use), reads it back
+    /// through [`mix_replay_mono`] via cross-thread [`ReplayReader`]s, and
+    /// checks the result matches [`mixbus::mix`]'s reference dual-mono
+    /// output for the identical selection/samples — the same parity check
+    /// [`mix_mono_multi_sums_trims_and_soft_clips_like_mixbus`] makes for
+    /// the live path.
+    #[test]
+    fn mix_replay_mono_reads_a_scripted_pattern_and_matches_mixbus_reference() {
+        use mictrace_engine::replay::ReplayWriter;
+
+        let block_len = 4;
+        let ch0_samples: [f32; 4] = [0.5, 0.5, 0.5, 0.5];
+        let ch1_samples: [f32; 4] = [0.5, 0.5, 0.5, 0.5];
+
+        let (mut writer0, handle0) = ReplayWriter::create_with_capacity(48_000, 1_000).unwrap();
+        let (mut writer1, handle1) = ReplayWriter::create_with_capacity(48_000, 1_000).unwrap();
+        writer0.append(&ch0_samples);
+        writer1.append(&ch1_samples);
+        let start = 0u64;
+
+        let readers = vec![
+            Some(ReplayReader::open(&handle0)),
+            Some(ReplayReader::open(&handle1)),
+        ];
+        let selection = ListenSelection::multi([(0, 1.0), (1, 1.0)]);
+        let mut i16_scratch = vec![0i16; block_len];
+        let mut out = vec![0.0f32; block_len];
+        mix_replay_mono(&selection, &readers, start, &mut i16_scratch, &mut out);
+
+        let mut channel_blocks = std::collections::HashMap::new();
+        channel_blocks.insert(0u32, ch0_samples.as_slice());
+        channel_blocks.insert(1u32, ch1_samples.as_slice());
+        let wire_selection = mixbus::ListenSelection::multi([(0, 1.0), (1, 1.0)]);
+        let reference = mixbus::mix(&wire_selection, &channel_blocks, block_len);
+
+        for (mono, stereo) in out.iter().zip(reference.iter()) {
+            // f32 -> i16 -> f32 through the replay ring loses a little
+            // precision (`i16_to_f32`/`f32_to_i16`'s own quantization) —
+            // the mixbus reference has no such round trip, so this
+            // tolerance is a touch looser than the live-path test's 1e-6.
+            assert!(
+                (mono - stereo[0]).abs() < 2e-3,
+                "replay mono mix {mono} must match mixbus::mix's channel, got {}",
+                stereo[0]
+            );
+        }
+    }
+
+    #[test]
+    fn mix_replay_mono_missing_reader_contributes_silence_not_panic() {
+        let selection = ListenSelection::multi([(0, 1.0), (5, 1.0)]);
+        let readers: Vec<Option<ReplayReader>> = vec![None];
+        let mut i16_scratch = vec![0i16; 4];
+        let mut out = vec![1.0f32; 4]; // pre-dirtied, must be zeroed
+        mix_replay_mono(&selection, &readers, 0, &mut i16_scratch, &mut out);
+        assert!(out.iter().all(|&s| s == 0.0));
+    }
+
+    #[test]
+    fn mix_replay_mono_solo_matches_mixbus_soft_clip_above_the_knee() {
+        use mictrace_engine::replay::ReplayWriter;
+
+        let block_len = 4;
+        let samples: [f32; 4] = [0.9; 4]; // above the soft-clip knee
+        let (mut writer, handle) = ReplayWriter::create_with_capacity(48_000, 1_000).unwrap();
+        writer.append(&samples);
+        let readers = vec![Some(ReplayReader::open(&handle))];
+        let selection = ListenSelection::Solo(0);
+        let mut i16_scratch = vec![0i16; block_len];
+        let mut out = vec![0.0f32; block_len];
+        mix_replay_mono(&selection, &readers, 0, &mut i16_scratch, &mut out);
+        let expected = mixbus::soft_clip(0.9);
+        for &s in &out {
+            assert!((s - expected).abs() < 2e-3, "got {s}, expected {expected}");
+        }
     }
 }

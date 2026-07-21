@@ -92,6 +92,22 @@ fn start_test_server_with_audio_taps_and_clock(
     audio_taps: ClientAudioTaps,
     clock: Arc<dyn ClockSource>,
 ) -> NetworkServer {
+    start_test_server_with_audio_taps_clock_and_replay(paired, audio_taps, clock, Vec::new(), 300)
+}
+
+/// Like `start_test_server_with_audio_taps_and_clock`, but also lets the
+/// caller supply the per-channel replay readers/window (spec/03 §3.2
+/// "Per-client replay transport", TODO M4.14) — the seek-and-hear loopback
+/// test needs the *same* `ReplayHandle`s a synthetic `engine_thread::spawn`'s
+/// `replay_writers` are appending into, exactly like real production wiring
+/// (`mictrace-desktop::app::poll_audio_start`'s `ReplayStore::open_reader`).
+fn start_test_server_with_audio_taps_clock_and_replay(
+    paired: PairedClientsStore,
+    audio_taps: ClientAudioTaps,
+    clock: Arc<dyn ClockSource>,
+    replay_readers: Vec<Option<mictrace_engine::replay::ReplayReader>>,
+    replay_window_secs: u32,
+) -> NetworkServer {
     let identity = fresh_identity().expect("build test identity");
     NetworkServer::spawn(
         NetworkConfig {
@@ -105,6 +121,8 @@ fn start_test_server_with_audio_taps_and_clock(
         clock,
         paired,
         audio_taps,
+        replay_readers,
+        replay_window_secs,
     )
     .expect("server must bind on an OS-chosen ephemeral port")
 }
@@ -312,6 +330,10 @@ async fn ping_receives_pong_with_the_same_t() {
     .await;
     let welcome = recv_event(&mut recv, &mut decoder).await;
     assert!(matches!(welcome, Some(Event::Welcome { .. })));
+    // spec/03 §3.2, TODO M4.14: `Event::ReplayConfig` is sent right after
+    // every `Welcome` — consume it before reading the `Pong` below.
+    let replay_config = recv_event(&mut recv, &mut decoder).await;
+    assert!(matches!(replay_config, Some(Event::ReplayConfig { .. })));
 
     send_command(&mut send, &Command::Ping { t: 987_654 }).await;
     let pong = recv_event(&mut recv, &mut decoder)
@@ -782,6 +804,8 @@ fn start_test_server_with_fingerprint(paired: PairedClientsStore) -> (NetworkSer
         clock,
         paired,
         ClientAudioTaps::new(240),
+        Vec::new(),
+        300,
     )
     .expect("server must bind on an OS-chosen ephemeral port");
     (server, fingerprint)
@@ -1175,6 +1199,241 @@ async fn audio_streams_end_to_end_from_a_synthetic_engine_feed_to_a_real_client_
     engine_handle.stop();
 }
 
+/// Per-client replay transport, end to end (spec/03 §3.2 "Per-client replay
+/// transport", TODO M4.14): a client solos a channel whose device feed plays
+/// a loud, known 220 Hz tone for its first ~2 s and then a *different*,
+/// equally loud 880 Hz tone for the rest of the run — the tick thread's own
+/// `ReplayWriter::append` writes that exact same signal into the replay ring
+/// it shares with the server's `ReplayReader`s. Once the live edge has moved
+/// well past the tone into the 880 Hz stretch, `Command::Transport(Seek(...))`
+/// (driven directly on the tap, same "this crate's tests bypass
+/// `mictrace-desktop`'s dispatch chokepoint" convention
+/// `a_clients_listen_selection_can_be_stored_and_read_back_from_its_audio_tap`
+/// already uses) must make the client hear the *old* 220 Hz tone again —
+/// proving the encode task actually sourced PCM from the replay ring, not
+/// the live tap — and `Transport(Live)` afterward must bring the client back
+/// to today's live 880 Hz tone, promptly and without the tap's live ring
+/// ever recording an overrun (review-panel finding on the M4.14 diff: the
+/// tick thread pushes fresh live blocks into every tap's ring
+/// unconditionally regardless of transport source, so a naive implementation
+/// that stops draining the ring while replaying/silent pins it at capacity;
+/// on snap-back the client would then be stuck listening to permanently
+/// ~85 ms-stale live audio with recurring overwrite-oldest glitches, a
+/// regression a plain silence-after-the-tone feed can't expose since stale
+/// silence and live silence are indistinguishable).
+#[tokio::test]
+async fn client_transport_seek_replays_a_known_pattern_then_live_returns_to_the_tap() {
+    let store = PairedClientsStore::load_or_default_at(None);
+    let identity = paired_client_identity(&store, "Replay Tester", ClientKind::Desktop);
+
+    // A loud 220 Hz tone for the first 2 s (96_000 samples @ 48 kHz), then a
+    // different, equally loud 880 Hz tone for the rest of the run -- see
+    // this test's own doc comment. Generous total length (20 s) for the
+    // same "outlast the whole test's wall-clock budget" margin
+    // `audio_streams_end_to_end_...`'s own device feed documents.
+    const TONE_SAMPLES: usize = 96_000;
+    const TOTAL_SAMPLES: u32 = 960_000;
+    let device_rings: Vec<Arc<mictrace_engine::ring::SampleRing>> =
+        vec![Arc::new(mictrace_engine::ring::SampleRing::new(1 << 21))];
+    for i in 0..TOTAL_SAMPLES {
+        let sample = if (i as usize) < TONE_SAMPLES {
+            (std::f32::consts::TAU * 220.0 * i as f32 / 48_000.0).sin() * 0.6
+        } else {
+            (std::f32::consts::TAU * 880.0 * i as f32 / 48_000.0).sin() * 0.6
+        };
+        device_rings[0].push(sample);
+    }
+
+    let mut patch = mictrace_core::patch::Patch::new();
+    patch.map_one_to_one(1);
+    let patch = Arc::new(Mutex::new(patch));
+    let output = Arc::new(mictrace_server::capture::OutputRings::new(4096));
+    let block_len = 240;
+    let audio_taps = ClientAudioTaps::new(block_len);
+
+    // A generous 30 s replay window -- large enough that the tone (written
+    // in the first 2 s) is nowhere near aging out by the time the seek
+    // below fires.
+    let (replay_writer, replay_handle) =
+        mictrace_engine::replay::ReplayWriter::create_with_capacity(48_000, 48_000 * 30)
+            .expect("build test replay ring");
+
+    let (engine_handle, .., engine_clock) = mictrace_server::engine_thread::spawn(
+        device_rings,
+        patch,
+        1,
+        output,
+        48_000,
+        block_len,
+        30,
+        mictrace_server::engine_thread::SharedSelection::default(),
+        vec![Some(replay_writer)],
+        mictrace_server::engine_thread::TransportControl::default(),
+        audio_taps.clone(),
+    );
+
+    let clock: Arc<dyn ClockSource> = Arc::new(engine_clock.clone());
+    let server = start_test_server_with_audio_taps_clock_and_replay(
+        store.clone(),
+        audio_taps.clone(),
+        clock,
+        vec![Some(mictrace_engine::replay::ReplayReader::open(
+            &replay_handle,
+        ))],
+        30,
+    );
+
+    let session = ClientSession::connect(
+        loopback_addr(&server),
+        identity,
+        Arc::new(resolve_verifier(None, &TofuStore::load_or_default_at(None))),
+        None,
+        "Replay Tester".into(),
+        None,
+        PROTO_VER,
+    )
+    .expect("build client session");
+
+    let state = wait_for_state(&session, |s| {
+        matches!(
+            s,
+            ClientSessionState::Connected { .. } | ClientSessionState::Failed { .. }
+        )
+    })
+    .await;
+    assert!(
+        matches!(state, ClientSessionState::Connected { .. }),
+        "expected Connected, got {state:?}"
+    );
+
+    let client_id = wait_for_registered_client(&server).await;
+    server
+        .audio_taps()
+        .set_listen(client_id, &mictrace_proto::ListenSelection::solo(0));
+
+    // Wait until the live edge is well past the tone (i.e. into the 880 Hz
+    // stretch) -- so "live" and "replay-seeked-into-the-tone" are
+    // unambiguously different signals -- and confirm the live feed really
+    // is flowing loud 880 Hz audio, not stale silence left over from before
+    // the 220 Hz tone ended.
+    let past_tone_deadline = Instant::now() + TEST_TIMEOUT;
+    while engine_clock.samples() < (TONE_SAMPLES as u64) + 48_000 {
+        assert!(
+            Instant::now() < past_tone_deadline,
+            "engine clock must advance past the tone within the test timeout"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let live_before_seek_deadline = Instant::now() + TEST_TIMEOUT;
+    let mut heard_live_880hz = false;
+    while !heard_live_880hz && Instant::now() < live_before_seek_deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let mut buf = [0.0f32; 4096];
+        let n = session.audio_out().pop_into(&mut buf);
+        heard_live_880hz = buf[..n].iter().any(|s| s.abs() > 0.05);
+    }
+    assert!(
+        heard_live_880hz,
+        "the client should hear the live 880 Hz tone once past the recorded tone"
+    );
+
+    // Baseline: the tap's live ring must never have overrun yet -- steady
+    // 5 ms-push/20 ms-pop cadence never fills it (`TAP_RING_CAPACITY_FRAMES`'s
+    // own ~85 ms of headroom).
+    let overruns_before_seek = server
+        .audio_taps()
+        .ring_overruns(client_id)
+        .expect("tap must still be registered");
+    assert_eq!(
+        overruns_before_seek, 0,
+        "the live tap ring shouldn't have overrun before any replay/silence transport was ever engaged"
+    );
+
+    // Seek back into the tone (a mid-tone absolute sample time, comfortably
+    // inside both the replay window and the tone itself).
+    server
+        .audio_taps()
+        .queue_transport(client_id, mictrace_proto::TransportCommand::Seek(48_000));
+
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    let mut got_replayed_tone = false;
+    while !got_replayed_tone && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let mut buf = [0.0f32; 4096];
+        let n = session.audio_out().pop_into(&mut buf);
+        got_replayed_tone = buf[..n].iter().any(|s| s.abs() > 0.05);
+    }
+    assert!(
+        got_replayed_tone,
+        "seeking into the replay window's known tone must produce loud decoded audio"
+    );
+
+    // Stay parked in Replay for a few hundred ms -- many times the tap
+    // ring's ~85 ms capacity worth of ticks -- while the tick thread keeps
+    // pushing fresh live blocks into it unconditionally (this test's own doc
+    // comment). If the encode task weren't draining the ring while sourcing
+    // from Replay, it would pin at capacity and start overrunning almost
+    // immediately; this is the direct regression check for that.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let overruns_during_replay = server
+        .audio_taps()
+        .ring_overruns(client_id)
+        .expect("tap must still be registered");
+    assert_eq!(
+        overruns_during_replay, 0,
+        "the live tap ring must stay drained (never overrun) while the transport plan is Replay"
+    );
+
+    // Snap back to live -- the live edge is well into the 880 Hz stretch by
+    // now, so once the click-free fade settles the client must hear that
+    // *current* live tone again, not a stale, ring-capacity-delayed replay
+    // of whatever the ring happened to pin on.
+    server
+        .audio_taps()
+        .queue_transport(client_id, mictrace_proto::TransportCommand::Live);
+
+    // Drain past the ~40 ms fade window, then confirm the client is hearing
+    // loud, live 880 Hz audio again promptly -- the same "resumes quickly"
+    // bound this crate's other transport tests apply to their own snap-back.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let live_again_deadline = Instant::now() + TEST_TIMEOUT;
+    let mut back_to_live_audio = false;
+    while !back_to_live_audio && Instant::now() < live_again_deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let mut buf = [0.0f32; 4096];
+        let n = session.audio_out().pop_into(&mut buf);
+        back_to_live_audio = n > 0 && buf[..n].iter().any(|s| s.abs() > 0.05);
+    }
+    assert!(
+        back_to_live_audio,
+        "Live must return the client to today's (loud, 880 Hz) live tap audio"
+    );
+
+    // The determining check for the review-panel finding: even after a full
+    // seek-into-replay-then-back-to-live round trip, the tap's live ring
+    // must never have overrun. A permanently ~85 ms-stale ring (the bug)
+    // would still eventually deliver *some* 880 Hz content here (it's a
+    // steady tone, so lag alone isn't audible as silence) -- what it can't
+    // hide is the overwrite-oldest churn from staying pinned at capacity,
+    // which this counter catches directly.
+    let overruns_after_live = server
+        .audio_taps()
+        .ring_overruns(client_id)
+        .expect("tap must still be registered");
+    assert_eq!(
+        overruns_after_live, 0,
+        "returning to Live must never have let the tap ring overrun -- the snap-back must resume at the true live edge, not a ring-capacity-stale backlog"
+    );
+
+    tokio::task::spawn_blocking(move || drop(session))
+        .await
+        .expect("ClientSession drop must not panic");
+    tokio::task::spawn_blocking(move || server.shutdown())
+        .await
+        .expect("shutdown must not panic");
+    engine_handle.stop();
+}
+
 // --- M4.5 state-sync loopback tests -----------------------------------------
 //
 // The dispatch logic that actually *produces* these broadcasts
@@ -1263,6 +1522,12 @@ async fn broadcast_alert_updated_delta_reaches_every_connected_client() {
         recv_event(&mut recv_a, &mut decoder_a).await,
         Some(Event::Welcome { .. })
     ));
+    // spec/03 §3.2, TODO M4.14: consume the `Event::ReplayConfig` that
+    // follows every `Welcome` before reading the broadcast delta below.
+    assert!(matches!(
+        recv_event(&mut recv_a, &mut decoder_a).await,
+        Some(Event::ReplayConfig { .. })
+    ));
 
     let identity_b = paired_client_identity(&store, "Client B", ClientKind::Desktop);
     let (endpoint_b, connection_b) = connect(loopback_addr(&server), &identity_b).await;
@@ -1280,6 +1545,10 @@ async fn broadcast_alert_updated_delta_reaches_every_connected_client() {
     assert!(matches!(
         recv_event(&mut recv_b, &mut decoder_b).await,
         Some(Event::Welcome { .. })
+    ));
+    assert!(matches!(
+        recv_event(&mut recv_b, &mut decoder_b).await,
+        Some(Event::ReplayConfig { .. })
     ));
 
     let alert = AlertEvent::new(
@@ -1919,6 +2188,8 @@ async fn reconnect_after_server_restart_reaches_connected_and_restores_selection
         clock,
         store.clone(),
         ClientAudioTaps::new(240),
+        Vec::new(),
+        300,
     )
     .expect("server1 must bind on an OS-chosen ephemeral port");
     let port = server1.local_addr().port();
@@ -1978,6 +2249,8 @@ async fn reconnect_after_server_restart_reaches_connected_and_restores_selection
         clock2,
         store,
         ClientAudioTaps::new(240),
+        Vec::new(),
+        300,
     )
     .expect("server2 must rebind the same port");
 
@@ -2093,6 +2366,8 @@ async fn reconnect_resets_meters_timeline_and_clock_estimator_to_a_fresh_epoch()
         clock,
         port_hint_store,
         audio_taps,
+        Vec::new(),
+        300,
     )
     .expect("server1 must bind on an OS-chosen ephemeral port");
     let port = server1.local_addr().port();
@@ -2164,6 +2439,8 @@ async fn reconnect_resets_meters_timeline_and_clock_estimator_to_a_fresh_epoch()
         clock2,
         store,
         ClientAudioTaps::new(240),
+        Vec::new(),
+        300,
     )
     .expect("server2 must rebind the same port");
     // Deliberately no `spawn_meter_timeline_broadcast` on `server2` -- see

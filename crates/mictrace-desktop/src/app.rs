@@ -24,7 +24,7 @@ use mictrace_server::device::{self, DeviceInfo, DeviceKind};
 use mictrace_server::engine_thread::{
     self, EngineThreadHandle, LatestFd, LatestMeters, LatestTimeline, LatestTransport,
     LatestWaveforms, PendingImpulse, SharedSelection, TickLoad, TransportControl,
-    CARD_WAVEFORM_COLUMNS,
+    TransportSnapshot, CARD_WAVEFORM_COLUMNS,
 };
 use mictrace_server::latency::{self, LatencyResult};
 
@@ -45,7 +45,8 @@ use crate::viewmodel::{
     apply_card_click, apply_solo_mode_click, build_channel_cards, build_network_channel_cards,
     build_transport_strip, card_waveform_amplitudes, crosshair_at, drag_select_range, export_range,
     fd_amplitudes, fd_score_fraction, marker_fraction, resolve_double_click_revert,
-    scrub_seek_sample, scrub_window_amplitudes, ChannelCardVm, ListenState,
+    scrub_seek_sample, scrub_window_amplitudes, timeline_points_from_network_windowed,
+    ChannelCardVm, ListenState,
 };
 
 /// A Timeline window's drag-select "Export selection" Save-As dialog result
@@ -1068,6 +1069,14 @@ pub struct MictraceApp {
     /// Timeline/Patch Editor windows could each queue one in the same
     /// frame.
     pending_server_commands: Arc<Mutex<Vec<mictrace_proto::Command>>>,
+    /// `Command`s a deferred-viewport closure queued for the *client-mode*
+    /// wire (spec/03 §3.2, TODO M4.14) — the client-mode Timeline window's
+    /// drag-select "Mark as fault" button (`Command::MarkFault`), same
+    /// cross-closure-relay shape as `pending_server_commands` but drained by
+    /// `apply_pending_client_commands` into `ClientSession::send_command`
+    /// instead of the local `dispatch_command` chokepoint: a client has no
+    /// local state to mutate for a mark, only the server does.
+    pending_client_commands: Arc<Mutex<Vec<mictrace_proto::Command>>>,
     /// Set by the Patch Editor's deferred-viewport closure whenever the
     /// device-input <-> channel mapping itself changed this frame (Map 1:1,
     /// a `ComboBox` selection) — spec/03's `Command::EditChannel` only
@@ -1198,6 +1207,31 @@ pub struct MictraceApp {
     /// here before; `None` means never connected, or the operator hit
     /// Disconnect/Dismiss.
     client_session: Option<mictrace_server::net::client_session::ClientSession>,
+    /// Client-mode's local replay-transport mirror (spec/03 §3.2 "client-
+    /// side mirror, no server feedback in v1", TODO M4.14) — driven by the
+    /// same `TransportCommand`s this app sends over the wire
+    /// ([`apply_transport`](Self::apply_transport)), and ticked once per
+    /// frame ([`advance_client_transport`](Self::advance_client_transport))
+    /// so its cursor extrapolates at `sample_rate` between commands the
+    /// exact same way the server-side per-listener `Transport` does. Reused
+    /// directly (not a bespoke mirror type) since it's already the pure,
+    /// dependency-light state machine spec/03 §3.2 points at; `live_edge`
+    /// comes from `client_session`'s `ClockEstimator`, never a server
+    /// round trip. Reset to a fresh `Live` state whenever a new
+    /// `ClientSession` is created (`start_client_connect`) *and* whenever
+    /// [`advance_client_transport`](Self::advance_client_transport) finds no
+    /// `Connected` context on any given frame — the latter also covers
+    /// `ClientSession`'s own internal auto-reconnect (Reconnecting ->
+    /// Connected on a fresh `Welcome`, no new `ClientSession` object), which
+    /// resets every other per-connection store and always lands on a
+    /// server-side `Transport` that starts `Live`. A stale mirror from a
+    /// previous connection or connection epoch must never linger.
+    client_transport: mictrace_engine::transport::Transport,
+    /// The `Instant` [`advance_client_transport`](Self::advance_client_transport)
+    /// last ticked `client_transport` from — `None` right after a fresh
+    /// connect (nothing to extrapolate from yet, this frame's tick is a
+    /// zero-length no-op).
+    client_transport_last_tick: Option<Instant>,
     /// Client-mode's "you were denied" toast timing (spec/03 §3.6, TODO
     /// M4.9's design decision) — observed every frame against
     /// `client_session`'s live `denial_state()`, painted near the top of
@@ -1437,6 +1471,8 @@ impl MictraceApp {
             client_tofu_store,
             client_identity_error,
             client_session: None,
+            client_transport: mictrace_engine::transport::Transport::new(),
+            client_transport_last_tick: None,
             client_deny_toast: DenyToast::default(),
             connect_manual_text: Arc::new(Mutex::new(String::new())),
             connect_pairing_code_input: Arc::new(Mutex::new(String::new())),
@@ -1488,6 +1524,7 @@ impl MictraceApp {
             timeline_drag: Arc::new(Mutex::new(HashMap::new())),
             pending_range_export: Arc::new(Mutex::new(None)),
             pending_server_commands: Arc::new(Mutex::new(Vec::new())),
+            pending_client_commands: Arc::new(Mutex::new(Vec::new())),
             pending_patch_broadcast: Arc::new(Mutex::new(false)),
             window_sizes: Arc::new(Mutex::new(WindowSizes::default())),
             show_alerts_panel: false,
@@ -1900,6 +1937,20 @@ impl MictraceApp {
                     // scope note) — the mDNS `name` TXT record and instance
                     // name are the machine hostname until one does.
                     let server_name = mictrace_server::net::mdns::local_display_name();
+                    // Per-client replay transport (spec/03 §3.2, TODO
+                    // M4.14): one cross-thread-safe `ReplayReader` per
+                    // channel, opened from the same session-owned rings
+                    // `engine_thread::spawn`'s `replay_writers` write into
+                    // (`replay`'s own doc comment) — every connected
+                    // client's `audio_encode::run` task reads through this
+                    // shared table independently of the engine tick thread.
+                    // A channel whose ring failed to create (`open_reader`'s
+                    // `Err`) simply has no replay for any client, mirroring
+                    // the local operator's own per-channel replay-disabled
+                    // fallback.
+                    let replay_readers: Vec<Option<ReplayReader>> = (0..channel_count)
+                        .map(|ch| replay.open_reader(ch as u32).ok())
+                        .collect();
                     match mictrace_server::net::NetworkServer::spawn(
                         config,
                         identity,
@@ -1909,6 +1960,8 @@ impl MictraceApp {
                         clock,
                         self.paired_clients.clone(),
                         audio_taps.clone(),
+                        replay_readers,
+                        replay_window_secs_u32,
                     ) {
                         Ok(server) => {
                             // Meters/timeline/waveform datagram broadcast
@@ -2285,6 +2338,123 @@ impl MictraceApp {
         }
     }
 
+    /// The sample rate/live-edge context [`apply_transport`](Self::apply_transport)
+    /// and [`advance_client_transport`](Self::advance_client_transport) both
+    /// need, resolved once: `None` unless a client session exists and has
+    /// reached `Connected` (nothing to drive a transport mirror against
+    /// before then). `live_edge` is the `ClockEstimator`'s best current
+    /// estimate of the server's sample clock (spec/03 §3.5), or `0` before
+    /// the first `Pong` of this connection has landed — the same "reads as
+    /// nothing yet" convention `ClockSync::server_clock_now_live` itself
+    /// documents.
+    fn client_transport_context(&self) -> Option<(u32, u64)> {
+        let session = self.client_session.as_ref()?;
+        let mictrace_server::net::client_session::ClientSessionState::Connected {
+            sample_rate, ..
+        } = session.state()
+        else {
+            return None;
+        };
+        let live_edge = session
+            .clock_sync()
+            .server_clock_now_live(sample_rate)
+            .unwrap_or(0);
+        Some((sample_rate, live_edge))
+    }
+
+    /// Ticks the client-mode replay-transport mirror (`client_transport`'s
+    /// own doc comment) once per frame with however many samples elapsed in
+    /// real time since the last tick, at the connection's actual sample
+    /// rate — spec/03 §3.2's "cursor extrapolates at sample_rate while
+    /// playing between frames." A no-op (and resets both the last-tick
+    /// reference and `client_transport` itself back to fresh/`Live`)
+    /// whenever there's no connected client session to extrapolate against.
+    /// The mirror reset matters beyond a stale extrapolation reference
+    /// (review-panel finding on the M4.14 diff): `ClientSession` can
+    /// auto-reconnect *within* one `client_session` (Reconnecting ->
+    /// Connected on a fresh `Welcome`), which resets `ClockSync`,
+    /// `NetworkWaveforms`/`NetworkTimeline`, denial state, and the replay
+    /// window on the new connection epoch, and the server always spawns a
+    /// fresh per-connection `Transport` that starts at `Live` (only
+    /// `last_listen_selection` is replayed onto the new connection, never
+    /// transport commands) — so without also resetting `client_transport`
+    /// here, a transient drop mid-replay would leave this mirror reporting
+    /// stale `Replay`/paused state (wrong Timeline cursor/epoch, wrong
+    /// play/pause enable-gating) against audio that the server has already
+    /// snapped back to live. This `None` branch fires on every frame
+    /// between "session gone/not yet Connected" and "session Connected
+    /// again," so it's exactly the right place to apply that reset — any
+    /// future connection's server-side `Transport` starts `Live`, so
+    /// snapping the mirror to a fresh `Transport::new()` here always agrees
+    /// with what's about to be true again.
+    fn advance_client_transport(&mut self) {
+        let Some((sample_rate, live_edge)) = self.client_transport_context() else {
+            self.client_transport_last_tick = None;
+            self.client_transport = mictrace_engine::transport::Transport::new();
+            return;
+        };
+        let now = Instant::now();
+        let elapsed_samples = match self.client_transport_last_tick {
+            Some(last) => ((now - last).as_secs_f64() * f64::from(sample_rate)).round() as u64,
+            None => 0,
+        };
+        self.client_transport_last_tick = Some(now);
+        self.client_transport.tick(elapsed_samples, live_edge);
+    }
+
+    /// The mode-aware transport chokepoint (spec/03 §3.2 "Per-client replay
+    /// transport", TODO M4.14) — the transport analog of
+    /// [`apply_selection`](Self::apply_selection): server mode queues onto
+    /// the local per-listener `TransportControl` the engine tick thread
+    /// drains (unchanged since M2.3); client mode sends
+    /// `Command::Transport` over the wire *and* applies the identical engine
+    /// command to the local mirror (`client_transport`'s own doc comment) so
+    /// the transport strip reflects the click immediately rather than
+    /// waiting on a server round trip that spec/03 §3.2 explicitly says
+    /// never comes back in v1. `cmd` must be one of the five
+    /// `UiCommand::Transport*` variants — every other variant is a no-op
+    /// (defensive; every call site already only reaches this for those
+    /// five).
+    fn apply_transport(&mut self, cmd: UiCommand) {
+        if self.client_mode_active() {
+            let Some((sample_rate, live_edge)) = self.client_transport_context() else {
+                return;
+            };
+            let wire_cmd = match cmd {
+                UiCommand::TransportLive => mictrace_proto::TransportCommand::Live,
+                UiCommand::TransportTogglePlay => mictrace_proto::TransportCommand::TogglePlay,
+                UiCommand::TransportSeek(sample) => mictrace_proto::TransportCommand::Seek(sample),
+                UiCommand::TransportJumpForward10s => {
+                    mictrace_proto::TransportCommand::JumpForward(u64::from(sample_rate) * 10)
+                }
+                UiCommand::TransportJumpBack10s => {
+                    mictrace_proto::TransportCommand::JumpBack(u64::from(sample_rate) * 10)
+                }
+                _ => return,
+            };
+            if let Some(session) = &self.client_session {
+                session.send_command(mictrace_proto::Command::Transport(wire_cmd));
+            }
+            let engine_cmd = mictrace_server::audio_stream::to_engine_transport_command(wire_cmd);
+            self.client_transport.command(engine_cmd, live_edge);
+        } else if let Some(session) = &self.audio {
+            let sample_rate = session.capture.sample_rate();
+            let transport_cmd = match cmd {
+                UiCommand::TransportLive => TransportCommand::Live,
+                UiCommand::TransportTogglePlay => TransportCommand::TogglePlay,
+                UiCommand::TransportSeek(sample) => TransportCommand::Seek(sample),
+                UiCommand::TransportJumpForward10s => {
+                    TransportCommand::JumpForward(u64::from(sample_rate) * 10)
+                }
+                UiCommand::TransportJumpBack10s => {
+                    TransportCommand::JumpBack(u64::from(sample_rate) * 10)
+                }
+                _ => return,
+            };
+            session.transport.send(transport_cmd);
+        }
+    }
+
     /// The display name attributed to a dispatched command's effect
     /// (`AlertStatus::Acked { by }`, `MarkedEvent::author`, ...) — spec/04
     /// §4.3/§4.8's `ClientName`. `Server` origin reuses
@@ -2405,6 +2575,7 @@ impl MictraceApp {
                 self.dispatch_edit_channel(origin, channel, patch)
             }
             Command::Listen(selection) => self.dispatch_listen(origin, selection),
+            Command::Transport(cmd) => self.dispatch_transport(origin, cmd),
             // Decode fine, applied nowhere yet -- each landing milestone
             // named per the M4.5 design note (TODO.md M4.5).
             Command::SetMicCheck { .. } => {
@@ -2602,6 +2773,33 @@ impl MictraceApp {
         }
     }
 
+    /// `Command::Transport` (spec/03 §3.2 "Per-client replay transport",
+    /// TODO M4.14): queued onto that client's own audio tap
+    /// (`ClientAudioTaps::queue_transport`), drained by its T3 encode task
+    /// every 20 ms firing (`net::audio_encode::run`) — the engine tick
+    /// thread is never involved, same "stored once, only on the tap" shape
+    /// [`dispatch_listen`](Self::dispatch_listen) uses for
+    /// `Command::Listen`. A `Server` origin is a documented no-op: the local
+    /// operator's own replay transport is `self.transport`/
+    /// `TransportControl` (spec/05 §5.4's strip), driven directly by the
+    /// desktop UI's own transport buttons, never by a `Command::Transport`
+    /// round trip — nothing today actually produces one, but this stays a
+    /// harmless no-op rather than a panic if that ever changes, matching
+    /// `dispatch_listen`'s own precedent.
+    fn dispatch_transport(&mut self, origin: CommandOrigin, cmd: mictrace_proto::TransportCommand) {
+        let CommandOrigin::Client(id) = origin else {
+            return;
+        };
+        if let Some(taps) = self
+            .audio
+            .as_ref()
+            .and_then(|s| s.network.as_ref())
+            .map(|n| n.audio_taps())
+        {
+            taps.queue_transport(id, cmd);
+        }
+    }
+
     /// Drains every `Command` a connected client sent this frame (spec/04
     /// §4.6, TODO M4.5) and dispatches each through the identical command
     /// path the desktop app's own local UI uses. A no-op when no session
@@ -2634,6 +2832,28 @@ impl MictraceApp {
         );
         for command in commands {
             self.dispatch_command(CommandOrigin::Server, command);
+        }
+    }
+
+    /// Drains `pending_client_commands` (a client-mode deferred viewport's
+    /// queued wire `Command`, see that field's doc comment) into
+    /// `ClientSession::send_command` — a no-op when no client session is
+    /// running (the queue is simply dropped, same as every other pending-*
+    /// apply in this file when its owning session doesn't exist). Same
+    /// unconditional-drain-every-frame shape as
+    /// [`apply_pending_server_commands`](Self::apply_pending_server_commands).
+    fn apply_pending_client_commands(&mut self) {
+        let commands: Vec<mictrace_proto::Command> = std::mem::take(
+            &mut *self
+                .pending_client_commands
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()),
+        );
+        let Some(session) = &self.client_session else {
+            return;
+        };
+        for command in commands {
+            session.send_command(command);
         }
     }
 
@@ -3182,20 +3402,7 @@ impl MictraceApp {
             | UiCommand::TransportJumpForward10s
             | UiCommand::TransportTogglePlay
             | UiCommand::TransportSeek(_) => {
-                if let Some(session) = &self.audio {
-                    let transport_cmd = match cmd {
-                        UiCommand::TransportLive => TransportCommand::Live,
-                        UiCommand::TransportTogglePlay => TransportCommand::TogglePlay,
-                        UiCommand::TransportSeek(sample) => TransportCommand::Seek(sample),
-                        UiCommand::TransportJumpForward10s => TransportCommand::JumpForward(
-                            u64::from(session.capture.sample_rate()) * 10,
-                        ),
-                        _ => TransportCommand::JumpBack(
-                            u64::from(session.capture.sample_rate()) * 10,
-                        ),
-                    };
-                    session.transport.send(transport_cmd);
-                }
+                self.apply_transport(cmd);
                 return;
             }
             // Deferred-viewport close requests (native red close button on
@@ -3587,6 +3794,15 @@ impl MictraceApp {
             Ok(session) => {
                 self.client_session = Some(session);
                 self.client_deny_toast = DenyToast::default();
+                // A stale replay-transport mirror from a previous connection
+                // attempt (a different server, or the same one after a
+                // manual Disconnect/reconnect) must never linger — spec/03
+                // §3.2's client-side mirror starts fresh at `Live` every
+                // connection, same epoch-reset rationale `ClientSession`
+                // itself applies to its own `ClockSync`/`NetworkWaveforms`/
+                // etc. on every `Welcome` (TODO M4.14).
+                self.client_transport = mictrace_engine::transport::Transport::new();
+                self.client_transport_last_tick = None;
             }
             Err(err) => {
                 *self.connect_error.lock().unwrap_or_else(|p| p.into_inner()) =
@@ -4198,6 +4414,12 @@ impl MictraceApp {
     /// here could stall a different channel's Timeline window.
     fn show_waveform_windows(&mut self, ctx: &egui::Context) {
         let Some(session) = &self.audio else {
+            // Client mode (spec/05 §5.3 "Client mode", TODO M4.14): the
+            // Timeline Window opens and behaves the same way, just fed from
+            // the network history rings instead of the local session's —
+            // see `show_network_waveform_window`'s own doc comment for the
+            // data-source seam.
+            self.show_network_waveform_window(ctx);
             return;
         };
         let sample_rate = session.capture.sample_rate();
@@ -4974,6 +5196,580 @@ impl MictraceApp {
             );
         }
     }
+
+    /// Client-mode Timeline Window (spec/05 §5.3 "Client mode", TODO
+    /// M4.14): "the Timeline Window opens and behaves identically on a
+    /// client. Data sources swap, behavior doesn't." Reuses the exact same
+    /// pure geometry/paint helpers [`show_waveform_windows`](Self::show_waveform_windows)'s
+    /// server-mode closure does (`build_transport_strip`,
+    /// `scrub_window_amplitudes`, `crosshair_at`, `drag_select_range`,
+    /// `marker_fraction`, `fd_amplitudes`) — those are already pure
+    /// functions over plain slices/values, so the only real "data-source
+    /// seam" this needs is *where the slices come from*: `NetworkWaveforms`/
+    /// `NetworkTimeline` (this connection's received history rings) instead
+    /// of the server session's `LatestWaveforms`/`LatestTimeline`, and the
+    /// state mirror (`ClientSession::mirror`) instead of the local
+    /// `AlertEngine`/`marked_events` for markers — skipped cleanly (no
+    /// markers drawn, not a crash) while the mirror hasn't seeded yet or
+    /// doesn't know a given channel. The scrub click/drag and transport
+    /// buttons queue the identical `UiCommand`s server mode's window does
+    /// (`pending_ui_commands`) — [`apply_selection`](Self::apply_selection)/
+    /// [`apply_transport`](Self::apply_transport) are already the mode-aware
+    /// chokepoints those commands flow through, so no client-mode-specific
+    /// click handling is needed here at all. Drag-select **Mark as fault**
+    /// sends `Command::MarkFault` over the wire (`pending_client_commands`,
+    /// since there's no local state to mutate the way
+    /// `pending_server_commands`' `dispatch_command` chokepoint would) —
+    /// deny toasts on refusal are `client_deny_toast`'s job, unchanged.
+    /// **Export is hidden in client mode** (spec/05 §5.3: pulled via
+    /// `Command::RequestReplay` and written locally, TODO M4.15) — this is
+    /// the doc-marked insertion point that button lands at.
+    fn show_network_waveform_window(&mut self, ctx: &egui::Context) {
+        let Some(channel) = self.open_waveform_window else {
+            return;
+        };
+        let Some(session) = &self.client_session else {
+            return;
+        };
+        let mictrace_server::net::client_session::ClientSessionState::Connected {
+            sample_rate, ..
+        } = session.state()
+        else {
+            return;
+        };
+        let live_edge = session
+            .clock_sync()
+            .server_clock_now_live(sample_rate)
+            .unwrap_or(0);
+        // Wait for `Event::ReplayConfig` rather than falling back to a
+        // guessed `window_secs` (review-panel finding on the M4.14 diff): a
+        // single scalar can't stand in for *both* rings' differing
+        // pre-config default spans at once —
+        // `NetworkWaveforms`'s ring defaults to `WAVEFORM_RING_LEN /
+        // WAVEFORM_COLUMNS_PER_SEC` = 60 s of columns while
+        // `NetworkTimeline`'s defaults to `TIMELINE_RING_LEN` = 300 s of
+        // rows — so whichever single fallback this picked, one of the two
+        // lanes' scrub/cursor/marker geometry (driven by `window_secs`)
+        // would disagree with what `scrub_window_amplitudes`/
+        // `timeline_points_from_network_windowed` actually stretch across
+        // the plot width. `ReplayConfig` arrives immediately after
+        // `Welcome` in practice, so this is a same-frame skip, not a
+        // lingering blank window.
+        let Some(window_secs) = session.replay_window_secs() else {
+            return;
+        };
+        let window_secs = u64::from(window_secs);
+
+        let mirror = session.mirror();
+        let (channel_id, title): (mictrace_proto::ChannelId, String) = mirror
+            .as_ref()
+            .and_then(|m| {
+                m.snapshot
+                    .channels
+                    .iter()
+                    .find(|c| u32::from(c.id) == channel)
+            })
+            .map(|c| (c.id, c.name.clone()))
+            .unwrap_or_else(|| {
+                (
+                    u16::try_from(channel).unwrap_or(u16::MAX),
+                    format!("Channel {}", channel + 1),
+                )
+            });
+        let alert_marks: Vec<u64> = mirror
+            .as_ref()
+            .map(|m| {
+                m.snapshot
+                    .alerts
+                    .iter()
+                    .filter(|e| u32::from(e.channel) == channel)
+                    .map(|e| e.replay_range.start)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let fault_marks: Vec<u64> = mirror
+            .as_ref()
+            .map(|m| {
+                m.snapshot
+                    .marked_events
+                    .iter()
+                    .filter(|e| u32::from(e.channel) == channel)
+                    .map(|e| e.range.start)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let transport_vm = build_transport_strip(
+            TransportSnapshot {
+                state: self.client_transport.state(),
+                live_edge,
+            },
+            sample_rate,
+            window_secs,
+        );
+        let cursor_fraction = transport_vm.cursor_fraction;
+        let advancing = !transport_vm.in_replay || transport_vm.playing;
+        let amber = egui::Color32::from_rgb(255, 179, 0);
+        let live_green = egui::Color32::from_rgb(46, 200, 87);
+        let readout_color = if transport_vm.in_replay {
+            amber
+        } else {
+            live_green
+        };
+        let readout = if transport_vm.in_replay {
+            format!(
+                "REPLAY {} ({})",
+                transport_vm.cursor_label,
+                if transport_vm.playing {
+                    "playing"
+                } else {
+                    "paused"
+                }
+            )
+        } else {
+            transport_vm.cursor_label.clone()
+        };
+
+        let waveforms = session.network_waveforms();
+        let timeline = session.network_timeline();
+        let pending = self.pending_ui_commands.clone();
+        let pending_client_commands = self.pending_client_commands.clone();
+        let timeline_drag = self.timeline_drag.clone();
+        let window_sizes = self.window_sizes.clone();
+        let initial_size = window_sizes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .waveform;
+
+        ctx.show_viewport_deferred(
+            egui::ViewportId::from_hash_of(("waveform-window", channel)),
+            egui::ViewportBuilder::default()
+                .with_title(format!("{title} — waveform"))
+                .with_inner_size(initial_size),
+            move |ui, _class| {
+                let ctx = ui.ctx().clone();
+                if let Some(rect) = ctx.input(|i| i.viewport().inner_rect) {
+                    window_sizes
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .waveform = rect.size();
+                }
+                if ctx.input(|i| i.viewport().close_requested()) {
+                    pending
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .push(UiCommand::CloseWaveformWindow(channel));
+                    ctx.request_repaint_of(egui::ViewportId::ROOT);
+                }
+                ctx.request_repaint_after(Duration::from_millis(66));
+                egui::CentralPanel::default().show(ui, |ui| {
+                    ui.heading(&title);
+                    ui.horizontal(|ui| {
+                        ui.colored_label(readout_color, &readout);
+                        ui.small("keys: L = LIVE, R = back 10 s, P = play/pause");
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.button("|<").clicked() {
+                            pending.lock().unwrap_or_else(|p| p.into_inner()).push(
+                                UiCommand::TransportSeek(scrub_seek_sample(
+                                    0.0,
+                                    live_edge,
+                                    sample_rate,
+                                    window_secs,
+                                )),
+                            );
+                        }
+                        if ui.button("<<").clicked() {
+                            pending
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .push(UiCommand::TransportJumpBack10s);
+                        }
+                        if ui.add_enabled(advancing, egui::Button::new("||")).clicked() {
+                            pending
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .push(UiCommand::TransportTogglePlay);
+                        }
+                        if ui.add_enabled(!advancing, egui::Button::new(">")).clicked() {
+                            pending
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .push(UiCommand::TransportTogglePlay);
+                        }
+                        if ui.button(">>").clicked() {
+                            pending
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .push(UiCommand::TransportJumpForward10s);
+                        }
+                        if ui.button(">|").clicked() {
+                            pending
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .push(UiCommand::TransportLive);
+                        }
+                        // TODO M4.15 insertion point: an "Export" button
+                        // here (`Command::RequestReplay` + local WAV write)
+                        // — hidden until then (spec/05 §5.3's client-mode
+                        // scope note).
+                    });
+
+                    let mut state: TimelineDragState = {
+                        let mut map = timeline_drag.lock().unwrap_or_else(|p| p.into_inner());
+                        map.entry(channel).or_default().clone()
+                    };
+
+                    if let Some(selection) = state.selection.clone() {
+                        egui::Panel::bottom(egui::Id::new(("timeline-toolbar", channel))).show(
+                            ui,
+                            |ui| {
+                                ui.horizontal(|ui| {
+                                    let secs = (selection.end - selection.start) as f64
+                                        / f64::from(sample_rate.max(1));
+                                    ui.small(format!("Selection: {secs:.1}s"));
+                                    // No "Export selection..." here (TODO
+                                    // M4.15's insertion point, same note as
+                                    // the toolbar's Export button above).
+                                    if ui.button("Mark as fault…").clicked() {
+                                        state.mark_form.open = true;
+                                    }
+                                    if ui.button("Clear selection").clicked() {
+                                        state.selection = None;
+                                        state.mark_form.reset();
+                                    }
+                                });
+
+                                if state.mark_form.open {
+                                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                                        ui.label(
+                                            "Mark as fault (08 §8.1 taxonomy, or Unclassified):",
+                                        );
+                                        egui::ComboBox::from_id_salt(("mark-fault-class", channel))
+                                            .selected_text(fault_class_label(state.mark_form.class))
+                                            .show_ui(ui, |ui| {
+                                                for option in fault_class_options() {
+                                                    ui.selectable_value(
+                                                        &mut state.mark_form.class,
+                                                        option,
+                                                        fault_class_label(option),
+                                                    );
+                                                }
+                                            });
+                                        ui.horizontal(|ui| {
+                                            if ui.button("Create mark").clicked() {
+                                                // Sent over the wire (spec/03
+                                                // §3.2, `mark` permission) —
+                                                // there is no local state to
+                                                // mutate in client mode; a
+                                                // refusal surfaces as
+                                                // `client_deny_toast`
+                                                // (`Event::Denied`), same as
+                                                // every other mark-gated
+                                                // client-mode action.
+                                                let class = state
+                                                    .mark_form
+                                                    .class
+                                                    .map(mictrace_core::wire::fault_class_to_proto);
+                                                pending_client_commands
+                                                    .lock()
+                                                    .unwrap_or_else(|p| p.into_inner())
+                                                    .push(mictrace_proto::Command::MarkFault {
+                                                        channel: channel_id,
+                                                        range: selection.clone().into(),
+                                                        class,
+                                                        note: None,
+                                                    });
+                                                state.selection = None;
+                                                state.mark_form.reset();
+                                            }
+                                            if ui.button("Cancel").clicked() {
+                                                state.mark_form.reset();
+                                            }
+                                        });
+                                    });
+                                }
+                            },
+                        );
+                    }
+
+                    let mut columns = Vec::new();
+                    waveforms.snapshot_channel(channel as u16, &mut columns);
+                    let mut rows = Vec::new();
+                    timeline.snapshot_channel(channel as u16, &mut rows);
+                    let mut fd_points = Vec::new();
+                    timeline_points_from_network_windowed(
+                        &rows,
+                        window_secs as usize,
+                        &mut fd_points,
+                    );
+                    let mut fd_amps = Vec::new();
+                    let total_size = ui.available_size().max(egui::vec2(200.0, 160.0));
+                    let fd_lane_height: f32 = 60.0;
+                    let lane_gap: f32 = 4.0;
+                    let level_height = (total_size.y - fd_lane_height - lane_gap).max(60.0);
+                    let (rect, response) = ui.allocate_exact_size(
+                        egui::vec2(total_size.x, level_height),
+                        egui::Sense::click_and_drag(),
+                    );
+                    let painter = ui.painter();
+                    painter.rect_filled(rect, 2.0, egui::Color32::from_gray(20));
+                    let width_px = rect.width().round().max(1.0) as usize;
+                    let mut amps = Vec::new();
+                    scrub_window_amplitudes(&columns, width_px, &mut amps);
+                    let mid_y = rect.center().y;
+                    let half_h = rect.height() / 2.0 - 1.0;
+                    let stroke = egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(120, 200, 140));
+                    for (i, &(lo, hi)) in amps.iter().enumerate() {
+                        let x = rect.left() + i as f32 + 0.5;
+                        let y_lo = mid_y - lo.clamp(-1.0, 1.0) * half_h;
+                        let y_hi = mid_y - hi.clamp(-1.0, 1.0) * half_h;
+                        painter.line_segment([egui::pos2(x, y_lo), egui::pos2(x, y_hi)], stroke);
+                    }
+                    painter.line_segment(
+                        [
+                            egui::pos2(rect.left(), mid_y),
+                            egui::pos2(rect.right(), mid_y),
+                        ],
+                        egui::Stroke::new(1.0_f32, egui::Color32::from_gray(60)),
+                    );
+
+                    let cursor_x = rect.left() + cursor_fraction.clamp(0.0, 1.0) * rect.width();
+                    painter.line_segment(
+                        [
+                            egui::pos2(cursor_x, rect.top()),
+                            egui::pos2(cursor_x, rect.bottom()),
+                        ],
+                        egui::Stroke::new(2.0_f32, egui::Color32::WHITE),
+                    );
+
+                    let marker_len = 8.0_f32;
+                    let alert_marker_stroke =
+                        egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(220, 80, 80));
+                    for &at in &alert_marks {
+                        let x = rect.left()
+                            + marker_fraction(at, live_edge, sample_rate, window_secs)
+                                * rect.width();
+                        painter.line_segment(
+                            [
+                                egui::pos2(x, rect.top()),
+                                egui::pos2(x, rect.top() + marker_len),
+                            ],
+                            alert_marker_stroke,
+                        );
+                    }
+                    let fault_marker_stroke =
+                        egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(90, 180, 255));
+                    for &at in &fault_marks {
+                        let x = rect.left()
+                            + marker_fraction(at, live_edge, sample_rate, window_secs)
+                                * rect.width();
+                        painter.line_segment(
+                            [
+                                egui::pos2(x, rect.bottom() - marker_len),
+                                egui::pos2(x, rect.bottom()),
+                            ],
+                            fault_marker_stroke,
+                        );
+                    }
+
+                    // Scrub click = solo-then-seek pairing (spec/05 §5.3),
+                    // drag = drag-select range — identical gesture split to
+                    // server mode's window; `apply_selection`/
+                    // `apply_transport` (both mode-aware, TODO M4.13/M4.14)
+                    // route these onto the wire instead of local state.
+                    if response.clicked() {
+                        if let Some(pos) = response.interact_pointer_pos() {
+                            let fraction = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+                            let sample =
+                                scrub_seek_sample(fraction, live_edge, sample_rate, window_secs);
+                            let mut queue = pending.lock().unwrap_or_else(|p| p.into_inner());
+                            queue.push(UiCommand::SoloChannel(channel));
+                            queue.push(UiCommand::TransportSeek(sample));
+                        }
+                    }
+                    if response.drag_started() {
+                        if let Some(pos) = response.interact_pointer_pos() {
+                            let fraction = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+                            state.drag_start_frac = Some(fraction);
+                            state.drag_current_frac = Some(fraction);
+                        }
+                    } else if response.dragged() {
+                        if let Some(pos) = response.interact_pointer_pos() {
+                            state.drag_current_frac =
+                                Some(((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0));
+                        }
+                    } else if response.drag_stopped() {
+                        if let (Some(start), Some(end)) =
+                            (state.drag_start_frac, state.drag_current_frac)
+                        {
+                            let select_range =
+                                drag_select_range(start, end, live_edge, sample_rate, window_secs);
+                            if select_range.start < select_range.end {
+                                state.selection = Some(select_range);
+                            }
+                        }
+                        state.drag_start_frac = None;
+                        state.drag_current_frac = None;
+                    }
+
+                    if let (Some(start), Some(current)) =
+                        (state.drag_start_frac, state.drag_current_frac)
+                    {
+                        let x0 = rect.left() + start.min(current) * rect.width();
+                        let x1 = rect.left() + start.max(current) * rect.width();
+                        painter.rect_filled(
+                            egui::Rect::from_min_max(
+                                egui::pos2(x0, rect.top()),
+                                egui::pos2(x1, rect.bottom()),
+                            ),
+                            0.0,
+                            egui::Color32::from_rgba_unmultiplied(120, 170, 255, 60),
+                        );
+                    }
+                    if let Some(selection) = &state.selection {
+                        let f0 =
+                            marker_fraction(selection.start, live_edge, sample_rate, window_secs);
+                        let f1 =
+                            marker_fraction(selection.end, live_edge, sample_rate, window_secs);
+                        painter.rect_filled(
+                            egui::Rect::from_min_max(
+                                egui::pos2(rect.left() + f0 * rect.width(), rect.top()),
+                                egui::pos2(rect.left() + f1 * rect.width(), rect.bottom()),
+                            ),
+                            0.0,
+                            egui::Color32::from_rgba_unmultiplied(120, 170, 255, 35),
+                        );
+                    }
+
+                    if state.drag_start_frac.is_none() {
+                        if let Some(pos) = response.hover_pos() {
+                            let fraction = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+                            let cross_x = rect.left() + fraction * rect.width();
+                            painter.line_segment(
+                                [
+                                    egui::pos2(cross_x, rect.top()),
+                                    egui::pos2(cross_x, rect.bottom()),
+                                ],
+                                egui::Stroke::new(1.0_f32, egui::Color32::from_gray(160)),
+                            );
+                            let crosshair = crosshair_at(
+                                fraction,
+                                &columns,
+                                &fd_points,
+                                live_edge,
+                                sample_rate,
+                                window_secs,
+                            );
+                            let mut label = crosshair.time_label;
+                            if let Some(db) = crosshair.level_db {
+                                label.push_str(&format!("  {db:.1} dB"));
+                            }
+                            if let Some(fd) = crosshair.fd_score {
+                                label.push_str(&format!("  FD {fd:.0}"));
+                            }
+                            let label_width = 8.0 + label.len() as f32 * 6.0;
+                            let label_x = (cross_x + 6.0)
+                                .min(rect.right() - label_width)
+                                .max(rect.left());
+                            let label_pos = egui::pos2(label_x, rect.top() + 4.0);
+                            painter.rect_filled(
+                                egui::Rect::from_min_size(label_pos, egui::vec2(label_width, 14.0)),
+                                2.0,
+                                egui::Color32::from_black_alpha(200),
+                            );
+                            painter.text(
+                                label_pos + egui::vec2(3.0, 1.0),
+                                egui::Align2::LEFT_TOP,
+                                label,
+                                egui::FontId::monospace(10.0),
+                                egui::Color32::WHITE,
+                            );
+                        }
+                    }
+
+                    ui.add_space(lane_gap);
+
+                    // FD lane — no threshold line (client mode has no local
+                    // `AlertThresholds`; the mirror doesn't carry per-channel
+                    // config yet, spec/05 §5.3's "skip cleanly what the
+                    // mirror lacks").
+                    let (fd_rect, _fd_response) = ui.allocate_exact_size(
+                        egui::vec2(total_size.x, fd_lane_height),
+                        egui::Sense::hover(),
+                    );
+                    let painter = ui.painter();
+                    painter.rect_filled(fd_rect, 2.0, egui::Color32::from_gray(18));
+                    let fd_width_px = fd_rect.width().round().max(1.0) as usize;
+                    fd_amplitudes(&fd_points, fd_width_px, &mut fd_amps);
+                    let fd_count = fd_amps.len().max(1) as f32;
+                    let fd_stroke =
+                        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(255, 179, 0));
+                    for (i, &amp) in fd_amps.iter().enumerate() {
+                        let height = (amp / 100.0).clamp(0.0, 1.0) * fd_rect.height();
+                        if height <= 0.0 {
+                            continue;
+                        }
+                        let x = fd_rect.left() + (i as f32 + 0.5) * fd_rect.width() / fd_count;
+                        painter.line_segment(
+                            [
+                                egui::pos2(x, fd_rect.bottom()),
+                                egui::pos2(x, fd_rect.bottom() - height),
+                            ],
+                            fd_stroke,
+                        );
+                    }
+                    painter.text(
+                        egui::pos2(fd_rect.left() + 3.0, fd_rect.top() + 2.0),
+                        egui::Align2::LEFT_TOP,
+                        "100",
+                        egui::FontId::monospace(9.0),
+                        egui::Color32::from_gray(150),
+                    );
+                    painter.text(
+                        egui::pos2(fd_rect.left() + 3.0, fd_rect.bottom() - 2.0),
+                        egui::Align2::LEFT_BOTTOM,
+                        "0",
+                        egui::FontId::monospace(9.0),
+                        egui::Color32::from_gray(150),
+                    );
+                    if let (Some(start), Some(current)) =
+                        (state.drag_start_frac, state.drag_current_frac)
+                    {
+                        let x0 = fd_rect.left() + start.min(current) * fd_rect.width();
+                        let x1 = fd_rect.left() + start.max(current) * fd_rect.width();
+                        painter.rect_filled(
+                            egui::Rect::from_min_max(
+                                egui::pos2(x0, fd_rect.top()),
+                                egui::pos2(x1, fd_rect.bottom()),
+                            ),
+                            0.0,
+                            egui::Color32::from_rgba_unmultiplied(120, 170, 255, 60),
+                        );
+                    }
+                    if let Some(selection) = &state.selection {
+                        let f0 =
+                            marker_fraction(selection.start, live_edge, sample_rate, window_secs);
+                        let f1 =
+                            marker_fraction(selection.end, live_edge, sample_rate, window_secs);
+                        painter.rect_filled(
+                            egui::Rect::from_min_max(
+                                egui::pos2(fd_rect.left() + f0 * fd_rect.width(), fd_rect.top()),
+                                egui::pos2(fd_rect.left() + f1 * fd_rect.width(), fd_rect.bottom()),
+                            ),
+                            0.0,
+                            egui::Color32::from_rgba_unmultiplied(120, 170, 255, 35),
+                        );
+                    }
+
+                    timeline_drag
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(channel, state);
+                });
+            },
+        );
+    }
 }
 
 /// Closing the app window with audio still running is a clean exit too, so
@@ -5252,6 +6048,9 @@ impl eframe::App for MictraceApp {
         // doc comment) — dispatched through the identical command path
         // (spec/04 §4.6, TODO M4.5).
         self.apply_pending_server_commands();
+        // The client-mode Timeline window's "Mark as fault" button (spec/03
+        // §3.2, TODO M4.14) — see `pending_client_commands`'s doc comment.
+        self.apply_pending_client_commands();
         // The Patch Editor's device-input <-> channel mapping edits (no
         // `Command` exists for those — `pending_patch_broadcast`'s doc
         // comment) broadcast directly.
@@ -5271,6 +6070,10 @@ impl eframe::App for MictraceApp {
         // Opens/closes the client-mode cpal output stream to track
         // `self.client_session`'s live state (TODO M4.8).
         self.poll_client_output();
+        // Extrapolates the client-mode replay-transport mirror's cursor
+        // between wire commands (spec/03 §3.2, TODO M4.14) — see
+        // `advance_client_transport`'s doc comment.
+        self.advance_client_transport();
         self.poll_latency_test();
         if self.latency_test_requested.swap(false, Ordering::Relaxed) {
             self.run_latency_test();
@@ -7477,6 +8280,8 @@ mod tests {
             clock,
             paired.clone(),
             audio_taps,
+            Vec::new(),
+            300,
         )
         .expect("server must bind on an OS-chosen ephemeral port");
 
@@ -7701,6 +8506,166 @@ mod tests {
                 )
             }),
             "the additive second click must reach the server as a two-channel Multi selection"
+        );
+
+        server.shutdown();
+    }
+
+    /// [`MictraceApp::apply_transport`]'s client-mode routing (spec/03 §3.2
+    /// "Per-client replay transport", TODO M4.14), exercised end-to-end
+    /// through a real `ClientSession`/`NetworkServer` loopback pair: a
+    /// transport `UiCommand` (standing in for a Timeline-window button
+    /// click, the same one `show_network_waveform_window` queues) must both
+    /// reach the server's inbox as `Command::Transport` *and* update the
+    /// local `client_transport` mirror immediately — spec/03 §3.2's
+    /// "client-side mirror, no server feedback in v1" means the mirror
+    /// can't wait on a round trip to reflect the click.
+    #[test]
+    fn transport_command_in_client_mode_transmits_over_the_wire_and_updates_the_local_mirror() {
+        let (server, client_identity) = spawn_test_server_and_pair_client();
+        let session = connect_test_client_session(&server, client_identity);
+
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        app.client_session = Some(session);
+        assert!(
+            wait_until(TEST_TIMEOUT, || matches!(
+                app.client_session
+                    .as_ref()
+                    .expect("session set above")
+                    .state(),
+                mictrace_server::net::client_session::ClientSessionState::Connected { .. }
+            )),
+            "client session must reach Connected"
+        );
+        let _client_id = wait_until_client_registered(&server);
+
+        assert_eq!(
+            app.client_transport.state(),
+            mictrace_engine::transport::TransportState::Live,
+            "the mirror starts Live, same as a freshly connected server-side Transport"
+        );
+
+        app.handle_command(UiCommand::TransportTogglePlay);
+
+        // Reaches the server's control-stream inbox as a real
+        // `Command::Transport` — proves the wire round trip, the thing a
+        // bare `ClientAudioTaps` unit test (`audio_stream::tests::
+        // plan_frame_drains_queued_transport_commands_in_order`) can't
+        // exercise on its own.
+        assert!(
+            wait_until(TEST_TIMEOUT, || {
+                server
+                    .command_inbox()
+                    .drain()
+                    .into_iter()
+                    .any(|(_, command)| {
+                        matches!(
+                            command,
+                            mictrace_proto::Command::Transport(
+                                mictrace_proto::TransportCommand::TogglePlay
+                            )
+                        )
+                    })
+            }),
+            "Command::Transport(TogglePlay) must reach the server's command inbox"
+        );
+
+        // The local mirror updates immediately, without waiting on any
+        // server round trip -- `TogglePlay` from `Live` enters replay
+        // paused at the live edge ("freeze now"). `wait_until` needs `Fn`,
+        // not `FnMut` (it may re-invoke the predicate any number of
+        // times), so this polls with a plain loop instead of going through
+        // it -- `advance_client_transport` needs `&mut self` to tick the
+        // mirror forward (the click-free fade protocol settles over two
+        // ticks, `transport_mirror_strip_renders_replay_after_a_seek_
+        // settles`'s own doc comment).
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        let mut settled = false;
+        while Instant::now() < deadline {
+            app.advance_client_transport();
+            if matches!(
+                app.client_transport.state(),
+                mictrace_engine::transport::TransportState::Replay { playing: false, .. }
+            ) {
+                settled = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            settled,
+            "the local mirror must settle into a paused Replay state without server feedback"
+        );
+
+        server.shutdown();
+    }
+
+    /// Review-panel regression guard on the M4.14 diff: the client
+    /// transport mirror must reset back to `Live` whenever
+    /// [`MictraceApp::advance_client_transport`] finds no `Connected`
+    /// context — not just when a brand-new `ClientSession` is created by
+    /// `start_client_connect`. This is the path `ClientSession`'s own
+    /// internal auto-reconnect takes (Reconnecting -> Connected on a fresh
+    /// `Welcome`, no new `ClientSession` object, so `start_client_connect`'s
+    /// own reset never runs) — a transient network drop mid-replay must not
+    /// leave the mirror permanently reporting stale `Replay`/paused state
+    /// against audio the server has already snapped back to `Live` for the
+    /// new connection epoch. Exercised directly against
+    /// `advance_client_transport` (no real disconnect/reconnect needed):
+    /// once `client_session` no longer resolves a `Connected` context, the
+    /// very next call must reset the mirror.
+    #[test]
+    fn client_transport_mirror_resets_to_live_once_the_session_leaves_connected() {
+        let (server, client_identity) = spawn_test_server_and_pair_client();
+        let session = connect_test_client_session(&server, client_identity);
+
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        app.client_session = Some(session);
+        assert!(
+            wait_until(TEST_TIMEOUT, || matches!(
+                app.client_session
+                    .as_ref()
+                    .expect("session set above")
+                    .state(),
+                mictrace_server::net::client_session::ClientSessionState::Connected { .. }
+            )),
+            "client session must reach Connected"
+        );
+
+        // Drive the mirror into a non-Live state without any server
+        // feedback -- same "settle over two ticks" pattern as
+        // `transport_command_in_client_mode_transmits_over_the_wire_and_
+        // updates_the_local_mirror` above.
+        app.handle_command(UiCommand::TransportTogglePlay);
+        let settle_deadline = Instant::now() + TEST_TIMEOUT;
+        let mut settled = false;
+        while Instant::now() < settle_deadline {
+            app.advance_client_transport();
+            if !matches!(
+                app.client_transport.state(),
+                mictrace_engine::transport::TransportState::Live
+            ) {
+                settled = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            settled,
+            "the mirror must leave Live once TogglePlay lands, same as the sibling test"
+        );
+
+        // Simulate the session leaving `Connected` (a drop, or mid-auto-
+        // reconnect) the same way `client_transport_context` observes it --
+        // no `Connected` state to resolve a sample rate/live edge from.
+        app.client_session = None;
+
+        app.advance_client_transport();
+        assert_eq!(
+            app.client_transport.state(),
+            mictrace_engine::transport::TransportState::Live,
+            "the mirror must reset to Live as soon as there's no Connected context, \
+             not just when start_client_connect builds a brand-new ClientSession"
         );
 
         server.shutdown();

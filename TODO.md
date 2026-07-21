@@ -1393,7 +1393,7 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       proofs that keyboard, clear-all, and moded card clicks reach the
       server's audio tap. Implemented by a Sonnet 5 subagent; reviewed by a
       2-lens Fable panel (workflow).)_
-- [ ] **M4.14** Per-client replay transport + client-mode Timeline Window: scrub the
+- [x] (2026-07-21) **M4.14** Per-client replay transport + client-mode Timeline Window: scrub the
       300 s buffer from a client (03 §3.2 "Per-client replay transport", 05 §5.3
       client mode)
       _(Design fixed in spec/03: wire `Command::Transport(TransportCommand)` +
@@ -1424,7 +1424,30 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       selection, replay mix correctness against a scripted ring); loopback
       seek-and-hear (client seeks, decoded PCM matches a known pattern written
       into the server replay ring, then Live returns to the live tap); ring
-      resize on ReplayConfig; transport-strip mirror viewmodel tests.)_
+      resize on ReplayConfig; transport-strip mirror viewmodel tests.
+      Landed 2026-07-21 per the spec/03 design: proto grew `TransportCommand`
+      (ChannelId-free engine mirror) with `Command::Transport` and
+      `Event::ReplayConfig{window_secs}` appended at the enum ends (PROTO_VER
+      stays 1, existing goldens untouched, three new ones added);
+      `permissions.rs` gained the explicit listen-level Transport arm ahead of
+      the fail-closed wildcard. The engine tick is untouched — each client's
+      20 ms encode task owns its own `mictrace_engine::transport::Transport`
+      on the tap (drain-then-tick `plan_frame`), sourcing PCM per plan from
+      the live tap ring or `ReplayReader`-fed `mix_replay_mono`/`_channel`
+      (solo/multi-trim + soft_clip, mirroring `mix_mono`) with the plan's
+      fade applied as a linear in-frame ramp. `NetworkWaveforms`/
+      `NetworkTimeline` resize to `ReplayConfig.window_secs` on every fresh
+      Welcome (fixed consts remain the pre-ReplayConfig fallback). Client
+      mode gets a real Timeline Window (`show_network_waveform_window`)
+      reusing the server closure's pure viewmodel helpers, driven by a local
+      `Transport` mirror ticked per-frame against the `ClockEstimator`'s
+      estimated live edge, with scrub/transport routed through the mode-aware
+      `apply_transport` chokepoint (Export hidden until M4.15). The loopback
+      seek-and-hear test passes end to end: a client seeks back into a
+      tone-then-silence feed, hears loud decoded PCM from the server replay
+      ring, and Live returns it to the (now silent) live tap. 27 new tests.
+      Implemented by a Sonnet 5 subagent; reviewed by a 3-lens Fable panel
+      (workflow).)_
 - [ ] **M4.15** `RequestReplay` uni streams: lossless replay export + one-shot history
       backfill (03 §3.2 "Replay bulk transfer + history backfill", 05 §5.3 client
       mode)

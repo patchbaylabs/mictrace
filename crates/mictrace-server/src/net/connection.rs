@@ -14,6 +14,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use mictrace_engine::replay::ReplayReader;
 use mictrace_proto::{encode_frame, ClientKind, Command, Event, FrameDecoder};
 use rustls::pki_types::CertificateDer;
 use thiserror::Error;
@@ -102,6 +103,17 @@ pub(crate) struct ConnectionContext {
     /// `net::NetworkConfig::bitrate_bps`, threaded through so every
     /// client's encoder task is created with it.
     pub audio_bitrate_bps: u32,
+    /// Per-channel replay readers (spec/03 §3.2 "Per-client replay
+    /// transport", TODO M4.14) — one shared table for the whole session,
+    /// handed to every client's `audio_encode::run` task alongside its own
+    /// tap (`audio_taps`'s own doc comment: created once, torn down with
+    /// the session, not per-connection).
+    pub replay_readers: Arc<Vec<Option<ReplayReader>>>,
+    /// This session's actual replay window (spec/03 §3.2, TODO M4.14) —
+    /// `Event::ReplayConfig`'s payload, sent right after every `Welcome` so
+    /// a client can size its history rings/scrub geometry to match instead
+    /// of a guessed fixed constant.
+    pub replay_window_secs: u32,
 }
 
 /// Internal-only: never escapes this module as a real error value (see the
@@ -299,6 +311,18 @@ async fn handle_connection_inner(
     };
     send_frame(&mut send, &welcome).await?;
 
+    // spec/03 §3.2 "Per-client replay transport" (TODO M4.14): sent right
+    // after every `Welcome`, first connect or reconnect alike, so the
+    // client can size its history rings/scrub geometry to this session's
+    // actual replay window rather than a guessed fixed constant.
+    send_frame(
+        &mut send,
+        &Event::ReplayConfig {
+            window_secs: ctx.replay_window_secs,
+        },
+    )
+    .await?;
+
     let (id, outbound_rx) = registry.insert(
         name.clone(),
         kind,
@@ -322,6 +346,7 @@ async fn handle_connection_inner(
         connection.clone(),
         ctx.audio_bitrate_bps,
         ctx.clock.clone(),
+        ctx.replay_readers.clone(),
     ));
 
     let result = control_loop(

@@ -18,7 +18,7 @@
 
 use mictrace_proto::{
     AckVerdict, AlertEvent, AlertKind, AlertStatus, ChannelPatch, Command, DeniedPermission, Event,
-    FaultClass, LikelyCause, TimeRange, WaveformBatch,
+    FaultClass, LikelyCause, TimeRange, TransportCommand, WaveformBatch,
 };
 
 /// `Command::Ping { t: 42 }`, postcard-encoded: variant index `9` (`Ping` is
@@ -176,4 +176,50 @@ fn golden_event_waveform_matches_frozen_bytes() {
     let event = Event::Waveform(sample_waveform_batch());
     assert_eq!(event.encode().expect("encode"), EVENT_WAVEFORM_BYTES);
     assert_eq!(Event::decode(&EVENT_WAVEFORM_BYTES).expect("decode"), event);
+}
+
+/// `Command::Transport(TransportCommand::Live)`, postcard-encoded: variant
+/// index `11` (`Transport` is the 12th, zero-indexed, `Command` variant —
+/// appended after `Pair`, TODO M4.14), then `TransportCommand::Live`'s own
+/// discriminant `0` (the first variant, no payload). Frozen wire format v1.
+const TRANSPORT_LIVE_BYTES: [u8; 2] = [11, 0];
+
+/// `Command::Transport(TransportCommand::Seek(48_000))`, postcard-encoded:
+/// variant index `11` (`Transport`), `TransportCommand::Seek`'s own
+/// discriminant `1`, then `48_000` as a three-byte varint (`128, 247, 2`,
+/// the same encoding `golden_command_mark_fault_matches_frozen_bytes`'s
+/// `range.start` uses for the identical value). Frozen wire format v1.
+const TRANSPORT_SEEK_BYTES: [u8; 5] = [11, 1, 128, 247, 2];
+
+#[test]
+fn golden_command_transport_live_matches_frozen_bytes() {
+    let command = Command::Transport(TransportCommand::Live);
+    assert_eq!(command.encode().expect("encode"), TRANSPORT_LIVE_BYTES);
+    assert_eq!(
+        Command::decode(&TRANSPORT_LIVE_BYTES).expect("decode"),
+        command
+    );
+}
+
+#[test]
+fn golden_command_transport_seek_matches_frozen_bytes() {
+    let command = Command::Transport(TransportCommand::Seek(48_000));
+    assert_eq!(command.encode().expect("encode"), TRANSPORT_SEEK_BYTES);
+    assert_eq!(
+        Command::decode(&TRANSPORT_SEEK_BYTES).expect("decode"),
+        command
+    );
+}
+
+/// `Event::ReplayConfig { window_secs: 300 }`, postcard-encoded: variant
+/// index `10` (`ReplayConfig` is the 11th, zero-indexed, `Event` variant —
+/// appended after `Waveform`, TODO M4.14), then `window_secs = 300` as a
+/// two-byte varint (`172, 2`). Frozen wire format v1.
+const REPLAY_CONFIG_BYTES: [u8; 3] = [10, 172, 2];
+
+#[test]
+fn golden_event_replay_config_matches_frozen_bytes() {
+    let event = Event::ReplayConfig { window_secs: 300 };
+    assert_eq!(event.encode().expect("encode"), REPLAY_CONFIG_BYTES);
+    assert_eq!(Event::decode(&REPLAY_CONFIG_BYTES).expect("decode"), event);
 }

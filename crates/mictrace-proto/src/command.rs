@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::ProtoError;
 use crate::types::{
     ChannelId, ChannelPatch, CheckState, ClientKind, FaultClass, ListenSelection, NoteTarget,
-    SnapshotId, TimeRange,
+    SnapshotId, TimeRange, TransportCommand,
 };
 use crate::AlertId;
 
@@ -77,6 +77,14 @@ pub enum Command {
     Pair {
         code: String,
     },
+    /// Per-client replay scrub (spec/03 §3.2 "Per-client replay transport",
+    /// TODO M4.14): `Live`/`Seek`/`JumpBack`/`JumpForward`/`TogglePlay`
+    /// against this client's own transport, listen-level permission (a
+    /// client may only ever affect its own ears — spec/03 §3.6). Appended
+    /// at the end of the enum for the same in-place-v1-amendment reason
+    /// [`Pair`]'s doc comment explains above — no `PROTO_VER` bump, existing
+    /// variant discriminants and golden bytes are untouched.
+    Transport(TransportCommand),
 }
 
 impl Command {
@@ -199,5 +207,15 @@ mod tests {
         assert_round_trips(&Command::Pair {
             code: "042917".into(),
         });
+    }
+
+    #[test]
+    fn transport_round_trips_every_command_shape() {
+        use crate::types::TransportCommand;
+        assert_round_trips(&Command::Transport(TransportCommand::Live));
+        assert_round_trips(&Command::Transport(TransportCommand::Seek(48_000)));
+        assert_round_trips(&Command::Transport(TransportCommand::JumpBack(480_000)));
+        assert_round_trips(&Command::Transport(TransportCommand::JumpForward(480_000)));
+        assert_round_trips(&Command::Transport(TransportCommand::TogglePlay));
     }
 }

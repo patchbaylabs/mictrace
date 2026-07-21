@@ -69,6 +69,19 @@ pub enum Event {
     /// because control-stream `Event` is still "the shared message
     /// vocabulary either transport carries" (this enum's own doc comment).
     Waveform(WaveformBatch),
+    /// Sent once, immediately after every `Welcome` (spec/03 §3.2
+    /// "Per-client replay transport", TODO M4.14) — the server's actual
+    /// `--replay-seconds` window, so a client can size its history rings
+    /// (`NetworkWaveforms`/`NetworkTimeline`) and scrub geometry to match
+    /// instead of a guessed fixed constant (retires M4.7's "`Welcome`
+    /// doesn't carry that value" scope cut without amending `Welcome`'s own
+    /// bytes). Appended at the end of the enum for the same
+    /// in-place-v1-amendment reason [`PairRequired`]'s doc comment explains
+    /// above — no `PROTO_VER` bump, existing variant discriminants and
+    /// golden bytes are untouched.
+    ReplayConfig {
+        window_secs: u32,
+    },
 }
 
 impl Event {
@@ -228,5 +241,10 @@ mod tests {
             permission: crate::types::DeniedPermission::Edit,
             detail: "editing requires the edit permission — ask the server operator".into(),
         });
+    }
+
+    #[test]
+    fn replay_config_round_trips() {
+        assert_round_trips(&Event::ReplayConfig { window_secs: 300 });
     }
 }

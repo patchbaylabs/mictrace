@@ -36,6 +36,7 @@ pub fn required_permission(command: &Command) -> Option<DeniedPermission> {
     match command {
         Command::Listen(_)
         | Command::RequestReplay { .. }
+        | Command::Transport(_)
         | Command::Ping { .. }
         | Command::Hello { .. }
         | Command::Pair { .. } => None,
@@ -87,7 +88,7 @@ mod tests {
     use super::*;
     use mictrace_proto::{
         AckVerdict, ChannelPatch, CheckState, ClientKind, FaultClass, ListenSelection, NoteTarget,
-        TimeRange,
+        TimeRange, TransportCommand,
     };
 
     fn mark_only() -> Permissions {
@@ -129,6 +130,30 @@ mod tests {
                 None,
                 "{command:?} must be listen-level (never denied)"
             );
+        }
+    }
+
+    /// spec/03 §3.2 "Per-client replay transport" (TODO M4.14): a client's
+    /// own scrub is listen-level — "a client may only ever affect its own
+    /// ears" — same as `Command::Listen` itself, for every
+    /// `TransportCommand` shape.
+    #[test]
+    fn required_permission_is_none_for_every_transport_command_shape() {
+        for transport in [
+            TransportCommand::Live,
+            TransportCommand::Seek(48_000),
+            TransportCommand::JumpBack(480_000),
+            TransportCommand::JumpForward(480_000),
+            TransportCommand::TogglePlay,
+        ] {
+            let command = Command::Transport(transport);
+            assert_eq!(
+                required_permission(&command),
+                None,
+                "{command:?} must be listen-level (never denied)"
+            );
+            assert_eq!(check(None, &command), Ok(()));
+            assert_eq!(check(Some(&none()), &command), Ok(()));
         }
     }
 

@@ -102,6 +102,8 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
+use mictrace_engine::replay::ReplayReader;
+
 pub use error::NetworkError;
 pub use identity::{IdentityError, ServerIdentity};
 pub use inbox::CommandInbox;
@@ -271,6 +273,18 @@ impl NetworkServer {
     /// the caller also passed to `engine_thread::spawn` — see
     /// [`NetworkServer::audio_taps`]'s doc comment for why this must be a
     /// shared handle, not a fresh one constructed here.
+    ///
+    /// `replay_readers`/`replay_window_secs` (spec/03 §3.2 "Per-client
+    /// replay transport", TODO M4.14): one [`ReplayReader`] per channel
+    /// (`None` where that channel's ring failed to create, mirroring
+    /// `replay_writers`' own per-channel-`Option` shape), opened by the
+    /// caller from the *same* session-owned replay rings `engine_thread::
+    /// spawn`'s `replay_writers` write into (`mictrace-desktop`'s
+    /// `ReplayStore::open_reader`) — cross-thread-safe (`ReplayReader`'s own
+    /// doc comment), so every client's `audio_encode::run` task can read
+    /// through it independently of the engine tick thread. `replay_window_
+    /// secs` is this session's actual `--replay-seconds` window, sent to
+    /// every client as `Event::ReplayConfig` right after `Welcome`.
     #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         config: NetworkConfig,
@@ -281,6 +295,8 @@ impl NetworkServer {
         clock: Arc<dyn ClockSource>,
         paired: PairedClientsStore,
         audio_taps: ClientAudioTaps,
+        replay_readers: Vec<Option<ReplayReader>>,
+        replay_window_secs: u32,
     ) -> Result<Self, NetworkError> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -326,6 +342,8 @@ impl NetworkServer {
             latest_snapshot: latest_snapshot.clone(),
             audio_taps: audio_taps.clone(),
             audio_bitrate_bps: config.bitrate_bps,
+            replay_readers: Arc::new(replay_readers),
+            replay_window_secs,
         });
 
         runtime.spawn(accept_loop(endpoint.clone(), registry.clone(), ctx));
