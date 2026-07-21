@@ -68,12 +68,15 @@
 //!   come from a caller-supplied [`ClockSource`] rather than the real
 //!   engine tick clock — M4.7's job, see that trait's doc comment.
 
+pub mod audio_encode;
 pub mod client;
+pub mod client_audio;
 pub mod client_session;
 pub mod connection;
 pub mod error;
 pub mod identity;
 pub mod inbox;
+pub mod jitter;
 pub mod mdns;
 pub mod pairing;
 pub(crate) mod peer_cert;
@@ -94,6 +97,8 @@ pub use pairing::PairedClientsStore;
 pub use registry::{ClientId, ClientInfo, ClientRegistry};
 pub use snapshot::SharedSnapshot;
 
+use crate::audio_stream::ClientAudioTaps;
+
 /// spec/03-network-protocol.md's default QUIC port.
 pub const DEFAULT_PORT: u16 = 48620;
 
@@ -109,11 +114,21 @@ pub struct NetworkConfig {
     /// what the loopback integration tests use so parallel test runs never
     /// collide on a fixed port.
     pub port: u16,
+    /// Opus encoder bitrate for every connected client's audio stream
+    /// (spec/03 §3.4: "64 kbps default (adjustable 32-128 in settings)"),
+    /// TODO M4.6. Range-clamped at encoder-creation time regardless
+    /// (`audio_codec::clamp_bitrate_bps`), so this field never needs its
+    /// own validation. A live Settings-UI knob to edit this per session is
+    /// a deferred scope cut (TODO M4.6) — this default is enough for v1.
+    pub bitrate_bps: u32,
 }
 
 impl Default for NetworkConfig {
     fn default() -> Self {
-        Self { port: DEFAULT_PORT }
+        Self {
+            port: DEFAULT_PORT,
+            bitrate_bps: crate::audio_codec::DEFAULT_BITRATE_BPS,
+        }
     }
 }
 
@@ -189,6 +204,12 @@ pub struct NetworkServer {
     /// [`mdns_status`](Self::mdns_status).
     mdns: Option<mdns::MdnsAnnounce>,
     mdns_error: Option<String>,
+    /// Per-client audio taps (spec/01 §threads, TODO M4.6) — the *same*
+    /// shared handle the caller also passed to `engine_thread::spawn`
+    /// (`audio_taps`'s own doc comment), so the tick thread's per-tick mix
+    /// and this server's per-connection insert/remove/encoder-spawn path
+    /// (`connection::handle_connection_inner`) operate on one table.
+    audio_taps: ClientAudioTaps,
 }
 
 impl NetworkServer {
@@ -212,6 +233,12 @@ impl NetworkServer {
     /// (`mdns::local_display_name`) — there's no show/project-name concept
     /// yet for a real caller to pass instead, see that function's doc
     /// comment.
+    ///
+    /// `audio_taps` (TODO M4.6) is the *same* [`ClientAudioTaps`] handle
+    /// the caller also passed to `engine_thread::spawn` — see
+    /// [`NetworkServer::audio_taps`]'s doc comment for why this must be a
+    /// shared handle, not a fresh one constructed here.
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         config: NetworkConfig,
         identity: &ServerIdentity,
@@ -220,6 +247,7 @@ impl NetworkServer {
         sample_rate: u32,
         clock: Arc<dyn ClockSource>,
         paired: PairedClientsStore,
+        audio_taps: ClientAudioTaps,
     ) -> Result<Self, NetworkError> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -263,6 +291,8 @@ impl NetworkServer {
             pending: pending_pairings.clone(),
             inbox: command_inbox.clone(),
             latest_snapshot: latest_snapshot.clone(),
+            audio_taps: audio_taps.clone(),
+            audio_bitrate_bps: config.bitrate_bps,
         });
 
         runtime.spawn(accept_loop(endpoint.clone(), registry.clone(), ctx));
@@ -296,6 +326,7 @@ impl NetworkServer {
             local_addr,
             mdns,
             mdns_error,
+            audio_taps,
         })
     }
 
@@ -323,6 +354,16 @@ impl NetworkServer {
     /// runtime, e.g. `mictrace-desktop`'s Diagnostics window.
     pub fn registry(&self) -> ClientRegistry {
         self.registry.clone()
+    }
+
+    /// A cloneable handle to this session's per-client audio taps (spec/01
+    /// §threads, TODO M4.6) — `mictrace-desktop`'s `dispatch_listen`
+    /// (spec/03's `Command::Listen`) calls `set_listen` on this the same
+    /// way it used to call `ClientRegistry::set_listen` before that storage
+    /// moved here (one source of truth: the engine tick thread reads a
+    /// client's selection from its tap, not from the registry).
+    pub fn audio_taps(&self) -> ClientAudioTaps {
+        self.audio_taps.clone()
     }
 
     /// A cloneable handle to this session's in-progress pairing requests
@@ -396,6 +437,15 @@ mod tests {
     fn default_config_uses_the_spec_port() {
         assert_eq!(NetworkConfig::default().port, DEFAULT_PORT);
         assert_eq!(DEFAULT_PORT, 48620);
+    }
+
+    #[test]
+    fn default_config_uses_the_spec_default_bitrate() {
+        assert_eq!(
+            NetworkConfig::default().bitrate_bps,
+            crate::audio_codec::DEFAULT_BITRATE_BPS
+        );
+        assert_eq!(crate::audio_codec::DEFAULT_BITRATE_BPS, 64_000);
     }
 
     #[test]

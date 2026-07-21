@@ -1689,6 +1689,13 @@ impl MictraceApp {
         };
 
         let transport = TransportControl::default();
+        // Per-client audio taps (spec/01 §threads, TODO M4.6): one shared
+        // handle, cloned into both the engine tick thread (mixes into it
+        // every tick) and the QUIC server below (creates/destroys a tap per
+        // connecting/disconnecting client) -- see `ClientAudioTaps::
+        // mix_tick`'s doc comment for why a `--no-network`/client-less
+        // session still creating this is cheap.
+        let audio_taps = mictrace_server::audio_stream::ClientAudioTaps::new(block_len);
         let (engine, meters, tick_load, pending_impulse, transport_view, waveforms, fd, timeline) =
             engine_thread::spawn(
                 host.input_rings().to_vec(),
@@ -1701,6 +1708,7 @@ impl MictraceApp {
                 self.shared_selection.clone(),
                 replay_writers,
                 transport.clone(),
+                audio_taps.clone(),
             );
 
         // Only now — replay rings built, engine tick thread spawned and
@@ -1724,6 +1732,7 @@ impl MictraceApp {
                 Some(identity) => {
                     let config = mictrace_server::net::NetworkConfig {
                         port: self.network_port,
+                        ..mictrace_server::net::NetworkConfig::default()
                     };
                     // M4.7's job to wire the real engine tick sample clock —
                     // see `net::ClockSource`'s doc comment. `sample_rate` is
@@ -1743,6 +1752,7 @@ impl MictraceApp {
                         sample_rate,
                         clock,
                         self.paired_clients.clone(),
+                        audio_taps.clone(),
                     ) {
                         Ok(server) => Some(server),
                         Err(err) => {
@@ -2201,15 +2211,16 @@ impl MictraceApp {
         }
     }
 
-    /// `Command::Listen` (spec/03 §3.3): stored per-client on the session's
-    /// registry entry (M4.6 consumes it for per-listener encoding). No delta
-    /// is ever broadcast for this — another client's listen selection isn't
-    /// shared state (design decision, spec/03's `Command::Listen` has no
-    /// corresponding `Event`). A `Server` origin is a no-op: the server's own
-    /// listen selection is `self.selection`, driven directly by grid clicks,
-    /// never by a `Command::Listen` round trip -- nothing actually produces
-    /// one, but this stays a documented no-op rather than a panic if that
-    /// ever changes.
+    /// `Command::Listen` (spec/03 §3.3): stored per-client on that client's
+    /// audio tap (`ClientAudioTaps::set_listen`, TODO M4.6 — the engine tick
+    /// thread reads it from there every tick for that client's per-listener
+    /// encoding). No delta is ever broadcast for this — another client's
+    /// listen selection isn't shared state (design decision, spec/03's
+    /// `Command::Listen` has no corresponding `Event`). A `Server` origin is
+    /// a no-op: the server's own listen selection is `self.selection`,
+    /// driven directly by grid clicks, never by a `Command::Listen` round
+    /// trip -- nothing actually produces one, but this stays a documented
+    /// no-op rather than a panic if that ever changes.
     fn dispatch_listen(
         &mut self,
         origin: CommandOrigin,
@@ -2218,13 +2229,13 @@ impl MictraceApp {
         let CommandOrigin::Client(id) = origin else {
             return;
         };
-        if let Some(registry) = self
+        if let Some(taps) = self
             .audio
             .as_ref()
             .and_then(|s| s.network.as_ref())
-            .map(|n| n.registry())
+            .map(|n| n.audio_taps())
         {
-            registry.set_listen(id, selection);
+            taps.set_listen(id, &selection);
         }
     }
 

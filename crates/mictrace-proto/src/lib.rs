@@ -47,7 +47,8 @@ pub use delta::{DeltaPayload, MicCheckResetScope, StateDelta};
 pub use error::ProtoError;
 pub use event::Event;
 pub use framing::{
-    decode_datagram, encode_datagram, encode_frame, DatagramHeader, FrameDecoder, MAX_FRAME_LEN,
+    datagram_kind, decode_datagram, encode_datagram, encode_frame, DatagramHeader, FrameDecoder,
+    MAX_FRAME_LEN,
 };
 pub use types::*;
 
