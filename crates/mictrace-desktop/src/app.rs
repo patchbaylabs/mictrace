@@ -1696,20 +1696,29 @@ impl MictraceApp {
         // mix_tick`'s doc comment for why a `--no-network`/client-less
         // session still creating this is cheap.
         let audio_taps = mictrace_server::audio_stream::ClientAudioTaps::new(block_len);
-        let (engine, meters, tick_load, pending_impulse, transport_view, waveforms, fd, timeline) =
-            engine_thread::spawn(
-                host.input_rings().to_vec(),
-                self.patch.clone(),
-                channel_count,
-                host.output().clone(),
-                sample_rate,
-                block_len,
-                replay_window_secs_u32,
-                self.shared_selection.clone(),
-                replay_writers,
-                transport.clone(),
-                audio_taps.clone(),
-            );
+        let (
+            engine,
+            meters,
+            tick_load,
+            pending_impulse,
+            transport_view,
+            waveforms,
+            fd,
+            timeline,
+            engine_clock,
+        ) = engine_thread::spawn(
+            host.input_rings().to_vec(),
+            self.patch.clone(),
+            channel_count,
+            host.output().clone(),
+            sample_rate,
+            block_len,
+            replay_window_secs_u32,
+            self.shared_selection.clone(),
+            replay_writers,
+            transport.clone(),
+            audio_taps.clone(),
+        );
 
         // Only now — replay rings built, engine tick thread spawned and
         // already draining `host.input_rings()` — do the RT callbacks
@@ -1734,12 +1743,14 @@ impl MictraceApp {
                         port: self.network_port,
                         ..mictrace_server::net::NetworkConfig::default()
                     };
-                    // M4.7's job to wire the real engine tick sample clock —
-                    // see `net::ClockSource`'s doc comment. `sample_rate` is
-                    // real (this session's negotiated device rate); the
-                    // clock alone is the placeholder.
+                    // TODO M4.7: the real engine tick sample clock (spec/03
+                    // §3.5) — `engine_thread::spawn`'s own `EngineClock`,
+                    // `net::mod.rs`'s `ClockSource` impl for it — replacing
+                    // the placeholder every `Welcome`/`Pong`/audio-datagram
+                    // clock value used to read. `sample_rate` is real (this
+                    // session's negotiated device rate) and always was.
                     let clock: Arc<dyn mictrace_server::net::ClockSource> =
-                        Arc::new(mictrace_server::net::PlaceholderClock::default());
+                        Arc::new(engine_clock.clone());
                     // No show/project-name concept exists yet (TODO M4.4's
                     // scope note) — the mDNS `name` TXT record and instance
                     // name are the machine hostname until one does.
@@ -1754,7 +1765,17 @@ impl MictraceApp {
                         self.paired_clients.clone(),
                         audio_taps.clone(),
                     ) {
-                        Ok(server) => Some(server),
+                        Ok(server) => {
+                            // Meters/timeline datagram broadcast (spec/03
+                            // §3.2, TODO M4.7): its own T3 task on the
+                            // server's runtime, fed the *same* `meters`/
+                            // `timeline` handles the local UI reads —
+                            // see `NetworkServer::spawn_meter_timeline_
+                            // broadcast`'s doc comment for why this is a
+                            // separate call rather than folded into `spawn`.
+                            server.spawn_meter_timeline_broadcast(meters.clone(), timeline.clone());
+                            Some(server)
+                        }
                         Err(err) => {
                             tracing::warn!(error = %err, "QUIC server failed to start; session continues without networking");
                             self.network_error = Some(err.to_string());

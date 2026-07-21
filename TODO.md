@@ -1168,8 +1168,46 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       for flakiness). One pre-existing datagram test fixed for the now-always-on
       encoder traffic. 137 server lib + 22 integration tests. Implemented by
       a Sonnet 5 subagent; reviewed by Fable.)_
-- [ ] **M4.7** Clock sync: Ping/Pong EWMA offset; client renders meter/timeline frames
+- [x] (2026-07-20) **M4.7** Clock sync: Ping/Pong EWMA offset; client renders meter/timeline frames
       on the server sample clock (03)
+      _(Real server sample clock: `engine_thread::EngineClock` (`Arc<AtomicU64>`,
+      Relaxed — doc'd why no happens-before is needed) publishing the tick
+      loop's existing `live_edge` every tick; implements `net::ClockSource`,
+      replacing `PlaceholderClock` in app.rs (placeholder kept as a test/dev
+      stand-in). M4.6's audio-encoder monotonic counter unified onto it:
+      audio datagram `clock` = `now - FRAME_SAMPLES` (documented one-frame
+      back-off approximating the frame's first-sample time; monotone by
+      construction, verified in a loopback test averaging ~960/frame).
+      Meter/timeline broadcast: new `net::broadcast` T3 task
+      (`spawn_meter_timeline_broadcast`, a separate call from `spawn` so
+      loopback tests without live meter handles are unaffected — doc'd):
+      kind=METERS every ~33 ms from `LatestMeters`, kind=TIMELINE every 1 s
+      from `LatestTimeline`, both skipped entirely when the registry is
+      empty; payload is the BARE postcard `MeterBatch`/`TimelineBatch`
+      (reviewer's call — the datagram kind byte already discriminates, the
+      Event wrapper would waste bytes; recorded in spec/03's wire details per
+      X.5). Client: `net::clock_sync::ClockEstimator` (pure) — RTT +
+      symmetric-latency midpoint anchor `(local_micros, server_samples)`,
+      EWMA α=1/8 (RFC 6298 convention), first-sample fast start, and the
+      subtle-but-load-bearing detail that the prior anchor is extrapolated
+      forward to the new exchange's midpoint before blending (so the EWMA
+      compares two readings of the same instant); `server_clock_now`
+      extrapolates at sample_rate between heartbeats. `ClientSession` sends
+      `Ping` every 2 s (one timer serves both §3.7's heartbeat and §3.5's
+      clock sync, doc'd); 3 consecutive missed pongs → `link_lost: bool` on
+      the Connected state (reconnect flow itself is M4.8, doc-noted).
+      Client-side consumption in the existing datagram loop: per-kind
+      last-seen seq + `is_stale` drop, `NetworkMeters` (latest-wins) +
+      `NetworkTimeline` (bounded 300 rows/channel ≈ 5 min @ 1 Hz — fixed
+      constant since Welcome carries no window field, doc-noted scope cut),
+      every row carrying its server-clock timestamp for M4.8's UI to render
+      via the estimator. No UI painting in this task. ~25 new tests incl. the
+      genuinely rigorous asymmetric-jitter EWMA-damping test (alternating
+      slow-leg direction, asserting per-step error movement stays under a raw
+      re-estimate's full flip), live tick-loop clock advancement, loopback
+      meters/timeline reception with clock sanity, audio-clock monotonicity
+      (re-run 5×). `mictrace-engine` untouched (no bench needed).
+      Implemented by a Sonnet 5 subagent; reviewed by Fable.)_
 - [ ] **M4.8** Desktop client mode: `--connect <host>`, engine-fed views render
       network frames; reconnect restores selection < 3 s (05 §5.1, 07 §M4)
 - [ ] **M4.9** Command permission enforcement server-side + graceful deny UX

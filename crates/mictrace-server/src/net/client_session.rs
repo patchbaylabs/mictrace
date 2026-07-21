@@ -10,24 +10,98 @@
 //! without ever touching tokio directly.
 //!
 //! ## Scope cut (TODO M4.4)
-//! Every `Event` after `Welcome`/`PairRequired` is logged and dropped —
-//! state-sync/meters/audio consumption is M4.5/M4.8's job. This module only
-//! proves the connect→pair→`Welcome` path end to end and gives the
-//! Connect window (`mictrace-desktop::connect_window`) something real to
-//! drive.
+//! At M4.4 landing, every `Event` after `Welcome`/`PairRequired` was just
+//! logged and dropped — this module only proved the connect→pair→`Welcome`
+//! path end to end and gave the Connect window
+//! (`mictrace-desktop::connect_window`) something real to drive. Since then:
+//! `Event::Delta` is applied to [`ClientMirror`] (TODO M4.5); the audio/
+//! meters/timeline datagram pipeline runs in `net::client_audio` (TODO
+//! M4.6/M4.7); this module's own `run` sends the spec/03 §3.7 heartbeat and
+//! feeds `Event::Pong` into [`ClockSync`] (TODO M4.7). `Event::Alert`/`Ltc`
+//! are still just logged — rendering any of this is TODO M4.8's job.
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mictrace_proto::{encode_frame, ClientKind, Command, DeltaPayload, Event, FrameDecoder};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
+use tokio::time::MissedTickBehavior;
 
 use crate::net::client::{self, ClientIdentity};
-use crate::net::client_audio::{self, AudioOut, AudioStats};
+use crate::net::client_audio::{self, AudioOut, AudioStats, NetworkMeters, NetworkTimeline};
+use crate::net::clock_sync::{self, ClockEstimator};
 use crate::net::jitter::JitterStats;
 use crate::net::tofu::{TofuStore, TofuVerifier};
+
+/// spec/03 §3.7's heartbeat cadence — control-stream `Ping` every 2 s.
+/// Reused for both purposes TODO M4.7 needs a timer for: the failure-
+/// detection heartbeat §3.7 already specifies, *and* the Ping/Pong exchange
+/// [`ClockEstimator`] feeds on (spec/03 §3.5) — one timer, not two, since
+/// they're the same wire message.
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Shared, pollable clock-sync estimator for one connection (spec/03 §3.5,
+/// TODO M4.7) — same latest-wins-behind-a-`Mutex` shape as `client_audio::
+/// AudioStats`: cheap to clone, reads as "nothing yet" before the first
+/// `Pong` ever lands.
+#[derive(Clone, Default)]
+pub struct ClockSync(Arc<Mutex<ClockEstimator>>);
+
+impl ClockSync {
+    fn record_pong(
+        &self,
+        sent_local_micros: u64,
+        now_local_micros: u64,
+        server_clock: u64,
+        sample_rate: u32,
+    ) {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).on_pong(
+            sent_local_micros,
+            now_local_micros,
+            server_clock,
+            sample_rate,
+        );
+    }
+
+    fn record_missed_pong(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .on_missed_pong();
+    }
+
+    /// Extrapolates the server's sample clock at local monotonic time
+    /// `local_now_micros` (spec/03 §3.5) — `None` until a `Pong` has ever
+    /// landed. `mictrace-desktop`'s M4.8 rendering is the eventual consumer
+    /// (mapping received meter/timeline rows onto the server sample clock);
+    /// nothing paints anything in this crate.
+    pub fn server_clock_now(&self, local_now_micros: u64, sample_rate: u32) -> Option<u64> {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .server_clock_now(local_now_micros, sample_rate)
+    }
+
+    pub fn rtt_stats(&self) -> Option<clock_sync::RttStats> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).rtt_stats()
+    }
+
+    fn link_lost(&self) -> bool {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).link_lost()
+    }
+}
+
+/// This process's own monotonic epoch — `Instant::now()` isn't itself a
+/// `u64`, so every "local monotonic micros" value this module hands to
+/// [`ClockEstimator`] is measured from one fixed reference point captured
+/// once per connection attempt (`run`'s own local `started` binding), never
+/// wall-clock/UNIX time (spec/03 §3.5 doesn't need inter-process epoch
+/// agreement, only "elapsed since this connection started").
+fn local_micros(started: Instant) -> u64 {
+    started.elapsed().as_micros() as u64
+}
 
 /// This client's local mirror of the server's state (spec/03's `Welcome` +
 /// `StateDelta` stream, TODO M4.5) — seeded from `Welcome`'s snapshot, then
@@ -162,6 +236,16 @@ pub enum ClientSessionState {
         server_name: Option<String>,
         sample_rate: u32,
         clock: u64,
+        /// Set once 3 consecutive heartbeat `Ping`s have gone unanswered
+        /// (spec/03 §3.7, TODO M4.7 — `net::clock_sync::
+        /// MISSED_PONG_LINK_LOST_THRESHOLD`) and cleared again the moment a
+        /// `Pong` lands. The actual reconnect flow this is meant to trigger
+        /// is TODO M4.8's job; for now this is just the signal an operator
+        /// should see "reconnecting" — updated in place on the live
+        /// `Connected` state rather than transitioning to `Failed` (the
+        /// connection itself hasn't necessarily ended, spec/03 §3.7's
+        /// "client shows reconnecting" while it may still recover).
+        link_lost: bool,
     },
     /// Connection ended in a way the operator should see a reason for —
     /// includes decoded QUIC application close codes
@@ -271,6 +355,14 @@ pub struct ClientSession {
     /// conceal/min" acceptance check, TODO M4.8's UI) — reads as
     /// `JitterStats::default()` until the pipeline actually starts.
     audio_stats: AudioStats,
+    /// Latest-wins received `MeterBatch` (TODO M4.7) — same "allocated
+    /// eagerly, stays empty until the pipeline starts" shape as `audio_out`.
+    network_meters: NetworkMeters,
+    /// Bounded per-channel received timeline history (TODO M4.7).
+    network_timeline: NetworkTimeline,
+    /// This connection's clock-sync estimator (spec/03 §3.5, TODO M4.7) —
+    /// same eager-allocation shape as `audio_out`/`audio_stats`.
+    clock_sync: ClockSync,
 }
 
 impl ClientSession {
@@ -313,7 +405,9 @@ impl ClientSession {
 
         let state = Arc::new(Mutex::new(ClientSessionState::Connecting));
         let mirror = Arc::new(Mutex::new(None));
-        let (audio_out, audio_stats) = client_audio::new_handles();
+        let (audio_out, audio_stats, network_meters, network_timeline) =
+            client_audio::new_handles();
+        let clock_sync = ClockSync::default();
         let (pair_tx, pair_rx) = mpsc::unbounded_channel();
         let (cancel_tx, cancel_rx) = oneshot::channel();
 
@@ -321,6 +415,9 @@ impl ClientSession {
         let mirror_for_task = mirror.clone();
         let audio_out_for_task = audio_out.clone();
         let audio_stats_for_task = audio_stats.clone();
+        let network_meters_for_task = network_meters.clone();
+        let network_timeline_for_task = network_timeline.clone();
+        let clock_sync_for_task = clock_sync.clone();
         runtime.spawn(run(
             addr,
             identity,
@@ -333,6 +430,9 @@ impl ClientSession {
             mirror_for_task,
             audio_out_for_task,
             audio_stats_for_task,
+            network_meters_for_task,
+            network_timeline_for_task,
+            clock_sync_for_task,
             pair_rx,
             cancel_rx,
         ));
@@ -345,6 +445,9 @@ impl ClientSession {
             cancel_tx: Some(cancel_tx),
             audio_out,
             audio_stats,
+            network_meters,
+            network_timeline,
+            clock_sync,
         })
     }
 
@@ -377,6 +480,26 @@ impl ClientSession {
     /// `JitterStats::default()` before the pipeline starts.
     pub fn audio_stats(&self) -> JitterStats {
         self.audio_stats.snapshot()
+    }
+
+    /// This connection's latest received `MeterBatch` (TODO M4.7) — `None`
+    /// until one has ever arrived. `mictrace-desktop`'s M4.8 client-mode
+    /// views are the eventual consumer; nothing renders here.
+    pub fn network_meters(&self) -> NetworkMeters {
+        self.network_meters.clone()
+    }
+
+    /// This connection's bounded per-channel received timeline history
+    /// (TODO M4.7).
+    pub fn network_timeline(&self) -> NetworkTimeline {
+        self.network_timeline.clone()
+    }
+
+    /// This connection's clock-sync estimator (spec/03 §3.5, TODO M4.7) —
+    /// `server_clock_now`/`rtt_stats` read as "nothing yet" before the first
+    /// `Pong` lands.
+    pub fn clock_sync(&self) -> ClockSync {
+        self.clock_sync.clone()
     }
 
     /// Submits an operator-typed pairing code (spec/03 §3.1). A no-op if
@@ -540,9 +663,16 @@ async fn run(
     mirror: Arc<Mutex<Option<ClientMirror>>>,
     audio_out: AudioOut,
     audio_stats: AudioStats,
+    network_meters: NetworkMeters,
+    network_timeline: NetworkTimeline,
+    clock_sync: ClockSync,
     mut pair_rx: mpsc::UnboundedReceiver<String>,
     mut cancel_rx: oneshot::Receiver<()>,
 ) {
+    // One fixed monotonic reference point for this whole connection attempt
+    // (`local_micros`'s own doc comment) -- both the heartbeat send times and
+    // the Pong-arrival times below are measured from this.
+    let started = Instant::now();
     let (endpoint, connection) =
         match client::connect_with_verifier(addr, &identity, verifier.clone()).await {
             Ok(pair) => pair,
@@ -640,6 +770,7 @@ async fn run(
             server_name: target_label,
             sample_rate,
             clock,
+            link_lost: false,
         },
     );
 
@@ -649,19 +780,49 @@ async fn run(
     // this function's own loop below reads `Event`s off), so it can't
     // share this loop's `tokio::select!` without starving one side or the
     // other. Ends on its own once `connection.closed()` resolves, the same
-    // event this function's own loop below also selects on.
+    // event this function's own loop below also selects on. Meters/
+    // timeline datagrams (TODO M4.7) ride the same per-connection pipeline
+    // as audio -- one task owning the whole datagram-receive path, per this
+    // module's own precedent (`client_audio`'s doc comment).
     tokio::spawn(client_audio::run(
         connection.clone(),
         audio_out,
         audio_stats,
+        network_meters,
+        network_timeline,
     ));
 
+    // Heartbeat (spec/03 §3.7's "control-stream ping every 2 s"; spec/03
+    // §3.5's Ping/Pong EWMA offset source) -- one interval, reused for both
+    // purposes (`HEARTBEAT_INTERVAL`'s own doc comment). Only one Ping is
+    // ever in flight at a time: if the timer fires again before the last
+    // one's Pong arrived, that's a miss (`pending_ping` still `Some`).
+    let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
+    heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut pending_ping: Option<u64> = None;
+
     // Post-handshake: `Event::Delta` gets applied to the mirror (TODO
-    // M4.5); everything else (meters/timeline datagrams, `Alert`, `Ltc`,
-    // `Pong`) is still just logged — that consumption is M4.6/M4.7/M4.8's
-    // job — until the connection ends or the operator disconnects.
+    // M4.5); `Event::Pong` feeds `clock_sync` (TODO M4.7); meters/timeline
+    // ride *datagrams*, not this control-stream loop (`net::client_audio`'s
+    // pipeline, spawned above); everything else (`Alert`, `Ltc`) is still
+    // just logged — that consumption is M4.8's job — until the connection
+    // ends or the operator disconnects.
     loop {
         tokio::select! {
+            _ = heartbeat.tick() => {
+                if pending_ping.take().is_some() {
+                    // The previous heartbeat's Ping never got a Pong back
+                    // before this one fired -- spec/03 §3.7's missed-
+                    // heartbeat counting.
+                    clock_sync.record_missed_pong();
+                    set_link_lost(&state, clock_sync.link_lost());
+                }
+                let t = local_micros(started);
+                pending_ping = Some(t);
+                if let Err(err) = send_command(&mut send, &Command::Ping { t }).await {
+                    tracing::debug!(error = %err, "heartbeat ping send failed");
+                }
+            }
             frame = read_event(&mut recv, &mut decoder) => {
                 match frame {
                     Ok(Some(Event::Delta(delta))) => {
@@ -676,8 +837,16 @@ async fn run(
                             }
                         }
                     }
+                    Ok(Some(Event::Pong { t, server_clock })) => {
+                        let now = local_micros(started);
+                        if pending_ping == Some(t) {
+                            pending_ping = None;
+                        }
+                        clock_sync.record_pong(t, now, server_clock, sample_rate);
+                        set_link_lost(&state, clock_sync.link_lost());
+                    }
                     Ok(Some(event)) => {
-                        tracing::debug!(?event, "received event (consumption not yet wired, TODO M4.6/M4.7/M4.8)");
+                        tracing::debug!(?event, "received event (consumption not yet wired, TODO M4.8)");
                     }
                     Ok(None) => {
                         set_state(&state, ClientSessionState::Closed);
@@ -699,6 +868,21 @@ async fn run(
                 return;
             }
         }
+    }
+}
+
+/// Updates `link_lost` on a live `Connected` state in place, leaving every
+/// other field untouched — a no-op if the connection has since moved past
+/// `Connected` (e.g. a race between a heartbeat result and the connection
+/// closing), matching this module's existing "state races are harmless"
+/// convention (`ClientSession::submit_pairing_code`'s doc comment).
+fn set_link_lost(state: &Arc<Mutex<ClientSessionState>>, link_lost: bool) {
+    let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
+    if let ClientSessionState::Connected {
+        link_lost: current, ..
+    } = &mut *guard
+    {
+        *current = link_lost;
     }
 }
 
