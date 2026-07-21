@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 mictrace-core.workspace = true
 mictrace-engine.workspace = true
+mictrace-proto.workspace = true
 mictrace-server.workspace = true
 eframe.workspace = true
 egui.workspace = true
@@ -17,6 +18,7 @@ rfd.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
+mdns-sd.workspace = true
 
 # Native macOS menu bar (File: New/Open/Save/Save As/Quit) — macOS-only for
 # now since `muda`'s no-window-handle `init_for_nsapp()` path only exists on

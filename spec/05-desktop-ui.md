@@ -15,11 +15,12 @@ Main Window
  ├─ Channel Grid (primary view)
  ├─ Sidebar: Groups / Alerts / Notebook (tabbed)
  └─ Transport strip: listen mode, replay scrubber, output device, LTC mini-display
-Timeline Window        (per channel, multiple may be open)
+Timeline Window        (per channel, at most one open at a time)
 Big LTC Window         (borderless, resizable to projector-size)
 Mic Check Overlay      (modal mode over the grid)
 Settings               (device, patch editor, network, alerts, telemetry sources)
-Diagnostics            (xruns, tick load, client list, log ring)
+Diagnostics            (xruns, tick load, client list, log ring, mDNS announce status)
+Connect                (mDNS browse + manual host:port, client-mode connect — 03 §3.1, M4.4)
 ```
 
 ## 5.2 Channel Grid
@@ -62,6 +63,28 @@ Full card contents:
   at a glance — flat line = silence, spikes = program — without the visual noise of
   a mirrored waveform at card size. Window ≈ last 60 s, re-decimated UI-side to the
   card's pixel width.
+- **Client-mode card parity**: a client's card renders the same rows the server's
+  does, from network frames — meters from `MeterBatch`, the half-waveform from
+  `WAVEFORM` datagrams (03 §3.2, quantized columns), the FD sparkline from
+  `TimelineBatch`. Every history row plots on a **fixed, index-aligned time
+  window** identical to server mode's (waveform ≈ 60 s, FD = the timeline window):
+  points/columns are placed by their absolute decimator index, and positions not
+  (yet) received — a young connection, a lost datagram — read as silence/score 0.
+  Never compact received points to the plot width: stretching whatever has arrived
+  across the full row makes the same signal draw at a different time scale than
+  the server shows, which misreads at a glance (a card must look the same on every
+  screen in the booth). Staleness dims the row (same > 1 s-behind-server-clock
+  rule as the meter bar).
+- **Client-mode interaction parity (TODO M4.13)**: the moded Solo toggle, count
+  badge, `S`/`⇧S` bindings, first-click-exclusive-then-additive semantics,
+  double-click revert, and the disarmed-click/double-click → Timeline Window
+  behaviors above apply **identically in client mode** — the only difference is
+  where the selection lands: every selection mutation (card click, keyboard,
+  scrub-click pairing) flows through one mode-aware chokepoint that writes the
+  engine's `SharedSelection` in server mode and sends `Command::Listen` in client
+  mode. There must be no path that mutates the local selection without
+  transmitting it in client mode (keyboard commands silently diverging from what
+  the server hears is exactly the failure this rule exists to prevent).
 - Colors: group color on the edge + name chip; alert states tint the whole card
   (peak = red flash, FD = amber, silence = blue-grey, battery/RF = badge icons).
 - **Card clicks are moded by a global Solo toggle** (lives in the transport strip,
@@ -74,10 +97,14 @@ Full card contents:
     the selection (exclusive); subsequent clicks are additive toggles.
   - **Solo mode off**: a single click on a card opens that channel's **Timeline
     Window** (5.3) — the replay buffer; rewind, playback, scrub, export live
-    there. Clicks are "inspect", not "listen".
+    there. Clicks are "inspect", not "listen". Only one Timeline Window may be
+    open at a time — clicking a different card's channel closes whichever one
+    is already open and opens the new one in its place, rather than stacking
+    a second window (cost: each is a live deferred viewport; intent: clicking
+    another channel means the operator is done inspecting the last one).
   - **Double-click always opens the Timeline Window**, even while solo mode is
     armed — an escape hatch so the operator never has to disarm just to inspect
-    a channel mid-listen.
+    a channel mid-listen. Same single-window rule applies.
   - The listen selection **persists when solo mode is toggled off** — the mode
     changes what clicks do, never what you hear. While solos are active the
     Solo toggle shows a count badge; ⌥-click the toggle (or `⇧S`) clears all
@@ -109,7 +136,20 @@ and start replaying that channel from that moment (transport strip shows replay 
 drag-select = **export range to WAV** or **Mark as fault** — the mark action pops a
 fault-class picker (taxonomy from [08-fault-detection.md](08-fault-detection.md) §8.1,
 plus "unclassified") and an optional note, creating a `MarkedEvent`
-([04-data-model.md](04-data-model.md) §4.8). Marked events render as their own
+([04-data-model.md](04-data-model.md) §4.8).
+
+**Client mode (TODO M4.14–M4.15)**: the Timeline Window opens and behaves
+identically on a client. Data sources swap, behavior doesn't: lanes render from the
+network history rings (waveform columns + 1 Hz points, sized to
+`Event::ReplayConfig`'s `window_secs` and backfilled on connect per 03 §3.2's
+`HistoryBackfill`, so a late joiner sees the full window immediately); alert/mark
+markers join from the state mirror; the scrub click sends the same solo-then-seek
+pairing over the wire (`Command::Listen` + `Command::Transport(Seek)`), and replay
+audio arrives on the ordinary listen stream (03 §3.2 "Per-client replay
+transport"); the transport strip renders from the client's local `Transport`
+mirror against the estimated server clock. Drag-select Mark sends
+`Command::MarkFault` (mark permission, deny toast on refusal); drag-select Export
+pulls the range via `Command::RequestReplay` and writes the WAV locally. Marked events render as their own
 markers alongside alert markers; both are clickable, jump the cursor, and offer
 [Contribute…] while their audio is still inside the replay window.
 
@@ -175,8 +215,16 @@ listen-through + rights affirmation to include audio) — see
   round-trip display, clock-slip counter.
 - **Patch editor**: two-column drag mapping (device inputs ↔ channels), bulk tools
   ("map 1:1", "shift by N").
-- **Network**: server name, port, paired clients list with permission toggles +
-  revoke, pairing-code display.
+- **Network**: server name, port, paired clients list (name, kind, fingerprint
+  prefix, last seen) with permission toggles (`listen` shown always-on/disabled, 03
+  §3.6) + revoke, pending pairing requests with the live 6-digit code + operator-side
+  Cancel, and the server's own SPKI fingerprint (small, selectable — so a tech can
+  cross-check a client's pin, 03 §3.1). mDNS announce landed at M4.4 (`_mictrace._udp.
+  local`, TXT `ver`/`name`/`chn`/`cert`); the announced `name` is the machine hostname
+  and the port is still the `--port` CLI flag — no in-app editing of either yet, a
+  scope cut for a later milestone. The Connect window (§5.1) is the client side: mDNS
+  browse list + manual `host:port` fallback, version-mismatch warning, pairing-code
+  entry, one active connection at a time.
 - **Alerts**: per-kind alert sound (off / soft / loud — §5.8); global thresholds
   with per-group override matrix.
 - **Telemetry**: add/edit receiver sources (type, IP), binding table, live probe.

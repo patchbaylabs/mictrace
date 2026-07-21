@@ -1,0 +1,1916 @@
+//! Client-side session state machine (spec/03 §3.1, TODO M4.4 — "this is
+//! deliberately M4.8's foundation"): connects to a server over `net::
+//! client`'s mutual-TLS + `net::tofu`'s pin-or-first-use machinery, drives
+//! the control stream's `Hello`/pairing dance (spec/03 §3.1's pairing
+//! exchange, mirroring `net::connection`'s server-side gate), and exposes a
+//! UI-pollable state snapshot ([`ClientSession::state`]) — the same
+//! `Arc<Mutex<...>>`-snapshot, own-tokio-runtime-as-an-opaque-handle shape
+//! `net::NetworkServer` and `net::registry::ClientRegistry` already use, so
+//! `mictrace-desktop`'s plain (non-async) UI thread can hold and poll it
+//! without ever touching tokio directly.
+//!
+//! ## Reconnect supervisor (TODO M4.8, spec/03 §3.7, spec/07 §M4's "client
+//! reconnect restores selection in < 3 s" acceptance)
+//! [`ClientSession::connect`] spawns [`supervise`], a wrapper around
+//! repeated [`run_once`] attempts (one QUIC connection each) rather than a
+//! single connect-and-run — see `supervise`'s own doc comment for the full
+//! terminal-vs-retryable decision tree. In short: once this session has
+//! reached `Connected` at least once, an unexpected end (link lost,
+//! connection error, the server restarting — *not* an operator Disconnect
+//! and *not* a terminal refusal like revoked/version-too-old/pairing-failed)
+//! moves to [`ClientSessionState::Reconnecting`] and retries with a short
+//! capped backoff, reusing the same (already-known-good, TOFU-pinned)
+//! identity/verifier, until reconnected or the operator cancels. The last
+//! [`mictrace_proto::Command::Listen`] selection the operator sent is
+//! remembered across the gap and re-sent immediately after the next
+//! `Welcome` — that's the "restores selection" acceptance. Every fresh
+//! `Welcome` (first connect or reconnect alike) resets this session's
+//! [`ClientMirror`]/[`NetworkMeters`]/[`NetworkTimeline`]/[`ClockEstimator`]
+//! — spec/03 §3.7's "sample clock restarts... epoch id in `Welcome` guards
+//! this": a server restart is a new sample-clock epoch, and stale data from
+//! a previous connection attempt must never linger and mix with the new
+//! one. `Welcome` itself carries no explicit epoch id (TODO.md scope note —
+//! see spec/03 §3.7); this build detects a *new* epoch simply as "a fresh
+//! `Welcome` landed," which is precisely the same event spec/03 says the
+//! epoch id would guard, so resetting unconditionally on every `Welcome`
+//! achieves the same effect without a new wire field. M4.5's `desynced`
+//! flag gets its remedy here too: `connected_loop` proactively closes the
+//! connection and returns a retryable outcome the moment a state-hash
+//! mismatch sets it, so a desync becomes "drop + reconnect for a fresh
+//! snapshot" rather than a flag nothing ever clears.
+//!
+//! ## Scope cut (TODO M4.4, updated at M4.8)
+//! `Event::Alert`/`Ltc` are still just logged — rendering either is
+//! `mictrace-desktop`'s job (TODO M4.8's client-mode grid/alerts panel
+//! render from [`ClientSession::mirror`]/[`ClientSession::network_meters`]/
+//! [`ClientSession::network_timeline`] instead, and LTC has no client-mode
+//! consumer yet).
+
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use mictrace_engine::decimate::WAVEFORM_COLUMNS_PER_SEC;
+use mictrace_proto::{
+    encode_frame, ClientKind, Command, DeltaPayload, DeniedPermission, Event, FrameDecoder,
+    ListenSelection,
+};
+use thiserror::Error;
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::MissedTickBehavior;
+
+use crate::net::client::{self, ClientIdentity};
+use crate::net::client_audio::{
+    self, AudioOut, AudioStats, NetworkMeters, NetworkTimeline, NetworkWaveforms, ReplayExports,
+};
+use crate::net::clock_sync::{self, ClockEstimator};
+use crate::net::jitter::JitterStats;
+use crate::net::tofu::{TofuStore, TofuVerifier};
+
+/// spec/03 §3.7's heartbeat cadence — control-stream `Ping` every 2 s.
+/// Reused for both purposes TODO M4.7 needs a timer for: the failure-
+/// detection heartbeat §3.7 already specifies, *and* the Ping/Pong exchange
+/// [`ClockEstimator`] feeds on (spec/03 §3.5) — one timer, not two, since
+/// they're the same wire message.
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Reconnect backoff schedule (TODO M4.8, design decision: "250 ms → 500 ms
+/// → 1 s capped"): the Nth (1-indexed) reconnect attempt waits
+/// `RECONNECT_BACKOFF[N-1]` before dialing again, falling back to
+/// [`RECONNECT_BACKOFF_CAP`] once past the end of this list. Short enough
+/// that a server restart (typically back within a second or two) is caught
+/// well within spec/07 §M4's "< 3 s" acceptance, capped so a genuinely
+/// down server doesn't get hammered.
+const RECONNECT_BACKOFF: [Duration; 2] = [Duration::from_millis(250), Duration::from_millis(500)];
+const RECONNECT_BACKOFF_CAP: Duration = Duration::from_secs(1);
+
+fn reconnect_backoff(attempt: u32) -> Duration {
+    RECONNECT_BACKOFF
+        .get(attempt.saturating_sub(1) as usize)
+        .copied()
+        .unwrap_or(RECONNECT_BACKOFF_CAP)
+}
+
+/// [`ClockSync`]'s inner state: the pure estimator plus the reference
+/// instant its `local_micros` values are measured from — see
+/// [`ClockSync::server_clock_now_live`]'s doc comment for why the instant
+/// has to live here (impure glue) rather than inside [`ClockEstimator`]
+/// itself (deliberately pure, no `Instant` reads of its own — that type's
+/// own doc comment).
+struct ClockSyncInner {
+    estimator: ClockEstimator,
+    /// The same `Instant` `run_once`'s own `started` local binds to for
+    /// one connection attempt — mirrored here (via
+    /// [`ClockSync::set_started`]) so a caller *outside* this module can
+    /// compute a same-reference-frame "now" without needing access to that
+    /// private local variable itself.
+    started: Instant,
+}
+
+impl Default for ClockSyncInner {
+    fn default() -> Self {
+        Self {
+            estimator: ClockEstimator::default(),
+            started: Instant::now(),
+        }
+    }
+}
+
+/// Shared, pollable clock-sync estimator for one connection (spec/03 §3.5,
+/// TODO M4.7) — same latest-wins-behind-a-`Mutex` shape as `client_audio::
+/// AudioStats`: cheap to clone, reads as "nothing yet" before the first
+/// `Pong` ever lands.
+#[derive(Clone, Default)]
+pub struct ClockSync(Arc<Mutex<ClockSyncInner>>);
+
+impl ClockSync {
+    fn record_pong(
+        &self,
+        sent_local_micros: u64,
+        now_local_micros: u64,
+        server_clock: u64,
+        sample_rate: u32,
+    ) {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .estimator
+            .on_pong(
+                sent_local_micros,
+                now_local_micros,
+                server_clock,
+                sample_rate,
+            );
+    }
+
+    fn record_missed_pong(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .estimator
+            .on_missed_pong();
+    }
+
+    /// Extrapolates the server's sample clock at "now" (spec/03 §3.5):
+    /// reads the mirrored `started` reference instant
+    /// ([`set_started`](Self::set_started) keeps it in sync with
+    /// `run_once`'s own private local of the same name, the reference
+    /// `on_pong`'s `sent_local_micros`/`now_local_micros` are measured
+    /// from), computes "local now" in that same reference frame itself,
+    /// and extrapolates from it — so callers with no access to
+    /// `run_once`'s private local (`mictrace-desktop`'s TODO M4.8
+    /// client-mode rendering: the alerts-panel age readout, the card meter
+    /// staleness check) can still get a live estimate. `None` until a
+    /// `Pong` has ever landed on the *current* connection attempt — a
+    /// stale reading from a previous, since-reset attempt is never
+    /// returned, since [`reset`](Self::reset) clears the estimator back to
+    /// `None` on every fresh `Welcome` (this module's own epoch-reset doc
+    /// comment).
+    pub fn server_clock_now_live(&self, sample_rate: u32) -> Option<u64> {
+        let guard = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let local_now_micros = guard.started.elapsed().as_micros() as u64;
+        guard
+            .estimator
+            .server_clock_now(local_now_micros, sample_rate)
+    }
+
+    pub fn rtt_stats(&self) -> Option<clock_sync::RttStats> {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .estimator
+            .rtt_stats()
+    }
+
+    fn link_lost(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .estimator
+            .link_lost()
+    }
+
+    /// Mirrors this connection attempt's `started` reference instant
+    /// (`run_once`'s own local, this struct's doc comment) so
+    /// [`server_clock_now_live`](Self::server_clock_now_live) stays in the
+    /// same reference frame `on_pong`'s calls use for *this* attempt.
+    /// Called once per attempt, alongside [`reset`](Self::reset) (TODO
+    /// M4.8's epoch-reset block in `run_once`).
+    fn set_started(&self, started: Instant) {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).started = started;
+    }
+
+    /// Back to a fresh `ClockEstimator` (TODO M4.8's reconnect epoch reset —
+    /// see this module's doc comment). `server_clock_now`/
+    /// `server_clock_now_live`/`rtt_stats` read as "nothing yet" again
+    /// immediately after this, exactly like a brand-new connection, until
+    /// the next `Pong` lands.
+    fn reset(&self) {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).estimator = ClockEstimator::default();
+    }
+}
+
+/// This connection's actual replay window (spec/03 §3.2 "Per-client replay
+/// transport", TODO M4.14) — `Event::ReplayConfig`'s payload, `None` until
+/// it lands (in practice, immediately after `Welcome`). Same latest-wins-
+/// behind-a-`Mutex` shape as [`ClockSync`]; reset to `None` on every fresh
+/// `Welcome` (this module's own epoch-reset doc comment) alongside
+/// `network_waveforms`/`network_timeline` themselves, so a reconnect never
+/// leaves a client scrubbing against a previous connection's (possibly
+/// differently-configured) window.
+#[derive(Clone, Default)]
+pub struct ReplayWindow(Arc<Mutex<Option<u32>>>);
+
+impl ReplayWindow {
+    fn set(&self, window_secs: u32) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(window_secs);
+    }
+
+    /// `mictrace-desktop`'s TODO M4.14 client-mode Timeline Window reads
+    /// this to size its scrub geometry — `None` before the first
+    /// `Event::ReplayConfig` of this connection attempt has landed.
+    pub fn get(&self) -> Option<u32> {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn reset(&self) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+}
+
+/// This process's own monotonic epoch — `Instant::now()` isn't itself a
+/// `u64`, so every "local monotonic micros" value this module hands to
+/// [`ClockEstimator`] is measured from one fixed reference point captured
+/// once per connection *attempt* (`run_once`'s own local `started`
+/// binding — a fresh reference every reconnect, since a stale one from a
+/// previous attempt would be meaningless for a heartbeat exchange that
+/// hasn't happened yet), never wall-clock/UNIX time (spec/03 §3.5 doesn't
+/// need inter-process epoch agreement, only "elapsed since this attempt
+/// started").
+fn local_micros(started: Instant) -> u64 {
+    started.elapsed().as_micros() as u64
+}
+
+/// Session-side tracking of `Event::Denied` notifications (spec/03 §3.6,
+/// TODO M4.9) — the pure half `mictrace-desktop`'s toast/affordance-gating
+/// view-model logic is built on. Two things live here:
+/// - the "last denial" surfaced to the UI: a message plus a monotonically
+///   increasing count, so a polling view-model can detect a *new* denial
+///   (even a rapid run of them) purely by watching the count change, never
+///   losing one the way comparing just the message text could if two
+///   denials landed between two UI frames.
+/// - `mark_denied`/`edit_denied`: "has this connection attempt seen at
+///   least one denial of this kind" — the documented v1 affordance-gating
+///   heuristic (TODO.md M4.9's design decision): optimistic until the
+///   first denial of a given kind, then that affordance stays disabled for
+///   the rest of *this* connection attempt. A permission GRANT mid-session
+///   isn't picked up automatically (the operator tells the technician to
+///   just try again); only a fresh `Welcome` re-enables it — see
+///   [`DenialTracker::reset`], called from `run_once`'s epoch-reset block
+///   alongside `ClientMirror`/`NetworkMeters`/`ClockSync`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DenialState {
+    pub last_message: Option<String>,
+    pub denial_count: u64,
+    mark_denied: bool,
+    edit_denied: bool,
+}
+
+impl DenialState {
+    fn record(&mut self, permission: DeniedPermission, detail: String) {
+        self.last_message = Some(detail);
+        self.denial_count += 1;
+        match permission {
+            DeniedPermission::Mark => self.mark_denied = true,
+            DeniedPermission::Edit => self.edit_denied = true,
+            // `DeniedPermission` is `#[non_exhaustive]`; a future kind this
+            // build doesn't recognize still bumps `denial_count`/
+            // `last_message` (the toast still fires) but has no known
+            // affordance to gray out yet.
+            _ => {}
+        }
+    }
+
+    /// Whether the mark-gated affordances (client-mode alerts panel's
+    /// Ack/Dismiss) should still be offered this connection attempt.
+    pub fn mark_allowed(&self) -> bool {
+        !self.mark_denied
+    }
+
+    /// Whether the edit-gated affordances should still be offered — no
+    /// client-mode UI sends an edit-gated command yet (the Patch Editor and
+    /// `RecallSnapshot` are both server-mode-only, TODO M4.8's scope cut),
+    /// so nothing reads this today; it exists for the same reason
+    /// `mark_allowed` does, ready for whichever client-mode affordance
+    /// eventually needs it.
+    pub fn edit_allowed(&self) -> bool {
+        !self.edit_denied
+    }
+}
+
+/// Shared, pollable handle for [`DenialState`] (spec/03 §3.6, TODO M4.9) —
+/// same latest-wins-behind-a-`Mutex` shape as [`ClockSync`].
+#[derive(Clone, Default)]
+pub struct DenialTracker(Arc<Mutex<DenialState>>);
+
+impl DenialTracker {
+    fn record(&self, permission: DeniedPermission, detail: String) {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .record(permission, detail);
+    }
+
+    /// A point-in-time snapshot — cheap to call every UI frame, same
+    /// convention as [`ClientSession::state`].
+    pub fn snapshot(&self) -> DenialState {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// Back to a fresh, all-allowed [`DenialState`] (TODO M4.9's
+    /// reconnect-re-enables-affordances heuristic, [`DenialState`]'s own doc
+    /// comment) — called from `run_once`'s epoch-reset block on every fresh
+    /// `Welcome`, first connect or reconnect alike.
+    fn reset(&self) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = DenialState::default();
+    }
+}
+
+/// This client's local mirror of the server's state (spec/03's `Welcome` +
+/// `StateDelta` stream, TODO M4.5) — seeded from `Welcome`'s snapshot, then
+/// kept up to date by applying every subsequent `Event::Delta`, in the same
+/// canonical (id-sorted) order `mictrace_core::wire::build_state_snapshot`
+/// produces server-side, so [`state_hash`](mictrace_core::wire::state_hash)
+/// computed over this mirror agrees with the server's own periodic
+/// `DeltaPayload::StateHash` broadcast when nothing has actually diverged.
+///
+/// `mictrace-desktop`'s network-fed client views (M4.8) read this via
+/// [`ClientSession::mirror`]; nothing here renders anything itself.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ClientMirror {
+    pub snapshot: mictrace_proto::StateSnapshot,
+    /// Set once a `DeltaPayload::StateHash` broadcast doesn't match this
+    /// mirror's own computed hash (this module's `apply_delta`). TODO M4.8's
+    /// remedy: `connected_loop` treats this exactly like an unexpected
+    /// connection end — it proactively drops the connection and the
+    /// reconnect supervisor re-seeds a fresh mirror from the next `Welcome`,
+    /// closing the "nothing auto-recovers a desync in place" gap spec/03
+    /// §3.3's wire-details block originally left open.
+    pub desynced: bool,
+}
+
+impl ClientMirror {
+    fn seed(snapshot: mictrace_proto::StateSnapshot) -> Self {
+        Self {
+            snapshot,
+            desynced: false,
+        }
+    }
+
+    /// Applies one decoded `StateDelta` payload, keeping every list
+    /// canonically (id-)sorted exactly like the server-side snapshot
+    /// builder — see this struct's doc comment for why that matters for
+    /// `DeltaPayload::StateHash` comparisons. `DeltaPayload::Unknown` (a
+    /// delta kind this build doesn't recognize) and
+    /// `DeltaPayload::MicCheckReset` (mic-check tracking isn't wired into
+    /// `ChannelSnapshot` yet, M5.10) are no-ops.
+    fn apply_delta(&mut self, payload: DeltaPayload) {
+        match payload {
+            DeltaPayload::ChannelUpdated(channel) => {
+                match self
+                    .snapshot
+                    .channels
+                    .iter_mut()
+                    .find(|c| c.id == channel.id)
+                {
+                    Some(existing) => *existing = channel,
+                    None => self.snapshot.channels.push(channel),
+                }
+                self.snapshot.channels.sort_by_key(|c| c.id);
+            }
+            DeltaPayload::PatchChanged(mut entries) => {
+                entries.sort_by_key(|e| e.device_input);
+                self.snapshot.patch = entries;
+            }
+            DeltaPayload::AlertUpdated(alert) => {
+                // `StateSnapshot::alerts` only ever holds not-yet-`Cleared`
+                // alerts (matching the server's own snapshot builder) --
+                // a `Cleared` update means "remove it," not "upsert it."
+                self.snapshot.alerts.retain(|a| a.id != alert.id);
+                if !matches!(alert.status, mictrace_proto::AlertStatus::Cleared) {
+                    self.snapshot.alerts.push(alert);
+                    self.snapshot.alerts.sort_by_key(|a| a.id);
+                }
+            }
+            DeltaPayload::MarkedEventAdded(event) => {
+                if !self.snapshot.marked_events.iter().any(|e| e.id == event.id) {
+                    self.snapshot.marked_events.push(event);
+                    self.snapshot.marked_events.sort_by_key(|e| e.id);
+                }
+            }
+            DeltaPayload::MicCheckReset(_) => {}
+            DeltaPayload::StateHash(server_hash) => {
+                let mine = mictrace_core::wire::state_hash(&self.snapshot);
+                if mine != server_hash {
+                    tracing::warn!(
+                        mine,
+                        server_hash,
+                        "state-hash mismatch: this client's mirror has desynced from the server"
+                    );
+                    self.desynced = true;
+                }
+            }
+            // `DeltaPayload::Unknown` (a delta kind this build doesn't
+            // recognize) and any future non-exhaustive addition this build
+            // predates (the wildcard `#[non_exhaustive]` forces) are both
+            // no-ops for the same reason: nothing here can apply a delta it
+            // can't interpret.
+            _ => {}
+        }
+    }
+}
+
+/// Generous bound on the graceful-shutdown wait when a `ClientSession`
+/// drops — same rationale/duration as `net::NetworkServer::SHUTDOWN_GRACE`.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+
+/// Read buffer size for draining the control stream — same size as
+/// `net::connection::READ_BUF_SIZE`, for the same reason (generous relative
+/// to any one `Event`, small relative to per-connection memory).
+const READ_BUF_SIZE: usize = 8 * 1024;
+
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum ClientSessionError {
+    #[error("failed to start the client network runtime: {0}")]
+    Runtime(std::io::Error),
+}
+
+/// A UI-facing snapshot of where this connection is (`ClientSession::
+/// state`). Mirrors spec/03 §3.1's pairing flow: sending `Hello` leads to
+/// `Connecting`, then either straight to `Connected` (already-paired
+/// fingerprint, silent reconnect) or through `PairingRequired` first;
+/// `Reconnecting` is only reachable *from* `Connected` (TODO M4.8's
+/// supervisor, see `supervise`'s doc comment) and always leads back to
+/// either `Connected` or `Failed`/`Closed`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ClientSessionState {
+    Connecting,
+    /// Unpaired: waiting for the operator to read the six-digit code off
+    /// the server's screen and submit it via
+    /// [`ClientSession::submit_pairing_code`]. A wrong code leaves this
+    /// state unchanged — spec/03 §3.1's "server allows 3 attempts then
+    /// closes with code 3" — surfaced separately as `Failed` only once
+    /// that actually happens.
+    PairingRequired,
+    Connected {
+        /// The label the caller connected with (an mDNS-discovered
+        /// server's `name` TXT value, or `None` for a manual `host:port`
+        /// entry) — `Event::Welcome` itself carries no server-name field
+        /// (spec/03 §3.3), so this is not the server's own opinion of its
+        /// name, just what the operator was shown when they chose to
+        /// connect.
+        server_name: Option<String>,
+        sample_rate: u32,
+        clock: u64,
+        /// Set once 3 consecutive heartbeat `Ping`s have gone unanswered
+        /// (spec/03 §3.7, TODO M4.7 — `net::clock_sync::
+        /// MISSED_PONG_LINK_LOST_THRESHOLD`). As of TODO M4.8 this is no
+        /// longer just a passive signal: the moment it flips true,
+        /// `connected_loop` proactively closes the connection and the
+        /// reconnect supervisor takes over (spec/03 §3.7's "3 misses ⇒
+        /// client shows reconnecting *and retries*"), so in practice this
+        /// field reads `true` only for the brief instant between the third
+        /// missed heartbeat and the state moving on to `Reconnecting`.
+        link_lost: bool,
+    },
+    /// TODO M4.8: this session reached `Connected` at least once, the
+    /// connection then ended in a way that isn't an operator Disconnect or
+    /// a terminal refusal (spec/03 §3.7 — link lost, a connection error, or
+    /// the server restarting), and the supervisor is retrying with backoff.
+    /// `attempt` is 1-indexed (the first reconnect attempt); `last_error`
+    /// is a human-readable reason for the most recent attempt's failure,
+    /// shown so the operator isn't staring at a bare "Reconnecting…" with
+    /// no context.
+    Reconnecting {
+        attempt: u32,
+        last_error: String,
+    },
+    /// Connection ended in a way the operator should see a reason for —
+    /// includes decoded QUIC application close codes
+    /// (`net::connection::close_code`, spec/03 §3.3's "QUIC application
+    /// close codes" list) via [`describe_close_code`]. Terminal: the
+    /// supervisor never retries past this (revoked / version too old /
+    /// pairing failed / protocol violation, or a first-ever connect attempt
+    /// that never reached `Connected` at all — see `supervise`'s doc
+    /// comment).
+    Failed {
+        reason: String,
+    },
+    /// Ended cleanly — the operator disconnected (dropping the
+    /// `ClientSession`, see its `Drop` impl) or the server closed with
+    /// `SERVER_SHUTDOWN` (close code 0) *before this session ever reached
+    /// `Connected`* (once `Connected` has been reached, that same close
+    /// code is treated as retryable instead — spec/03 §3.7's "server
+    /// restart," see `supervise`'s doc comment).
+    Closed,
+}
+
+/// Decides pinned-vs-trust-on-first-use for a connection attempt (spec/03
+/// §3.1's TOFU promise) — the one place that policy is decided, shared by
+/// mDNS-discovered rows (`advertised_fingerprint_hex = Some(the mDNS `cert`
+/// TXT value)`) and manual `host:port` entry (`None` — spec/03 §3.1's
+/// manual-entry fallback has no advertised cert to check against, so it
+/// always falls through to first-use).
+///
+/// A cert fingerprint the store doesn't yet know about (an mDNS row for a
+/// server this client has never paired with) also falls through to
+/// trust-on-first-use rather than failing outright — the TXT `cert` value
+/// is only a *hint* this check can use to skip an unnecessary pairing
+/// prompt on an already-known server, never itself a substitute for real
+/// TLS verification (the verifier still checks the certificate actually
+/// presented during the handshake either way, pinned or not).
+pub fn resolve_verifier(
+    advertised_fingerprint_hex: Option<&str>,
+    store: &TofuStore,
+) -> TofuVerifier {
+    match advertised_fingerprint_hex {
+        Some(fingerprint) if store.get(fingerprint).is_some() => {
+            TofuVerifier::pinned(fingerprint.to_string())
+        }
+        _ => TofuVerifier::trust_on_first_use(),
+    }
+}
+
+/// Maps a QUIC application close code (spec/03 §3.3's list; `net::
+/// connection::close_code`, not reused directly since that module is
+/// server-only) to an operator-facing reason. `None` for codes this
+/// codebase doesn't define (a future server version, or 0/
+/// `SERVER_SHUTDOWN`, which isn't itself a *failure* — see
+/// [`close_reason_message`]).
+fn describe_close_code(code: u64) -> Option<&'static str> {
+    match code {
+        1 => Some("the server requires a newer client version than this build"),
+        2 => Some("protocol violation"),
+        3 => Some("pairing failed (wrong code entered too many times, timed out, or canceled by the server operator)"),
+        4 => Some("this client was revoked by the server operator"),
+        _ => None,
+    }
+}
+
+/// TODO M4.8's terminal-vs-retryable classification (`supervise`'s doc
+/// comment): codes 1/3/4 are spec/03 §3.7's named terminal refusals
+/// (version too old / pairing failed / revoked); 2 (protocol violation) is
+/// grouped with them — it signals a build/protocol mismatch a retry can't
+/// fix, not a transient network blip. 0 (`SERVER_SHUTDOWN`, spec/03 §3.7's
+/// "server restart") and any other/unrecognized code are retryable.
+fn is_terminal_close_code(code: u64) -> bool {
+    matches!(code, 1..=4)
+}
+
+/// A human-readable reason for a QUIC application close code — like
+/// [`describe_close_code`] but total (covers 0 and unrecognized codes too),
+/// since [`outcome_from_close`] needs a message for every code, not just
+/// the terminal ones.
+fn close_reason_message(code: u64) -> String {
+    match describe_close_code(code) {
+        Some(msg) => msg.to_string(),
+        None if code == 0 => "the server shut down (it may be restarting)".to_string(),
+        None => format!("connection closed (code {code})"),
+    }
+}
+
+fn set_state(state: &Arc<Mutex<ClientSessionState>>, new: ClientSessionState) {
+    *state.lock().unwrap_or_else(|p| p.into_inner()) = new;
+}
+
+/// Generous-but-bounded wait for [`close_and_wait`]'s local close to
+/// resolve — a loopback close should settle in microseconds; this is a
+/// failsafe, not the expected common case.
+const CLOSE_FLUSH_GRACE: Duration = Duration::from_millis(500);
+
+/// Closes `connection` with `code`/`reason` and waits (bounded by
+/// [`CLOSE_FLUSH_GRACE`]) for the local close to actually resolve before
+/// the caller returns. `quinn::Connection::close` only *schedules* the
+/// outgoing `CONNECTION_CLOSE` frame — every caller in this module returns
+/// almost immediately afterward, which drops `run_once`'s `endpoint` local
+/// and tears down its driver task; without waiting here, that teardown can
+/// race ahead of the frame actually being flushed, delaying the *peer*
+/// (the server) noticing the disconnect and clearing its registry entry.
+/// Every proactive close this module makes (operator disconnect, link-lost,
+/// desync) goes through this instead of calling `connection.close`
+/// directly.
+async fn close_and_wait(connection: &quinn::Connection, code: u32, reason: &[u8]) {
+    connection.close(code.into(), reason);
+    let _ = tokio::time::timeout(CLOSE_FLUSH_GRACE, connection.closed()).await;
+}
+
+/// A running (or in-progress) client connection. Owns its dedicated tokio
+/// runtime end to end, so `mictrace-desktop`'s plain (non-async) UI thread
+/// can hold it as an opaque handle exactly like `net::NetworkServer` —
+/// spawn one per connection attempt, poll [`state`](Self::state) every UI
+/// frame, drop it to disconnect. **One at a time**: `mictrace-desktop`'s
+/// Connect window replaces its `Option<ClientSession>` on every new connect
+/// click, which drops (and gracefully tears down) whatever was there before
+/// — spec/05 §5.1's "opening a new connection drops the old."
+pub struct ClientSession {
+    runtime: Option<tokio::runtime::Runtime>,
+    /// The `supervise` task's handle — `Drop` actively `block_on`s this
+    /// (bounded by `SHUTDOWN_GRACE`) rather than relying solely on
+    /// `runtime.shutdown_timeout`'s own internal task draining, so an
+    /// operator Disconnect deterministically gives `supervise` a chance to
+    /// actually observe `cancel_tx`'s wake and run its graceful-close path
+    /// (`close_and_wait`) before the runtime tears down — see `Drop`'s doc
+    /// comment for why a passive wait alone isn't enough here.
+    join_handle: Option<tokio::task::JoinHandle<()>>,
+    state: Arc<Mutex<ClientSessionState>>,
+    /// This connection's local mirror of server state (TODO M4.5) — `None`
+    /// until `Welcome` actually lands (there's nothing to mirror before
+    /// that); see [`ClientMirror`]'s doc comment. Reset (re-seeded) on
+    /// every subsequent `Welcome` too, including a reconnect's (TODO
+    /// M4.8's epoch handling, this module's doc comment).
+    mirror: Arc<Mutex<Option<ClientMirror>>>,
+    pair_tx: mpsc::UnboundedSender<String>,
+    /// Arbitrary operator-originated `Command`s (TODO M4.8) — `Command::
+    /// Listen` (grid solo/multi-listen clicks) and `Command::AckAlert`
+    /// (alerts-panel Ack/Dismiss) are the two `mictrace-desktop` sends
+    /// today. Queued (unbounded — commands are rare, human-paced clicks,
+    /// never a hot path) rather than requiring a live connection: a click
+    /// during a `Reconnecting` gap is held and sent as soon as the next
+    /// connection reaches its post-`Welcome` steady state, same "harmless
+    /// to queue, no live connection needed yet" shape `pair_tx` already
+    /// has. See [`send_command`](Self::send_command).
+    command_tx: mpsc::UnboundedSender<Command>,
+    cancel_tx: Option<oneshot::Sender<()>>,
+    /// Decoded PCM output (TODO M4.6) — allocated up front in
+    /// [`connect`](Self::connect), same as `state`/`mirror`; it just stays
+    /// empty until the receive/jitter/decode pipeline
+    /// (`net::client_audio::run`) actually starts, which only happens once
+    /// a connection attempt reaches `Connected`. TODO M4.8 wires this to a
+    /// `cpal` output stream (`net::client_output`).
+    audio_out: AudioOut,
+    /// Jitter-buffer health for the same pipeline (TODO M4.6/M4.10's "< 1
+    /// conceal/min" acceptance check, TODO M4.8's UI) — reads as
+    /// `JitterStats::default()` until the pipeline actually starts, and is
+    /// reset on every reconnect (this module's doc comment).
+    audio_stats: AudioStats,
+    /// Latest-wins received `MeterBatch` (TODO M4.7) — same "allocated
+    /// eagerly, stays empty until the pipeline starts" shape as `audio_out`,
+    /// reset on every reconnect.
+    network_meters: NetworkMeters,
+    /// Bounded per-channel received timeline history (TODO M4.7), reset on
+    /// every reconnect.
+    network_timeline: NetworkTimeline,
+    /// Received per-channel waveform column ring (TODO M4.12), reset on
+    /// every reconnect — same eager-allocation, "empty until the pipeline
+    /// starts" shape as `network_meters`/`network_timeline`.
+    network_waveforms: NetworkWaveforms,
+    /// Per-channel pending/completed `ReplayAudio` uni-stream replies
+    /// (spec/03 §3.2, TODO M4.15) — same eager-allocation shape as
+    /// `network_waveforms`, reset on every reconnect (a previous
+    /// connection's in-flight or completed export has no relationship to
+    /// the fresh one).
+    replay_exports: ReplayExports,
+    /// This connection's clock-sync estimator (spec/03 §3.5, TODO M4.7) —
+    /// same eager-allocation shape as `audio_out`, reset on every
+    /// reconnect.
+    clock_sync: ClockSync,
+    /// This connection's `Event::Denied` tracking (spec/03 §3.6, TODO
+    /// M4.9) — same eager-allocation shape as `audio_out`/`clock_sync`,
+    /// reset on every reconnect (`DenialState`'s own doc comment).
+    denial: DenialTracker,
+    /// This connection's actual replay window (spec/03 §3.2, TODO M4.14) —
+    /// same eager-allocation shape as `clock_sync`/`denial`, reset on every
+    /// reconnect.
+    replay_window: ReplayWindow,
+}
+
+impl ClientSession {
+    /// Connects to `addr` in the background, then keeps that connection
+    /// supervised for the rest of this `ClientSession`'s life (TODO M4.8 —
+    /// see [`supervise`]'s doc comment for the full reconnect behavior):
+    /// sends `Hello{proto_ver, name: display_name, kind: Desktop}` over
+    /// `identity`'s mutual-TLS connection (pinned or first-use per
+    /// `verifier` — see [`resolve_verifier`]), drives the pairing dance if
+    /// the server asks for one, and — once `Connected` — silently retries
+    /// with backoff on any unexpected end until reconnected or the operator
+    /// cancels. Returns immediately with a `Connecting` snapshot already
+    /// published; poll [`state`](Self::state) every UI frame the way
+    /// `NetworkServer`'s registry is polled.
+    ///
+    /// `proto_ver` is almost always [`mictrace_proto::PROTO_VER`] — exposed
+    /// as a parameter (rather than hardcoded) purely so this crate's own
+    /// loopback tests can exercise the server's version-refusal path
+    /// without a second code path pretending to be an old client.
+    ///
+    /// `tofu_store` is `None` for a caller that doesn't want first-use
+    /// pairings persisted (tests exercising the pairing dance without
+    /// caring about the store); real callers always pass one — a
+    /// successful *first* pairing (`Welcome` after `PairRequired`) persists
+    /// the observed server fingerprint via `TofuStore::remember`, honoring
+    /// `TofuVerifier::trust_on_first_use`'s documented persist-only-after-
+    /// pairing contract.
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect(
+        addr: SocketAddr,
+        identity: ClientIdentity,
+        verifier: Arc<TofuVerifier>,
+        tofu_store: Option<TofuStore>,
+        display_name: String,
+        target_label: Option<String>,
+        proto_ver: u16,
+    ) -> Result<Self, ClientSessionError> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("mictrace-client")
+            .enable_all()
+            .build()
+            .map_err(ClientSessionError::Runtime)?;
+
+        let state = Arc::new(Mutex::new(ClientSessionState::Connecting));
+        let mirror = Arc::new(Mutex::new(None));
+        let (
+            audio_out,
+            audio_stats,
+            network_meters,
+            network_timeline,
+            network_waveforms,
+            replay_exports,
+        ) = client_audio::new_handles();
+        let clock_sync = ClockSync::default();
+        let denial = DenialTracker::default();
+        let replay_window = ReplayWindow::default();
+        let (pair_tx, pair_rx) = mpsc::unbounded_channel();
+        let (command_tx, command_rx) = mpsc::unbounded_channel();
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+
+        let state_for_task = state.clone();
+        let mirror_for_task = mirror.clone();
+        let audio_out_for_task = audio_out.clone();
+        let audio_stats_for_task = audio_stats.clone();
+        let network_meters_for_task = network_meters.clone();
+        let network_timeline_for_task = network_timeline.clone();
+        let network_waveforms_for_task = network_waveforms.clone();
+        let replay_exports_for_task = replay_exports.clone();
+        let clock_sync_for_task = clock_sync.clone();
+        let denial_for_task = denial.clone();
+        let replay_window_for_task = replay_window.clone();
+        let join_handle = runtime.spawn(supervise(
+            addr,
+            identity,
+            verifier,
+            tofu_store,
+            display_name,
+            target_label,
+            proto_ver,
+            state_for_task,
+            mirror_for_task,
+            audio_out_for_task,
+            audio_stats_for_task,
+            network_meters_for_task,
+            network_timeline_for_task,
+            network_waveforms_for_task,
+            replay_exports_for_task,
+            clock_sync_for_task,
+            denial_for_task,
+            replay_window_for_task,
+            pair_rx,
+            command_rx,
+            cancel_rx,
+        ));
+
+        Ok(Self {
+            runtime: Some(runtime),
+            join_handle: Some(join_handle),
+            state,
+            mirror,
+            pair_tx,
+            command_tx,
+            cancel_tx: Some(cancel_tx),
+            audio_out,
+            audio_stats,
+            network_meters,
+            network_timeline,
+            network_waveforms,
+            replay_exports,
+            clock_sync,
+            denial,
+            replay_window,
+        })
+    }
+
+    /// A point-in-time snapshot — cheap to call every UI frame, never holds
+    /// a lock across a paint (same convention as `ClientRegistry::snapshot`).
+    pub fn state(&self) -> ClientSessionState {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// This connection's local mirror of server state (TODO M4.5) — `None`
+    /// until `Welcome` has actually landed. Cheap to call every UI frame,
+    /// same convention as [`state`](Self::state).
+    pub fn mirror(&self) -> Option<ClientMirror> {
+        self.mirror
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// This connection's decoded PCM output (TODO M4.6) — cheap to clone,
+    /// reads as silence (nothing popped) before the pipeline starts or once
+    /// the connection ends. `mictrace-desktop`'s M4.8 client-mode wiring is
+    /// the eventual consumer; nothing plays these samples yet.
+    pub fn audio_out(&self) -> AudioOut {
+        self.audio_out.clone()
+    }
+
+    /// This connection's jitter-buffer health (TODO M4.6/M4.10's "< 1
+    /// conceal/min" acceptance check, TODO M4.8's UI) — reads as
+    /// `JitterStats::default()` before the pipeline starts.
+    pub fn audio_stats(&self) -> JitterStats {
+        self.audio_stats.snapshot()
+    }
+
+    /// This connection's latest received `MeterBatch` (TODO M4.7) — `None`
+    /// until one has ever arrived. `mictrace-desktop`'s M4.8 client-mode
+    /// views are the eventual consumer; nothing renders here.
+    pub fn network_meters(&self) -> NetworkMeters {
+        self.network_meters.clone()
+    }
+
+    /// This connection's bounded per-channel received timeline history
+    /// (TODO M4.7).
+    pub fn network_timeline(&self) -> NetworkTimeline {
+        self.network_timeline.clone()
+    }
+
+    /// This connection's received per-channel waveform column ring (TODO
+    /// M4.12) — `mictrace-desktop`'s client-mode card half-waveform row is
+    /// the eventual consumer, painted with the exact same
+    /// `card_waveform_amplitudes` path server mode uses (spec/05 §5.2's
+    /// "client-mode card parity").
+    pub fn network_waveforms(&self) -> NetworkWaveforms {
+        self.network_waveforms.clone()
+    }
+
+    /// This connection's per-channel pending/completed `ReplayAudio`
+    /// uni-stream replies (spec/03 §3.2, TODO M4.15) —
+    /// `mictrace-desktop`'s client-mode Timeline Window Export flow polls
+    /// [`ReplayExports::take`] on this once per frame per outstanding
+    /// request (non-blocking UI, same "poll a shared handle every frame"
+    /// convention every other async client-mode state uses).
+    pub fn replay_exports(&self) -> ReplayExports {
+        self.replay_exports.clone()
+    }
+
+    /// This connection's clock-sync estimator (spec/03 §3.5, TODO M4.7) —
+    /// `server_clock_now`/`rtt_stats` read as "nothing yet" before the first
+    /// `Pong` lands.
+    pub fn clock_sync(&self) -> ClockSync {
+        self.clock_sync.clone()
+    }
+
+    /// This connection's `Event::Denied` tracking (spec/03 §3.6, TODO
+    /// M4.9) — the last denial message + monotonically-increasing count for
+    /// a toast view-model, and the mark/edit affordance-gating heuristic
+    /// (`DenialState`'s own doc comment). Reads as `DenialState::default()`
+    /// (nothing denied, everything allowed) before the first `Event::Denied`
+    /// of this connection attempt.
+    pub fn denial_state(&self) -> DenialState {
+        self.denial.snapshot()
+    }
+
+    /// This connection's actual replay window (spec/03 §3.2, TODO M4.14) —
+    /// `None` before the first `Event::ReplayConfig` of this connection
+    /// attempt has landed (in practice, immediately after `Welcome`).
+    pub fn replay_window_secs(&self) -> Option<u32> {
+        self.replay_window.get()
+    }
+
+    /// Submits an operator-typed pairing code (spec/03 §3.1). A no-op if
+    /// the background task has already ended (the receiving half is gone,
+    /// e.g. the connection failed between the last poll and this call) —
+    /// harmless, the state snapshot already reflects that.
+    pub fn submit_pairing_code(&self, code: String) {
+        let _ = self.pair_tx.send(code);
+    }
+
+    /// Sends an operator-originated `Command` — `Command::Listen` (grid
+    /// solo/multi-listen clicks) and `Command::AckAlert` (alerts-panel
+    /// Ack/Dismiss/"Ack all") are TODO M4.8's two callers. Queued rather
+    /// than requiring a live `Connected` connection right now (see
+    /// `command_tx`'s own doc comment) — a no-op only if the background
+    /// task has ended entirely, same harmless-if-gone convention as
+    /// [`submit_pairing_code`](Self::submit_pairing_code). No optimistic
+    /// local mutation happens here or anywhere in this crate (spec/04
+    /// §4.6's "local optimistic edits are dropped" philosophy) — the
+    /// caller's view only updates once the resulting `Event` (an
+    /// `AlertUpdated` delta, or nothing at all for `Listen` — spec/03's
+    /// `Command::Listen` has no corresponding broadcast `Event`) actually
+    /// lands back through [`mirror`](Self::mirror).
+    pub fn send_command(&self, command: Command) {
+        let _ = self.command_tx.send(command);
+    }
+}
+
+impl Drop for ClientSession {
+    /// Disconnecting is just dropping the `ClientSession` (this struct's
+    /// own doc comment) — signal the background task to close the
+    /// connection gracefully, then *actively* wait (bounded by
+    /// `SHUTDOWN_GRACE`) for `supervise` to actually finish, before tearing
+    /// the runtime down. Cancellation is checked at every `supervise`/
+    /// `run_once` await point (including mid-backoff-sleep while
+    /// `Reconnecting`), so an operator Disconnect during a reconnect gap
+    /// stops immediately rather than waiting out the backoff.
+    ///
+    /// Actively `block_on`ing `join_handle` (rather than firing
+    /// `cancel_tx` and going straight to `runtime.shutdown_timeout`, which
+    /// only *passively* drains whatever the runtime's own worker thread
+    /// happens to get around to) matters: it guarantees this calling
+    /// thread itself drives the runtime forward at least once, so
+    /// `supervise`'s pending `cancel_rx` wake is reliably observed and its
+    /// graceful `close_and_wait` (spec/03's clean-close-before-teardown,
+    /// this module's doc comment) actually runs — the same "drive it with
+    /// `block_on`, don't just hope a passive shutdown notices" shape
+    /// `NetworkServer::shutdown` already uses for its own endpoint
+    /// teardown.
+    fn drop(&mut self) {
+        if let Some(cancel_tx) = self.cancel_tx.take() {
+            let _ = cancel_tx.send(());
+        }
+        if let Some(runtime) = self.runtime.take() {
+            if let Some(handle) = self.join_handle.take() {
+                // `tokio::time::timeout(...)` eagerly registers its `Sleep`
+                // with the *current* thread's reactor at construction time,
+                // not lazily on first poll — calling it directly as a
+                // `block_on` argument evaluates it on the calling thread
+                // before any runtime context is entered, panicking with "no
+                // reactor running" whenever this drop runs on a thread with
+                // no ambient tokio context (e.g. `mictrace-desktop`'s UI
+                // thread replacing an old `ClientSession`). Wrapping it in
+                // an async block defers construction to first-poll time,
+                // which happens inside `block_on` after it has entered
+                // this runtime.
+                let _ =
+                    runtime.block_on(async { tokio::time::timeout(SHUTDOWN_GRACE, handle).await });
+            }
+            runtime.shutdown_timeout(SHUTDOWN_GRACE);
+        }
+    }
+}
+
+/// The outcome of one connection attempt (`establish`'s handshake phase or
+/// `connected_loop`'s steady-state phase) — TODO M4.8's terminal-vs-
+/// retryable classification, richer than the public [`ClientSessionState`]
+/// (which only exposes a human string) since [`supervise`] needs to decide
+/// *machine-readably* whether to retry.
+enum AttemptOutcome {
+    /// `establish` only: a `Welcome` landed. Never returned by
+    /// `connected_loop`.
+    Connected {
+        sample_rate: u32,
+        clock: u64,
+        /// `Welcome`'s full snapshot (TODO M4.5) — seeds this attempt's
+        /// [`ClientMirror`].
+        snapshot: mictrace_proto::StateSnapshot,
+        /// Whether this connection went through `PairingRequired` before
+        /// reaching `Welcome` — gates whether `run_once` persists the
+        /// observed fingerprint (this module's doc comment,
+        /// `resolve_verifier`'s doc comment).
+        first_pairing: bool,
+        /// `Event::ReplayConfig`'s payload — `establish` waits for this
+        /// frame too (the server always sends it immediately after
+        /// `Welcome`, before this client is even added to the broadcast
+        /// registry, so no other control-stream traffic can land in
+        /// between) so `run_once` can size `network_timeline`/
+        /// `network_waveforms` *before* spawning `client_audio::run_uni`.
+        /// TODO M4.15's own race: spawning the backfill-receiving uni-stream
+        /// loop before this resize had landed let a fast-arriving backfill
+        /// get wiped out by the resize's own `.clear()` moments later
+        /// (`connected_loop`'s stale doc comment, this module's history).
+        replay_window_secs: u32,
+    },
+    /// The operator hit Disconnect (`cancel_rx` fired) — never retried,
+    /// `supervise` stops immediately with `ClientSessionState::Closed`.
+    OperatorDisconnect,
+    /// A terminal refusal (`is_terminal_close_code`) — never retried,
+    /// regardless of whether this session had ever reached `Connected`.
+    Terminal { reason: String },
+    /// Everything else: a clean server shutdown (close code 0, spec/03
+    /// §3.7's "server restart"), any other/unrecognized close code, a raw
+    /// connection/read error, or this attempt's own proactive close
+    /// (link_lost/desync detected in `connected_loop`). `supervise` retries
+    /// this *only* if the session has reached `Connected` at least once —
+    /// see its doc comment.
+    Retryable { reason: String },
+}
+
+/// Classifies however a QUIC connection ended (`connection.closed()`'s
+/// resolved `quinn::ConnectionError`) into an [`AttemptOutcome`] — shared by
+/// `establish` and `connected_loop`, and by [`outcome_for_read_error`]'s
+/// fallback path.
+fn outcome_from_close(reason: quinn::ConnectionError) -> AttemptOutcome {
+    match reason {
+        quinn::ConnectionError::ApplicationClosed(close) => {
+            let code = close.error_code.into_inner();
+            let reason = close_reason_message(code);
+            if is_terminal_close_code(code) {
+                AttemptOutcome::Terminal { reason }
+            } else {
+                AttemptOutcome::Retryable { reason }
+            }
+        }
+        other => AttemptOutcome::Retryable {
+            reason: format!("connection lost: {other}"),
+        },
+    }
+}
+
+/// `tokio::select!` between reading the control stream and
+/// `connection.closed()` is a genuine race once the peer actually closes
+/// the connection: `recv.read()` can surface a generic `ReadError`
+/// ("connection lost") *before* the `closed()` future happens to get
+/// polled, which would otherwise lose the real, human-readable close-code
+/// reason (spec/03 §3.3) to a useless "connection lost" string. Once a read
+/// fails, `quinn::Connection::close_reason()` is a synchronous, already-
+/// resolved read of the terminal state if the connection has in fact
+/// closed by then — preferred over the raw read error whenever it's
+/// available; otherwise the raw error is retryable (a QUIC-level read
+/// hiccup that hasn't (yet) actually closed the connection is exactly the
+/// kind of thing worth retrying against).
+fn outcome_for_read_error(
+    connection: &quinn::Connection,
+    err: ControlStreamError,
+) -> AttemptOutcome {
+    match connection.close_reason() {
+        Some(reason) => outcome_from_close(reason),
+        None => AttemptOutcome::Retryable {
+            reason: err.to_string(),
+        },
+    }
+}
+
+/// Waits for `Welcome`, handling an intervening `PairRequired` (spec/03
+/// §3.1) by publishing `ClientSessionState::PairingRequired` and relaying
+/// whatever code the operator submits via `pair_rx` as `Command::Pair`.
+/// `pair_rx` is only polled once a `PairRequired` has actually been seen,
+/// so a stray early submit (before the server even asks) can't be
+/// misread as a reply to something that hasn't happened yet. Reused
+/// unchanged on a reconnect attempt: a client with an already-pinned
+/// fingerprint (TOFU) goes straight to `Welcome`, spec/03 §3.1's "known
+/// fingerprint ⇒ straight to Welcome (silent reconnect)."
+#[allow(clippy::too_many_arguments)]
+async fn establish(
+    send: &mut quinn::SendStream,
+    recv: &mut quinn::RecvStream,
+    decoder: &mut FrameDecoder,
+    connection: &quinn::Connection,
+    pair_rx: &mut mpsc::UnboundedReceiver<String>,
+    cancel_rx: &mut oneshot::Receiver<()>,
+    state: &Arc<Mutex<ClientSessionState>>,
+) -> AttemptOutcome {
+    let mut pairing = false;
+    // Set the moment `Welcome` lands; `establish` keeps looping (instead of
+    // returning immediately) until `Event::ReplayConfig` also arrives —
+    // `AttemptOutcome::Connected`'s own doc comment explains why this
+    // ordering matters to `run_once`.
+    let mut welcome: Option<(u32, u64, mictrace_proto::StateSnapshot)> = None;
+    loop {
+        tokio::select! {
+            frame = read_event(recv, decoder) => {
+                match frame {
+                    Ok(Some(Event::Welcome { snapshot, sample_rate, clock })) => {
+                        welcome = Some((sample_rate, clock, snapshot));
+                    }
+                    Ok(Some(Event::ReplayConfig { window_secs })) => {
+                        let Some((sample_rate, clock, snapshot)) = welcome else {
+                            // Out-of-order relative to the server's own
+                            // send order (`net::connection`'s doc comment:
+                            // always Welcome, then ReplayConfig) -- forward-
+                            // compat, same "log and keep waiting" treatment
+                            // as any other unexpected pre-Welcome event.
+                            tracing::debug!("ReplayConfig before Welcome; ignoring");
+                            continue;
+                        };
+                        return AttemptOutcome::Connected {
+                            sample_rate,
+                            clock,
+                            snapshot,
+                            first_pairing: pairing,
+                            replay_window_secs: window_secs,
+                        };
+                    }
+                    Ok(Some(Event::PairRequired)) => {
+                        pairing = true;
+                        set_state(state, ClientSessionState::PairingRequired);
+                    }
+                    Ok(Some(other)) => {
+                        // Forward-compat: an event we don't expect before
+                        // Welcome/ReplayConfig. Log and keep waiting rather
+                        // than treating it as fatal.
+                        tracing::debug!(event = ?other, "unexpected event before Welcome/ReplayConfig; ignoring");
+                    }
+                    Ok(None) => {
+                        return AttemptOutcome::Retryable {
+                            reason: "server closed the control stream before completing the handshake".to_string(),
+                        };
+                    }
+                    Err(err) => return outcome_for_read_error(connection, err),
+                }
+            }
+            reason = connection.closed() => return outcome_from_close(reason),
+            code = pair_rx.recv(), if pairing => {
+                match code {
+                    Some(code) => {
+                        if let Err(err) = send_command(send, &Command::Pair { code }).await {
+                            return AttemptOutcome::Retryable { reason: format!("failed to send pairing code: {err}") };
+                        }
+                    }
+                    None => return AttemptOutcome::OperatorDisconnect,
+                }
+            }
+            _ = &mut *cancel_rx => {
+                close_and_wait(connection, 0, b"client disconnect").await;
+                return AttemptOutcome::OperatorDisconnect;
+            }
+        }
+    }
+}
+
+/// The post-`Welcome` steady-state loop for one connection attempt: sends
+/// the spec/03 §3.7 heartbeat, applies `Event::Delta`s to `mirror`, feeds
+/// `Event::Pong` into `clock_sync`, and drains operator-originated
+/// `Command`s (`command_rx`, TODO M4.8) onto the wire — until the
+/// connection ends for any reason. Two conditions inside this loop
+/// proactively end the attempt themselves (closing the connection first)
+/// rather than waiting for the peer or a read error: `link_lost` (3 missed
+/// heartbeats) and a mirror `desynced` (a state-hash mismatch) — both are
+/// spec/03 §3.7/M4.5's "the remedy is a reconnect" cases, see this module's
+/// doc comment. Never returns `AttemptOutcome::Connected`.
+#[allow(clippy::too_many_arguments)]
+async fn connected_loop(
+    send: &mut quinn::SendStream,
+    recv: &mut quinn::RecvStream,
+    decoder: &mut FrameDecoder,
+    connection: &quinn::Connection,
+    state: &Arc<Mutex<ClientSessionState>>,
+    mirror: &Arc<Mutex<Option<ClientMirror>>>,
+    clock_sync: &ClockSync,
+    denial: &DenialTracker,
+    network_timeline: &NetworkTimeline,
+    network_waveforms: &NetworkWaveforms,
+    replay_window: &ReplayWindow,
+    sample_rate: u32,
+    started: Instant,
+    command_rx: &mut mpsc::UnboundedReceiver<Command>,
+    last_listen_selection: &mut Option<ListenSelection>,
+    cancel_rx: &mut oneshot::Receiver<()>,
+) -> AttemptOutcome {
+    // One interval, reused for both purposes (`HEARTBEAT_INTERVAL`'s own
+    // doc comment). Only one Ping is ever in flight at a time: if the timer
+    // fires again before the last one's Pong arrived, that's a miss
+    // (`pending_ping` still `Some`).
+    let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
+    heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut pending_ping: Option<u64> = None;
+
+    loop {
+        tokio::select! {
+            _ = heartbeat.tick() => {
+                if pending_ping.take().is_some() {
+                    // The previous heartbeat's Ping never got a Pong back
+                    // before this one fired -- spec/03 §3.7's missed-
+                    // heartbeat counting.
+                    clock_sync.record_missed_pong();
+                    let link_lost = clock_sync.link_lost();
+                    set_link_lost(state, link_lost);
+                    if link_lost {
+                        close_and_wait(connection, 0, b"link lost; reconnecting").await;
+                        return AttemptOutcome::Retryable {
+                            reason: "link lost (3 missed heartbeats)".to_string(),
+                        };
+                    }
+                }
+                let t = local_micros(started);
+                pending_ping = Some(t);
+                if let Err(err) = send_command(send, &Command::Ping { t }).await {
+                    tracing::debug!(error = %err, "heartbeat ping send failed");
+                }
+            }
+            command = command_rx.recv() => {
+                // `command_rx.recv()` resolving `None` means `command_tx`'s
+                // sending half is gone -- it lives on the same
+                // `ClientSession` as `cancel_tx`, so both being gone at
+                // once is already handled by the `cancel_rx` arm below;
+                // `if let` (rather than a `None` arm) leaves that case a
+                // harmless no-op for this branch, defense in depth rather
+                // than an `unreachable!()`.
+                if let Some(command) = command {
+                    // Restore-selection bookkeeping (this module's doc
+                    // comment): remembered regardless of whether the send
+                    // below actually succeeds -- a transient send failure
+                    // right as the connection is dying is exactly when the
+                    // *next* attempt still needs to know what the operator
+                    // last asked to hear.
+                    if let Command::Listen(selection) = &command {
+                        *last_listen_selection = Some(selection.clone());
+                    }
+                    if let Err(err) = send_command(send, &command).await {
+                        tracing::debug!(error = %err, "operator command send failed");
+                    }
+                }
+            }
+            frame = read_event(recv, decoder) => {
+                match frame {
+                    Ok(Some(Event::Delta(delta))) => {
+                        match delta.decode() {
+                            Ok(payload) => {
+                                let desynced = {
+                                    let mut guard = mirror.lock().unwrap_or_else(|p| p.into_inner());
+                                    if let Some(mirror) = guard.as_mut() {
+                                        mirror.apply_delta(payload);
+                                    }
+                                    guard.as_ref().is_some_and(|m| m.desynced)
+                                };
+                                if desynced {
+                                    close_and_wait(connection, 0, b"state desynced; reconnecting").await;
+                                    return AttemptOutcome::Retryable {
+                                        reason: "state desynced from the server; reconnecting for a fresh snapshot".to_string(),
+                                    };
+                                }
+                            }
+                            Err(err) => {
+                                tracing::warn!(error = %err, "malformed StateDelta payload; ignoring");
+                            }
+                        }
+                    }
+                    Ok(Some(Event::Pong { t, server_clock })) => {
+                        let now = local_micros(started);
+                        if pending_ping == Some(t) {
+                            pending_ping = None;
+                        }
+                        clock_sync.record_pong(t, now, server_clock, sample_rate);
+                        set_link_lost(state, clock_sync.link_lost());
+                    }
+                    Ok(Some(Event::Denied { permission, detail })) => {
+                        tracing::info!(?permission, %detail, "server denied our last command");
+                        denial.record(permission, detail);
+                    }
+                    Ok(Some(Event::ReplayConfig { window_secs })) => {
+                        // Normally unreachable: `establish` now waits for
+                        // this event right after `Welcome` and applies the
+                        // resize itself, before `client_audio::run_uni` (the
+                        // backfill receiver) is ever spawned -- TODO M4.15's
+                        // own regression fix, `AttemptOutcome::Connected`'s
+                        // doc comment. Handled here too, defensively, only
+                        // in case a future server ever re-sends this event
+                        // mid-session: re-resizing *would* clear whatever
+                        // history has accumulated since, so this is
+                        // deliberately not the steady-state path.
+                        tracing::debug!(window_secs, "unexpected mid-session ReplayConfig; resizing anyway");
+                        replay_window.set(window_secs);
+                        network_timeline.resize(window_secs as usize);
+                        network_waveforms
+                            .resize((window_secs as usize) * (WAVEFORM_COLUMNS_PER_SEC as usize));
+                    }
+                    Ok(Some(event)) => {
+                        tracing::debug!(?event, "received event (consumption not yet wired, TODO M4.8)");
+                    }
+                    Ok(None) => {
+                        return AttemptOutcome::Retryable {
+                            reason: "server closed the control stream".to_string(),
+                        };
+                    }
+                    Err(err) => return outcome_for_read_error(connection, err),
+                }
+            }
+            reason = connection.closed() => return outcome_from_close(reason),
+            _ = &mut *cancel_rx => {
+                close_and_wait(connection, 0, b"client disconnect").await;
+                return AttemptOutcome::OperatorDisconnect;
+            }
+        }
+    }
+}
+
+/// One full connection attempt: dial, `Hello`, `establish` (handshake +
+/// pairing dance), and — if it reaches `Welcome` — the epoch reset, the
+/// listen-selection restore, spawning the audio/meters/timeline pipeline,
+/// and `connected_loop`'s steady state. Returns `(reached_connected,
+/// outcome)`; `reached_connected` is what [`supervise`] uses to decide
+/// whether a `Retryable` outcome should actually retry (this module's doc
+/// comment: a first-ever attempt that never reaches `Connected` doesn't
+/// auto-retry, a reconnect attempt does).
+#[allow(clippy::too_many_arguments)]
+async fn run_once(
+    addr: SocketAddr,
+    identity: &ClientIdentity,
+    verifier: Arc<TofuVerifier>,
+    tofu_store: &Option<TofuStore>,
+    target_label: &Option<String>,
+    display_name: &str,
+    proto_ver: u16,
+    state: &Arc<Mutex<ClientSessionState>>,
+    mirror: &Arc<Mutex<Option<ClientMirror>>>,
+    audio_out: &AudioOut,
+    audio_stats: &AudioStats,
+    network_meters: &NetworkMeters,
+    network_timeline: &NetworkTimeline,
+    network_waveforms: &NetworkWaveforms,
+    replay_exports: &ReplayExports,
+    clock_sync: &ClockSync,
+    denial: &DenialTracker,
+    replay_window: &ReplayWindow,
+    pair_rx: &mut mpsc::UnboundedReceiver<String>,
+    command_rx: &mut mpsc::UnboundedReceiver<Command>,
+    last_listen_selection: &mut Option<ListenSelection>,
+    cancel_rx: &mut oneshot::Receiver<()>,
+) -> (bool, AttemptOutcome) {
+    // One fixed monotonic reference point for this one attempt
+    // (`local_micros`'s own doc comment) -- both the heartbeat send times
+    // and the Pong-arrival times below are measured from this.
+    let started = Instant::now();
+    let (endpoint, connection) =
+        match client::connect_with_verifier(addr, identity, verifier.clone()).await {
+            Ok(pair) => pair,
+            Err(err) => {
+                return (
+                    false,
+                    AttemptOutcome::Retryable {
+                        reason: err.to_string(),
+                    },
+                )
+            }
+        };
+
+    let (mut send, mut recv) = match connection.open_bi().await {
+        Ok(pair) => pair,
+        Err(err) => {
+            endpoint.close(0u32.into(), b"control stream open failed");
+            return (
+                false,
+                AttemptOutcome::Retryable {
+                    reason: format!("failed to open control stream: {err}"),
+                },
+            );
+        }
+    };
+    let mut decoder = FrameDecoder::new();
+
+    if let Err(err) = send_command(
+        &mut send,
+        &Command::Hello {
+            proto_ver,
+            name: display_name.to_string(),
+            kind: ClientKind::Desktop,
+        },
+    )
+    .await
+    {
+        return (
+            false,
+            AttemptOutcome::Retryable {
+                reason: format!("failed to send Hello: {err}"),
+            },
+        );
+    }
+
+    let outcome = establish(
+        &mut send,
+        &mut recv,
+        &mut decoder,
+        &connection,
+        pair_rx,
+        cancel_rx,
+        state,
+    )
+    .await;
+
+    let (sample_rate, clock) = match outcome {
+        AttemptOutcome::Connected {
+            sample_rate,
+            clock,
+            snapshot,
+            first_pairing,
+            replay_window_secs,
+        } => {
+            if first_pairing {
+                if let (Some(store), Some(fingerprint)) =
+                    (tofu_store, verifier.observed_fingerprint_hex())
+                {
+                    let label = target_label.clone().unwrap_or_else(|| addr.to_string());
+                    store.remember(fingerprint, label);
+                }
+            }
+            // Epoch reset (TODO M4.8, this module's doc comment): every
+            // fresh Welcome -- first connect or reconnect alike -- means a
+            // new sample-clock epoch server-side, so stale data from a
+            // *previous* attempt (a prior mirror/meters/timeline/clock
+            // estimate) must never linger and mix with the new one. A
+            // no-op the very first time (everything's already at its
+            // default); load-bearing on a reconnect.
+            *mirror.lock().unwrap_or_else(|p| p.into_inner()) = Some(ClientMirror::seed(snapshot));
+            network_meters.reset();
+            network_timeline.reset();
+            network_waveforms.reset();
+            replay_exports.reset();
+            audio_stats.reset();
+            clock_sync.reset();
+            denial.reset();
+            replay_window.reset();
+            // spec/03 §3.2, TODO M4.14: size the history rings to the
+            // server's actual replay window instead of the pre-
+            // `ReplayConfig` fixed-const fallback (`NetworkTimeline`/
+            // `NetworkWaveforms`'s own doc comments) -- applied here,
+            // before `client_audio::run_uni` is ever spawned below, so a
+            // `HistoryBackfill` that finishes decoding fast can never race
+            // this resize's own `.clear()` (TODO M4.15's own regression:
+            // `establish` now waits for `Event::ReplayConfig` right after
+            // `Welcome` for exactly this ordering guarantee, its own doc
+            // comment).
+            replay_window.set(replay_window_secs);
+            network_timeline.resize(replay_window_secs as usize);
+            network_waveforms
+                .resize((replay_window_secs as usize) * (WAVEFORM_COLUMNS_PER_SEC as usize));
+            // Mirrors this attempt's `started` reference (this module's
+            // "started" doc comments) so `ClockSync::server_clock_now_live`
+            // stays usable from outside this module for the (this
+            // module's own) heartbeat exchanges' duration.
+            clock_sync.set_started(started);
+            (sample_rate, clock)
+        }
+        other => return (false, other),
+    };
+
+    set_state(
+        state,
+        ClientSessionState::Connected {
+            server_name: target_label.clone(),
+            sample_rate,
+            clock,
+            link_lost: false,
+        },
+    );
+
+    // Restore the last operator-chosen listen selection across a reconnect
+    // gap (TODO M4.8's "restores selection < 3 s" acceptance, spec/07 §M4)
+    // -- sent immediately after Welcome, before anything else, so the
+    // server's per-client audio tap picks it back up as soon as possible.
+    // `None` on the very first connect (nothing to restore yet); a send
+    // failure here just means this attempt is already on its way out
+    // (`connected_loop`'s first read/close will report why), not fatal on
+    // its own.
+    if let Some(selection) = last_listen_selection.clone() {
+        if let Err(err) = send_command(&mut send, &Command::Listen(selection)).await {
+            tracing::debug!(error = %err, "failed to resend the listen selection after (re)connecting");
+        }
+    }
+
+    // Audio receive/jitter/decode pipeline (spec/03 §3.4, TODO M4.6): its
+    // own task, on this same connection, from `Connected` onward -- it
+    // reads QUIC *datagrams* (a separate channel from the *bidi stream*
+    // `connected_loop` reads `Event`s off), so it can't share that loop's
+    // `tokio::select!` without starving one side or the other. Ends on its
+    // own once `connection.closed()` resolves. A fresh task every attempt
+    // (reconnect included) -- its own `net::jitter::JitterBuffer` is
+    // therefore fresh too, part of TODO M4.8's epoch reset (this module's
+    // doc comment).
+    tokio::spawn(client_audio::run(
+        connection.clone(),
+        audio_out.clone(),
+        audio_stats.clone(),
+        network_meters.clone(),
+        network_timeline.clone(),
+        network_waveforms.clone(),
+    ));
+
+    // One `accept_uni` loop per connection (spec/03 §3.2 "Replay bulk
+    // transfer + history backfill", TODO M4.15), alongside the datagram
+    // loop above rather than folded into it (`client_audio::run_uni`'s own
+    // doc comment). Same fresh-task-per-attempt lifecycle as the datagram
+    // pipeline just above -- ends on its own once `connection.closed()`
+    // resolves (`accept_uni` errors).
+    tokio::spawn(client_audio::run_uni(
+        connection.clone(),
+        network_waveforms.clone(),
+        network_timeline.clone(),
+        replay_exports.clone(),
+    ));
+
+    let outcome = connected_loop(
+        &mut send,
+        &mut recv,
+        &mut decoder,
+        &connection,
+        state,
+        mirror,
+        clock_sync,
+        denial,
+        network_timeline,
+        network_waveforms,
+        replay_window,
+        sample_rate,
+        started,
+        command_rx,
+        last_listen_selection,
+        cancel_rx,
+    )
+    .await;
+    (true, outcome)
+}
+
+/// Drives repeated [`run_once`] attempts for the lifetime of one
+/// `ClientSession` (TODO M4.8, spec/03 §3.7, spec/07 §M4's "client
+/// reconnect restores selection in < 3 s" acceptance).
+///
+/// Decision tree, evaluated after every attempt ends:
+/// - `AttemptOutcome::OperatorDisconnect` — the operator hit Disconnect (or
+///   dropped the `ClientSession`): stop immediately, `ClientSessionState::
+///   Closed`. Never retried, regardless of how many times this session had
+///   reconnected before.
+/// - `AttemptOutcome::Terminal` — a refusal a retry can't fix (version too
+///   old / pairing failed / revoked / protocol violation, `describe_close_
+///   code`/`is_terminal_close_code`): stop immediately,
+///   `ClientSessionState::Failed`. Also never retried.
+/// - `AttemptOutcome::Retryable` **and this session has never reached
+///   `Connected`**: the very first connect attempt failed (bad host,
+///   unreachable server, a version-refusal-shaped-but-not-quite case, …) —
+///   surfaced as `Failed` and stops, matching this module's pre-M4.8
+///   connect-failure behavior (and its own tests): a technician typing the
+///   wrong address should see that immediately, not have the app silently
+///   retry forever against a server that was never there.
+/// - `AttemptOutcome::Retryable` **and this session has reached `Connected`
+///   at least once** — link lost, a desync-triggered drop, a raw
+///   connection error, or the server closing for any reason including a
+///   restart's `SERVER_SHUTDOWN` (close code 0): move to
+///   `ClientSessionState::Reconnecting`, wait [`reconnect_backoff`] (or
+///   stop immediately if the operator cancels during the wait), and try
+///   [`run_once`] again — reusing the same identity/TOFU-pinned verifier
+///   (spec/03 §3.1: the fingerprint is already known by then, so every
+///   reconnect attempt is a silent one, no re-pairing needed) — until
+///   reconnected or the operator cancels.
+#[allow(clippy::too_many_arguments)]
+async fn supervise(
+    addr: SocketAddr,
+    identity: ClientIdentity,
+    verifier: Arc<TofuVerifier>,
+    tofu_store: Option<TofuStore>,
+    display_name: String,
+    target_label: Option<String>,
+    proto_ver: u16,
+    state: Arc<Mutex<ClientSessionState>>,
+    mirror: Arc<Mutex<Option<ClientMirror>>>,
+    audio_out: AudioOut,
+    audio_stats: AudioStats,
+    network_meters: NetworkMeters,
+    network_timeline: NetworkTimeline,
+    network_waveforms: NetworkWaveforms,
+    replay_exports: ReplayExports,
+    clock_sync: ClockSync,
+    denial: DenialTracker,
+    replay_window: ReplayWindow,
+    mut pair_rx: mpsc::UnboundedReceiver<String>,
+    mut command_rx: mpsc::UnboundedReceiver<Command>,
+    mut cancel_rx: oneshot::Receiver<()>,
+) {
+    let mut ever_connected = false;
+    let mut last_listen_selection: Option<ListenSelection> = None;
+    let mut reconnect_attempt: u32 = 0;
+
+    loop {
+        let (reached_connected, outcome) = run_once(
+            addr,
+            &identity,
+            verifier.clone(),
+            &tofu_store,
+            &target_label,
+            &display_name,
+            proto_ver,
+            &state,
+            &mirror,
+            &audio_out,
+            &audio_stats,
+            &network_meters,
+            &network_timeline,
+            &network_waveforms,
+            &replay_exports,
+            &clock_sync,
+            &denial,
+            &replay_window,
+            &mut pair_rx,
+            &mut command_rx,
+            &mut last_listen_selection,
+            &mut cancel_rx,
+        )
+        .await;
+        if reached_connected {
+            ever_connected = true;
+        }
+
+        match outcome {
+            AttemptOutcome::Connected { .. } => {
+                unreachable!("run_once never returns AttemptOutcome::Connected")
+            }
+            AttemptOutcome::OperatorDisconnect => {
+                set_state(&state, ClientSessionState::Closed);
+                return;
+            }
+            AttemptOutcome::Terminal { reason } => {
+                set_state(&state, ClientSessionState::Failed { reason });
+                return;
+            }
+            AttemptOutcome::Retryable { reason } => {
+                if !ever_connected {
+                    set_state(&state, ClientSessionState::Failed { reason });
+                    return;
+                }
+                reconnect_attempt += 1;
+                set_state(
+                    &state,
+                    ClientSessionState::Reconnecting {
+                        attempt: reconnect_attempt,
+                        last_error: reason,
+                    },
+                );
+                tokio::select! {
+                    _ = tokio::time::sleep(reconnect_backoff(reconnect_attempt)) => {}
+                    _ = &mut cancel_rx => {
+                        set_state(&state, ClientSessionState::Closed);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Updates `link_lost` on a live `Connected` state in place, leaving every
+/// other field untouched — a no-op if the connection has since moved past
+/// `Connected` (e.g. a race between a heartbeat result and the connection
+/// closing), matching this module's existing "state races are harmless"
+/// convention (`ClientSession::submit_pairing_code`'s doc comment).
+fn set_link_lost(state: &Arc<Mutex<ClientSessionState>>, link_lost: bool) {
+    let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
+    if let ClientSessionState::Connected {
+        link_lost: current, ..
+    } = &mut *guard
+    {
+        *current = link_lost;
+    }
+}
+
+/// Internal-only, never surfaced past `run_once`/`establish`/
+/// `connected_loop` as anything but a `String` reason folded into an
+/// [`AttemptOutcome`] — same "never escapes this module as a real error
+/// type" shape as `net::connection`'s `ConnectionTaskError`.
+#[derive(Debug, Error)]
+enum ControlStreamError {
+    #[error("control-stream write error: {0}")]
+    Write(#[from] quinn::WriteError),
+    #[error("control-stream read error: {0}")]
+    Read(#[from] quinn::ReadError),
+    #[error("control-stream frame error: {0}")]
+    Frame(#[from] mictrace_proto::ProtoError),
+}
+
+async fn send_command(
+    send: &mut quinn::SendStream,
+    command: &Command,
+) -> Result<(), ControlStreamError> {
+    let payload = command.encode().map_err(ControlStreamError::Frame)?;
+    let framed = encode_frame(&payload).map_err(ControlStreamError::Frame)?;
+    send.write_all(&framed).await?;
+    Ok(())
+}
+
+/// Pulls bytes off `recv` until the `FrameDecoder` yields a complete
+/// `Event`, `Ok(None)` at a clean stream end, or an error — the client-side
+/// mirror of `net::connection::read_frame`.
+async fn read_event(
+    recv: &mut quinn::RecvStream,
+    decoder: &mut FrameDecoder,
+) -> Result<Option<Event>, ControlStreamError> {
+    loop {
+        if let Some(frame) = decoder.next_frame().map_err(ControlStreamError::Frame)? {
+            return Ok(Some(
+                Event::decode(&frame).map_err(ControlStreamError::Frame)?,
+            ));
+        }
+        let mut buf = [0u8; READ_BUF_SIZE];
+        match recv.read(&mut buf).await? {
+            Some(n) => decoder.push(&buf[..n]),
+            None => return Ok(None),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn describe_close_code_covers_every_defined_code() {
+        assert_eq!(
+            describe_close_code(1),
+            Some("the server requires a newer client version than this build")
+        );
+        assert!(describe_close_code(2)
+            .unwrap()
+            .contains("protocol violation"));
+        assert!(describe_close_code(3).unwrap().contains("pairing failed"));
+        assert!(describe_close_code(4).unwrap().contains("revoked"));
+    }
+
+    #[test]
+    fn describe_close_code_is_none_for_shutdown_and_unknown_codes() {
+        assert_eq!(describe_close_code(0), None);
+        assert_eq!(describe_close_code(99), None);
+    }
+
+    #[test]
+    fn is_terminal_close_code_matches_the_named_refusals_and_protocol_violation() {
+        for code in [1, 2, 3, 4] {
+            assert!(is_terminal_close_code(code), "code {code} must be terminal");
+        }
+    }
+
+    #[test]
+    fn is_terminal_close_code_is_false_for_shutdown_and_unknown_codes() {
+        assert!(!is_terminal_close_code(0));
+        assert!(!is_terminal_close_code(99));
+    }
+
+    #[test]
+    fn close_reason_message_is_never_empty_and_names_shutdown_specially() {
+        assert!(close_reason_message(0).contains("shut down"));
+        assert_eq!(
+            close_reason_message(1),
+            "the server requires a newer client version than this build"
+        );
+        assert!(close_reason_message(77).contains("77"));
+    }
+
+    #[test]
+    fn clock_sync_reset_clears_a_populated_estimator_back_to_nothing_yet() {
+        let clock_sync = ClockSync::default();
+        assert_eq!(clock_sync.rtt_stats(), None);
+        clock_sync.record_pong(0, 20_000, 1_000_000, 48_000);
+        assert!(clock_sync.rtt_stats().is_some());
+        clock_sync.reset();
+        assert_eq!(
+            clock_sync.rtt_stats(),
+            None,
+            "reset must clear a populated estimator back to \"nothing yet\", matching a brand-new connection"
+        );
+        assert_eq!(clock_sync.server_clock_now_live(48_000), None);
+    }
+
+    #[test]
+    fn clock_sync_reset_also_clears_link_lost() {
+        let clock_sync = ClockSync::default();
+        for _ in 0..3 {
+            clock_sync.record_missed_pong();
+        }
+        assert!(clock_sync.link_lost());
+        clock_sync.reset();
+        assert!(!clock_sync.link_lost());
+    }
+
+    #[test]
+    fn server_clock_now_live_is_none_before_any_pong_even_with_started_set() {
+        let clock_sync = ClockSync::default();
+        clock_sync.set_started(Instant::now());
+        assert_eq!(clock_sync.server_clock_now_live(48_000), None);
+    }
+
+    #[test]
+    fn server_clock_now_live_extrapolates_from_the_mirrored_started_reference() {
+        let clock_sync = ClockSync::default();
+        let started = Instant::now();
+        clock_sync.set_started(started);
+        // A pong exchanged 10ms after `started`, with a fresh (fast-start)
+        // estimate reading exactly 480_000 samples at the midpoint (5ms in).
+        clock_sync.record_pong(0, 10_000, 480_000, 48_000);
+
+        // Called right away (a few microseconds after the anchor, in real
+        // wall-clock terms) must read very close to the anchor value
+        // itself -- proving `server_clock_now_live` is actually reading
+        // `started` in the same reference frame `on_pong` just used, not
+        // some unrelated epoch (which would produce a wildly different,
+        // effectively-random value here).
+        let live = clock_sync
+            .server_clock_now_live(48_000)
+            .expect("a pong has landed");
+        assert!(
+            (live as i64 - 480_000).abs() < 4_800, // within ~100ms of samples
+            "expected ~480_000, got {live}"
+        );
+    }
+
+    #[test]
+    fn server_clock_now_live_is_reset_by_reset() {
+        let clock_sync = ClockSync::default();
+        clock_sync.set_started(Instant::now());
+        clock_sync.record_pong(0, 10_000, 480_000, 48_000);
+        assert!(clock_sync.server_clock_now_live(48_000).is_some());
+        clock_sync.reset();
+        assert_eq!(clock_sync.server_clock_now_live(48_000), None);
+    }
+
+    #[test]
+    fn reconnect_backoff_follows_the_documented_schedule_then_caps() {
+        assert_eq!(reconnect_backoff(1), Duration::from_millis(250));
+        assert_eq!(reconnect_backoff(2), Duration::from_millis(500));
+        assert_eq!(reconnect_backoff(3), Duration::from_secs(1));
+        assert_eq!(reconnect_backoff(50), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn resolve_verifier_pins_when_the_advertised_fingerprint_is_already_known() {
+        let store = TofuStore::load_or_default_at(None);
+        store.remember("abc123".into(), "FOH Server".into());
+        let verifier = resolve_verifier(Some("abc123"), &store);
+        assert!(verifier.is_pinned());
+    }
+
+    #[test]
+    fn resolve_verifier_falls_back_to_first_use_for_an_unknown_advertised_fingerprint() {
+        let store = TofuStore::load_or_default_at(None);
+        let verifier = resolve_verifier(Some("never-seen"), &store);
+        assert!(!verifier.is_pinned());
+    }
+
+    #[test]
+    fn denial_state_starts_with_nothing_denied() {
+        let state = DenialState::default();
+        assert_eq!(state.last_message, None);
+        assert_eq!(state.denial_count, 0);
+        assert!(state.mark_allowed());
+        assert!(state.edit_allowed());
+    }
+
+    #[test]
+    fn denial_state_record_bumps_the_count_and_stores_the_message() {
+        let mut state = DenialState::default();
+        state.record(DeniedPermission::Mark, "no mark".to_string());
+        assert_eq!(state.denial_count, 1);
+        assert_eq!(state.last_message.as_deref(), Some("no mark"));
+        state.record(DeniedPermission::Mark, "still no mark".to_string());
+        assert_eq!(
+            state.denial_count, 2,
+            "the count must increase on every denial, even the same kind twice"
+        );
+        assert_eq!(state.last_message.as_deref(), Some("still no mark"));
+    }
+
+    #[test]
+    fn denial_state_record_only_disables_the_denied_kinds_affordance() {
+        let mut state = DenialState::default();
+        state.record(DeniedPermission::Mark, "no mark".to_string());
+        assert!(!state.mark_allowed());
+        assert!(
+            state.edit_allowed(),
+            "an edit-affordance must stay enabled until an edit denial actually happens"
+        );
+
+        state.record(DeniedPermission::Edit, "no edit".to_string());
+        assert!(!state.mark_allowed());
+        assert!(!state.edit_allowed());
+    }
+
+    #[test]
+    fn denial_tracker_snapshot_reflects_recorded_denials() {
+        let tracker = DenialTracker::default();
+        assert_eq!(tracker.snapshot(), DenialState::default());
+        tracker.record(DeniedPermission::Edit, "no edit".to_string());
+        let snap = tracker.snapshot();
+        assert_eq!(snap.denial_count, 1);
+        assert!(!snap.edit_allowed());
+        assert!(snap.mark_allowed());
+    }
+
+    #[test]
+    fn denial_tracker_reset_clears_back_to_a_fresh_all_allowed_state() {
+        let tracker = DenialTracker::default();
+        tracker.record(DeniedPermission::Mark, "no mark".to_string());
+        tracker.record(DeniedPermission::Edit, "no edit".to_string());
+        assert_eq!(tracker.snapshot().denial_count, 2);
+
+        tracker.reset();
+        assert_eq!(
+            tracker.snapshot(),
+            DenialState::default(),
+            "reset must clear the count/message/both affordance flags back to a brand-new connection's state"
+        );
+    }
+
+    #[test]
+    fn resolve_verifier_is_always_first_use_for_manual_entry() {
+        let store = TofuStore::load_or_default_at(None);
+        store.remember("abc123".into(), "FOH Server".into());
+        // No advertised fingerprint (manual `host:port` entry, spec/03
+        // §3.1) — must never consult the store, even though it happens to
+        // already know a fingerprint.
+        let verifier = resolve_verifier(None, &store);
+        assert!(!verifier.is_pinned());
+    }
+}

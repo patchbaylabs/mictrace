@@ -8,7 +8,14 @@ license = "MIT OR Apache-2.0"
 publish.workspace = true
 
 # Wire protocol: message enums, postcard codecs, versioning. Keep dependency-light
-# and no_std-friendly where practical (01-architecture.md).
+# and no_std-friendly where practical (01-architecture.md). Only serde (derive) +
+# postcard (alloc) + thiserror — nothing heavy may leak in here; CI's
+# dep-direction job fails the build otherwise. (serde's workspace definition
+# keeps default features on; a member-level `default-features = false` would be
+# ignored by Cargo's workspace-dep feature merging, so we inherit as-is — the
+# crate's own code stays alloc-only-friendly regardless.)
 [dependencies]
+serde.workspace = true
+postcard.workspace = true
+thiserror.workspace = true
 
-[dev-dependencies]

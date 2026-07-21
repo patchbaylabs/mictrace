@@ -276,6 +276,24 @@ pub fn card_tints<'a>(
     best
 }
 
+/// Client-mode card tints (TODO M4.8, spec/05 §5.2's client-mode design
+/// decision): the mirror's `StateSnapshot::alerts` are wire
+/// `proto::AlertEvent`s, converted back to the real `alerts::AlertEvent`
+/// (`mictrace_core::wire::alert_event_from_proto`) so [`card_tints`]'s
+/// existing, tested logic is reused verbatim rather than duplicated
+/// against the wire shape — an event whose `kind`/`status` this build
+/// doesn't recognize (a future wire variant) is skipped, same "never guess"
+/// convention `alert_event_from_proto` itself documents.
+pub fn network_card_tints(alerts: &[mictrace_proto::AlertEvent]) -> HashMap<u32, AlertTint> {
+    card_tints(
+        alerts
+            .iter()
+            .filter_map(mictrace_core::wire::alert_event_from_proto)
+            .collect::<Vec<_>>()
+            .iter(),
+    )
+}
+
 /// Sidebar badge count (spec/05 §5.8: "Sidebar tab with badge count") —
 /// alerts still needing operator attention, i.e. `Active` only. An `Acked`
 /// alert has already been seen and handled and a `Dismissed` one was
@@ -423,6 +441,56 @@ pub fn build_alert_rows<'a>(
         })
         .collect();
     rows.sort_by_key(|r| std::cmp::Reverse(r.id));
+    rows
+}
+
+/// Client-mode alerts-panel rows (TODO M4.8, spec/05 §5.2's design
+/// decision: "Alerts panel from the mirror's alerts"). Converts the
+/// mirror's wire `proto::AlertEvent`s/`proto::ChannelSnapshot`s back to the
+/// real `alerts::AlertEvent`/`project::ChannelEntry` (`mictrace_core::
+/// wire`'s reverse conversions) so [`build_alert_rows`]'s existing, tested
+/// row-building logic is reused verbatim — client mode has no local FD
+/// event capture buffer (spec/08 §8.10 is a server-mode-only concept, TODO
+/// M4.8's scope cut), so `fd_capture` is always `None` on every row here
+/// (an empty `fd_captures` map). An event whose `kind`/`status` this build
+/// doesn't recognize is skipped, same convention [`network_card_tints`]
+/// follows.
+///
+/// `mark_allowed` is TODO M4.9's affordance-gating heuristic
+/// (`mictrace_server::net::client_session::DenialState::mark_allowed`,
+/// spec/03 §3.6): `false` once this connection has seen at least one
+/// `Event::Denied { permission: Mark, .. }`. ANDed straight into `ackable`
+/// — the exact field [`show`] already uses to hide the ack/dismiss buttons
+/// on a row Ack/Dismiss isn't legal for (an already-resolved alert), so a
+/// mark-denied connection reuses that same hide-don't-disable mechanism
+/// rather than needing new UI in [`show`] for this.
+pub fn build_network_alert_rows(
+    alerts: &[mictrace_proto::AlertEvent],
+    channels: &[mictrace_proto::ChannelSnapshot],
+    now: SampleTime,
+    sample_rate: u32,
+    mark_allowed: bool,
+) -> Vec<AlertRowVm> {
+    let core_events: Vec<mictrace_core::alerts::AlertEvent> = alerts
+        .iter()
+        .filter_map(mictrace_core::wire::alert_event_from_proto)
+        .collect();
+    let core_channels: Vec<ChannelEntry> = channels
+        .iter()
+        .map(mictrace_core::wire::channel_entry_from_proto)
+        .collect();
+    let mut rows = build_alert_rows(
+        core_events.iter(),
+        &core_channels,
+        now,
+        sample_rate,
+        &HashMap::new(),
+    );
+    if !mark_allowed {
+        for row in &mut rows {
+            row.ackable = false;
+        }
+    }
     rows
 }
 
@@ -883,5 +951,153 @@ mod tests {
         assert_eq!(format_age(Duration::from_secs(45)), "45s");
         assert_eq!(format_age(Duration::from_secs(134)), "2m14s");
         assert_eq!(format_age(Duration::from_secs(3723)), "1h02m");
+    }
+
+    // --- TODO M4.8: client-mode (wire-typed) alerts view-model tests ------
+
+    fn wire_alert(
+        id: u64,
+        kind: mictrace_proto::AlertKind,
+        channel: u16,
+        status: mictrace_proto::AlertStatus,
+    ) -> mictrace_proto::AlertEvent {
+        mictrace_proto::AlertEvent::new(
+            id,
+            kind,
+            channel,
+            0,
+            72.0,
+            mictrace_proto::TimeRange::new(0, 480_000),
+            mictrace_proto::LikelyCause::Unknown,
+            status,
+        )
+    }
+
+    #[test]
+    fn network_card_tints_matches_the_server_mode_tint_for_the_same_alert() {
+        let wire = vec![wire_alert(
+            1,
+            mictrace_proto::AlertKind::Fd,
+            2,
+            mictrace_proto::AlertStatus::Active,
+        )];
+        let tints = network_card_tints(&wire);
+        assert_eq!(tints.get(&2), Some(&AlertTint::Fd));
+    }
+
+    #[test]
+    fn network_card_tints_only_tints_active_alerts_like_server_mode_does() {
+        let wire = vec![wire_alert(
+            1,
+            mictrace_proto::AlertKind::Peak,
+            2,
+            mictrace_proto::AlertStatus::Acked {
+                by: "someone".into(),
+            },
+        )];
+        let tints = network_card_tints(&wire);
+        assert!(tints.is_empty());
+    }
+
+    #[test]
+    fn network_card_tints_skips_a_battery_and_lowrf_alert_same_as_server_mode() {
+        let wire = vec![wire_alert(
+            1,
+            mictrace_proto::AlertKind::Battery,
+            2,
+            mictrace_proto::AlertStatus::Active,
+        )];
+        assert!(network_card_tints(&wire).is_empty());
+    }
+
+    fn wire_channels() -> Vec<mictrace_proto::ChannelSnapshot> {
+        vec![mictrace_proto::ChannelSnapshot::new(
+            2,
+            "Ben".into(),
+            mictrace_proto::CheckState::Unchecked,
+        )]
+    }
+
+    #[test]
+    fn build_network_alert_rows_joins_channel_name_and_computes_age() {
+        let wire = vec![wire_alert(
+            9,
+            mictrace_proto::AlertKind::Fd,
+            2,
+            mictrace_proto::AlertStatus::Active,
+        )];
+        let rows = build_network_alert_rows(&wire, &wire_channels(), 480_000, 48_000, true);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, 9);
+        assert!(rows[0].channel_label.contains("Ben"));
+        assert_eq!(rows[0].age, Duration::from_secs(10));
+        assert!(rows[0].ackable);
+        // Client mode never has a local FD capture buffer (spec/08 §8.10
+        // is server-mode-only) -- even an `AlertKind::Fd` row reads `None`.
+        assert_eq!(rows[0].fd_capture, None);
+    }
+
+    #[test]
+    fn build_network_alert_rows_sorts_newest_first_like_server_mode() {
+        let wire = vec![
+            wire_alert(
+                1,
+                mictrace_proto::AlertKind::Peak,
+                2,
+                mictrace_proto::AlertStatus::Active,
+            ),
+            wire_alert(
+                5,
+                mictrace_proto::AlertKind::Silence,
+                2,
+                mictrace_proto::AlertStatus::Active,
+            ),
+        ];
+        let rows = build_network_alert_rows(&wire, &wire_channels(), 0, 48_000, true);
+        assert_eq!(rows[0].id, 5);
+        assert_eq!(rows[1].id, 1);
+    }
+
+    #[test]
+    fn build_network_alert_rows_dismissed_and_cleared_are_not_ackable() {
+        let wire = vec![
+            wire_alert(
+                1,
+                mictrace_proto::AlertKind::Peak,
+                2,
+                mictrace_proto::AlertStatus::Dismissed { by: "x".into() },
+            ),
+            wire_alert(
+                2,
+                mictrace_proto::AlertKind::Peak,
+                2,
+                mictrace_proto::AlertStatus::Cleared,
+            ),
+        ];
+        let rows = build_network_alert_rows(&wire, &wire_channels(), 0, 48_000, true);
+        assert!(rows.iter().all(|r| !r.ackable));
+    }
+
+    /// TODO M4.9: `mark_allowed = false` (this connection has already seen
+    /// a mark denial) must hide ack/dismiss on every row, even one that
+    /// would otherwise be `ackable` (`Active`) — the affordance-gating
+    /// heuristic overrides the lifecycle-based `ackable` computation, it
+    /// doesn't just add to it.
+    #[test]
+    fn build_network_alert_rows_mark_denied_hides_ack_dismiss_on_every_row() {
+        let wire = vec![wire_alert(
+            1,
+            mictrace_proto::AlertKind::Peak,
+            2,
+            mictrace_proto::AlertStatus::Active,
+        )];
+        let allowed = build_network_alert_rows(&wire, &wire_channels(), 0, 48_000, true);
+        assert!(allowed[0].ackable, "sanity: allowed when mark is granted");
+
+        let denied = build_network_alert_rows(&wire, &wire_channels(), 0, 48_000, false);
+        assert!(
+            !denied[0].ackable,
+            "must hide ack/dismiss once mark is denied"
+        );
     }
 }
