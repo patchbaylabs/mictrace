@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,6 +30,7 @@ use mictrace_server::latency::{self, LatencyResult};
 
 use crate::alerts_panel::{self, AlertSoundSettings};
 use crate::cli::CliOptions;
+use crate::connect_window;
 use crate::keymap::{command_for_key, UiCommand};
 use crate::ltc_window::{build_ltc_readout, digit_segments, LtcReadoutState, SEGMENT_ENDPOINTS};
 use crate::network_settings;
@@ -630,6 +632,8 @@ struct WindowSizes {
     /// means this one gets resized far more than the others; the default is
     /// just a sane starting point, same as every other entry here.
     big_ltc: egui::Vec2,
+    /// Connect window (spec/05 §5.1, TODO M4.4).
+    connect: egui::Vec2,
 }
 
 impl Default for WindowSizes {
@@ -644,6 +648,7 @@ impl Default for WindowSizes {
             settings: egui::vec2(460.0, 420.0),
             diagnostics: egui::vec2(520.0, 460.0),
             big_ltc: egui::vec2(560.0, 220.0),
+            connect: egui::vec2(520.0, 480.0),
         }
     }
 }
@@ -936,6 +941,54 @@ pub struct MictraceApp {
     /// can't call `&mut self`, so queue and apply next frame" shape as
     /// `pending_marked_events`/`pending_range_export`.
     pending_network_actions: Arc<Mutex<Vec<crate::network_settings::NetworkAction>>>,
+    /// Connect window toggle (spec/05 §5.1, TODO M4.4) — same plain-`bool`
+    /// shape as `show_settings`/`show_diagnostics`.
+    show_connect_window: bool,
+    /// Live mDNS browse (spec/03 §3.1), owned directly on `self` and polled
+    /// from `&mut self` context (`connect_window::MdnsBrowser`'s own doc
+    /// comment covers why, not from inside the deferred viewport closure) —
+    /// `Some` for exactly as long as `show_connect_window` is `true`.
+    mdns_browser: Option<crate::connect_window::MdnsBrowser>,
+    /// This client's persisted TOFU server store (spec/03 §3.1) — loaded
+    /// once at startup, same "long-lived handle, session or no session"
+    /// convention as `paired_clients`. `client_session::resolve_verifier`
+    /// reads it to decide pinned-vs-first-use per connect attempt; a
+    /// successful first pairing writes back into it.
+    client_tofu_store: mictrace_server::net::tofu::TofuStore,
+    /// Set once at startup if this client's own mutual-TLS identity
+    /// (`client_identity.pem`) failed to load — shown in the Connect window
+    /// so a technician sees *why* every connect attempt fails, rather than
+    /// a generic error each time. `mictrace_server::net::client::
+    /// ClientIdentity::load_or_generate` is re-probed (not cached) on every
+    /// actual connect attempt (`start_client_connect`) since it's a cheap
+    /// file read + self-sign, not because this cached error is unreliable.
+    client_identity_error: Option<String>,
+    /// The single active outbound connection (spec/03 §3.1, TODO M4.4 —
+    /// "one active ClientSession at a time; opening a new connection drops
+    /// the old"). Replacing this field with a new session drops (and
+    /// gracefully tears down, `ClientSession`'s `Drop` impl) whatever was
+    /// here before; `None` means never connected, or the operator hit
+    /// Disconnect/Dismiss.
+    client_session: Option<mictrace_server::net::client_session::ClientSession>,
+    /// The Connect window's manual `host:port` text field — `Arc<Mutex<>>`
+    /// so its deferred-viewport closure can edit it directly via the mutex
+    /// guard (`audio_settings`'s established convention for a deferred
+    /// viewport's own simple text state), no action-queueing needed for a
+    /// plain keystroke.
+    connect_manual_text: Arc<Mutex<String>>,
+    /// The Connect window's pairing-code entry field — same direct-mutation
+    /// convention as `connect_manual_text`.
+    connect_pairing_code_input: Arc<Mutex<String>>,
+    /// The Connect window's last connect-attempt error (a manual-entry
+    /// parse/DNS-resolution failure, or `ClientSession::connect` itself
+    /// failing) — set by `apply_pending_connect_actions`/
+    /// `start_client_connect`, cleared at the start of the next attempt.
+    connect_error: Arc<Mutex<Option<String>>>,
+    /// The Connect window's queued Connect/SubmitPairingCode/Disconnect
+    /// clicks (`connect_window::ConnectAction`) — same "deferred viewport
+    /// can't call `&mut self`, so queue and apply next frame" shape as
+    /// `pending_network_actions`.
+    pending_connect_actions: Arc<Mutex<Vec<crate::connect_window::ConnectAction>>>,
 }
 
 /// Ids are 0-indexed to match `Patch`/`EngineTick`/`MeterFrame`, which all
@@ -1066,6 +1119,27 @@ impl MictraceApp {
         // why that's an acceptable, self-healing failure mode here, unlike
         // the TLS identity's hard error).
         let paired_clients = mictrace_server::net::pairing::PairedClientsStore::load_or_default();
+        // Loaded once, independent of session state — the Connect window
+        // (TODO M4.4) must work whether or not a *local* audio session
+        // (and therefore a `NetworkServer`) is running, since it's about
+        // this instance connecting *out* to some other server, an
+        // orthogonal concern. A missing/corrupt persisted file just starts
+        // empty (`TofuStore::load_or_default`'s doc comment covers the same
+        // self-healing rationale `PairedClientsStore`'s does).
+        let client_tofu_store = mictrace_server::net::tofu::TofuStore::load_or_default();
+        // Probed once here purely to have something to show in the Connect
+        // window before the operator's first connect attempt; the actual
+        // identity used for each connection is freshly loaded again at
+        // that point (`start_client_connect`'s doc comment covers why: it's
+        // cheap, and avoids needing a `Clone` impl for a private-key type).
+        let client_identity_error =
+            match mictrace_server::net::client::ClientIdentity::load_or_generate() {
+                Ok(_) => None,
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to load/generate client TLS identity; outbound connections disabled");
+                    Some(err.to_string())
+                }
+            };
 
         Self {
             devices,
@@ -1078,6 +1152,15 @@ impl MictraceApp {
             network_error: None,
             paired_clients,
             pending_network_actions: Arc::new(Mutex::new(Vec::new())),
+            show_connect_window: false,
+            mdns_browser: None,
+            client_tofu_store,
+            client_identity_error,
+            client_session: None,
+            connect_manual_text: Arc::new(Mutex::new(String::new())),
+            connect_pairing_code_input: Arc::new(Mutex::new(String::new())),
+            connect_error: Arc::new(Mutex::new(None)),
+            pending_connect_actions: Arc::new(Mutex::new(Vec::new())),
             show_diagnostics: false,
             show_patch_editor: false,
             show_settings: false,
@@ -1494,9 +1577,15 @@ impl MictraceApp {
                     // clock alone is the placeholder.
                     let clock: Arc<dyn mictrace_server::net::ClockSource> =
                         Arc::new(mictrace_server::net::PlaceholderClock::default());
+                    // No show/project-name concept exists yet (TODO M4.4's
+                    // scope note) — the mDNS `name` TXT record and instance
+                    // name are the machine hostname until one does.
+                    let server_name = mictrace_server::net::mdns::local_display_name();
                     match mictrace_server::net::NetworkServer::spawn(
                         config,
                         identity,
+                        &server_name,
+                        channel_count as u16,
                         sample_rate,
                         clock,
                         self.paired_clients.clone(),
@@ -2061,6 +2150,10 @@ impl MictraceApp {
                 self.show_big_ltc = false;
                 return;
             }
+            UiCommand::CloseConnectWindow => {
+                self.show_connect_window = false;
+                return;
+            }
             // Closing a scrub window leaves the shared transport wherever it
             // was mid-scrub (spec/05 §5.4: one replay cursor for every
             // listener) — without snapping back to LIVE here, audio would
@@ -2131,6 +2224,7 @@ impl MictraceApp {
             | UiCommand::CloseDiagnostics
             | UiCommand::CloseSettings
             | UiCommand::CloseBigLtcWindow
+            | UiCommand::CloseConnectWindow
             | UiCommand::CloseWaveformWindow(_)
             | UiCommand::ResetDiagnosticsCounters
             | UiCommand::ToggleSoloMode
@@ -2283,6 +2377,130 @@ impl MictraceApp {
                         server.pending_pairings().cancel(id);
                     }
                 }
+            }
+        }
+    }
+
+    /// Drains the Connect window's queued Connect/SubmitPairingCode/
+    /// Disconnect clicks (`connect_window::show`'s doc comment) and applies
+    /// each — same unconditional-every-frame-regardless-of-window-open
+    /// shape as `apply_pending_network_actions`.
+    fn apply_pending_connect_actions(&mut self) {
+        let actions: Vec<crate::connect_window::ConnectAction> = std::mem::take(
+            &mut *self
+                .pending_connect_actions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()),
+        );
+        if actions.is_empty() {
+            return;
+        }
+        for action in actions {
+            match action {
+                crate::connect_window::ConnectAction::Connect {
+                    addr,
+                    name_hint,
+                    advertised_fingerprint_hex,
+                } => {
+                    self.start_client_connect(addr, name_hint, advertised_fingerprint_hex);
+                }
+                crate::connect_window::ConnectAction::ConnectManualText(text) => {
+                    self.start_client_connect_from_manual_text(&text);
+                }
+                crate::connect_window::ConnectAction::SubmitPairingCode(code) => {
+                    if let Some(session) = &self.client_session {
+                        session.submit_pairing_code(code);
+                    }
+                }
+                crate::connect_window::ConnectAction::Disconnect => {
+                    // Dropping the session is disconnecting (`ClientSession`'s
+                    // own doc comment) — its `Drop` impl gracefully closes
+                    // the connection and tears down its runtime.
+                    self.client_session = None;
+                }
+            }
+        }
+    }
+
+    /// Resolves manual `host:port` text (`connect_window::parse_manual_target`'s
+    /// pure format validation) into a real `SocketAddr` via blocking DNS
+    /// resolution, then hands off to `start_client_connect`. Blocking the
+    /// UI thread briefly for a manual-entry DNS lookup is the same
+    /// established tradeoff as `NetworkServer::shutdown`/`ClientSession`'s
+    /// `Drop` impl blocking briefly elsewhere in this app — a technician
+    /// clicking Connect expects a short pause, not a frozen window forever.
+    fn start_client_connect_from_manual_text(&mut self, text: &str) {
+        let set_error = |this: &mut Self, message: String| {
+            *this.connect_error.lock().unwrap_or_else(|p| p.into_inner()) = Some(message);
+        };
+        let (host, port) = match crate::connect_window::parse_manual_target(text) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                set_error(self, err);
+                return;
+            }
+        };
+        use std::net::ToSocketAddrs;
+        match (host.as_str(), port).to_socket_addrs() {
+            Ok(mut addrs) => match addrs.next() {
+                Some(addr) => self.start_client_connect(addr, None, None),
+                None => set_error(self, format!("could not resolve \"{host}\" to an address")),
+            },
+            Err(err) => set_error(self, format!("could not resolve \"{host}\": {err}")),
+        }
+    }
+
+    /// Builds a fresh `ClientSession` for `addr`, replacing (and thereby
+    /// dropping/disconnecting) whatever session was already there — spec/03
+    /// §3.1's "one active ClientSession at a time." `advertised_fingerprint_hex`
+    /// is `None` for a manual connection (always trust-on-first-use, TODO
+    /// M4.4's doc-noted "manual connections have no advertised cert")
+    /// or `Some` from an mDNS row's `cert` TXT value
+    /// (`client_session::resolve_verifier` decides pinned-vs-first-use).
+    fn start_client_connect(
+        &mut self,
+        addr: SocketAddr,
+        name_hint: Option<String>,
+        advertised_fingerprint_hex: Option<String>,
+    ) {
+        *self.connect_error.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        // Freshly loaded per attempt rather than cached on `self`: this
+        // codebase's `ClientIdentity`/`TlsIdentity` deliberately don't
+        // implement `Clone` (the private-key type they wrap doesn't, to
+        // discourage careless copies of key material — `tls_identity.rs`'s
+        // doc comment), and each new `ClientSession` needs to own its own
+        // identity. Re-reading the persisted keypair is a cheap file read +
+        // self-sign, not a meaningful cost per connect click.
+        let identity = match mictrace_server::net::client::ClientIdentity::load_or_generate() {
+            Ok(identity) => identity,
+            Err(err) => {
+                tracing::warn!(error = %err, "client TLS identity unavailable; cannot connect");
+                *self.connect_error.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Some(format!("client identity unavailable: {err}"));
+                return;
+            }
+        };
+        let verifier = Arc::new(mictrace_server::net::client_session::resolve_verifier(
+            advertised_fingerprint_hex.as_deref(),
+            &self.client_tofu_store,
+        ));
+        let display_name = mictrace_server::net::mdns::local_display_name();
+        match mictrace_server::net::client_session::ClientSession::connect(
+            addr,
+            identity,
+            verifier,
+            Some(self.client_tofu_store.clone()),
+            display_name,
+            name_hint,
+            mictrace_proto::PROTO_VER,
+        ) {
+            // Assigning over `self.client_session` drops whatever
+            // `ClientSession` was already there (this method's doc
+            // comment).
+            Ok(session) => self.client_session = Some(session),
+            Err(err) => {
+                *self.connect_error.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Some(err.to_string());
             }
         }
     }
@@ -3679,6 +3897,9 @@ impl eframe::App for MictraceApp {
         // Settings→Network's Revoke/permission-edit/Cancel-pending clicks
         // (see `pending_network_actions`'s doc comment).
         self.apply_pending_network_actions();
+        // The Connect window's Connect/SubmitPairingCode/Disconnect clicks
+        // (see `pending_connect_actions`'s doc comment).
+        self.apply_pending_connect_actions();
         self.poll_latency_test();
         if self.latency_test_requested.swap(false, Ordering::Relaxed) {
             self.run_latency_test();
@@ -3771,6 +3992,19 @@ impl eframe::App for MictraceApp {
                 }
                 if ui.button("Settings").clicked() {
                     self.show_settings = !self.show_settings;
+                }
+                // Connect window (spec/03 §3.1, TODO M4.4): mDNS browse +
+                // manual host:port entry to reach *another* server as a
+                // client — orthogonal to whether this instance's own
+                // server-mode session is running.
+                let connect_label = match self.client_session.as_ref().map(|s| s.state()) {
+                    Some(mictrace_server::net::client_session::ClientSessionState::Connected {
+                        ..
+                    }) => "Connect (connected)".to_string(),
+                    _ => "Connect".to_string(),
+                };
+                if ui.button(connect_label).clicked() {
+                    self.show_connect_window = !self.show_connect_window;
                 }
                 // Sidebar tab toggle + badge count (spec/05 §5.8). Fill
                 // color carries the "has active alerts" state rather than an
@@ -4033,6 +4267,113 @@ impl eframe::App for MictraceApp {
             );
         }
 
+        // Connect window (spec/03 §3.1, TODO M4.4). The mDNS browser is a
+        // real live handle (`connect_window::MdnsBrowser`'s own doc
+        // comment) — owned and polled here in `&mut self` context, never
+        // handed into the deferred viewport closure below; only its
+        // `rows()` snapshot crosses that boundary, same convention as
+        // `network_paired`/`network_pending` above.
+        if self.show_connect_window {
+            if self.mdns_browser.is_none() {
+                match crate::connect_window::MdnsBrowser::start() {
+                    Ok(browser) => self.mdns_browser = Some(browser),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed to start mDNS browser; manual host:port entry still works");
+                    }
+                }
+            }
+            if let Some(browser) = self.mdns_browser.as_mut() {
+                browser.poll();
+            }
+        } else if self.mdns_browser.is_some() {
+            // Dropping stops browsing (`MdnsBrowser`'s `Drop` impl).
+            self.mdns_browser = None;
+        }
+
+        if self.show_connect_window {
+            let rows = self
+                .mdns_browser
+                .as_ref()
+                .map(|b| b.rows())
+                .unwrap_or_default();
+            let session_state = self.client_session.as_ref().map(|s| s.state());
+            let manual_text = self.connect_manual_text.clone();
+            let pairing_code_input = self.connect_pairing_code_input.clone();
+            // A live connect-attempt error takes priority; absent one, fall
+            // back to the startup identity probe (`client_identity_error`'s
+            // doc comment) so a technician sees *why* every attempt is
+            // about to fail before they even click Connect once.
+            let connect_error = self
+                .connect_error
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+                .or_else(|| {
+                    self.client_identity_error
+                        .as_ref()
+                        .map(|err| format!("client identity unavailable: {err}"))
+                });
+            let pending_connect_actions = self.pending_connect_actions.clone();
+            let pending = self.pending_ui_commands.clone();
+            let window_sizes = self.window_sizes.clone();
+            let initial_size = window_sizes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .connect;
+            ctx.show_viewport_deferred(
+                egui::ViewportId::from_hash_of("connect"),
+                egui::ViewportBuilder::default()
+                    .with_title("Connect")
+                    .with_inner_size(initial_size),
+                move |ui, _class| {
+                    let ctx = ui.ctx().clone();
+                    if let Some(rect) = ctx.input(|i| i.viewport().inner_rect) {
+                        window_sizes
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .connect = rect.size();
+                    }
+                    if ctx.input(|i| i.viewport().close_requested()) {
+                        pending
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push(UiCommand::CloseConnectWindow);
+                        ctx.request_repaint_of(egui::ViewportId::ROOT);
+                    }
+                    // A browse row can arrive on its own timer, independent
+                    // of any input in this window — same "keep a passive-
+                    // monitoring window live" rationale as Diagnostics'
+                    // own `request_repaint_after`.
+                    ctx.request_repaint_after(Duration::from_millis(500));
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let mut manual_guard =
+                            manual_text.lock().unwrap_or_else(|p| p.into_inner());
+                        let mut code_guard =
+                            pairing_code_input.lock().unwrap_or_else(|p| p.into_inner());
+                        let actions = connect_window::show(
+                            ui,
+                            &rows,
+                            &mut manual_guard,
+                            session_state.as_ref(),
+                            &mut code_guard,
+                            connect_error.as_deref(),
+                        );
+                        if !actions.is_empty() {
+                            pending_connect_actions
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .extend(actions);
+                            // Applied next `ui()` pass
+                            // (`apply_pending_connect_actions`) — same
+                            // prompt-a-root-repaint convention as every
+                            // other deferred-viewport click queued here.
+                            ctx.request_repaint_of(egui::ViewportId::ROOT);
+                        }
+                    });
+                },
+            );
+        }
+
         if self.show_big_ltc {
             let pending = self.pending_ui_commands.clone();
             let window_sizes = self.window_sizes.clone();
@@ -4134,6 +4475,14 @@ impl eframe::App for MictraceApp {
                     .as_ref()
                     .map(|err| format!("QUIC server failed to start: {err}"))
             };
+            // mDNS announce status (spec/03 §3.1, TODO M4.4) — same
+            // "session-scoped, no session running is an honest status, not
+            // an error" convention as `network_clients` above.
+            let mdns_status = self
+                .audio
+                .as_ref()
+                .and_then(|session| session.network.as_ref())
+                .map(|server| server.mdns_status());
             // Snapshot rather than hand over the live `OccupancyHistory`
             // handle: this closure may repaint on its own timer independent
             // of `update()`'s next `refresh_diagnostics_stats()` call, and a
@@ -4303,6 +4652,26 @@ impl eframe::App for MictraceApp {
                         }
                         if let Some(status) = &network_status {
                             ui.small(status);
+                        }
+                        match &mdns_status {
+                            Some(mictrace_server::net::mdns::MdnsStatus::Announced {
+                                name,
+                                port,
+                            }) => {
+                                ui.small(format!("mDNS: announced as \"{name}\" on port {port}"));
+                            }
+                            Some(mictrace_server::net::mdns::MdnsStatus::Failed(err)) => {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(255, 179, 0),
+                                    format!(
+                                        "mDNS announce failed: {err} (manual host:port entry still \
+                                         works)"
+                                    ),
+                                );
+                            }
+                            None => {
+                                ui.small("mDNS: — (no session running)");
+                            }
                         }
                         ui.separator();
 

@@ -18,12 +18,30 @@
 //!   ([`pairing::PairedClientsStore`]) and the ephemeral pending-pairing
 //!   table ([`pairing::PendingPairings`]) — spec/03 §3.1/§3.6, TODO M4.3.
 //! - [`client`] / [`tofu`] — client-side connection helper and TOFU
-//!   server-pinning store (TODO M4.3); consumed today only by this crate's
-//!   own loopback tests, see `client`'s module doc comment.
+//!   server-pinning store (TODO M4.3); low-level building blocks
+//!   `client_session` (and this crate's own loopback tests) build on.
+//! - [`client_session`] — [`client_session::ClientSession`] (TODO M4.4):
+//!   the client-side connect→pair→`Welcome` state machine
+//!   `mictrace-desktop`'s Connect window drives.
+//! - [`mdns`] — [`mdns::MdnsAnnounce`] (TODO M4.4): server-side
+//!   `_mictrace._udp.local.` mDNS announce, plus the TXT-record build/parse
+//!   helpers the Connect window's browse UI shares.
 //! - [`registry`] — connected-client bookkeeping ([`ClientRegistry`]),
 //!   readable from outside the runtime, plus the datagram send path.
 //! - [`connection`] — per-connection task: handshake, pairing gate,
 //!   `Ping`/`Pong`, command dispatch stub.
+//!
+//! ## M4.4 scope
+//! - The server registers an mDNS announce (spec/03 §3.1) when
+//!   [`NetworkServer::spawn`] runs and unregisters it in
+//!   [`NetworkServer::shutdown`] — see `mdns`'s module doc comment. A
+//!   registration failure is logged and surfaced via
+//!   [`NetworkServer::mdns_status`], never fatal to the session (same
+//!   convention as a QUIC bind failure, TODO M4.2).
+//! - [`client_session::ClientSession`] proves the client side of the
+//!   handshake/pairing dance end to end and gives an operator a real
+//!   "Connect" flow, but everything past `Welcome` is still just logged —
+//!   state-sync/meters/audio consumption is M4.5/M4.8's job.
 //!
 //! ## M4.3 scope
 //! - Pairing gates every connection between the `proto_ver` check and
@@ -51,9 +69,11 @@
 //!   engine tick clock — M4.7's job, see that trait's doc comment.
 
 pub mod client;
+pub mod client_session;
 pub mod connection;
 pub mod error;
 pub mod identity;
+pub mod mdns;
 pub mod pairing;
 pub(crate) mod peer_cert;
 pub(crate) mod persist;
@@ -151,6 +171,11 @@ pub struct NetworkServer {
     registry: ClientRegistry,
     pending_pairings: pairing::PendingPairings,
     local_addr: SocketAddr,
+    /// `None` when registration failed at spawn time — see `mdns_error`
+    /// for why, surfaced together as [`mdns::MdnsStatus`] via
+    /// [`mdns_status`](Self::mdns_status).
+    mdns: Option<mdns::MdnsAnnounce>,
+    mdns_error: Option<String>,
 }
 
 impl NetworkServer {
@@ -166,9 +191,19 @@ impl NetworkServer {
     /// app startup, like `identity` — see that store's doc comment for
     /// why it outlives any one session) that every connection task on this
     /// server consults for the M4.3 pairing gate.
+    ///
+    /// `server_name`/`channel_count` (TODO M4.4) feed the mDNS `name`/`chn`
+    /// TXT records (spec/03 §3.1) — captured once here, not live-updated
+    /// for the rest of the session (`mdns`'s module doc comment's "scope
+    /// cut"). `server_name` is presently always the machine hostname
+    /// (`mdns::local_display_name`) — there's no show/project-name concept
+    /// yet for a real caller to pass instead, see that function's doc
+    /// comment.
     pub fn spawn(
         config: NetworkConfig,
         identity: &ServerIdentity,
+        server_name: &str,
+        channel_count: u16,
         sample_rate: u32,
         clock: Arc<dyn ClockSource>,
         paired: PairedClientsStore,
@@ -216,13 +251,46 @@ impl NetworkServer {
         runtime.spawn(accept_loop(endpoint.clone(), registry.clone(), ctx));
 
         tracing::info!(%local_addr, "QUIC server listening");
+
+        // Best-effort mDNS announce (spec/03 §3.1, TODO M4.4) — a failure
+        // here (no multicast on this network, a sandboxed environment)
+        // never blocks or tears down the QUIC server that's already
+        // listening above; see `mdns`'s module doc comment.
+        let (mdns, mdns_error) = match mdns::MdnsAnnounce::start(
+            server_name,
+            local_addr.port(),
+            channel_count,
+            &identity.fingerprint_hex(),
+        ) {
+            Ok(announce) => (Some(announce), None),
+            Err(err) => {
+                tracing::warn!(error = %err, "mDNS announce failed; server still reachable via manual host:port entry");
+                (None, Some(err.to_string()))
+            }
+        };
+
         Ok(Self {
             runtime,
             endpoint,
             registry,
             pending_pairings,
             local_addr,
+            mdns,
+            mdns_error,
         })
+    }
+
+    /// This session's mDNS announce status (TODO M4.4) — what
+    /// `mictrace-desktop`'s Diagnostics window (spec/05 §5.1) shows.
+    pub fn mdns_status(&self) -> mdns::MdnsStatus {
+        match &self.mdns {
+            Some(announce) => announce.status(),
+            None => mdns::MdnsStatus::Failed(
+                self.mdns_error
+                    .clone()
+                    .unwrap_or_else(|| "unknown mDNS error".to_string()),
+            ),
+        }
     }
 
     /// The bound address — in particular the actual OS-assigned port when
@@ -254,6 +322,13 @@ impl NetworkServer {
     /// thread at session end, same convention as
     /// `capture::stop_all_on_this_thread`.
     pub fn shutdown(self) {
+        // Unregister the mDNS announce first (TODO M4.4) — best-effort/
+        // non-blocking (`MdnsAnnounce::stop`'s doc comment), so a client
+        // still mid-browse stops seeing this server as soon as possible,
+        // before the (bounded, up-to-`SHUTDOWN_GRACE`) QUIC teardown below.
+        if let Some(mdns) = self.mdns {
+            mdns.stop();
+        }
         self.endpoint.close(
             connection::close_code::SERVER_SHUTDOWN.into(),
             b"server shutting down",
