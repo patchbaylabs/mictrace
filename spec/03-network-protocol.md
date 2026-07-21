@@ -43,7 +43,7 @@ pairing-code trust (see § Security).
 | Meters/timeline | datagrams                    | S→C       | `MeterBatch` 30 Hz, `TimelineBatch` 1 Hz — loss-tolerant, latest-wins |
 | Waveform        | datagrams                    | S→C       | `WaveformBatch` ~60 col/s — quantized min/max columns, every channel  |
 | Audio           | datagrams                    | S→C       | Opus frames for that client's listen selection                        |
-| Replay audio    | uni stream per request       | S→C       | reliable bulk transfer for scrub/export (not latency-sensitive)       |
+| Replay audio    | uni stream per request       | S→C       | reliable bulk transfer for export + one-shot history backfill (not latency-sensitive) |
 
 Datagram payloads carry a `u32` sequence + `u64` sample-clock timestamp; receivers
 drop stale packets rather than reorder.
@@ -93,13 +93,87 @@ server's. Design, chosen for the 128-channel ceiling:
 - **Always on, all channels**: like `METERS`, waveform is view-level data every
   client gets (§3.6's "listen (always)") — no subscription machinery in v1.
 
+**Per-client replay transport (TODO M4.14)**: clients scrub the 300 s replay buffer
+with the exact server-mode UX (05 §5.3–5.4). Design:
+
+- **Wire**: `Command::Transport(TransportCommand)` (appended; `TransportCommand`
+  mirrors `mictrace_engine::transport::TransportCommand` — `Live`, `Seek(u64)`,
+  `JumpBack(u64)`, `JumpForward(u64)`, `TogglePlay` — the same
+  engine-type-mirroring convention `ListenSelection` uses). Listen-level
+  permission (§3.6 "listen (always)"): a client may only ever affect its own
+  ears. `Event::ReplayConfig { window_secs: u32 }` (appended) is sent immediately
+  after every `Welcome` so the client can size its history rings and scrub
+  geometry to the server's actual `--replay-seconds` window — retiring M4.7's
+  doc'd "Welcome doesn't carry that value" scope cut without amending `Welcome`'s
+  own bytes (existing goldens stay untouched).
+- **Server side — no engine-tick involvement**: each client's per-tap Opus encode
+  task (T3, 20 ms cadence, §3.4) owns a `mictrace_engine::transport::Transport`
+  instance (already a pure per-listener state machine). Wire `Transport` commands
+  are queued onto the tap (same drain-per-firing pattern as
+  `engine_thread::TransportControl`); each 20 ms firing drains them, plans the
+  frame (`Transport::tick`), and sources PCM accordingly: `Live` → the existing
+  tap-ring pop; `Replay { start }` → `ReplayReader::read_at` per channel of that
+  client's current `ListenSelection`, mixed with the same solo/multi-trim +
+  `soft_clip` semantics as the live tap; `Silence`/fades per the plan. The engine
+  tick thread is untouched — replay reads are the wait-free seqlock reads
+  `ReplayReader` already provides cross-thread (a torn read returns 0 samples ⇒
+  that frame reads silence, acceptable at the live edge).
+- **Replay audio rides the existing AUDIO datagram path** — same Opus encoder,
+  same seq space, same jitter buffer. Datagram `clock` stamping is unchanged
+  (server live clock): the header timestamps *when* the frame was sent, not what
+  transport position it plays; the client's scrub cursor comes from its mirror,
+  below.
+- **Client-side mirror, no server feedback in v1**: the client keeps its own
+  `Transport` mirror, driven by the same commands it sends, using the
+  `ClockEstimator`'s estimated server clock as `live_edge`; the scrub bar renders
+  from the mirror (cursor extrapolates at `sample_rate` while playing). The
+  server never reports transport state back — client and server can drift by at
+  most clock-estimate error (cosmetic; the audio itself is authoritative). A
+  `TransportState` event remains a plausible later addition if it ever matters.
+
+**Replay bulk transfer + history backfill (TODO M4.15)** — the §3.2 table's
+"Replay audio: uni stream per request" row, the first uni streams in the
+protocol:
+
+- **Framing**: every server→client uni stream starts with a 4-byte LE `u32`
+  length prefix + postcard `UniStreamHeader` (new `#[non_exhaustive]` proto
+  enum), then a raw payload the header describes. Two v1 kinds:
+  - `ReplayAudio { channel: ChannelId, start: u64, samples: u64, sample_rate: u32 }`
+    — payload is `samples` raw **i16 LE mono** samples (the replay ring's native
+    format — lossless for export, unlike the Opus listen path). Sent in response
+    to `Command::RequestReplay { channel, range }`: the server clamps the range
+    to the ring's `valid_range`, reads via `ReplayReader` on a T3 task (never the
+    tick thread), and streams it; the header's `start`/`samples` reflect the
+    clamped truth. Worst case (full 300 s window) is ~28.8 MB — reliable,
+    flow-controlled, not latency-sensitive, exactly what the stream row was
+    reserved for. One in-flight request per channel per client; a newer request
+    for the same channel supersedes (server may cancel the stale stream).
+  - `HistoryBackfill { window_secs: u32 }` — payload is a postcard
+    `HistoryBackfillBody`: every channel's retained waveform columns (quantized
+    i8 pairs, §"Waveform streaming") and 1 Hz timeline points with their absolute
+    indices. Server-initiated once, right after `Welcome`/`ReplayConfig`, so a
+    late-joining client's cards/Timeline show the full retained history
+    immediately instead of filling over real time (~4.6 MB at the 128-channel
+    ceiling; retires M4.12's "starts flat" note). Client-side, backfill merges
+    under the live datagrams already arriving: datagram columns/points win on
+    index collision (they're newer or equal, and loss-tolerant freshness beats
+    a one-shot snapshot).
+- **Client receive**: one `accept_uni` loop per connection alongside the existing
+  datagram loop; each stream is fully consumed, decoded by header kind, and
+  routed (backfill → the network history rings; replay audio → the pending
+  export/request table). Unknown header kinds are drained and dropped
+  (forward-compat, same philosophy as `StateDelta`'s `Unknown`).
+- `RequestReplay` keeps its listen-level permission (§3.6) — replay audio is the
+  same monitoring data the client already hears live.
+
 ## 3.3 Message model (excerpt)
 
 ```rust
 // mictrace-proto, postcard on the wire, #[non_exhaustive] everywhere
 enum Command {                       // client → server
     Hello { proto_ver: u16, name: String, kind: ClientKind },        // desktop | ios
-    Listen(ListenSelection),          // solo/multi/replay + channel set
+    Listen(ListenSelection),          // solo/multi + channel set (replay position rides Transport)
+    Transport(TransportCommand),      // per-client scrub: Live/Seek/JumpBack/JumpForward/TogglePlay
     SetMicCheck { channel: ChannelId, state: CheckState },
     AddNote { target: NoteTarget, text: String },
     AckAlert { alert: AlertId, verdict: Ack | Dismiss },  // both persist as labels
@@ -119,6 +193,7 @@ enum Event {                         // server → client
     Meters(MeterBatch),              // datagram
     Timeline(TimelineBatch),         // datagram
     Waveform(WaveformBatch),         // datagram — quantized min/max columns (§3.2)
+    ReplayConfig { window_secs: u32 }, // right after Welcome: the server's replay window
     Ltc(LtcFrame),
     Alert(AlertEvent),
     Pong { t: u64, server_clock: u64 },
