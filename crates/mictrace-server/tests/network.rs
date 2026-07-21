@@ -1743,3 +1743,463 @@ async fn audio_datagram_clock_is_monotonic_and_advances_about_one_frame_per_send
         .expect("shutdown must not panic");
     engine_handle.stop();
 }
+
+// --- M4.8 reconnect-supervisor loopback tests (spec/03 §3.7, spec/07 §M4) -
+//
+// These simulate "server restart" the same way spec/03 §3.7 describes it:
+// shut a `NetworkServer` down and spawn a brand-new one bound to the exact
+// same port, reusing the exact same `ServerIdentity` (so the client's
+// TOFU-pinned fingerprint still matches — spec/03 §3.1's "known fingerprint
+// ⇒ straight to Welcome") and the same `PairedClientsStore` (so the
+// reconnect is silent, no re-pairing prompt).
+
+/// Mirrors `command_inbox`/`dispatch_listen`'s real production wiring
+/// (`mictrace-desktop::app::MictraceApp::dispatch_listen`) since this test
+/// crate has no `MictraceApp` of its own to drive that chokepoint: drains
+/// whatever `Command`s have arrived for `server` and applies any
+/// `Command::Listen` straight onto its `ClientAudioTaps`, exactly like the
+/// real desktop app's `drain_inbound_commands` -> `dispatch_command` ->
+/// `dispatch_listen` chain does.
+fn apply_inbound_listen_commands(server: &NetworkServer) {
+    for (client_id, command) in server.command_inbox().drain() {
+        if let Command::Listen(selection) = command {
+            server.audio_taps().set_listen(client_id, &selection);
+        }
+    }
+}
+
+/// The core TODO M4.8 / spec/07 §M4 acceptance: a client connected to a
+/// server that goes away (simulated restart: shut down, respawn a fresh
+/// `NetworkServer` on the identical port + identity) reaches `Connected`
+/// again well within the spec's "< 3 s" bound, and the *server-side* tap's
+/// `ListenSelection` — which only a real client resend after the fresh
+/// `Welcome` can have repopulated, since the restarted server's own
+/// `ClientAudioTaps` starts out completely empty — matches what the
+/// operator had selected before the outage (TODO M4.8's "restore
+/// selection" design decision).
+#[tokio::test]
+async fn reconnect_after_server_restart_reaches_connected_and_restores_selection() {
+    let identity = fresh_identity().expect("build test identity");
+    let store = PairedClientsStore::load_or_default_at(None);
+    let client_identity = fresh_client_identity();
+    store.pair(
+        client_identity.fingerprint_hex(),
+        "Reconnect Tester".to_string(),
+        ClientKind::Desktop,
+    );
+
+    let clock: Arc<dyn ClockSource> = Arc::new(PlaceholderClock::default());
+    let server1 = NetworkServer::spawn(
+        NetworkConfig {
+            port: 0,
+            ..NetworkConfig::default()
+        },
+        &identity,
+        "Test Server",
+        16,
+        48_000,
+        clock,
+        store.clone(),
+        ClientAudioTaps::new(240),
+    )
+    .expect("server1 must bind on an OS-chosen ephemeral port");
+    let port = server1.local_addr().port();
+
+    let tofu_store = TofuStore::load_or_default_at(None);
+    let verifier = Arc::new(resolve_verifier(None, &tofu_store));
+    let session = ClientSession::connect(
+        loopback_addr(&server1),
+        client_identity,
+        verifier,
+        Some(tofu_store),
+        "Reconnect Tester".into(),
+        Some("Test Server".into()),
+        PROTO_VER,
+    )
+    .expect("build client session");
+
+    wait_for_state(&session, |s| {
+        matches!(s, ClientSessionState::Connected { .. })
+    })
+    .await;
+
+    // Operator picks a solo selection before the outage.
+    let selection = mictrace_proto::ListenSelection::solo(11);
+    session.send_command(Command::Listen(selection.clone()));
+    let client1_id = wait_for_registered_client(&server1).await;
+    wait_until(TEST_TIMEOUT, || {
+        apply_inbound_listen_commands(&server1);
+        server1.audio_taps().listen_selection(client1_id) == Some(selection.clone())
+    })
+    .await;
+
+    // "Server restart": tear the old one down, bring up a fresh
+    // `NetworkServer` on the *same* port and identity (`server1.shutdown()`
+    // closes with `SERVER_SHUTDOWN` = close code 0 -- spec/03 §3.7's
+    // restart signal, TODO M4.8's `is_terminal_close_code`'s retryable
+    // case). The restarted server's `ClientAudioTaps` is deliberately a
+    // brand-new, empty one -- exactly what a real process restart would
+    // produce -- so the selection assertion below can only pass if the
+    // client actually resent `Command::Listen` after reconnecting, not
+    // because some old in-memory state survived.
+    let restart_started = Instant::now();
+    tokio::task::spawn_blocking(move || server1.shutdown())
+        .await
+        .expect("server1 shutdown must not panic");
+
+    let clock2: Arc<dyn ClockSource> = Arc::new(PlaceholderClock::default());
+    let server2 = NetworkServer::spawn(
+        NetworkConfig {
+            port,
+            ..NetworkConfig::default()
+        },
+        &identity,
+        "Test Server",
+        16,
+        48_000,
+        clock2,
+        store,
+        ClientAudioTaps::new(240),
+    )
+    .expect("server2 must rebind the same port");
+
+    // Generous relative to spec/07 §M4's "< 3 s" acceptance -- CI boxes can
+    // be slow, and this is a real backoff (250 ms) + a real QUIC handshake,
+    // not a zero-cost simulation. The actual elapsed time is logged either
+    // way so a real run's number is visible.
+    let state = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let state = session.state();
+            if matches!(
+                state,
+                ClientSessionState::Connected { .. } | ClientSessionState::Failed { .. }
+            ) {
+                return state;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("client session must reach Connected or Failed within 5s of the server restart");
+    let elapsed = restart_started.elapsed();
+    println!("M4.8 reconnect: reached {state:?} in {elapsed:?} after server restart");
+    assert!(
+        matches!(state, ClientSessionState::Connected { .. }),
+        "expected the client to reconnect after the server restart, got {state:?} after {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "reconnect took {elapsed:?}, expected well under spec/07 §M4's 3s (5s hard CI bound)"
+    );
+
+    // The restore-selection acceptance: the server-side tap only has this
+    // because the client resent `Command::Listen` right after the new
+    // `Welcome` (`run_once`'s doc comment) -- `server2`'s taps started
+    // empty.
+    let client2_id = wait_for_registered_client(&server2).await;
+    wait_until(TEST_TIMEOUT, || {
+        apply_inbound_listen_commands(&server2);
+        server2.audio_taps().listen_selection(client2_id) == Some(selection.clone())
+    })
+    .await;
+
+    tokio::task::spawn_blocking(move || drop(session))
+        .await
+        .expect("ClientSession drop must not panic");
+    tokio::task::spawn_blocking(move || server2.shutdown())
+        .await
+        .expect("server2 shutdown must not panic");
+}
+
+/// TODO M4.8's epoch-reset design decision: a fresh `Welcome` (a reconnect
+/// included) clears `NetworkMeters`/`NetworkTimeline`/the clock estimator
+/// so stale pre-restart data can never be mistaken for the new epoch's.
+/// Feeds real meter/timeline data to the client before the restart (via a
+/// real `engine_thread` + `spawn_meter_timeline_broadcast`, same rig
+/// `meters_and_timeline_broadcast_reach_a_connected_client_session` uses),
+/// confirms it actually arrived, then restarts the server *without* wiring
+/// up a new broadcast task on the second one — so if the reset didn't
+/// happen, the pre-restart snapshot/rows would still be sitting there
+/// after reconnecting; if it did, they read empty until something new
+/// arrives (which, in this test, never does).
+#[tokio::test]
+async fn reconnect_resets_meters_timeline_and_clock_estimator_to_a_fresh_epoch() {
+    let identity = fresh_identity().expect("build test identity");
+    let store = PairedClientsStore::load_or_default_at(None);
+    let client_identity = fresh_client_identity();
+    store.pair(
+        client_identity.fingerprint_hex(),
+        "Epoch Tester".to_string(),
+        ClientKind::Desktop,
+    );
+    let port_hint_store = store.clone();
+
+    let device_rings: Vec<Arc<mictrace_engine::ring::SampleRing>> =
+        vec![Arc::new(mictrace_engine::ring::SampleRing::new(1 << 21))];
+    for i in 0..960_000u32 {
+        let sample = (std::f32::consts::TAU * 220.0 * i as f32 / 48_000.0).sin() * 0.6;
+        device_rings[0].push(sample);
+    }
+    let mut patch = mictrace_core::patch::Patch::new();
+    patch.map_one_to_one(1);
+    let patch = Arc::new(Mutex::new(patch));
+    let output = Arc::new(mictrace_server::capture::OutputRings::new(4096));
+    let block_len = 240;
+    let audio_taps = ClientAudioTaps::new(block_len);
+
+    let (engine_handle, meters, .., timeline, engine_clock) = mictrace_server::engine_thread::spawn(
+        device_rings,
+        patch,
+        1,
+        output,
+        48_000,
+        block_len,
+        mictrace_server::engine_thread::CARD_WAVEFORM_SECS,
+        mictrace_server::engine_thread::SharedSelection::default(),
+        vec![],
+        mictrace_server::engine_thread::TransportControl::default(),
+        audio_taps.clone(),
+    );
+    let clock: Arc<dyn ClockSource> = Arc::new(engine_clock);
+    let server1 = NetworkServer::spawn(
+        NetworkConfig {
+            port: 0,
+            ..NetworkConfig::default()
+        },
+        &identity,
+        "Test Server",
+        16,
+        48_000,
+        clock,
+        port_hint_store,
+        audio_taps,
+    )
+    .expect("server1 must bind on an OS-chosen ephemeral port");
+    let port = server1.local_addr().port();
+    server1.spawn_meter_timeline_broadcast(meters, timeline);
+
+    let tofu_store = TofuStore::load_or_default_at(None);
+    let verifier = Arc::new(resolve_verifier(None, &tofu_store));
+    let session = ClientSession::connect(
+        loopback_addr(&server1),
+        client_identity,
+        verifier,
+        Some(tofu_store),
+        "Epoch Tester".into(),
+        Some("Test Server".into()),
+        PROTO_VER,
+    )
+    .expect("build client session");
+
+    wait_for_state(&session, |s| {
+        matches!(s, ClientSessionState::Connected { .. })
+    })
+    .await;
+
+    // Confirm real pre-restart data actually landed, so the post-restart
+    // "must be empty" assertions below prove a reset happened rather than
+    // "nothing ever arrived in the first place."
+    let network_meters = session.network_meters();
+    wait_until(TEST_TIMEOUT, || network_meters.snapshot().is_some()).await;
+    let network_timeline = session.network_timeline();
+    let mut rows = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while rows.is_empty() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        network_timeline.snapshot_channel(0, &mut rows);
+    }
+    assert!(
+        !rows.is_empty(),
+        "expected pre-restart timeline data to have arrived"
+    );
+    let clock_sync = session.clock_sync();
+    wait_until(TEST_TIMEOUT, || clock_sync.rtt_stats().is_some()).await;
+
+    engine_handle.stop();
+    tokio::task::spawn_blocking(move || server1.shutdown())
+        .await
+        .expect("server1 shutdown must not panic");
+
+    let clock2: Arc<dyn ClockSource> = Arc::new(PlaceholderClock::default());
+    let server2 = NetworkServer::spawn(
+        NetworkConfig {
+            port,
+            ..NetworkConfig::default()
+        },
+        &identity,
+        "Test Server",
+        16,
+        48_000,
+        clock2,
+        store,
+        ClientAudioTaps::new(240),
+    )
+    .expect("server2 must rebind the same port");
+    // Deliberately no `spawn_meter_timeline_broadcast` on `server2` -- see
+    // this test's own doc comment.
+
+    wait_for_state(&session, |s| {
+        matches!(s, ClientSessionState::Connected { .. })
+    })
+    .await;
+
+    // Epoch reset assertions (TODO M4.8): the pre-restart data must be
+    // gone, not just "not yet refreshed."
+    assert_eq!(
+        session.network_meters().snapshot(),
+        None,
+        "a fresh Welcome must reset NetworkMeters, not carry the previous epoch's snapshot forward"
+    );
+    let mut rows_after: Vec<mictrace_server::net::client_audio::TimelineRow> = Vec::new();
+    session
+        .network_timeline()
+        .snapshot_channel(0, &mut rows_after);
+    assert!(
+        rows_after.is_empty(),
+        "a fresh Welcome must reset NetworkTimeline, not carry the previous epoch's rows forward"
+    );
+    // The clock estimator's reset (`ClockSync::reset`, called from the same
+    // `run_once` epoch-reset block as the two assertions above) is *not*
+    // asserted here as "still None" -- `tokio::time::interval`'s first
+    // `tick()` resolves immediately rather than after a full
+    // `HEARTBEAT_INTERVAL`, so by the time this test's polling loop
+    // observes `Connected` again, `connected_loop` has very likely already
+    // sent the new connection's first `Ping` and gotten a sub-millisecond
+    // loopback `Pong` back -- there's no reliably observable "still None"
+    // window to assert on from outside. The reset itself is unit-tested
+    // directly in `client_session.rs` (`clock_sync_reset_...`), and
+    // `ClockEstimator`'s own extensive unit suite (`clock_sync.rs`) covers
+    // that a fresh estimator's first sample is a "fast start," never
+    // blended against a stale prior anchor.
+
+    tokio::task::spawn_blocking(move || drop(session))
+        .await
+        .expect("ClientSession drop must not panic");
+    tokio::task::spawn_blocking(move || server2.shutdown())
+        .await
+        .expect("server2 shutdown must not panic");
+}
+
+/// spec/03 §3.7 + TODO M4.8: an operator-initiated Disconnect (dropping the
+/// `ClientSession`) must never trigger the reconnect supervisor -- unlike
+/// every other connection-end reason, this one is deliberate. Proven from
+/// the server side (the only side left to observe once the session itself
+/// is gone): the client never reappears in the registry after the drop.
+#[tokio::test]
+async fn operator_disconnect_does_not_reconnect() {
+    let store = PairedClientsStore::load_or_default_at(None);
+    let server = start_test_server(store.clone());
+    let identity = paired_client_identity(&store, "Disconnect Tester", ClientKind::Desktop);
+    let tofu_store = TofuStore::load_or_default_at(None);
+    let verifier = Arc::new(resolve_verifier(None, &tofu_store));
+
+    let session = ClientSession::connect(
+        loopback_addr(&server),
+        identity,
+        verifier,
+        Some(tofu_store),
+        "Disconnect Tester".into(),
+        None,
+        PROTO_VER,
+    )
+    .expect("build client session");
+
+    wait_for_state(&session, |s| {
+        matches!(s, ClientSessionState::Connected { .. })
+    })
+    .await;
+    wait_for_registered_client(&server).await;
+
+    // Operator disconnect.
+    tokio::task::spawn_blocking(move || drop(session))
+        .await
+        .expect("ClientSession drop must not panic");
+
+    // The server's own connection task needs a moment to notice the closed
+    // connection and remove its registry entry -- wait for that first...
+    wait_until(TEST_TIMEOUT, || server.registry().snapshot().is_empty()).await;
+    // ...then give a would-be reconnect attempt (a real one would take at
+    // least the 250ms initial backoff plus a QUIC handshake) generous time
+    // to have happened if the supervisor were (incorrectly) still running,
+    // and confirm the registry stayed empty the whole time.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        server.registry().snapshot().is_empty(),
+        "an operator Disconnect must never reconnect"
+    );
+
+    tokio::task::spawn_blocking(move || server.shutdown())
+        .await
+        .expect("shutdown must not panic");
+}
+
+/// TODO M4.8's terminal-refusal case: a client revoked while connected
+/// (spec/03 §3.1's "the server also proactively closes a revoked client's
+/// live connection... close code REVOKED = 4") must land `Failed`, not
+/// loop forever retrying against a server that will only ever refuse it.
+#[tokio::test]
+async fn revoked_while_connected_reconnect_lands_failed_not_reconnecting() {
+    let store = PairedClientsStore::load_or_default_at(None);
+    let server = start_test_server(store.clone());
+    let identity = fresh_client_identity();
+    let fingerprint = identity.fingerprint_hex();
+    store.pair(
+        fingerprint.clone(),
+        "Revoked Tester".to_string(),
+        ClientKind::Desktop,
+    );
+    let tofu_store = TofuStore::load_or_default_at(None);
+    let verifier = Arc::new(resolve_verifier(None, &tofu_store));
+
+    let session = ClientSession::connect(
+        loopback_addr(&server),
+        identity,
+        verifier,
+        Some(tofu_store),
+        "Revoked Tester".into(),
+        None,
+        PROTO_VER,
+    )
+    .expect("build client session");
+
+    wait_for_state(&session, |s| {
+        matches!(s, ClientSessionState::Connected { .. })
+    })
+    .await;
+
+    // Revoke + proactively close the live connection (spec/03 §3.1's
+    // revoke-while-connected path, `ClientRegistry::close_by_fingerprint`).
+    store.revoke(&fingerprint);
+    server.registry().close_by_fingerprint(
+        &fingerprint,
+        mictrace_server::net::connection::close_code::REVOKED,
+        b"revoked",
+    );
+
+    let state = wait_for_state(&session, |s| {
+        matches!(
+            s,
+            ClientSessionState::Failed { .. } | ClientSessionState::Reconnecting { .. }
+        )
+    })
+    .await;
+    assert!(
+        matches!(state, ClientSessionState::Failed { .. }),
+        "a revoked client must land Failed, not enter Reconnecting; got {state:?}"
+    );
+    if let ClientSessionState::Failed { reason } = &state {
+        assert!(reason.contains("revoked"), "got reason: {reason}");
+    }
+
+    // Confirm it stays Failed (never flips to Reconnecting behind our
+    // back) over a window a real reconnect attempt would have used.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(matches!(session.state(), ClientSessionState::Failed { .. }));
+
+    tokio::task::spawn_blocking(move || drop(session))
+        .await
+        .expect("ClientSession drop must not panic");
+    tokio::task::spawn_blocking(move || server.shutdown())
+        .await
+        .expect("shutdown must not panic");
+}

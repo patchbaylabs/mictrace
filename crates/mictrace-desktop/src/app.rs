@@ -41,10 +41,10 @@ use crate::timeline_window::{
     fault_class_label, fault_class_options, feature_samples_from_pcm, TimelineDragState,
 };
 use crate::viewmodel::{
-    apply_card_click, apply_solo_mode_click, build_channel_cards, build_transport_strip,
-    card_waveform_amplitudes, crosshair_at, drag_select_range, export_range, fd_amplitudes,
-    fd_score_fraction, marker_fraction, resolve_double_click_revert, scrub_seek_sample,
-    scrub_window_amplitudes, ChannelCardVm, ListenState,
+    apply_card_click, apply_solo_mode_click, build_channel_cards, build_network_channel_cards,
+    build_transport_strip, card_waveform_amplitudes, crosshair_at, drag_select_range, export_range,
+    fd_amplitudes, fd_score_fraction, marker_fraction, resolve_double_click_revert,
+    scrub_seek_sample, scrub_window_amplitudes, ChannelCardVm, ListenState,
 };
 
 /// A Timeline window's drag-select "Export selection" Save-As dialog result
@@ -629,6 +629,57 @@ struct DiagnosticsStats {
     input_occupancy_peak_frac: f32,
 }
 
+/// Diagnostics' client-mode section (TODO M4.8, design decision:
+/// "Diagnostics window in client mode: connection state, server name/addr,
+/// RTT stats, estimated server clock, jitter-buffer stats (concealments/
+/// late/depth — M4.10's '< 1 conceal/min' needs this visible), desync
+/// flag, mDNS N/A"). Snapshotted on `update()`'s side (same convention as
+/// `DiagnosticsStats`/`network_clients`/etc.) since the viewport's own
+/// closure can't call `&mut self` methods.
+#[derive(Debug, Clone)]
+struct ClientDiagnosticsVm {
+    /// `connect_window::status_line`'s formatting, reused verbatim.
+    status_line: String,
+    rtt: Option<mictrace_server::net::clock_sync::RttStats>,
+    jitter: mictrace_server::net::jitter::JitterStats,
+    /// Set once the mirror's computed state hash disagrees with the
+    /// server's periodic broadcast (spec/03's state-hash desync check,
+    /// TODO M4.5) — the reconnect supervisor already treats this as an
+    /// unexpected-end-and-retry condition (TODO M4.8's epoch handling), so
+    /// in practice this reads `true` only for the brief instant before
+    /// that reconnect lands.
+    desynced: bool,
+    /// `ClockSync::server_clock_now_live` — `None` before the first `Pong`
+    /// of the *current* connection attempt lands.
+    estimated_server_clock: Option<u64>,
+    output_open: bool,
+    output_error: Option<String>,
+}
+
+fn client_diagnostics_snapshot(
+    session: &mictrace_server::net::client_session::ClientSession,
+    output_open: bool,
+    output_error: Option<String>,
+) -> ClientDiagnosticsVm {
+    let state = session.state();
+    let sample_rate = match &state {
+        mictrace_server::net::client_session::ClientSessionState::Connected {
+            sample_rate, ..
+        } => Some(*sample_rate),
+        _ => None,
+    };
+    let clock_sync = session.clock_sync();
+    ClientDiagnosticsVm {
+        status_line: crate::connect_window::status_line(Some(&state)),
+        rtt: clock_sync.rtt_stats(),
+        jitter: session.audio_stats(),
+        desynced: session.mirror().is_some_and(|m| m.desynced),
+        estimated_server_clock: sample_rate.and_then(|sr| clock_sync.server_clock_now_live(sr)),
+        output_open,
+        output_error,
+    }
+}
+
 /// Diagnostics' "I/O buffer size" readout (spec/05 §5.9): what cpal actually
 /// negotiated, distinct from device's own unreported default when
 /// `request_buffer_size` had to leave `BufferSize::Default` in place.
@@ -1142,6 +1193,36 @@ pub struct MictraceApp {
     /// can't call `&mut self`, so queue and apply next frame" shape as
     /// `pending_network_actions`.
     pending_connect_actions: Arc<Mutex<Vec<crate::connect_window::ConnectAction>>>,
+    /// `--connect=<host[:port]>` (TODO M4.8, `cli::CliOptions::connect`'s
+    /// own doc comment): applied once, on the very first `update()` frame
+    /// (`apply_cli_connect`), then left `None` — this is CLI *sugar* for
+    /// what the Connect window's manual-entry field already does, not a
+    /// live setting anything re-reads.
+    pending_cli_connect: Option<(String, u16)>,
+    /// Whether a client-mode `cpal` output stream (`mictrace_server::
+    /// client_output`) is currently open on this thread (TODO M4.8, design
+    /// decision #3: "Stream lifecycle tied to the session — open on
+    /// Connected, close on disconnect/failure"). Polled/driven every frame
+    /// by `poll_client_output` against `self.client_session`'s live state;
+    /// never touched from anywhere else.
+    client_output_open: bool,
+    /// Set the moment `poll_client_output` has made *one* attempt to open
+    /// the stream for the current "should be open" span (success or
+    /// failure), so a device error doesn't retry every single frame —
+    /// `device::device_by_name`/`default_output_device` walk the whole
+    /// cpal host device list, not free to call at 60 Hz. Reset back to
+    /// `false` whenever the span ends (disconnect/failure), so the *next*
+    /// connection gets a fresh attempt in case the operator fixed the
+    /// device in the meantime.
+    client_output_attempted: bool,
+    /// Set by `poll_client_output` when opening the client-mode output
+    /// stream fails (e.g. the default/configured output device isn't
+    /// 48 kHz — `client_output::ClientOutputError::SampleRateMismatch`,
+    /// resampling out of scope per that module's doc comment) — shown in
+    /// the Connect window/Diagnostics so a technician sees *why* a
+    /// connected session is silent, rather than a generic "no sound."
+    /// Cleared on every successful open and whenever the session ends.
+    client_output_error: Option<String>,
 }
 
 /// Ids are 0-indexed to match `Patch`/`EngineTick`/`MeterFrame`, which all
@@ -1314,6 +1395,10 @@ impl MictraceApp {
             connect_pairing_code_input: Arc::new(Mutex::new(String::new())),
             connect_error: Arc::new(Mutex::new(None)),
             pending_connect_actions: Arc::new(Mutex::new(Vec::new())),
+            pending_cli_connect: options.connect.clone(),
+            client_output_open: false,
+            client_output_attempted: false,
+            client_output_error: None,
             show_diagnostics: false,
             show_patch_editor: false,
             show_settings: false,
@@ -1516,6 +1601,19 @@ impl MictraceApp {
     fn start_audio(&mut self) {
         self.audio_error = None;
         if self.audio.is_some() || self.pending_audio_start.is_some() {
+            return;
+        }
+        // TODO M4.8's "one mode at a time" design decision (spec/01's
+        // client mode being "the same picture minus capture" only holds if
+        // the two never run concurrently): refuse to start a local
+        // server-mode session while an outbound client connection is live
+        // or in progress, with a clear reason rather than a silent no-op.
+        if self.client_session.is_some() {
+            self.audio_error = Some(
+                "Cannot start a local server session while connected as a client — disconnect \
+                 first (Connect window)."
+                    .to_string(),
+            );
             return;
         }
         let settings = self
@@ -2010,6 +2108,96 @@ impl MictraceApp {
     fn set_selection(&mut self, selection: ListenSelection) {
         self.selection = selection;
         self.shared_selection.set(self.selection.clone());
+    }
+
+    /// Whether client mode is the active presentation (TODO M4.8's design
+    /// decision: "driven by whether an active `ClientSession` exists") —
+    /// spans every state from the moment a connect attempt starts
+    /// (`Connecting`) through `Reconnecting`, not just `Connected`, since
+    /// server-mode affordances (Start audio, Patch Editor, Big LTC) must
+    /// stay refused/hidden for the whole time an outbound connection could
+    /// still succeed, not only once it has.
+    fn client_mode_active(&self) -> bool {
+        self.client_session.is_some()
+    }
+
+    /// Client mode's grid-card listen click handler (TODO M4.8, spec/05
+    /// §5.2's design decision: solo/multi-listen clicks send
+    /// `Command::Listen` with the wire selection; the accent ring reflects
+    /// the *locally*-chosen selection — "that part IS kept locally, it's
+    /// the client's own selection, not shared state"). Reuses `self.
+    /// selection` (the same field `set_selection` — server mode's
+    /// identical-purpose method — writes) for the local ring: the two
+    /// modes never run at once (`client_mode_active`'s doc comment), so
+    /// sharing the field costs nothing and keeps `show_card`'s ring-drawing
+    /// code path shared between both card renderers. No optimistic
+    /// mutation of anything the mirror owns happens here (spec/04 §4.6's
+    /// philosophy) — only the wire command goes out;
+    /// `ClientSession::send_command`'s own doc comment covers the rest.
+    fn set_client_selection(&mut self, selection: ListenSelection) {
+        self.selection = selection.clone();
+        if let Some(session) = &self.client_session {
+            session.send_command(mictrace_proto::Command::Listen(
+                crate::viewmodel::listen_selection_to_wire(&selection),
+            ));
+        }
+    }
+
+    /// Opens/closes the client-mode `cpal` output stream
+    /// (`mictrace_server::client_output`) to track `self.client_session`'s
+    /// live state (TODO M4.8, design decision #3: "Stream lifecycle tied
+    /// to the session — open on Connected, close on disconnect/failure").
+    /// Called every frame from `update()`, same polling convention as
+    /// `poll_audio_start`/`poll_latency_test`. Reuses Settings→Audio's
+    /// output-device choice (`AudioSettings::output_device`, falling back
+    /// to the OS default) — the same device server mode's local monitor
+    /// mix would play out of, so an operator doesn't have to pick a second
+    /// output device just for client mode.
+    fn poll_client_output(&mut self) {
+        let should_be_open = matches!(
+            self.client_session.as_ref().map(|s| s.state()),
+            Some(
+                mictrace_server::net::client_session::ClientSessionState::Connected { .. }
+                    | mictrace_server::net::client_session::ClientSessionState::Reconnecting { .. }
+            )
+        );
+        if should_be_open && !self.client_output_open && !self.client_output_attempted {
+            self.client_output_attempted = true;
+            let Some(session) = &self.client_session else {
+                return;
+            };
+            let output_device_name = self
+                .audio_settings
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .output_device
+                .clone();
+            let output_device = output_device_name
+                .as_deref()
+                .and_then(|name| device::device_by_name(DeviceKind::Output, name))
+                .or_else(device::default_output_device);
+            match output_device {
+                Some(device) => {
+                    match mictrace_server::client_output::start(&device, session.audio_out()) {
+                        Ok(_handle) => {
+                            self.client_output_open = true;
+                            self.client_output_error = None;
+                        }
+                        Err(err) => {
+                            self.client_output_error = Some(err.to_string());
+                        }
+                    }
+                }
+                None => {
+                    self.client_output_error = Some("No output device available".to_string());
+                }
+            }
+        } else if !should_be_open && (self.client_output_open || self.client_output_attempted) {
+            mictrace_server::client_output::stop_all_on_this_thread();
+            self.client_output_open = false;
+            self.client_output_attempted = false;
+            self.client_output_error = None;
+        }
     }
 
     /// The display name attributed to a dispatched command's effect
@@ -2581,6 +2769,133 @@ impl MictraceApp {
         events
     }
 
+    /// Client mode's alerts panel (TODO M4.8, spec/05 §5.2's design
+    /// decision: "Alerts panel from the mirror's alerts") — the
+    /// network-fed analog of [`render_alerts_panel`]. Rows are built from
+    /// the `ClientSession`'s mirror snapshot
+    /// (`alerts_panel::build_network_alert_rows`, reusing
+    /// [`render_alerts_panel`]'s exact same [`alerts_panel::show`] painting
+    /// function — only the row source differs), and every click goes
+    /// through [`apply_network_alert_action`](Self::apply_network_alert_action)
+    /// instead of `dispatch_command`: Ack/Dismiss send `Command::AckAlert`
+    /// over the wire and wait for the resulting `AlertUpdated` delta to
+    /// come back through the mirror (spec/04 §4.6's "local optimistic
+    /// edits are dropped" philosophy — no local mutation happens here at
+    /// all, unlike server mode's `dispatch_command` chokepoint). Returns
+    /// the mirror's current alert list (even when the panel itself is
+    /// closed) so the caller can still derive the sidebar badge count and
+    /// card tints from it, mirroring `render_alerts_panel`'s own return
+    /// contract.
+    fn render_network_alerts_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+    ) -> Vec<mictrace_proto::AlertEvent> {
+        let alerts: Vec<mictrace_proto::AlertEvent> = self
+            .client_session
+            .as_ref()
+            .and_then(|s| s.mirror())
+            .map(|m| m.snapshot.alerts)
+            .unwrap_or_default();
+        if !self.show_alerts_panel {
+            return alerts;
+        }
+
+        let channels: Vec<mictrace_proto::ChannelSnapshot> = self
+            .client_session
+            .as_ref()
+            .and_then(|s| s.mirror())
+            .map(|m| m.snapshot.channels)
+            .unwrap_or_default();
+        // Client mode has no local sample clock — age is computed against
+        // the estimated *server* "now" (`ClockSync::server_clock_now_live`
+        // — the outside-the-crate-friendly form, since this UI thread has
+        // no access to the connection's own private reference instant;
+        // see that method's doc comment) rather than a live tick-thread
+        // edge; `0`/a 48 kHz fallback before the first `Pong` ever lands
+        // (age then just reads as "just now" until a real estimate
+        // exists, never a panic or a nonsensical negative).
+        let (now, sample_rate) = self
+            .client_session
+            .as_ref()
+            .map(|session| {
+                let sample_rate = match session.state() {
+                    mictrace_server::net::client_session::ClientSessionState::Connected {
+                        sample_rate,
+                        ..
+                    } => sample_rate,
+                    _ => 48_000,
+                };
+                let now = session
+                    .clock_sync()
+                    .server_clock_now_live(sample_rate)
+                    .unwrap_or(0);
+                (now, sample_rate)
+            })
+            .unwrap_or((0, 48_000));
+        let rows = alerts_panel::build_network_alert_rows(&alerts, &channels, now, sample_rate);
+
+        let mut actions = Vec::new();
+        egui::Panel::right("alerts-panel")
+            .resizable(true)
+            .default_size(340.0)
+            .show(ui, |ui| {
+                actions = alerts_panel::show(ui, &rows, &mut self.alert_ack_all_confirm);
+            });
+        for action in actions {
+            self.apply_network_alert_action(action);
+        }
+        alerts
+    }
+
+    /// Client mode's alert-panel click handler (TODO M4.8) —
+    /// [`apply_alert_action`](Self::apply_alert_action)'s network-fed
+    /// analog: Ack/Dismiss/"Ack all" send `Command::AckAlert` through the
+    /// live `ClientSession` (queued if between connections — `ClientSession
+    /// ::send_command`'s own doc comment) instead of `dispatch_command`.
+    /// "▶ replay"/export/discard-capture are server-mode-only concepts
+    /// (no local replay ring or FD capture buffer exists client-side,
+    /// spec/03's replay-audio streaming isn't implemented yet) — a replay
+    /// jump degrades to just soloing the channel locally (the one part of
+    /// it that's still meaningful without a replay ring), and the two
+    /// capture actions are unreachable in practice (`build_network_alert_
+    /// rows` never sets `fd_capture`, so `alerts_panel::show` never emits
+    /// those buttons) but handled as harmless no-ops for completeness.
+    fn apply_network_alert_action(&mut self, action: alerts_panel::AlertAction) {
+        let Some(session) = &self.client_session else {
+            return;
+        };
+        match action {
+            alerts_panel::AlertAction::Ack(id) => {
+                session.send_command(mictrace_proto::Command::AckAlert {
+                    alert: id,
+                    verdict: mictrace_proto::AckVerdict::Ack,
+                });
+            }
+            alerts_panel::AlertAction::Dismiss(id) => {
+                session.send_command(mictrace_proto::Command::AckAlert {
+                    alert: id,
+                    verdict: mictrace_proto::AckVerdict::Dismiss,
+                });
+            }
+            alerts_panel::AlertAction::AckAll(ids) => {
+                for id in ids {
+                    session.send_command(mictrace_proto::Command::AckAlert {
+                        alert: id,
+                        verdict: mictrace_proto::AckVerdict::Ack,
+                    });
+                }
+            }
+            alerts_panel::AlertAction::ReplayJump { channel, .. } => {
+                self.set_client_selection(ListenSelection::solo(channel));
+            }
+            alerts_panel::AlertAction::Close => {
+                self.show_alerts_panel = false;
+            }
+            alerts_panel::AlertAction::ExportFdCapture(_)
+            | alerts_panel::AlertAction::FreeCapture(_) => {}
+        }
+    }
+
     /// Applies one panel click (spec/05 §5.8: ack/dismiss, "Ack all", "▶
     /// replay"). Ack/Dismiss/"Ack all" now go through `dispatch_command`
     /// (spec/04 §4.6: "the server's own UI uses the identical command
@@ -3002,6 +3317,27 @@ impl MictraceApp {
         }
     }
 
+    /// Applies `--connect=<host[:port]>` (TODO M4.8, `cli::CliOptions::
+    /// connect`'s own doc comment) once, on the very first `update()`
+    /// frame — CLI sugar for the exact same DNS-resolve-then-connect path
+    /// `start_client_connect_from_manual_text` already drives from the
+    /// Connect window's manual-entry field, just fed from `argv` instead
+    /// of a text box. A resolution failure surfaces in `connect_error`
+    /// (the Connect window shows it) the same way a bad manual entry would
+    /// — the operator can see why it didn't connect without a terminal.
+    fn apply_cli_connect(&mut self) {
+        let Some((host, port)) = self.pending_cli_connect.take() else {
+            return;
+        };
+        // Opens the Connect window so an unpaired server's pairing-code
+        // prompt (or any connect error) is immediately visible — an
+        // operator who launched with `--connect` already wants to be
+        // looking at this, unlike a plain in-app Connect click where the
+        // window is already open by the time anything happens.
+        self.show_connect_window = true;
+        self.start_client_connect_from_manual_text(&format!("{host}:{port}"));
+    }
+
     /// Builds a fresh `ClientSession` for `addr`, replacing (and thereby
     /// dropping/disconnecting) whatever session was already there — spec/03
     /// §3.1's "one active ClientSession at a time." `advertised_fingerprint_hex`
@@ -3016,6 +3352,16 @@ impl MictraceApp {
         advertised_fingerprint_hex: Option<String>,
     ) {
         *self.connect_error.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        // TODO M4.8's "one mode at a time" design decision — the mirror of
+        // `start_audio`'s own guard just above it in this file.
+        if self.audio.is_some() {
+            *self.connect_error.lock().unwrap_or_else(|p| p.into_inner()) = Some(
+                "Cannot connect as a client while a local server session is running — stop \
+                 audio first."
+                    .to_string(),
+            );
+            return;
+        }
         // Freshly loaded per attempt rather than cached on `self`: this
         // codebase's `ClientIdentity`/`TlsIdentity` deliberately don't
         // implement `Clone` (the private-key type they wrap doesn't, to
@@ -3321,6 +3667,176 @@ impl MictraceApp {
         // click does, never what's audible, so the operator must still be
         // able to see what they're hearing (spec/05 §5.2). Colors match the
         // old button's fill exactly, so the visual vocabulary is unchanged.
+        if card.listen != ListenState::None {
+            let ring_color = match card.listen {
+                ListenState::Soloed => egui::Color32::from_rgb(255, 179, 0),
+                ListenState::Multi => egui::Color32::from_rgb(46, 139, 87),
+                ListenState::None => unreachable!("guarded by the enclosing if"),
+            };
+            ui.painter().rect_stroke(
+                outer.response.rect.shrink(1.0),
+                4.0,
+                egui::Stroke::new(3.0, ring_color),
+                egui::StrokeKind::Inside,
+            );
+        }
+    }
+
+    /// Client mode's channel card (TODO M4.8, spec/05 §5.2's client-mode
+    /// design decisions) — the network-fed analog of [`show_card`]:
+    /// - Meters (RMS bar/peak/clip) come from `card`
+    ///   (`viewmodel::build_network_channel_cards`, joined against the
+    ///   latest `MeterBatch`), dimmed when `card.stale`.
+    /// - **No half-waveform row** — waveform frames aren't streamed
+    ///   (spec/03 §3.2's datagram table has no waveform row at all); a
+    ///   subtle "no waveform (remote)" label fills that space instead of
+    ///   leaving it blank.
+    /// - The FD sparkline reuses `fd_amplitudes` fed from
+    ///   `client_session.network_timeline()`, same painting code
+    ///   [`show_card`] uses for the server-mode series.
+    /// - **Clicks always toggle the listen selection** — solo mode's
+    ///   armed/disarmed distinction ([`show_card`]'s doc comment) has
+    ///   nothing to disarm *into*: the Timeline Window it would otherwise
+    ///   open needs a local replay ring that doesn't exist client-side
+    ///   (spec/03's `RequestReplay`/replay-audio streaming isn't
+    ///   implemented yet, TODO.md's own scope note), so a plain click is
+    ///   always the multi/solo listen toggle (⌘/Ctrl for additive, plain
+    ///   for exclusive solo — [`apply_card_click`]'s existing semantics,
+    ///   reused unchanged), and double-click does nothing extra. Sends
+    ///   `Command::Listen` via [`set_client_selection`](Self::set_client_selection).
+    fn show_network_card(&mut self, ui: &mut egui::Ui, card: &ChannelCardVm) {
+        let outer = ui.allocate_ui(egui::vec2(CARD_SIZE, CARD_SIZE), |ui| {
+            let mut frame = egui::Frame::group(ui.style()).inner_margin(CARD_MARGIN);
+            if let Some(tint) = card.alert_tint {
+                let (r, g, b) = tint.rgb();
+                let pulse = if tint == alerts_panel::AlertTint::Peak {
+                    let t = ui.input(|i| i.time) as f32;
+                    0.35 + 0.55 * (0.5 + 0.5 * (t * 5.0).sin())
+                } else {
+                    0.30
+                };
+                let fill_alpha = (pulse.clamp(0.0, 1.0) * 90.0) as u8;
+                frame = frame
+                    .fill(egui::Color32::from_rgba_unmultiplied(r, g, b, fill_alpha))
+                    .stroke(egui::Stroke::new(2.0, egui::Color32::from_rgb(r, g, b)));
+            }
+            frame.show(ui, |ui| {
+                let content_size = CARD_SIZE - 2.0 * CARD_MARGIN;
+                ui.set_width(content_size);
+                ui.set_height(content_size);
+                ui.spacing_mut().item_spacing.y = CARD_SPACING;
+                ui.vertical(|ui| {
+                    ui.add(
+                        egui::Label::new(format!("{} — {}", card.channel + 1, card.name))
+                            .truncate(),
+                    );
+
+                    // Meter bar dims when the batch is stale (spec/05
+                    // §5.2's client-mode design decision) rather than
+                    // freezing at a last-known level indistinguishable
+                    // from a live quiet channel.
+                    let level = ((card.rms_db + 60.0) / 60.0).clamp(0.0, 1.0);
+                    let (rect, _resp) = ui
+                        .allocate_exact_size(egui::vec2(content_size, 14.0), egui::Sense::hover());
+                    ui.painter()
+                        .rect_filled(rect, 2.0, egui::Color32::DARK_GRAY);
+                    let mut filled = rect;
+                    filled.set_width(rect.width() * level);
+                    let bar_color = if card.stale {
+                        egui::Color32::from_rgb(70, 110, 70)
+                    } else {
+                        egui::Color32::GREEN
+                    };
+                    ui.painter().rect_filled(filled, 2.0, bar_color);
+
+                    let db_text = format!("{:.1} dB  pk {:.1}", card.rms_db, card.peak_db);
+                    if card.stale {
+                        ui.weak(db_text);
+                    } else {
+                        ui.label(db_text);
+                    }
+                    if card.clip {
+                        ui.colored_label(egui::Color32::RED, "CLIP");
+                    }
+                    if card.stale {
+                        ui.small("⚠ stale (network)");
+                    }
+
+                    let fd_sparkline_height: f32 = 12.0;
+                    let placeholder_height =
+                        (ui.available_height() - fd_sparkline_height - CARD_SPACING).max(16.0);
+                    let (rect, _resp) = ui.allocate_exact_size(
+                        egui::vec2(content_size, placeholder_height),
+                        egui::Sense::hover(),
+                    );
+                    ui.painter()
+                        .rect_filled(rect, 2.0, egui::Color32::from_gray(28));
+                    ui.painter().text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "no waveform (remote)",
+                        egui::FontId::proportional(11.0),
+                        ui.visuals().weak_text_color(),
+                    );
+
+                    // FD sparkline: same painting code as `show_card`'s,
+                    // fed from the client-mode timeline store instead of
+                    // the server-mode session's (viewmodel::
+                    // timeline_points_from_network + the identical
+                    // fd_amplitudes re-decimation, spec/05 §5.2's "reuse"
+                    // design decision).
+                    ui.horizontal(|ui| {
+                        ui.small("FD");
+                        let (rect, _resp) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), fd_sparkline_height),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter()
+                            .rect_filled(rect, 2.0, egui::Color32::from_gray(28));
+                        if let Some(session) = &self.client_session {
+                            let mut rows = Vec::new();
+                            session
+                                .network_timeline()
+                                .snapshot_channel(card.channel as u16, &mut rows);
+                            crate::viewmodel::timeline_points_from_network(
+                                &rows,
+                                &mut self.timeline_points,
+                            );
+                            let width_px = rect.width().round().max(1.0) as usize;
+                            fd_amplitudes(&self.timeline_points, width_px, &mut self.fd_amps);
+                            let count = self.fd_amps.len().max(1) as f32;
+                            let stroke =
+                                egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(255, 179, 0));
+                            for (i, &amp) in self.fd_amps.iter().enumerate() {
+                                let height = (amp / 100.0).clamp(0.0, 1.0) * (rect.height() - 1.0);
+                                if height <= 0.0 {
+                                    continue;
+                                }
+                                let x = rect.left() + (i as f32 + 0.5) * rect.width() / count;
+                                ui.painter().line_segment(
+                                    [
+                                        egui::pos2(x, rect.bottom()),
+                                        egui::pos2(x, rect.bottom() - height),
+                                    ],
+                                    stroke,
+                                );
+                            }
+                        }
+                    });
+                });
+            });
+        });
+
+        let card_id = ui.id().with(("network-channel-card", card.channel));
+        let response = ui
+            .interact(outer.response.rect, card_id, egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if response.clicked() {
+            let multi = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
+            let next = apply_card_click(&self.selection, card.channel, multi);
+            self.set_client_selection(next);
+        }
+
         if card.listen != ListenState::None {
             let ring_color = match card.listen {
                 ListenState::Soloed => egui::Color32::from_rgb(255, 179, 0),
@@ -4176,6 +4692,15 @@ impl MictraceApp {
 impl Drop for MictraceApp {
     fn drop(&mut self) {
         self.stop_audio();
+        // Client-mode output stream (TODO M4.8) — `self.client_session`'s
+        // own `Drop` impl tears the connection down on the very next line
+        // (a field drop, automatic), but the `cpal` stream itself lives in
+        // `client_output`'s thread-local, not on `self`, so it needs its
+        // own explicit teardown call the same way `stop_audio` above
+        // explicitly tears down `capture`'s.
+        if self.client_output_open {
+            mictrace_server::client_output::stop_all_on_this_thread();
+        }
     }
 }
 
@@ -4447,6 +4972,12 @@ impl eframe::App for MictraceApp {
         // The Connect window's Connect/SubmitPairingCode/Disconnect clicks
         // (see `pending_connect_actions`'s doc comment).
         self.apply_pending_connect_actions();
+        // `--connect=<host[:port]>` (TODO M4.8) -- a no-op after the first
+        // frame it ever runs on (`pending_cli_connect` is `take()`n).
+        self.apply_cli_connect();
+        // Opens/closes the client-mode cpal output stream to track
+        // `self.client_session`'s live state (TODO M4.8).
+        self.poll_client_output();
         self.poll_latency_test();
         if self.latency_test_requested.swap(false, Ordering::Relaxed) {
             self.run_latency_test();
@@ -4462,26 +4993,90 @@ impl eframe::App for MictraceApp {
         // M4.5).
         self.publish_network_state();
 
-        let meters = self
-            .audio
-            .as_ref()
-            .map(|a| a.meters.snapshot())
-            .unwrap_or_default();
+        // TODO M4.8: client mode ("driven by whether an active
+        // `ClientSession` exists," `client_mode_active`'s doc comment)
+        // renders every engine-fed view from the network stores instead of
+        // the local `AudioSession` — the sidebar alerts panel and the
+        // channel-grid cards below both branch on it; everything else in
+        // this function (Settings/Diagnostics/Connect-window viewports,
+        // keyboard handling) stays shared between both modes.
+        let client_mode = self.client_mode_active();
         // Docked before the central panel so it claims its slice of `ui`
         // first (spec/05 §5.1's sidebar is part of the Main Window, not a
         // separate viewport — see `render_alerts_panel`'s doc comment).
-        let open_alerts = self.render_alerts_panel(ui);
-        let alert_badge = alerts_panel::badge_count(open_alerts.iter());
-        let alert_tints = alerts_panel::card_tints(open_alerts.iter());
-        let cards = {
-            let channels_guard = self.channels.lock().unwrap_or_else(|p| p.into_inner());
-            build_channel_cards(&channels_guard, &meters, &self.selection, &alert_tints)
+        let (alert_badge, cards) = if client_mode {
+            let network_alerts = self.render_network_alerts_panel(ui);
+            let alert_badge = network_alerts
+                .iter()
+                .filter(|e| matches!(e.status, mictrace_proto::AlertStatus::Active))
+                .count();
+            let alert_tints = alerts_panel::network_card_tints(&network_alerts);
+            let mirror = self.client_session.as_ref().and_then(|s| s.mirror());
+            let channels = mirror
+                .as_ref()
+                .map(|m| m.snapshot.channels.clone())
+                .unwrap_or_default();
+            let meters = self
+                .client_session
+                .as_ref()
+                .and_then(|s| s.network_meters().snapshot());
+            let (estimated_now, sample_rate) = self
+                .client_session
+                .as_ref()
+                .map(|session| {
+                    let sample_rate = match session.state() {
+                        mictrace_server::net::client_session::ClientSessionState::Connected {
+                            sample_rate,
+                            ..
+                        } => sample_rate,
+                        _ => 48_000,
+                    };
+                    (
+                        session.clock_sync().server_clock_now_live(sample_rate),
+                        sample_rate,
+                    )
+                })
+                .unwrap_or((None, 48_000));
+            let cards = build_network_channel_cards(
+                &channels,
+                meters.as_ref(),
+                estimated_now,
+                sample_rate,
+                &self.selection,
+                &alert_tints,
+            );
+            (alert_badge, cards)
+        } else {
+            let meters = self
+                .audio
+                .as_ref()
+                .map(|a| a.meters.snapshot())
+                .unwrap_or_default();
+            let open_alerts = self.render_alerts_panel(ui);
+            let alert_badge = alerts_panel::badge_count(open_alerts.iter());
+            let alert_tints = alerts_panel::card_tints(open_alerts.iter());
+            let cards = {
+                let channels_guard = self.channels.lock().unwrap_or_else(|p| p.into_inner());
+                build_channel_cards(&channels_guard, &meters, &self.selection, &alert_tints)
+            };
+            (alert_badge, cards)
         };
 
         egui::CentralPanel::default().show(ui, |ui| {
             ui.heading("mictrace");
             ui.horizontal(|ui| {
-                if self.audio.is_some() {
+                if client_mode {
+                    // TODO M4.8's "one mode at a time" design decision:
+                    // Start/Stop audio is a server-mode-only affordance
+                    // while a client connection is live/in-progress —
+                    // disabled (not hidden) with a reason, same convention
+                    // `start_audio`'s own refusal-with-`audio_error` uses.
+                    ui.add_enabled(false, egui::Button::new("Start audio"))
+                        .on_disabled_hover_text(
+                            "Disconnect the client session first (Connect window) — one mode at \
+                             a time.",
+                        );
+                } else if self.audio.is_some() {
                     if ui.button("Stop audio").clicked() {
                         self.stop_audio();
                     }
@@ -4498,44 +5093,59 @@ impl eframe::App for MictraceApp {
                 // M3.16's "global Solo toggle in the transport strip"): arms
                 // or disarms whether a plain card click toggles that
                 // channel's listen state or opens its Timeline Window — see
-                // `show_card`. Fill color carries armed state (amber,
-                // matching the removed 🎧 button's old Soloed-state fill)
-                // rather than an appended glyph, the same font-coverage-safe
-                // convention every other stateful button in this row already
-                // uses; the active-solo count badges the label the same way
-                // `Alerts`'s open-alert count does.
-                let solo_count = match &self.selection {
-                    ListenSelection::Solo(_) => 1,
-                    ListenSelection::Multi(trims) => trims.len(),
-                    ListenSelection::None => 0,
-                };
-                let solo_label = if solo_count > 0 {
-                    format!("Solo ({solo_count})")
-                } else {
-                    "Solo".to_string()
-                };
-                let solo_button = egui::Button::new(solo_label).fill(if self.solo_mode_armed {
-                    egui::Color32::from_rgb(255, 179, 0)
-                } else {
-                    ui.visuals().widgets.inactive.bg_fill
-                });
-                let solo_response = ui.add(solo_button).on_hover_text(
-                    "Arm grid Solo mode (S) — card clicks toggle listen instead of opening \
-                     Timeline. ⌥-click or ⇧S clears all solos.",
-                );
-                if solo_response.clicked() {
-                    // ⌥-click clears the listen selection only, without
-                    // touching whether Solo mode is armed (spec/05 §5.2's
-                    // "⌥-click the toggle (or ⇧S) clears all solos" — a
-                    // distinct action from arming/disarming).
-                    if ui.input(|i| i.modifiers.alt) {
-                        self.set_selection(ListenSelection::None);
+                // `show_card`. Meaningless in client mode (`show_network_
+                // card`'s doc comment: every click is a listen toggle
+                // there, there's no Timeline Window to disarm into), so
+                // hidden rather than disabled — an armed-but-inert toggle
+                // would just be confusing. Fill color carries armed state
+                // (amber, matching the removed 🎧 button's old Soloed-state
+                // fill) rather than an appended glyph, the same font-
+                // coverage-safe convention every other stateful button in
+                // this row already uses; the active-solo count badges the
+                // label the same way `Alerts`'s open-alert count does.
+                if !client_mode {
+                    let solo_count = match &self.selection {
+                        ListenSelection::Solo(_) => 1,
+                        ListenSelection::Multi(trims) => trims.len(),
+                        ListenSelection::None => 0,
+                    };
+                    let solo_label = if solo_count > 0 {
+                        format!("Solo ({solo_count})")
                     } else {
-                        self.set_solo_mode_armed(!self.solo_mode_armed);
+                        "Solo".to_string()
+                    };
+                    let solo_button = egui::Button::new(solo_label).fill(if self.solo_mode_armed {
+                        egui::Color32::from_rgb(255, 179, 0)
+                    } else {
+                        ui.visuals().widgets.inactive.bg_fill
+                    });
+                    let solo_response = ui.add(solo_button).on_hover_text(
+                        "Arm grid Solo mode (S) — card clicks toggle listen instead of opening \
+                         Timeline. ⌥-click or ⇧S clears all solos.",
+                    );
+                    if solo_response.clicked() {
+                        // ⌥-click clears the listen selection only, without
+                        // touching whether Solo mode is armed (spec/05
+                        // §5.2's "⌥-click the toggle (or ⇧S) clears all
+                        // solos" — a distinct action from arming/
+                        // disarming).
+                        if ui.input(|i| i.modifiers.alt) {
+                            self.set_selection(ListenSelection::None);
+                        } else {
+                            self.set_solo_mode_armed(!self.solo_mode_armed);
+                        }
                     }
+                    ui.separator();
                 }
-                ui.separator();
-                if ui.button("Patch editor").clicked() {
+                // Patch Editor and Big LTC both need a live local session
+                // (device inputs, an LTC-decoding channel) — server-mode-
+                // only, TODO M4.8's design decision. Disabled rather than
+                // hidden, same convention as the Start-audio button above.
+                if ui
+                    .add_enabled(!client_mode, egui::Button::new("Patch editor"))
+                    .on_disabled_hover_text("Server-mode only.")
+                    .clicked()
+                {
                     self.show_patch_editor = !self.show_patch_editor;
                 }
                 if ui.button("Diagnostics").clicked() {
@@ -4624,6 +5234,35 @@ impl eframe::App for MictraceApp {
                      replay (see Diagnostics)",
                 );
             }
+            // TODO M4.8: client-mode connection status banner — the
+            // Connect window has the full picture (pairing code entry,
+            // Disconnect/Cancel), this is just enough to explain why the
+            // grid below is empty/stale without opening it.
+            if client_mode {
+                let state = self.client_session.as_ref().map(|s| s.state());
+                ui.colored_label(
+                    match &state {
+                        Some(
+                            mictrace_server::net::client_session::ClientSessionState::Connected {
+                                ..
+                            },
+                        ) => ui.visuals().weak_text_color(),
+                        Some(
+                            mictrace_server::net::client_session::ClientSessionState::Reconnecting {
+                                ..
+                            },
+                        ) => egui::Color32::from_rgb(255, 179, 0),
+                        _ => egui::Color32::RED,
+                    },
+                    crate::connect_window::status_line(state.as_ref()),
+                );
+                if let Some(err) = &self.client_output_error {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(255, 179, 0),
+                        format!("⚠ no audio output: {err}"),
+                    );
+                }
+            }
 
             ui.separator();
 
@@ -4647,7 +5286,11 @@ impl eframe::App for MictraceApp {
                     ui.set_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {
                         for card in cards.iter() {
-                            self.show_card(ui, card);
+                            if client_mode {
+                                self.show_network_card(ui, card);
+                            } else {
+                                self.show_card(ui, card);
+                            }
                         }
                     });
                 });
@@ -5082,6 +5725,17 @@ impl eframe::App for MictraceApp {
             // clears next frame, rather than calling `run_latency_test()`
             // directly.
             let latency_test_requested = self.latency_test_requested.clone();
+            // TODO M4.8's client-mode Diagnostics section — `None` in
+            // server mode (or before any connection attempt), same
+            // session-scoped-optional convention as `network_clients`/
+            // `mdns_status` above.
+            let client_diagnostics = self.client_session.as_ref().map(|session| {
+                client_diagnostics_snapshot(
+                    session,
+                    self.client_output_open,
+                    self.client_output_error.clone(),
+                )
+            });
             let pending = self.pending_ui_commands.clone();
             let devices = self.devices.clone();
             let window_sizes = self.window_sizes.clone();
@@ -5137,6 +5791,61 @@ impl eframe::App for MictraceApp {
                     });
                     egui::CentralPanel::default().show(ui, |ui| {
                         ui.heading("Diagnostics");
+                        // TODO M4.8's client-mode Diagnostics section
+                        // (design decision: "connection state, server
+                        // name/addr, RTT stats, estimated server clock,
+                        // jitter-buffer stats, desync flag, mDNS N/A").
+                        if let Some(vm) = &client_diagnostics {
+                            ui.group(|ui| {
+                                ui.label("Client mode");
+                                ui.label(&vm.status_line);
+                                match vm.rtt {
+                                    Some(rtt) => ui.label(format!(
+                                        "RTT: {:.1} ms (smoothed {:.1} ms)",
+                                        rtt.last_rtt_micros as f64 / 1000.0,
+                                        rtt.smoothed_rtt_micros as f64 / 1000.0,
+                                    )),
+                                    None => ui.label("RTT: — (no heartbeat reply yet)"),
+                                };
+                                match vm.estimated_server_clock {
+                                    Some(clock) => {
+                                        ui.label(format!("Estimated server clock: {clock} samples"))
+                                    }
+                                    None => ui.label("Estimated server clock: —"),
+                                };
+                                ui.label(format!(
+                                    "Jitter buffer: depth {} · concealments {} · late drops {}",
+                                    vm.jitter.depth, vm.jitter.concealments, vm.jitter.late_drops
+                                ));
+                                ui.small(
+                                    "M4.10's acceptance: fewer than 1 concealment/min over a 30 \
+                                     min soak.",
+                                );
+                                if vm.desynced {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(255, 179, 0),
+                                        "⚠ state desynced from the server — reconnecting for a \
+                                         fresh snapshot",
+                                    );
+                                }
+                                match (vm.output_open, &vm.output_error) {
+                                    (true, _) => {
+                                        ui.label("Audio output: playing");
+                                    }
+                                    (false, Some(err)) => {
+                                        ui.colored_label(
+                                            egui::Color32::from_rgb(255, 179, 0),
+                                            format!("Audio output: failed — {err}"),
+                                        );
+                                    }
+                                    (false, None) => {
+                                        ui.label("Audio output: not open");
+                                    }
+                                }
+                                ui.small("mDNS: n/a (client mode doesn't announce)");
+                            });
+                            ui.separator();
+                        }
                         // The app's own footprint — meaningful whether or
                         // not an audio session is running, unlike the
                         // session-scoped "Replay RAM" figure below.

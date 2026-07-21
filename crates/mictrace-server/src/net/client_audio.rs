@@ -87,6 +87,19 @@ impl AudioStats {
     pub fn snapshot(&self) -> JitterStats {
         *self.0.lock().unwrap_or_else(|p| p.into_inner())
     }
+
+    /// Back to `JitterStats::default()` (TODO M4.8's reconnect epoch reset,
+    /// spec/03 §3.7's "sample clock restarts and clients discard cached
+    /// timeline history" — this crate's own jitter-buffer analog). A fresh
+    /// `net::jitter::JitterBuffer` is created naturally every time
+    /// `client_audio::run` is spawned for a new connection attempt; this
+    /// clears the *last-published* stats snapshot so a reconnecting UI
+    /// doesn't keep showing the previous connection's concealment/depth
+    /// counters until the new pipeline's first 20 ms publish overwrites
+    /// them.
+    pub fn reset(&self) {
+        self.publish(JitterStats::default());
+    }
 }
 
 /// One `MeterBatch` datagram's payload plus the server-clock timestamp its
@@ -113,6 +126,15 @@ impl NetworkMeters {
     /// `None` until the first `METERS` datagram has ever arrived.
     pub fn snapshot(&self) -> Option<MetersSnapshot> {
         self.0.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// Clears the latest-wins snapshot back to `None` (TODO M4.8's epoch
+    /// reset on every fresh `Welcome`, spec/03 §3.7: a server restart is a
+    /// new sample-clock epoch, so a stale pre-restart meter reading must
+    /// never be mistaken for current data — see `ClientMirror`'s epoch
+    /// handling doc comment in `client_session.rs`).
+    pub fn reset(&self) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = None;
     }
 }
 
@@ -181,6 +203,16 @@ impl NetworkTimeline {
         if let Some(ring) = map.get(&channel) {
             out.extend(ring.iter().copied());
         }
+    }
+
+    /// Drops every channel's retained ring (TODO M4.8's epoch reset — see
+    /// [`NetworkMeters::reset`]'s doc comment for the same rationale
+    /// applied here). Rings a client reconnects into afterward start empty
+    /// and re-fill from the fresh connection's own `TimelineBatch`
+    /// datagrams, so a Timeline/card sparkline can never straddle two
+    /// different sample-clock epochs.
+    pub fn reset(&self) {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).clear();
     }
 }
 
@@ -528,6 +560,41 @@ mod tests {
             1,
             "a stale TIMELINE datagram must not append a second row"
         );
+    }
+
+    #[test]
+    fn audio_stats_reset_clears_a_published_snapshot() {
+        let stats = AudioStats::default();
+        stats.publish(JitterStats {
+            concealments: 4,
+            late_drops: 1,
+            depth: 3,
+        });
+        assert_ne!(stats.snapshot(), JitterStats::default());
+        stats.reset();
+        assert_eq!(stats.snapshot(), JitterStats::default());
+    }
+
+    #[test]
+    fn network_meters_reset_clears_a_published_snapshot() {
+        let meters = NetworkMeters::default();
+        meters.publish(1_000, meter_batch());
+        assert!(meters.snapshot().is_some());
+        meters.reset();
+        assert_eq!(meters.snapshot(), None);
+    }
+
+    #[test]
+    fn network_timeline_reset_clears_every_channels_ring() {
+        let timeline = NetworkTimeline::default();
+        timeline.push(0, &TimelineBatch::new(0, vec![timeline_point(1, 5.0)]));
+        timeline.push(1, &TimelineBatch::new(1, vec![timeline_point(2, 6.0)]));
+        timeline.reset();
+        let mut rows = Vec::new();
+        timeline.snapshot_channel(1, &mut rows);
+        assert!(rows.is_empty());
+        timeline.snapshot_channel(2, &mut rows);
+        assert!(rows.is_empty());
     }
 
     #[test]

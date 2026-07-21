@@ -72,6 +72,72 @@ pub fn alert_event_to_proto(event: &alerts::AlertEvent) -> proto::AlertEvent {
     )
 }
 
+/// The inverse of [`alert_kind_to_proto`] — needed by a *client's* alerts
+/// rendering (TODO M4.8: the mirror's `StateSnapshot::alerts` are wire
+/// `proto::AlertEvent`s, reused through the desktop app's existing
+/// `alerts_panel` pure logic rather than a second wire-typed copy of it).
+/// `None` for a wire variant this build doesn't recognize (`AlertKind` is
+/// `#[non_exhaustive]`) — same "skip rather than guess" convention as
+/// [`fault_class_from_proto`]; currently unreachable since the two enums
+/// are variant-for-variant identical today.
+pub fn alert_kind_from_proto(kind: proto::AlertKind) -> Option<alerts::AlertKind> {
+    Some(match kind {
+        proto::AlertKind::Peak => alerts::AlertKind::Peak,
+        proto::AlertKind::Fd => alerts::AlertKind::Fd,
+        proto::AlertKind::Silence => alerts::AlertKind::Silence,
+        proto::AlertKind::Battery => alerts::AlertKind::Battery,
+        proto::AlertKind::LowRf => alerts::AlertKind::LowRf,
+        _ => return None,
+    })
+}
+
+/// The inverse of [`likely_cause_to_proto`]. Unlike [`alert_kind_from_proto`]
+/// this can't fail: `LikelyCause::Unknown` is already the correct fallback
+/// for a wire variant this build predates, so an unrecognized value just
+/// degrades to "unknown cause" — a client-side display label, never fed
+/// back into alarm logic.
+pub fn likely_cause_from_proto(cause: proto::LikelyCause) -> alerts::LikelyCause {
+    match cause {
+        proto::LikelyCause::Unknown => alerts::LikelyCause::Unknown,
+        proto::LikelyCause::RfLink => alerts::LikelyCause::RfLink,
+        proto::LikelyCause::Hardware => alerts::LikelyCause::Hardware,
+        _ => alerts::LikelyCause::Unknown,
+    }
+}
+
+/// The inverse of [`alert_status_to_proto`]. `None` for a wire variant this
+/// build doesn't recognize, same convention as [`alert_kind_from_proto`].
+pub fn alert_status_from_proto(status: &proto::AlertStatus) -> Option<alerts::AlertStatus> {
+    Some(match status {
+        proto::AlertStatus::Active => alerts::AlertStatus::Active,
+        proto::AlertStatus::Acked { by } => alerts::AlertStatus::Acked { by: by.clone() },
+        proto::AlertStatus::Dismissed { by } => alerts::AlertStatus::Dismissed { by: by.clone() },
+        proto::AlertStatus::Cleared => alerts::AlertStatus::Cleared,
+        _ => return None,
+    })
+}
+
+/// The inverse of [`alert_event_to_proto`] — a connected *client's* mirror
+/// (`mictrace_server::net::client_session::ClientMirror`) only ever holds
+/// wire `proto::AlertEvent`s, and `mictrace-desktop`'s alerts panel (spec/05
+/// §5.8, TODO M4.8's client-mode rendering) already has pure, tested logic
+/// (`alerts_panel::build_alert_rows`/`card_tints`) built against the real
+/// `alerts::AlertEvent` — converting back to it here means that logic is
+/// reused verbatim instead of duplicated against the wire shape. `None`
+/// (skip the row entirely, never guess) when `kind`/`status` don't decode.
+pub fn alert_event_from_proto(event: &proto::AlertEvent) -> Option<alerts::AlertEvent> {
+    Some(alerts::AlertEvent {
+        id: event.id,
+        kind: alert_kind_from_proto(event.kind)?,
+        channel: event.channel,
+        at: event.at,
+        value: event.value,
+        replay_range: event.replay_range.into(),
+        likely_cause: likely_cause_from_proto(event.likely_cause),
+        status: alert_status_from_proto(&event.status)?,
+    })
+}
+
 // --- FaultClass --------------------------------------------------------------
 
 pub fn fault_class_to_proto(class: marked_events::FaultClass) -> proto::FaultClass {
@@ -180,6 +246,18 @@ pub fn patch_entry_to_proto(entry: patch::PatchEntry) -> proto::PatchEntry {
     proto::PatchEntry {
         device_input: entry.device_input,
         channel: entry.channel,
+    }
+}
+
+/// `mictrace_proto::ChannelSnapshot` -> `mictrace_core::project::ChannelEntry`,
+/// dropping `mic_check` (spec/04's per-channel mic-check tracking lands
+/// M5.10, matching [`channel_snapshot`]'s own scope note on the forward
+/// direction). A client's alerts-panel channel-label lookup (TODO M4.8,
+/// reusing `alerts_panel::build_alert_rows`) only needs `id`/`name`.
+pub fn channel_entry_from_proto(snapshot: &proto::ChannelSnapshot) -> project::ChannelEntry {
+    project::ChannelEntry {
+        id: snapshot.id,
+        name: snapshot.name.clone(),
     }
 }
 
@@ -342,6 +420,70 @@ mod tests {
         assert_eq!(wire.replay_range, proto::TimeRange::new(500, 1_500));
         assert_eq!(wire.likely_cause, proto::LikelyCause::Hardware);
         assert_eq!(wire.status, proto::AlertStatus::Acked { by: "Cole".into() });
+    }
+
+    #[test]
+    fn alert_kind_round_trips_every_variant() {
+        for kind in [
+            alerts::AlertKind::Peak,
+            alerts::AlertKind::Fd,
+            alerts::AlertKind::Silence,
+            alerts::AlertKind::Battery,
+            alerts::AlertKind::LowRf,
+        ] {
+            assert_eq!(alert_kind_from_proto(alert_kind_to_proto(kind)), Some(kind));
+        }
+    }
+
+    #[test]
+    fn likely_cause_round_trips_every_variant() {
+        for cause in [
+            alerts::LikelyCause::Unknown,
+            alerts::LikelyCause::RfLink,
+            alerts::LikelyCause::Hardware,
+        ] {
+            assert_eq!(likely_cause_from_proto(likely_cause_to_proto(cause)), cause);
+        }
+    }
+
+    #[test]
+    fn alert_status_round_trips_every_variant() {
+        for status in [
+            alerts::AlertStatus::Active,
+            alerts::AlertStatus::Acked { by: "a".into() },
+            alerts::AlertStatus::Dismissed { by: "b".into() },
+            alerts::AlertStatus::Cleared,
+        ] {
+            assert_eq!(
+                alert_status_from_proto(&alert_status_to_proto(&status)),
+                Some(status)
+            );
+        }
+    }
+
+    #[test]
+    fn alert_event_round_trips_through_proto_and_back() {
+        let event = alerts::AlertEvent {
+            id: 3,
+            kind: alerts::AlertKind::Fd,
+            channel: 5,
+            at: 1_000,
+            value: 72.0,
+            replay_range: 500..1_500,
+            likely_cause: alerts::LikelyCause::Hardware,
+            status: alerts::AlertStatus::Acked { by: "Cole".into() },
+        };
+        let wire = alert_event_to_proto(&event);
+        assert_eq!(alert_event_from_proto(&wire), Some(event));
+    }
+
+    #[test]
+    fn channel_entry_from_proto_drops_mic_check() {
+        let snapshot =
+            proto::ChannelSnapshot::new(7, "Lav 7".to_string(), proto::CheckState::Attention);
+        let entry = channel_entry_from_proto(&snapshot);
+        assert_eq!(entry.id, 7);
+        assert_eq!(entry.name, "Lav 7");
     }
 
     #[test]

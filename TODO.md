@@ -1208,8 +1208,54 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       meters/timeline reception with clock sanity, audio-clock monotonicity
       (re-run 5×). `mictrace-engine` untouched (no bench needed).
       Implemented by a Sonnet 5 subagent; reviewed by Fable.)_
-- [ ] **M4.8** Desktop client mode: `--connect <host>`, engine-fed views render
+- [x] (2026-07-20) **M4.8** Desktop client mode: `--connect <host>`, engine-fed views render
       network frames; reconnect restores selection < 3 s (05 §5.1, 07 §M4)
+      _(Mode model: client mode is presentation state driven by an active
+      `ClientSession` (`--connect host[:port]` is CLI sugar starting one at
+      launch); server-mode start and client-mode connect each refuse while
+      the other runs — one mode at a time in v1, enforced at both
+      chokepoints. Views: channel grid renders from `ClientMirror` (names) +
+      `NetworkMeters` (rms/peak/clip, dimmed when the latest batch's clock
+      falls > 1 s behind the estimated server now) + `NetworkTimeline` fd
+      sparkline through the same `viewmodel::fd_amplitudes` path server mode
+      uses (reverse wire→core conversions added to `core::wire`); no
+      waveform row (not streamed, doc'd); alerts panel reuses
+      `alerts_panel::show` against mirror alerts with Ack/Dismiss sending
+      `Command::AckAlert` and NO optimistic local mutation (spec/04 §4.6's
+      "optimistic edits are dropped" philosophy — the row updates when the
+      broadcast AlertUpdated lands); solo clicks send `Command::Listen`
+      (accent ring reflects the locally-owned selection); Timeline/scrub/
+      mark/patch-editor stay server-mode-only (no client-side replay ring;
+      RequestReplay/uni-stream unimplemented — doc'd); Diagnostics shows
+      connection state, RTT, estimated server clock, jitter stats
+      (concealments visible for M4.10's < 1 conceal/min gate), desync flag.
+      Audio: new `client_output.rs` opens a cpal output stream
+      (thread-local, capture.rs's !Send convention) pulling `AudioOut`
+      dual-mono, silence on underrun, 48 kHz required (resampling out of
+      scope, doc'd). Reconnect: `ClientSession` rewritten around a
+      `supervise()` loop — attempts classified
+      OperatorDisconnect/Terminal (close codes 1–4)/Retryable (code 0 =
+      server restart, read errors, link_lost, desync — the last two
+      proactively close and retry, giving M4.5's desync flag and M4.7's
+      link_lost their spec'd remedies); retry only after having reached
+      Connected at least once (a first-connect failure still fails fast),
+      backoff 250 ms→500 ms→1 s capped, TOFU-pinned silent reconnects; last
+      Listen selection preserved and re-sent right after the fresh Welcome.
+      Epoch guard: every fresh Welcome re-seeds the mirror and resets
+      meters/timeline/clock-estimator/jitter state ("a fresh Welcome IS the
+      epoch signal" — Welcome has no explicit epoch field; doc'd).
+      **Measured reconnect: ~262–269 ms over 5 runs** (dominated by the
+      250 ms first backoff), far under the 3 s acceptance; server-side tap
+      selection verified equal to the pre-kill selection after restart.
+      Also fixed a latent pre-existing bug: `ClientSession::drop` now
+      actively joins the background task instead of relying on
+      `shutdown_timeout` to let cancellation be observed. Accepted minor
+      gap: `AudioOut`'s ring isn't cleared on reconnect (≤ tens of ms of
+      stale audio), doc'd. 50 new tests (view-model mapping, wire-selection
+      round-trip, reconnect-restores-selection, operator-disconnect stays
+      closed, revoked-reconnect stays Failed, epoch reset, dual-mono fill);
+      real audible playback needs M4.10's human soak. ~787 workspace tests
+      green. Implemented by a Sonnet 5 subagent; reviewed by Fable.)_
 - [ ] **M4.9** Command permission enforcement server-side + graceful deny UX
 - [ ] **M4.10** ⛔ HUMAN WiFi soak: 4 clients, 30 min, show-grade WiFi — no desync,
       < 1 conceal/min, reconnect < 3 s
