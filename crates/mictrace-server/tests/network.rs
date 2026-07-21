@@ -21,14 +21,15 @@
 //! below exercise the six-digit-code dialog end to end instead.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use mictrace_proto::{
-    decode_datagram, encode_frame, AlertEvent, AlertKind, AlertStatus, ChannelSnapshot, CheckState,
-    ClientKind, Command, DatagramHeader, DeltaPayload, Event, FrameDecoder, LikelyCause,
-    StateDelta, StateSnapshot, TimeRange, PROTO_VER,
+    datagram_kind, decode_datagram, encode_frame, AlertEvent, AlertKind, AlertStatus,
+    ChannelSnapshot, CheckState, ClientKind, Command, DatagramHeader, DeltaPayload, Event,
+    FrameDecoder, LikelyCause, StateDelta, StateSnapshot, TimeRange, PROTO_VER,
 };
+use mictrace_server::audio_stream::ClientAudioTaps;
 use mictrace_server::net::client::{self, ClientIdentity};
 use mictrace_server::net::client_session::{resolve_verifier, ClientSession, ClientSessionState};
 use mictrace_server::net::pairing::PairedClientsStore;
@@ -59,16 +60,34 @@ fn fresh_client_identity() -> ClientIdentity {
 /// `PairedClientsStore::load_or_default_at(None)` unless they need to
 /// pre-seed or later inspect entries).
 fn start_test_server(paired: PairedClientsStore) -> NetworkServer {
+    start_test_server_with_audio_taps(paired, ClientAudioTaps::new(240))
+}
+
+/// Like `start_test_server`, but lets the caller supply the
+/// `ClientAudioTaps` handle instead of a fresh throwaway one (TODO M4.6) —
+/// the end-to-end audio-streaming test needs the *same* handle it also
+/// hands to a synthetic `engine_thread::spawn`, so the server's per-
+/// connection tap and the tick thread's per-tick mix operate on one table,
+/// exactly like real production wiring (`mictrace-desktop::app::
+/// poll_audio_start`).
+fn start_test_server_with_audio_taps(
+    paired: PairedClientsStore,
+    audio_taps: ClientAudioTaps,
+) -> NetworkServer {
     let identity = fresh_identity().expect("build test identity");
     let clock: Arc<dyn ClockSource> = Arc::new(PlaceholderClock::default());
     NetworkServer::spawn(
-        NetworkConfig { port: 0 },
+        NetworkConfig {
+            port: 0,
+            ..NetworkConfig::default()
+        },
         &identity,
         "Test Server",
         16,
         48_000,
         clock,
         paired,
+        audio_taps,
     )
     .expect("server must bind on an OS-chosen ephemeral port")
 }
@@ -293,15 +312,19 @@ async fn ping_receives_pong_with_the_same_t() {
         .expect("shutdown must not panic");
 }
 
-/// `Command::Listen` decoded off a client's control stream lands in
-/// `ClientRegistry` (spec/03 §3.3, TODO M4.5 — `MictraceApp::
+/// `Command::Listen` decoded off a client's control stream lands on that
+/// client's audio tap (spec/03 §3.3, TODO M4.6 — `MictraceApp::
 /// dispatch_command`'s `Command::Listen` handler, which isn't reachable
-/// from this crate's tests, just calls `ClientRegistry::set_listen` for a
+/// from this crate's tests, calls `ClientAudioTaps::set_listen` for a
 /// `Client` origin; this test exercises that store/retrieve path directly
-/// against a real registered client, which the registry's own unit tests
-/// can't do without a live connection).
+/// against a real registered client, which `audio_stream`'s own unit tests
+/// can't do without a live connection creating the tap through
+/// `net::connection`'s real insert path). This also proves the tap really
+/// was created automatically at connect time (TODO M4.6's "created when a
+/// client connects, after Welcome") -- nothing in this test calls
+/// `ClientAudioTaps::insert` itself.
 #[tokio::test]
-async fn a_clients_listen_selection_can_be_stored_and_read_back_from_the_registry() {
+async fn a_clients_listen_selection_can_be_stored_and_read_back_from_its_audio_tap() {
     let store = PairedClientsStore::load_or_default_at(None);
     let server = start_test_server(store.clone());
     let identity = paired_client_identity(&store, "Listen Tester", ClientKind::Desktop);
@@ -325,15 +348,15 @@ async fn a_clients_listen_selection_can_be_stored_and_read_back_from_the_registr
 
     let client_id = wait_for_registered_client(&server).await;
     assert_eq!(
-        server.registry().listen_selection(client_id),
+        server.audio_taps().listen_selection(client_id),
         Some(mictrace_proto::ListenSelection::None),
         "a freshly connected client starts with the default (no) selection"
     );
 
     let selection = mictrace_proto::ListenSelection::solo(7);
-    server.registry().set_listen(client_id, selection.clone());
+    server.audio_taps().set_listen(client_id, &selection);
     assert_eq!(
-        server.registry().listen_selection(client_id),
+        server.audio_taps().listen_selection(client_id),
         Some(selection)
     );
 
@@ -366,17 +389,33 @@ async fn server_can_send_a_datagram_the_client_decodes() {
     assert!(matches!(welcome, Some(Event::Welcome { .. })));
 
     let client_id = wait_for_registered_client(&server).await;
-    let header = DatagramHeader::new(7, 555_000);
+    let header = DatagramHeader::new(datagram_kind::METERS, 7, 555_000);
     server
         .registry()
         .send_datagram(client_id, header, b"synthetic meter payload")
         .expect("server must be able to address the just-registered client");
 
-    let datagram = tokio::time::timeout(TEST_TIMEOUT, connection.read_datagram())
-        .await
-        .expect("datagram must arrive, not hang")
-        .expect("datagram read must succeed");
-    let (decoded_header, payload) = decode_datagram(&datagram).expect("decode datagram");
+    // Since TODO M4.6, every connected client also has a live per-client
+    // audio encoder task (`net::audio_encode::run`, spawned automatically
+    // right after `Welcome`) streaming `datagram_kind::AUDIO` frames on its
+    // own 20 ms cadence -- real background traffic on the same datagram
+    // channel this test's own `kind::METERS` send shares, per spec/03
+    // §3.2's table. Skip past any of those to find this test's own
+    // datagram rather than assuming the very first arrival is it.
+    let (decoded_header, payload) = tokio::time::timeout(TEST_TIMEOUT, async {
+        loop {
+            let datagram = connection
+                .read_datagram()
+                .await
+                .expect("datagram read must succeed");
+            let (decoded_header, payload) = decode_datagram(&datagram).expect("decode datagram");
+            if decoded_header.kind == datagram_kind::METERS {
+                return (decoded_header, payload.to_vec());
+            }
+        }
+    })
+    .await
+    .expect("this test's own datagram must arrive, not hang");
     assert_eq!(decoded_header, header);
     assert_eq!(payload, b"synthetic meter payload");
 
@@ -715,13 +754,17 @@ fn start_test_server_with_fingerprint(paired: PairedClientsStore) -> (NetworkSer
     let fingerprint = identity.fingerprint_hex();
     let clock: Arc<dyn ClockSource> = Arc::new(PlaceholderClock::default());
     let server = NetworkServer::spawn(
-        NetworkConfig { port: 0 },
+        NetworkConfig {
+            port: 0,
+            ..NetworkConfig::default()
+        },
         &identity,
         "Test Server",
         16,
         48_000,
         clock,
         paired,
+        ClientAudioTaps::new(240),
     )
     .expect("server must bind on an OS-chosen ephemeral port");
     (server, fingerprint)
@@ -968,6 +1011,151 @@ async fn client_session_version_refusal_reaches_failed_with_reason() {
     tokio::task::spawn_blocking(move || server.shutdown())
         .await
         .expect("shutdown must not panic");
+}
+
+// --- M4.6 audio-streaming loopback test -------------------------------------
+//
+// The dispatch logic that turns a decoded `Command::Listen` into a
+// `ClientAudioTaps::set_listen` call (`MictraceApp::dispatch_listen`) lives
+// in `mictrace-desktop` and isn't reachable from this crate's tests --
+// this test instead drives that one call directly against a real,
+// connected client's tap (the same thing `dispatch_listen` would do) and
+// otherwise exercises the *entire* real pipeline: a synthetic
+// `engine_thread::spawn` tick thread feeding real per-tick mixes into a
+// real `ClientAudioTaps` table, a real `NetworkServer` Opus-encoding and
+// datagram-sending them, and a real `ClientSession` receiving, jitter-
+// buffering, and Opus-decoding them back into PCM.
+
+/// End-to-end spec/03 §3.4 pipeline over real loopback QUIC, nothing mocked
+/// out below the synthetic input signal: engine tick → per-client tap →
+/// Opus encode → datagram → jitter buffer → Opus decode → `AudioOut`.
+#[tokio::test]
+async fn audio_streams_end_to_end_from_a_synthetic_engine_feed_to_a_real_client_session() {
+    let store = PairedClientsStore::load_or_default_at(None);
+    let identity = paired_client_identity(&store, "Audio Tester", ClientKind::Desktop);
+
+    // Synthetic engine tick thread (same conventions as `engine_thread`'s
+    // own tests): a loud, sustained 220 Hz tone on channel 0 -- an actual
+    // audible-range sine, not a per-sample-alternating (Nyquist-rate)
+    // square wave, which Opus's psychoacoustic model treats as
+    // out-of-band and attenuates by ~3-4 orders of magnitude (same
+    // reasoning `audio_codec.rs`'s own round-trip test's `sine_frame`
+    // helper documents). The tick thread starts draining this the instant
+    // it spawns -- *before* the client even connects -- so this needs
+    // enough margin to outlast the whole test's wall-clock budget (connect
+    // + `TEST_TIMEOUT`'s bounded poll + the extra settle/steady-state
+    // check afterward), not just `TEST_TIMEOUT` itself: 960_000 samples is
+    // 20 s @ 48 kHz, comfortably over what this test actually needs.
+    let device_rings: Vec<Arc<mictrace_engine::ring::SampleRing>> =
+        vec![Arc::new(mictrace_engine::ring::SampleRing::new(1 << 21))];
+    for i in 0..960_000u32 {
+        let sample = (std::f32::consts::TAU * 220.0 * i as f32 / 48_000.0).sin() * 0.6;
+        device_rings[0].push(sample);
+    }
+    let mut patch = mictrace_core::patch::Patch::new();
+    patch.map_one_to_one(1);
+    let patch = Arc::new(Mutex::new(patch));
+    let output = Arc::new(mictrace_server::capture::OutputRings::new(4096));
+    let block_len = 240;
+    let audio_taps = ClientAudioTaps::new(block_len);
+
+    let (engine_handle, ..) = mictrace_server::engine_thread::spawn(
+        device_rings,
+        patch,
+        1,
+        output,
+        48_000,
+        block_len,
+        mictrace_server::engine_thread::CARD_WAVEFORM_SECS,
+        mictrace_server::engine_thread::SharedSelection::default(),
+        vec![],
+        mictrace_server::engine_thread::TransportControl::default(),
+        audio_taps.clone(),
+    );
+
+    // The *same* `audio_taps` handle the tick thread above mixes into --
+    // this is what makes it a real end-to-end pipeline rather than two
+    // independent halves that happen to compile.
+    let server = start_test_server_with_audio_taps(store.clone(), audio_taps);
+
+    let session = ClientSession::connect(
+        loopback_addr(&server),
+        identity,
+        Arc::new(resolve_verifier(None, &TofuStore::load_or_default_at(None))),
+        None,
+        "Audio Tester".into(),
+        None,
+        PROTO_VER,
+    )
+    .expect("build client session");
+
+    let state = wait_for_state(&session, |s| {
+        matches!(
+            s,
+            ClientSessionState::Connected { .. } | ClientSessionState::Failed { .. }
+        )
+    })
+    .await;
+    assert!(
+        matches!(state, ClientSessionState::Connected { .. }),
+        "expected Connected, got {state:?}"
+    );
+
+    // Drive the client's listen selection the same way `mictrace-desktop`'s
+    // `dispatch_listen` would for a real `Command::Listen` (TODO M4.6's
+    // design decision: storage lives on the tap, not the registry).
+    let client_id = wait_for_registered_client(&server).await;
+    server
+        .audio_taps()
+        .set_listen(client_id, &mictrace_proto::ListenSelection::solo(0));
+
+    // Wait (bounded) for real decoded, non-silent PCM to show up in the
+    // client's `AudioOut` ring -- proves every stage of the pipeline ran:
+    // tick → tap → Opus encode → datagram → jitter buffer → Opus decode.
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    let mut got_audio = false;
+    while !got_audio && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        // Drain generously more than one 20 ms frame's worth (960 samples)
+        // per poll -- `AudioOut`'s ring fills at that same 960-samples/
+        // 20 ms rate, so a smaller poll buffer drains slower than it
+        // fills and only ever catches whatever scraps the producer's
+        // overwrite-oldest policy hasn't already evicted, not real audio.
+        let mut buf = [0.0f32; 4096];
+        let n = session.audio_out().pop_into(&mut buf);
+        got_audio = buf[..n].iter().any(|s| s.abs() > 0.05);
+    }
+    assert!(
+        got_audio,
+        "the client should have received and decoded real, non-silent audio"
+    );
+
+    // A brief connection-startup underrun (the jitter buffer priming
+    // before the first datagrams arrive) is expected and not a bug --
+    // what matters on a clean, zero-loss loopback link is that
+    // concealments stop accumulating once the stream is flowing. Snapshot
+    // the count now, wait through several more frame cycles, and confirm
+    // it hasn't grown.
+    let concealments_once_flowing = session.audio_stats().concealments;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        session.audio_stats().concealments,
+        concealments_once_flowing,
+        "a clean loopback link shouldn't need any concealment once audio is flowing"
+    );
+    assert_eq!(
+        session.audio_stats().late_drops,
+        0,
+        "loopback QUIC delivers datagrams in order with no duplicates"
+    );
+
+    tokio::task::spawn_blocking(move || drop(session))
+        .await
+        .expect("ClientSession drop must not panic");
+    tokio::task::spawn_blocking(move || server.shutdown())
+        .await
+        .expect("shutdown must not panic");
+    engine_handle.stop();
 }
 
 // --- M4.5 state-sync loopback tests -----------------------------------------

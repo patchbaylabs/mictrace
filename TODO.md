@@ -1119,9 +1119,55 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       storage), 12 pure dispatcher units, proto StateHash round-trip. 682
       workspace tests green. Implemented by a Sonnet 5 subagent; reviewed by
       Fable.)_
-- [ ] **M4.6** Audio streaming: per-listener Opus encode (48 kHz, RESTRICTED_LOWDELAY,
+- [x] (2026-07-20) **M4.6** Audio streaming: per-listener Opus encode (48 kHz, RESTRICTED_LOWDELAY,
       64 kbps default) over datagrams; client jitter buffer (2–4 frames adaptive) +
       concealment counting (03)
+      _(`DatagramHeader` gained `kind: u8` (`datagram_kind::{AUDIO=1, METERS=2,
+      TIMELINE=3}` — the latter two reserved for M4.7); another in-place
+      amendment of unreleased v1, recorded in spec/03's wire details (X.5);
+      M4.1 golden-byte tests byte-for-byte unmodified. New
+      `mictrace-server::audio_stream` (deliberately at the crate root, NOT
+      under `net/` — net's own doc bars the tick thread from touching it):
+      `ClientAudioTaps`, one tap per Welcome'd client = `ListenSelection` (now
+      the single source of truth — the registry's duplicate storage removed) +
+      pre-allocated mix scratch + a reused `mictrace_engine::ring::SampleRing`
+      (4096 frames ≈ 85 ms headroom, 16 KiB/client). `mix_tick` runs on the
+      engine tick right after blocks drain: brief O(taps) lock (the M1.6
+      patch-fan-out precedent), per-tap mono sum per selection through the
+      exact `mixbus::soft_clip` kernel the local mix uses (reused, not
+      re-derived; mono per spec §3.4's downmix), zero allocation on the tick
+      thread (all buffers created in `insert` on the connection task's tokio
+      worker), empty-table sessions pay one cheap lock. `mictrace-engine`
+      itself untouched — no bench/miri re-run needed. Encoder
+      (`net/audio_encode.rs`): one T3 task per client, 20 ms cadence, pops
+      960 samples (silence-padding short reads), `opus` crate (isolated in
+      `audio_codec.rs`; `audiopus_sys` vendors libopus via cmake —
+      `.cargo/config.toml` sets `CMAKE_POLICY_VERSION_MINIMUM=3.5` since
+      libopus's bundled CMakeLists predates CMake 4's floor), 48 kHz mono
+      RESTRICTED_LOWDELAY, bitrate from `NetworkConfig::bitrate_bps` (default
+      64 000, clamped 32k–128k; Settings-UI knob deferred, doc-noted); send
+      failures logged-and-dropped per §3.7 ("its Opus stream pauses"); clock
+      is a per-connection monotonic sample counter until M4.7 unifies with
+      the real engine clock (doc'd). Client (`net/jitter.rs` +
+      `net/client_audio.rs`): pure seq-keyed `JitterBuffer` — target depth 2,
+      grows by 1 (cap 6) when an arrival's reorder distance exceeds current
+      depth, shrinks by 1 (floor 2) after 50 consecutive concealment-free
+      pops; `Frame`/`Missing`/`Empty` pop outcomes, stale/duplicate drops via
+      the wrapping-seq check, counters (concealments/late drops/depth)
+      surfaced in session stats for M4.10's "< 1 conceal/min" gate and M4.8's
+      UI. One receive+decode task per session (20 ms paced pop → Opus decode,
+      PLC via `decode(None)` on Missing/Empty) filling an `AudioOut`
+      `SampleRing` pull API — nothing plays it yet (M4.8 wires cpal output).
+      Unknown datagram kinds logged + dropped. Tests: mix-parity vs mixbus
+      reference (trim + soft-clip cases), live tick-loop tap-fill integration
+      (M3.15's convention), encoder round-trip (sine encode→decode
+      correlation) + bitrate clamp, jitter-buffer unit suite (reorder, gap →
+      conceal count, underrun, duplicate/stale, adaptation, wrap), and a full
+      loopback end-to-end (real engine_thread → NetworkServer → ClientSession
+      → non-silent decoded PCM, zero conceals once steady; suite re-run 8×
+      for flakiness). One pre-existing datagram test fixed for the now-always-on
+      encoder traffic. 137 server lib + 22 integration tests. Implemented by
+      a Sonnet 5 subagent; reviewed by Fable.)_
 - [ ] **M4.7** Clock sync: Ping/Pong EWMA offset; client renders meter/timeline frames
       on the server sample clock (03)
 - [ ] **M4.8** Desktop client mode: `--connect <host>`, engine-fed views render

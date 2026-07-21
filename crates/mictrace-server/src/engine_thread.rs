@@ -40,6 +40,7 @@ use mictrace_engine::ring::SampleRing;
 use mictrace_engine::tick::{EngineTick, MixTap};
 use mictrace_engine::transport::{TapSource, Transport, TransportCommand, TransportState};
 
+use crate::audio_stream::ClientAudioTaps;
 use crate::capture::OutputRings;
 
 /// Live-editable patch, shared between whatever UI thread owns the patch
@@ -562,6 +563,13 @@ pub fn spawn(
     selection: SharedSelection,
     replay_writers: Vec<Option<ReplayWriter>>,
     transport_control: TransportControl,
+    // Per-client audio taps (spec/01 §threads, TODO M4.6) — moved into
+    // this thread; the caller keeps its own clone (`ClientAudioTaps` is a
+    // shared `Arc`-backed handle) to hand to `NetworkServer::spawn` and to
+    // `net::connection`'s insert/remove path. A session with no connected
+    // clients (or `--no-network`) still passes an empty table here — see
+    // `ClientAudioTaps::mix_tick`'s doc comment for why that's cheap.
+    audio_taps: ClientAudioTaps,
 ) -> (
     EngineThreadHandle,
     LatestMeters,
@@ -728,6 +736,17 @@ pub fn spawn(
                     next_meter_emit = now + METER_EMIT_INTERVAL;
                 }
                 tick_load_for_thread.record(tick_start.elapsed());
+
+                // Per-client audio taps (spec/01 §threads, spec/02 §2.8,
+                // spec/03 §3.4, TODO M4.6): mix this tick's freshly drained
+                // live blocks into each connected client's mono monitor mix
+                // and push it into that client's ring for the T3 encoder
+                // task to pop. `frames`/`mix`'s borrow of `tick` has already
+                // ended above (their last use was the meter publish/output
+                // loop just before this), so `&tick` is free to reborrow
+                // here -- same pattern the replay-write and FD/decimation
+                // loops below rely on.
+                audio_taps.mix_tick(&tick);
 
                 // Replay write path (spec/02 §2.1): append each channel's
                 // just-drained block. After `run_with` returns, its borrows
@@ -1011,6 +1030,7 @@ mod tests {
                 SharedSelection::default(),
                 vec![],
                 TransportControl::default(),
+                ClientAudioTaps::new(240),
             );
 
         // Wait (bounded) for the tick thread to complete and publish a column.
@@ -1064,6 +1084,7 @@ mod tests {
                 SharedSelection::default(),
                 vec![],
                 TransportControl::default(),
+                ClientAudioTaps::new(240),
             );
 
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -1123,6 +1144,7 @@ mod tests {
                 selection,
                 vec![],
                 TransportControl::default(),
+                ClientAudioTaps::new(240),
             );
 
         // Give it a few tick intervals to actually run.
@@ -1131,6 +1153,70 @@ mod tests {
 
         // Something must have made it to the output ring and/or the meters.
         assert!(output.pop_frame() != [0.0, 0.0] || !meters.snapshot().is_empty());
+    }
+
+    /// TODO M4.6's own tick-thread wiring test (M3.15's "live tick loop"
+    /// convention, same as `spawn_publishes_a_nonzero_fd_score_and_a_
+    /// matching_timeline_point` above): a registered client tap must have
+    /// its ring filled with the client's selected channel's live signal
+    /// every tick, and a session with no taps registered at all must run
+    /// exactly as before (the empty-table case every other test in this
+    /// module already exercises implicitly by passing `ClientAudioTaps::
+    /// new(_)` with nothing ever inserted into it).
+    #[test]
+    fn spawn_mixes_registered_client_taps_from_the_live_tick_loop() {
+        let device_rings: Vec<Arc<SampleRing>> = vec![Arc::new(SampleRing::new(1 << 17))];
+        // A loud, sustained tone -- long enough that it's still arriving
+        // throughout the bounded wait below, so whenever the tap ring is
+        // checked it should have *something* recent to show.
+        for i in 0..96_000u32 {
+            device_rings[0].push(if i % 2 == 0 { 0.6 } else { -0.6 });
+        }
+        let mut patch = Patch::new();
+        patch.map_one_to_one(1);
+        let patch = Arc::new(Mutex::new(patch));
+        let output = Arc::new(OutputRings::new(4096));
+
+        let audio_taps = ClientAudioTaps::new(240);
+        // A tap the local operator's own `selection` never touches (kept at
+        // `ListenSelection::None` for the grid) -- proves the tap's mix is
+        // independent of the local monitor mix, per spec/02 §2.8
+        // ("selections are fully independent").
+        let tap = audio_taps.insert(1);
+        audio_taps.set_listen(1, &mictrace_proto::ListenSelection::solo(0));
+
+        let (handle, _meters, _tick_load, _pending_impulse, _transport, _waveforms, _fd, _timeline) =
+            spawn(
+                device_rings,
+                patch,
+                1,
+                output,
+                48_000,
+                240,
+                CARD_WAVEFORM_SECS,
+                SharedSelection::default(),
+                vec![],
+                TransportControl::default(),
+                audio_taps,
+            );
+
+        // Wait (bounded) for the tap's ring to actually fill with loud
+        // samples -- proves the tick loop's `ClientAudioTaps::mix_tick`
+        // call is really wired in, not just present and never reached.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut got_loud_samples = false;
+        while !got_loud_samples && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            let mut buf = [0.0f32; 64];
+            let n = tap.pop_into(&mut buf);
+            got_loud_samples = buf[..n].iter().any(|s| s.abs() > 0.3);
+        }
+        handle.stop();
+
+        assert!(
+            got_loud_samples,
+            "a registered tap's ring should fill with the client's selected channel's live signal"
+        );
     }
 
     #[test]
@@ -1170,6 +1256,7 @@ mod tests {
             selection,
             vec![Some(writer)],
             control.clone(),
+            ClientAudioTaps::new(240),
         );
 
         // Let a few ticks record, then scrub back to the start.
@@ -1263,6 +1350,7 @@ mod tests {
             selection,
             vec![Some(writer)],
             control.clone(),
+            ClientAudioTaps::new(240),
         );
 
         // Let a few ticks record silence, then make the live input loud:
@@ -1372,6 +1460,7 @@ mod tests {
                 selection,
                 vec![],
                 TransportControl::default(),
+                ClientAudioTaps::new(240),
             );
         std::thread::sleep(TICK_INTERVAL * 10);
         handle.stop();

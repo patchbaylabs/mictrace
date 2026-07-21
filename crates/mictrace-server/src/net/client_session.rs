@@ -25,6 +25,8 @@ use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::net::client::{self, ClientIdentity};
+use crate::net::client_audio::{self, AudioOut, AudioStats};
+use crate::net::jitter::JitterStats;
 use crate::net::tofu::{TofuStore, TofuVerifier};
 
 /// This client's local mirror of the server's state (spec/03's `Welcome` +
@@ -258,6 +260,17 @@ pub struct ClientSession {
     mirror: Arc<Mutex<Option<ClientMirror>>>,
     pair_tx: mpsc::UnboundedSender<String>,
     cancel_tx: Option<oneshot::Sender<()>>,
+    /// Decoded PCM output (TODO M4.6) — allocated up front in
+    /// [`connect`](Self::connect), same as `state`/`mirror`; it just stays
+    /// empty until the receive/jitter/decode pipeline
+    /// (`net::client_audio::run`) actually starts, which `run` only does
+    /// once the connection reaches `Connected`. See `AudioOut`'s own doc
+    /// comment for why nothing plays these samples yet (TODO M4.8).
+    audio_out: AudioOut,
+    /// Jitter-buffer health for the same pipeline (TODO M4.6/M4.10's "< 1
+    /// conceal/min" acceptance check, TODO M4.8's UI) — reads as
+    /// `JitterStats::default()` until the pipeline actually starts.
+    audio_stats: AudioStats,
 }
 
 impl ClientSession {
@@ -300,11 +313,14 @@ impl ClientSession {
 
         let state = Arc::new(Mutex::new(ClientSessionState::Connecting));
         let mirror = Arc::new(Mutex::new(None));
+        let (audio_out, audio_stats) = client_audio::new_handles();
         let (pair_tx, pair_rx) = mpsc::unbounded_channel();
         let (cancel_tx, cancel_rx) = oneshot::channel();
 
         let state_for_task = state.clone();
         let mirror_for_task = mirror.clone();
+        let audio_out_for_task = audio_out.clone();
+        let audio_stats_for_task = audio_stats.clone();
         runtime.spawn(run(
             addr,
             identity,
@@ -315,6 +331,8 @@ impl ClientSession {
             proto_ver,
             state_for_task,
             mirror_for_task,
+            audio_out_for_task,
+            audio_stats_for_task,
             pair_rx,
             cancel_rx,
         ));
@@ -325,6 +343,8 @@ impl ClientSession {
             mirror,
             pair_tx,
             cancel_tx: Some(cancel_tx),
+            audio_out,
+            audio_stats,
         })
     }
 
@@ -342,6 +362,21 @@ impl ClientSession {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
+    }
+
+    /// This connection's decoded PCM output (TODO M4.6) — cheap to clone,
+    /// reads as silence (nothing popped) before the pipeline starts or once
+    /// the connection ends. `mictrace-desktop`'s M4.8 client-mode wiring is
+    /// the eventual consumer; nothing plays these samples yet.
+    pub fn audio_out(&self) -> AudioOut {
+        self.audio_out.clone()
+    }
+
+    /// This connection's jitter-buffer health (TODO M4.6/M4.10's "< 1
+    /// conceal/min" acceptance check, TODO M4.8's UI) — reads as
+    /// `JitterStats::default()` before the pipeline starts.
+    pub fn audio_stats(&self) -> JitterStats {
+        self.audio_stats.snapshot()
     }
 
     /// Submits an operator-typed pairing code (spec/03 §3.1). A no-op if
@@ -503,6 +538,8 @@ async fn run(
     proto_ver: u16,
     state: Arc<Mutex<ClientSessionState>>,
     mirror: Arc<Mutex<Option<ClientMirror>>>,
+    audio_out: AudioOut,
+    audio_stats: AudioStats,
     mut pair_rx: mpsc::UnboundedReceiver<String>,
     mut cancel_rx: oneshot::Receiver<()>,
 ) {
@@ -605,6 +642,19 @@ async fn run(
             clock,
         },
     );
+
+    // Audio receive/jitter/decode pipeline (spec/03 §3.4, TODO M4.6): its
+    // own task, on this same connection, from `Connected` onward -- it
+    // reads QUIC *datagrams* (a separate channel from the *bidi stream*
+    // this function's own loop below reads `Event`s off), so it can't
+    // share this loop's `tokio::select!` without starving one side or the
+    // other. Ends on its own once `connection.closed()` resolves, the same
+    // event this function's own loop below also selects on.
+    tokio::spawn(client_audio::run(
+        connection.clone(),
+        audio_out,
+        audio_stats,
+    ));
 
     // Post-handshake: `Event::Delta` gets applied to the mirror (TODO
     // M4.5); everything else (meters/timeline datagrams, `Alert`, `Ltc`,

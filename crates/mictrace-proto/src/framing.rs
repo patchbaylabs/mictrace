@@ -95,18 +95,45 @@ impl FrameDecoder {
     }
 }
 
+/// Discriminates which logical datagram stream a [`DatagramHeader`] belongs
+/// to (spec/03 §3.2's table: meters/timeline/audio all ride unreliable
+/// datagrams over the *same* QUIC connection, so a receiver needs to know
+/// which is which before it can even decode the payload). Added to
+/// `DatagramHeader` at TODO M4.6 — an in-place amendment of the still-
+/// unreleased v1 wire format, the same rationale spec/03's "Wire details"
+/// block already documents for M4.3's `Command::Pair`/`Event::PairRequired`
+/// additions: v1 has never shipped, so this isn't a compatible-evolution
+/// event, `PROTO_VER` stays 1.
+///
+/// Each kind gets its **own** per-client sequence-number space (spec/03
+/// §3.2: "per-stream sequence") — audio, meters, and timeline advance at
+/// unrelated rates (20 ms / ~33 ms / 1 s respectively), so a receiver must
+/// key its "last seen sequence" bookkeeping (`DatagramHeader::is_stale`) by
+/// `kind`, never compare sequence numbers across kinds.
+pub mod datagram_kind {
+    /// Opus-encoded audio frames (spec/03 §3.4). Wired up at TODO M4.6.
+    pub const AUDIO: u8 = 1;
+    /// `MeterBatch` @ 30 Hz (spec/03 §3.2). Reserved — wired up at TODO M4.7.
+    pub const METERS: u8 = 2;
+    /// `TimelineBatch` @ 1 Hz (spec/03 §3.2). Reserved — wired up at TODO M4.7.
+    pub const TIMELINE: u8 = 3;
+}
+
 /// Every datagram (meters/timeline/audio, spec/03 §3.2) is prefixed with
-/// this header: a per-stream sequence number and the server sample-clock
-/// timestamp it corresponds to (spec/03 §3.5's universal timestamp).
+/// this header: which stream it belongs to ([`datagram_kind`]), a sequence
+/// number scoped to that stream on that connection, and the server
+/// sample-clock timestamp it corresponds to (spec/03 §3.5's universal
+/// timestamp).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DatagramHeader {
+    pub kind: u8,
     pub seq: u32,
     pub clock: u64,
 }
 
 impl DatagramHeader {
-    pub fn new(seq: u32, clock: u64) -> Self {
-        Self { seq, clock }
+    pub fn new(kind: u8, seq: u32, clock: u64) -> Self {
+        Self { kind, seq, clock }
     }
 
     /// spec/03 §3.2: "receivers drop stale packets rather than reorder."
@@ -114,9 +141,12 @@ impl DatagramHeader {
     /// order (or is a duplicate) after a fresher datagram was already
     /// processed. Comparison wraps (serial-number arithmetic, the same
     /// trick TCP sequence numbers use) so `u32` rollover after ~4 billion
-    /// datagrams isn't misread as "very old"; this is only the minimal
-    /// ordering primitive; the real jitter-buffer policy (reorder tolerance
-    /// window, PLC-driven concealment counting) lands with M4.6.
+    /// datagrams isn't misread as "very old". Purely a `seq` comparison —
+    /// callers track `last_seen` per [`datagram_kind`] (see this struct's
+    /// own doc comment) and must not call this across two datagrams of
+    /// different `kind`. The full jitter-buffer policy (reorder tolerance
+    /// window, PLC-driven concealment counting) is `net::jitter::
+    /// JitterBuffer` (TODO M4.6), which builds on this primitive.
     pub fn is_stale(&self, last_seen: u32) -> bool {
         (self.seq.wrapping_sub(last_seen) as i32) <= 0
     }
@@ -243,25 +273,43 @@ mod tests {
 
     #[test]
     fn datagram_header_round_trips_with_payload() {
-        let header = DatagramHeader::new(42, 1_234_567_890);
+        let header = DatagramHeader::new(datagram_kind::AUDIO, 42, 1_234_567_890);
         let payload = b"opus frame bytes go here";
         let datagram = encode_datagram(header, payload).expect("encode");
         let (decoded_header, decoded_payload) = decode_datagram(&datagram).expect("decode");
         assert_eq!(decoded_header, header);
+        assert_eq!(decoded_header.kind, datagram_kind::AUDIO);
         assert_eq!(decoded_payload, payload);
+    }
+
+    #[test]
+    fn datagram_kind_constants_are_distinct_and_stable() {
+        // Locked in (spec/03 §3.2, TODO M4.6): a change here is a wire
+        // break for the same reason `tests/wire_compat.rs`'s golden bytes
+        // are frozen -- an already-deployed server/client pair would
+        // suddenly disagree on what a datagram's payload even is.
+        assert_eq!(datagram_kind::AUDIO, 1);
+        assert_eq!(datagram_kind::METERS, 2);
+        assert_eq!(datagram_kind::TIMELINE, 3);
     }
 
     #[test]
     fn is_stale_rejects_duplicates_and_out_of_order_packets() {
         let last_seen = 100u32;
-        assert!(DatagramHeader::new(100, 0).is_stale(last_seen), "duplicate");
         assert!(
-            DatagramHeader::new(50, 0).is_stale(last_seen),
+            DatagramHeader::new(datagram_kind::AUDIO, 100, 0).is_stale(last_seen),
+            "duplicate"
+        );
+        assert!(
+            DatagramHeader::new(datagram_kind::AUDIO, 50, 0).is_stale(last_seen),
             "old/out of order"
         );
-        assert!(!DatagramHeader::new(101, 0).is_stale(last_seen), "fresh");
         assert!(
-            !DatagramHeader::new(200, 0).is_stale(last_seen),
+            !DatagramHeader::new(datagram_kind::AUDIO, 101, 0).is_stale(last_seen),
+            "fresh"
+        );
+        assert!(
+            !DatagramHeader::new(datagram_kind::AUDIO, 200, 0).is_stale(last_seen),
             "well ahead"
         );
     }
@@ -273,7 +321,7 @@ mod tests {
         let last_seen = u32::MAX - 1;
         let wrapped_next = last_seen.wrapping_add(2); // == 0
         assert!(
-            !DatagramHeader::new(wrapped_next, 0).is_stale(last_seen),
+            !DatagramHeader::new(datagram_kind::AUDIO, wrapped_next, 0).is_stale(last_seen),
             "a wrapped-but-newer sequence must not read as stale"
         );
     }

@@ -101,8 +101,14 @@ Wire details (v1, `mictrace-proto`):
 
 - Control frames: 4-byte little-endian `u32` length prefix + postcard bytes; 16 MiB
   frame cap (a corrupt/hostile length prefix drops the connection, it can't resync).
-- Datagram header: postcard-encoded `{ seq: u32, clock: u64 }` (varint on the wire)
-  directly followed by the payload — no length prefix, QUIC datagrams self-frame.
+- Datagram header: postcard-encoded `{ kind: u8, seq: u32, clock: u64 }` (varint on
+  the wire) directly followed by the payload — no length prefix, QUIC datagrams
+  self-frame. `kind` (TODO M4.6, additive — see below) discriminates which of §3.2's
+  datagram rows a given packet belongs to: 1 `AUDIO`, 2 `METERS`, 3 `TIMELINE`
+  (`METERS`/`TIMELINE` reserved, wired up at TODO M4.7). `seq` is scoped per `kind`
+  per connection — a receiver's "last seen sequence" staleness check (§3.2: "receivers
+  drop stale packets rather than reorder") must never compare sequence numbers across
+  two different kinds.
 - `StateDelta` is a tagged envelope `{ kind: u16, payload: bytes }` — the envelope
   always decodes; an unrecognized `kind` surfaces as a skippable `Unknown`, so old
   receivers survive new delta kinds without a stream error. `kind`s: 1
@@ -115,6 +121,10 @@ Wire details (v1, `mictrace-proto`):
   unreleased (M4, one branch, never shipped) — an in-place amendment, not a
   compatible-evolution event: all prior variant indices (and their golden-byte tests)
   are untouched, so `proto_ver` stays 1.
+- **Datagram `kind` field (TODO M4.6)**: `DatagramHeader` gained `kind: u8` ahead of
+  `seq`/`clock` — same "v1 has never shipped" in-place-amendment rationale as
+  `Pair`/`PairRequired` above; `PROTO_VER` stays 1. `Command`/`Event` golden-byte
+  tests (`tests/wire_compat.rs`) are unaffected — they don't touch `DatagramHeader`.
 - **State sync (TODO M4.5)**: `Welcome`'s `snapshot` field is the live,
   canonically-ordered `StateSnapshot` the server's UI thread last published (channels/
   patch/alerts/marked-events each sorted by id — `mictrace_core::wire::
@@ -151,6 +161,57 @@ Wire details (v1, `mictrace-proto`):
 - Bandwidth worst case: 4 clients × 128 kbps ≈ 0.5 Mbps plus ~100 kbps of
   meter/timeline datagrams — trivial for any show WiFi; the constraint is jitter, not
   throughput, hence QUIC datagrams and small frames.
+
+**Implementation (TODO M4.6):**
+
+- **Opus binding**: the `opus` crate — its `audiopus_sys` dependency vendors and
+  builds libopus's C source via `cmake` when no system libopus is found via
+  `pkg-config` (the common case), giving a build that works unattended on a fresh
+  GitHub Actions runner or dev machine without a system package. `mictrace-server`
+  isolates the dependency to `audio_codec.rs`; it's on `mictrace-engine`/
+  `mictrace-proto`'s dependency ban list (AGENTS.md) but fine in `mictrace-server`.
+- **Per-client tap**: `mictrace_server::audio_stream::ClientAudioTaps` — spec/01
+  §threads' "per-client SPSC tap" is a `mictrace_engine::ring::SampleRing` (reused,
+  not hand-rolled) plus a pre-allocated mono mix scratch buffer, created when a
+  client connects (right after `Welcome`) and destroyed on disconnect. Each engine
+  tick, after draining that tick's input blocks, the tick thread briefly locks the
+  tap table (the same "O(taps) work under a brief lock" precedent the M1.6 patch
+  fan-out established) and, per tap, sums the tick's live per-channel blocks per that
+  client's `ListenSelection` (identical solo/multi/trim semantics to §2.8's local
+  monitor mix, reusing `mixbus::soft_clip`) into mono, then pushes it into the tap's
+  ring. A `Command::Listen` selection is stored on the tap itself — the *only* copy,
+  read directly by the tick thread — not duplicated onto the connection registry.
+- **Encoder task cadence**: one tokio task per client, popping the tap's ring every
+  20 ms. Fewer than 960 samples ready (engine not running yet, or the task fell
+  briefly behind the ~5 ms tick thread) is padded with silence rather than skipped —
+  simpler than a catch-up state machine, and correct (a silent frame is what a client
+  should hear before its mix has anything real to say). `clock` is a per-connection
+  monotonic sample counter (960 added per frame sent, real or padded) rather than the
+  engine's real sample clock — TODO M4.7 unifies the two. A send failure (client
+  gone, congested) is logged and dropped, never fatal to the task (§3.7).
+- **Jitter buffer** (`net::jitter::JitterBuffer`, pure — no tokio/Opus inside):
+  buffers arrivals keyed by sequence; once `target_depth` distinct frames are
+  buffered it starts playing out from the oldest, advancing one sequence number per
+  pop regardless of whether that slot is actually present. A pop reports `Frame`,
+  `Missing` (a mid-stream gap — later frames are already buffered), or `Empty` (total
+  underrun — nothing buffered at all, which also re-arms buffering so the next real
+  arrival re-primes rather than free-running one concealment at a time). Depth grows
+  by one, capped at 6, whenever an arriving frame's distance behind the newest
+  sequence seen so far exceeds the current depth (that frame would have missed its
+  play-out slot); it shrinks back by one, floored at 2, after 50 consecutive
+  concealment-free pops (~1 s at the 20 ms cadence) — low latency by default,
+  widening only as long as measured jitter demands it. Stale/duplicate arrivals are
+  dropped in `push`. Counters: concealments (PLC invocations), late drops, current
+  depth.
+- **Client receive/decode**: one task per connection (`net::client_audio`) combines
+  the QUIC datagram-receive loop and the 20 ms-paced jitter-buffer pop/Opus-decode
+  step (PLC via `decode(None)` on `Missing`/`Empty`) — both need to touch the same
+  `JitterBuffer`, and it isn't shared across tasks, so one task owns the whole
+  pipeline rather than splitting it behind a lock. Decoded PCM lands in a
+  pre-allocated `SampleRing`-backed `AudioOut`, exposed as a pull API; nothing plays
+  it yet (TODO M4.8 wires it to `cpal` output). Datagrams whose `kind` isn't `AUDIO`
+  are logged at most once per connection and dropped (forward-compat with TODO
+  M4.7's `METERS`/`TIMELINE`).
 
 ## 3.5 Clock & timeline alignment
 

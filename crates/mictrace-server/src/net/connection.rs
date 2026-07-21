@@ -19,6 +19,8 @@ use rustls::pki_types::CertificateDer;
 use thiserror::Error;
 use tokio::sync::mpsc;
 
+use crate::audio_stream::ClientAudioTaps;
+use crate::net::audio_encode;
 use crate::net::inbox::CommandInbox;
 use crate::net::pairing::{PairedClientsStore, PendingPairings};
 use crate::net::peer_cert::spki_fingerprint_hex;
@@ -89,6 +91,17 @@ pub(crate) struct ConnectionContext {
     /// `snapshot` field reads this instead of `StateSnapshot::default()`
     /// (TODO M4.5).
     pub latest_snapshot: SharedSnapshot,
+    /// Per-client audio taps (spec/01 §threads, TODO M4.6) — a tap is
+    /// created here right after `Welcome`/`ClientRegistry::insert` and its
+    /// encoder task spawned (`net::audio_encode::run`); both are torn down
+    /// once this connection's `control_loop` returns. The *same* shared
+    /// handle the engine tick thread was given at session start
+    /// (`net::NetworkServer::audio_taps`'s doc comment).
+    pub audio_taps: ClientAudioTaps,
+    /// This session's Opus encoder bitrate (spec/03 §3.4, TODO M4.6) —
+    /// `net::NetworkConfig::bitrate_bps`, threaded through so every
+    /// client's encoder task is created with it.
+    pub audio_bitrate_bps: u32,
 }
 
 /// Internal-only: never escapes this module as a real error value (see the
@@ -295,6 +308,21 @@ async fn handle_connection_inner(
     );
     tracing::info!(client = %name, %remote_addr, ?kind, "client connected");
 
+    // Per-client audio tap + encoder task (spec/01 §threads, spec/03 §3.4,
+    // TODO M4.6): created here, right after `Welcome`, per this module's
+    // tap-lifecycle contract. The encoder task ties its own lifetime to
+    // `connection.closed()` (`audio_encode::run`'s doc comment) rather than
+    // being explicitly stopped here -- it and the `ctx.audio_taps.remove`
+    // below both fire off the same underlying event.
+    let audio_tap = ctx.audio_taps.insert(id);
+    tokio::spawn(audio_encode::run(
+        audio_tap,
+        registry.clone(),
+        id,
+        connection.clone(),
+        ctx.audio_bitrate_bps,
+    ));
+
     let result = control_loop(
         &mut send,
         &mut recv,
@@ -308,6 +336,7 @@ async fn handle_connection_inner(
     .await;
 
     registry.remove(id);
+    ctx.audio_taps.remove(id);
     tracing::info!(client = %name, %remote_addr, "client disconnected");
 
     result

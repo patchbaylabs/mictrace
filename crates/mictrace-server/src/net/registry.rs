@@ -14,6 +14,13 @@
 //! anything about the tokio runtime the connection actually lives on —
 //! `quinn::Connection::send_datagram` itself is a non-blocking, sync-callable
 //! method (it just enqueues onto the connection's internal send queue).
+//!
+//! A connected client's `Command::Listen` selection is **not** stored here
+//! (TODO M4.6 moved it, see `crate::audio_stream::ClientAudioTaps::
+//! set_listen`/`listen_selection`) — the engine tick thread needs to read
+//! it every tick from the same tap it mixes into, so keeping a second copy
+//! on this registry's `Entry` would just be a second, driftable source of
+//! truth nothing else actually needed.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -21,7 +28,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use mictrace_proto::{encode_datagram, ClientKind, DatagramHeader, Event, ListenSelection};
+use mictrace_proto::{encode_datagram, ClientKind, DatagramHeader, Event};
 use tokio::sync::mpsc;
 
 use crate::net::connection::close_code;
@@ -62,11 +69,6 @@ struct Entry {
     /// and drains it into `send_frame`; every `StateDelta` broadcast and
     /// this client's own `Welcome` reply travel through here.
     outbound_tx: mpsc::Sender<Event>,
-    /// This client's most recent `Command::Listen` selection (spec/03 §3.3),
-    /// consumed by M4.6's per-listener encoding — stored here rather than
-    /// broadcast anywhere else, since another client's listen selection
-    /// isn't shared state (design decision, TODO M4.5).
-    listen: ListenSelection,
 }
 
 /// Shared handle: every clone refers to the same underlying table (`Arc`
@@ -111,7 +113,6 @@ impl ClientRegistry {
                 info,
                 connection,
                 outbound_tx,
-                listen: ListenSelection::default(),
             },
         );
         (id, outbound_rx)
@@ -260,31 +261,6 @@ impl ClientRegistry {
         }
     }
 
-    /// Records `id`'s most recent `Command::Listen` selection (spec/03
-    /// §3.3) — a no-op if that client already disconnected between the
-    /// command being queued and this call. Consumed by M4.6's per-listener
-    /// encoding.
-    pub fn set_listen(&self, id: ClientId, selection: ListenSelection) {
-        if let Some(entry) = self
-            .inner
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get_mut(&id)
-        {
-            entry.listen = selection;
-        }
-    }
-
-    /// `id`'s most recently recorded listen selection, or `None` if that
-    /// client isn't currently connected.
-    pub fn listen_selection(&self, id: ClientId) -> Option<ListenSelection> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&id)
-            .map(|entry| entry.listen.clone())
-    }
-
     /// Proactively closes every currently connected client whose paired
     /// fingerprint matches `fingerprint_hex` — `mictrace-desktop`'s
     /// Settings→Network Revoke button calls this right after
@@ -314,6 +290,7 @@ impl ClientRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mictrace_proto::datagram_kind;
 
     /// A registry with zero real connections can't exercise `insert`
     /// directly (it needs a live `quinn::Connection`, which needs a real
@@ -340,7 +317,11 @@ mod tests {
     fn send_datagram_to_an_unknown_client_errors_without_panicking() {
         let registry = ClientRegistry::default();
         let err = registry
-            .send_datagram(999, DatagramHeader::new(0, 0), b"hello")
+            .send_datagram(
+                999,
+                DatagramHeader::new(datagram_kind::METERS, 0, 0),
+                b"hello",
+            )
             .expect_err("no client 999 is registered");
         assert!(matches!(err, NetworkError::UnknownClient(999)));
     }
@@ -349,7 +330,7 @@ mod tests {
     fn broadcast_datagram_on_an_empty_registry_is_a_harmless_no_op() {
         let registry = ClientRegistry::default();
         registry
-            .broadcast_datagram(DatagramHeader::new(0, 0), b"hello")
+            .broadcast_datagram(DatagramHeader::new(datagram_kind::METERS, 0, 0), b"hello")
             .expect("broadcasting to nobody must not error");
     }
 
@@ -377,20 +358,5 @@ mod tests {
             t: 0,
             server_clock: 0,
         });
-    }
-
-    #[test]
-    fn listen_selection_for_an_unknown_client_is_none() {
-        let registry = ClientRegistry::default();
-        assert_eq!(registry.listen_selection(999), None);
-    }
-
-    #[test]
-    fn set_listen_on_an_unknown_client_is_a_harmless_no_op() {
-        let registry = ClientRegistry::default();
-        // Must not panic -- the same "client vanished between the command
-        // being queued and this call" race every other per-client method
-        // has to tolerate.
-        registry.set_listen(999, ListenSelection::solo(3));
     }
 }

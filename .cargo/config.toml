@@ -4,3 +4,15 @@
 # works regardless of cwd.
 [alias]
 xtask = "run --package xtask --"
+
+[env]
+# `mictrace-server`'s `opus` dependency (TODO M4.6) vendors libopus's C
+# source via `audiopus_sys`/`cmake` when no system libopus is found via
+# pkg-config (the common case on a fresh GitHub runner or dev machine).
+# libopus's bundled `CMakeLists.txt` still declares
+# `cmake_minimum_required(VERSION 3.1...)`; a CMake new enough to have
+# dropped support for `< 3.5` projects entirely (CMake >= 4, already
+# observed on a current macOS dev machine) refuses to configure that
+# without this policy floor. Harmless on any older CMake, which just
+# ignores a minimum version it already satisfies natively.
+CMAKE_POLICY_VERSION_MINIMUM = "3.5"
