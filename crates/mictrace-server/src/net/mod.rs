@@ -30,6 +30,11 @@
 //!   readable from outside the runtime, plus the datagram send path.
 //! - [`connection`] — per-connection task: handshake, pairing gate,
 //!   `Ping`/`Pong`, command dispatch stub.
+//! - [`permissions`] — the pure `Command` -> required-`DeniedPermission`
+//!   mapping + allow/deny decision (spec/03 §3.6, TODO M4.9) — the
+//!   enforcement *decision*; the enforcement *point* is
+//!   `mictrace-desktop`'s `dispatch_command` chokepoint, outside this
+//!   crate.
 //!
 //! ## M4.4 scope
 //! - The server registers an mDNS announce (spec/03 §3.1) when
@@ -51,9 +56,13 @@
 //!   `connection::handle_connection`'s doc comment and `pairing`'s module
 //!   doc comment for the full flow.
 //! - Permissions (`listen`/`mark`/`edit`, spec/03 §3.6) are stored and
-//!   editable (Settings→Network) but not yet **enforced** against incoming
-//!   commands — that's M4.9's job (TODO.md); nothing in `net` gates a
-//!   `Command` on them yet beyond the pairing gate itself.
+//!   editable (Settings→Network) and, since TODO M4.9, enforced: the pure
+//!   decision (`permissions::required_permission`/`permissions::check`)
+//!   lives here, but the enforcement *point* is `mictrace-desktop`'s
+//!   `dispatch_command` chokepoint (outside this crate) — this crate's own
+//!   `Command` handling still just decodes, logs, and hands every non-`Ping`
+//!   command to the inbox for that chokepoint to both permission-check and
+//!   apply.
 //! - Revocation takes effect at a revoked client's *next* connect attempt;
 //!   an already-open connection is also proactively closed when the
 //!   revoke happens while a session is running
@@ -82,6 +91,7 @@ pub mod jitter;
 pub mod mdns;
 pub mod pairing;
 pub(crate) mod peer_cert;
+pub mod permissions;
 pub(crate) mod persist;
 pub mod registry;
 pub mod snapshot;

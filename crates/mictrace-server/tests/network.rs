@@ -25,9 +25,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use mictrace_proto::{
-    datagram_kind, decode_datagram, encode_frame, AlertEvent, AlertKind, AlertStatus,
-    ChannelSnapshot, CheckState, ClientKind, Command, DatagramHeader, DeltaPayload, Event,
-    FrameDecoder, LikelyCause, StateDelta, StateSnapshot, TimeRange, PROTO_VER,
+    datagram_kind, decode_datagram, encode_frame, AckVerdict, AlertEvent, AlertKind, AlertStatus,
+    ChannelPatch, ChannelSnapshot, CheckState, ClientKind, Command, DatagramHeader, DeltaPayload,
+    DeniedPermission, Event, FrameDecoder, LikelyCause, StateDelta, StateSnapshot, TimeRange,
+    PROTO_VER,
 };
 use mictrace_server::audio_stream::ClientAudioTaps;
 use mictrace_server::net::client::{self, ClientIdentity};
@@ -35,7 +36,8 @@ use mictrace_server::net::client_session::{resolve_verifier, ClientSession, Clie
 use mictrace_server::net::pairing::PairedClientsStore;
 use mictrace_server::net::tofu::{TofuStore, TofuVerifier};
 use mictrace_server::net::{
-    ClockSource, IdentityError, NetworkConfig, NetworkServer, PlaceholderClock, ServerIdentity,
+    permissions, ClockSource, IdentityError, NetworkConfig, NetworkServer, PlaceholderClock,
+    ServerIdentity,
 };
 
 /// Generous relative to a loopback round trip; only ever hit if something
@@ -2195,6 +2197,295 @@ async fn revoked_while_connected_reconnect_lands_failed_not_reconnecting() {
     // back) over a window a real reconnect attempt would have used.
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(matches!(session.state(), ClientSessionState::Failed { .. }));
+
+    tokio::task::spawn_blocking(move || drop(session))
+        .await
+        .expect("ClientSession drop must not panic");
+    tokio::task::spawn_blocking(move || server.shutdown())
+        .await
+        .expect("shutdown must not panic");
+}
+
+// --- M4.9 permission enforcement (spec/03 §3.6) ----------------------------
+//
+// The actual mutation-prevention half of enforcement lives in
+// `mictrace-desktop::MictraceApp::dispatch_command` (outside this crate,
+// which owns no application state to mutate) — its own unit tests cover
+// that a `Client`-origin command whose permissions can't be resolved is
+// denied without mutating state, and that a `Server` origin always bypasses
+// the gate. What belongs here, over a real QUIC connection, is everything
+// `dispatch_command`'s M4.9 gate is built out of: resolving a connected
+// client's *live* fingerprint from the registry, looking that fingerprint
+// up in the paired store fresh on every check (never cached), the pure
+// allow/deny decision (`net::permissions::check`) against real `Permissions`
+// values, and `Event::Denied` actually reaching a real client over the wire.
+
+/// `ClientRegistry::fingerprint_of` (TODO M4.9) resolves a live connection's
+/// TLS-certificate fingerprint back out — the exact lookup
+/// `mictrace-desktop`'s permission gate performs for a `CommandOrigin::
+/// Client(id)` before consulting the paired store.
+#[tokio::test]
+async fn registry_fingerprint_of_resolves_a_connected_clients_paired_fingerprint() {
+    let store = PairedClientsStore::load_or_default_at(None);
+    let server = start_test_server(store.clone());
+    let identity = paired_client_identity(&store, "Test Desktop", ClientKind::Desktop);
+    let (endpoint, connection) = connect(loopback_addr(&server), &identity).await;
+    let (mut send, mut recv) = connection.open_bi().await.expect("open control stream");
+    let mut decoder = FrameDecoder::new();
+    send_command(
+        &mut send,
+        &Command::Hello {
+            proto_ver: PROTO_VER,
+            name: "Test Desktop".into(),
+            kind: ClientKind::Desktop,
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_event(&mut recv, &mut decoder).await,
+        Some(Event::Welcome { .. })
+    ));
+
+    let id = wait_for_registered_client(&server).await;
+    assert_eq!(
+        server.registry().fingerprint_of(id),
+        Some(identity.fingerprint_hex())
+    );
+
+    drop((send, recv));
+    endpoint.close(0u32.into(), b"test done");
+    tokio::task::spawn_blocking(move || server.shutdown())
+        .await
+        .expect("shutdown must not panic");
+}
+
+/// The exact resolution chain `dispatch_command`'s M4.9 gate performs for a
+/// connected, paired client: `ClientId` -> live registry fingerprint ->
+/// `PairedClientsStore` lookup -> `permissions::check`. An iOS client's
+/// spec/03 §3.6 default (`listen+mark`, no `edit`) must deny `EditChannel`
+/// and allow `AckAlert`.
+#[tokio::test]
+async fn permission_check_resolves_live_from_the_paired_store_for_a_connected_client() {
+    let store = PairedClientsStore::load_or_default_at(None);
+    let server = start_test_server(store.clone());
+    let identity = paired_client_identity(&store, "iOS Remote", ClientKind::Ios);
+    let (endpoint, connection) = connect(loopback_addr(&server), &identity).await;
+    let (mut send, mut recv) = connection.open_bi().await.expect("open control stream");
+    let mut decoder = FrameDecoder::new();
+    send_command(
+        &mut send,
+        &Command::Hello {
+            proto_ver: PROTO_VER,
+            name: "iOS Remote".into(),
+            kind: ClientKind::Ios,
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_event(&mut recv, &mut decoder).await,
+        Some(Event::Welcome { .. })
+    ));
+
+    let id = wait_for_registered_client(&server).await;
+    let fingerprint = server
+        .registry()
+        .fingerprint_of(id)
+        .expect("client must be registered");
+    let client_permissions = store.get(&fingerprint).map(|c| c.permissions);
+
+    let edit_channel = Command::EditChannel {
+        channel: 0,
+        patch: ChannelPatch::new(Some("renamed".into())),
+    };
+    let ack_alert = Command::AckAlert {
+        alert: 1,
+        verdict: AckVerdict::Ack,
+    };
+    assert_eq!(
+        permissions::check(client_permissions.as_ref(), &edit_channel),
+        Err(DeniedPermission::Edit),
+        "iOS's default permissions have no edit"
+    );
+    assert_eq!(
+        permissions::check(client_permissions.as_ref(), &ack_alert),
+        Ok(()),
+        "iOS's default permissions do have mark"
+    );
+
+    drop((send, recv));
+    endpoint.close(0u32.into(), b"test done");
+    tokio::task::spawn_blocking(move || server.shutdown())
+        .await
+        .expect("shutdown must not panic");
+}
+
+/// TODO M4.9's design decision: an operator's Settings→Network permission
+/// edit "takes effect on the very next command," never cached — proven
+/// here by calling `permissions::check` against the paired store's live
+/// answer before and after a `set_permissions` edit, exactly as
+/// `dispatch_command`'s gate does on every single dispatch (a fresh
+/// `PairedClientsStore::get` call, not a value captured at connect time).
+#[test]
+fn operator_permission_edit_takes_effect_on_the_very_next_check() {
+    let store = PairedClientsStore::load_or_default_at(None);
+    let identity = fresh_client_identity();
+    let fingerprint = identity.fingerprint_hex();
+    // Desktop default: listen+mark+edit.
+    store.pair(fingerprint.clone(), "Desk".into(), ClientKind::Desktop);
+
+    let ack_alert = Command::AckAlert {
+        alert: 1,
+        verdict: AckVerdict::Ack,
+    };
+    let before = store.get(&fingerprint).map(|c| c.permissions);
+    assert_eq!(permissions::check(before.as_ref(), &ack_alert), Ok(()));
+
+    // The operator flips `mark` off from Settings→Network mid-session.
+    store.set_permissions(&fingerprint, false, true);
+    let after = store.get(&fingerprint).map(|c| c.permissions);
+    assert_eq!(
+        permissions::check(after.as_ref(), &ack_alert),
+        Err(DeniedPermission::Mark),
+        "the very next check must see the edit -- nothing caches the old value"
+    );
+}
+
+/// spec/03 §3.1's revoke-while-connected race, from the permission-gate's
+/// side: revoking without also proactively closing the live connection
+/// (`ClientRegistry::close_by_fingerprint`, a separate call the caller may
+/// or may not make — `PairedClientsStore::revoke`'s own doc comment) still
+/// leaves the connection resolvable in the registry, but the paired store no
+/// longer has an entry for it at all. `dispatch_command`'s gate must treat
+/// that as deny-everything-above-listen, matching TODO M4.9's design
+/// decision.
+#[tokio::test]
+async fn revoked_mid_session_fingerprint_denies_every_command_above_listen_level() {
+    let store = PairedClientsStore::load_or_default_at(None);
+    let server = start_test_server(store.clone());
+    let identity = paired_client_identity(&store, "Soon Revoked", ClientKind::Desktop);
+    let fingerprint = identity.fingerprint_hex();
+    let (endpoint, connection) = connect(loopback_addr(&server), &identity).await;
+    let (mut send, mut recv) = connection.open_bi().await.expect("open control stream");
+    let mut decoder = FrameDecoder::new();
+    send_command(
+        &mut send,
+        &Command::Hello {
+            proto_ver: PROTO_VER,
+            name: "Soon Revoked".into(),
+            kind: ClientKind::Desktop,
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_event(&mut recv, &mut decoder).await,
+        Some(Event::Welcome { .. })
+    ));
+    let id = wait_for_registered_client(&server).await;
+
+    // Revoke without proactively closing the live connection.
+    store.revoke(&fingerprint);
+    assert_eq!(
+        server.registry().fingerprint_of(id),
+        Some(fingerprint.clone()),
+        "the connection itself is still live in the registry"
+    );
+    assert!(
+        store.get(&fingerprint).is_none(),
+        "but the paired store no longer has this fingerprint at all"
+    );
+
+    let client_permissions = store.get(&fingerprint).map(|c| c.permissions);
+    assert_eq!(
+        permissions::check(
+            client_permissions.as_ref(),
+            &Command::AckAlert {
+                alert: 1,
+                verdict: AckVerdict::Ack,
+            }
+        ),
+        Err(DeniedPermission::Mark)
+    );
+    assert_eq!(
+        permissions::check(
+            client_permissions.as_ref(),
+            &Command::EditChannel {
+                channel: 0,
+                patch: ChannelPatch::new(Some("x".into())),
+            }
+        ),
+        Err(DeniedPermission::Edit)
+    );
+    // Listen-level commands are never denied, revoked or not.
+    assert_eq!(
+        permissions::check(client_permissions.as_ref(), &Command::Ping { t: 0 }),
+        Ok(())
+    );
+
+    drop((send, recv));
+    endpoint.close(0u32.into(), b"test done");
+    tokio::task::spawn_blocking(move || server.shutdown())
+        .await
+        .expect("shutdown must not panic");
+}
+
+/// The full client-side wire path for TODO M4.9's `Event::Denied`: a real
+/// `ClientSession`, connected over real QUIC, receives it and surfaces it
+/// through `ClientSession::denial_state()` — the message, the incremented
+/// count, and the affected affordance flipping to disallowed while the
+/// other one stays untouched.
+#[tokio::test]
+async fn a_real_client_session_surfaces_a_server_sent_denied_event_in_its_denial_state() {
+    let store = PairedClientsStore::load_or_default_at(None);
+    let server = start_test_server(store.clone());
+    let identity = paired_client_identity(&store, "Denied Tester", ClientKind::Desktop);
+    let tofu_store = TofuStore::load_or_default_at(None);
+    let verifier = Arc::new(resolve_verifier(None, &tofu_store));
+
+    let session = ClientSession::connect(
+        loopback_addr(&server),
+        identity,
+        verifier,
+        Some(tofu_store),
+        "Denied Tester".into(),
+        None,
+        PROTO_VER,
+    )
+    .expect("build client session");
+
+    wait_for_state(&session, |s| {
+        matches!(s, ClientSessionState::Connected { .. })
+    })
+    .await;
+    let id = wait_for_registered_client(&server).await;
+
+    let detail =
+        "marking faults requires the mark permission — ask the server operator".to_string();
+    server
+        .registry()
+        .send_event(
+            id,
+            Event::Denied {
+                permission: DeniedPermission::Mark,
+                detail: detail.clone(),
+            },
+        )
+        .expect("send Denied to a connected client");
+
+    wait_until(TEST_TIMEOUT, || session.denial_state().denial_count == 1).await;
+    let denial = session.denial_state();
+    assert_eq!(denial.last_message.as_deref(), Some(detail.as_str()));
+    assert!(!denial.mark_allowed(), "the mark denial must disable it");
+    assert!(
+        denial.edit_allowed(),
+        "an edit denial never happened, must stay allowed"
+    );
+
+    // The connection is otherwise untouched -- `Event::Denied` never closes
+    // it (spec/03 §3.6, TODO M4.9: "not a connection-ending refusal").
+    assert!(matches!(
+        session.state(),
+        ClientSessionState::Connected { .. }
+    ));
 
     tokio::task::spawn_blocking(move || drop(session))
         .await

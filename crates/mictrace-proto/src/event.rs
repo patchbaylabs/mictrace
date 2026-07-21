@@ -4,7 +4,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::delta::StateDelta;
 use crate::error::ProtoError;
-use crate::types::{AlertEvent, LtcFrame, MeterBatch, StateSnapshot, TimelineBatch};
+use crate::types::{
+    AlertEvent, DeniedPermission, LtcFrame, MeterBatch, StateSnapshot, TimelineBatch,
+};
 
 /// Server → client (spec/03 §3.3). `Meters`/`Timeline` travel over
 /// datagrams and `Welcome`/`Delta`/`Alert`/`Pong` over the control stream
@@ -43,6 +45,20 @@ pub enum Event {
     /// [`crate::Command::Pair`]'s doc comment explains — no `PROTO_VER`
     /// bump, existing variant discriminants and golden bytes are untouched.
     PairRequired,
+    /// A `Command` this client just sent was refused server-side because it
+    /// lacked the required permission (spec/03 §3.6, TODO M4.9) — sent
+    /// instead of applying the command; unlike `PairRequired`/a QUIC close
+    /// code, this is not a connection-ending refusal, just "that one
+    /// command didn't happen." `detail` is a short, human-readable
+    /// explanation meant for a client-side toast (e.g. "marking faults
+    /// requires the mark permission — ask the server operator"). Appended
+    /// at the end of the enum for the same in-place-v1-amendment reason
+    /// [`PairRequired`]'s doc comment explains above — no `PROTO_VER` bump,
+    /// existing variant discriminants and golden bytes are untouched.
+    Denied {
+        permission: DeniedPermission,
+        detail: String,
+    },
 }
 
 impl Event {
@@ -181,5 +197,17 @@ mod tests {
     #[test]
     fn pair_required_round_trips() {
         assert_round_trips(&Event::PairRequired);
+    }
+
+    #[test]
+    fn denied_round_trips_both_permission_kinds() {
+        assert_round_trips(&Event::Denied {
+            permission: crate::types::DeniedPermission::Mark,
+            detail: "marking faults requires the mark permission — ask the server operator".into(),
+        });
+        assert_round_trips(&Event::Denied {
+            permission: crate::types::DeniedPermission::Edit,
+            detail: "editing requires the edit permission — ask the server operator".into(),
+        });
     }
 }

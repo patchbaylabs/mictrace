@@ -422,9 +422,10 @@ fn generate_pairing_code() -> String {
 /// sync — `ctx.clock` is the real engine tick clock since TODO M4.7), hands
 /// every other
 /// decoded `Command` to `ctx.inbox` for the UI thread to dispatch (spec/04
-/// §4.6, TODO M4.5 — permission checks against `client_id` land M4.9, see
-/// `MictraceApp::dispatch_command`'s `CommandOrigin` doc comment for the
-/// exact insertion point), and drains `outbound_rx` (this client's bounded
+/// §4.6 — permission checks against `client_id` (TODO M4.9) happen at that
+/// dispatch, not here, see `MictraceApp::dispatch_command`'s `CommandOrigin`
+/// doc comment for the exact insertion point), and drains `outbound_rx`
+/// (this client's bounded
 /// event queue, fed by `ClientRegistry::send_event`/`broadcast_event`) into
 /// the control stream — until the connection closes or the stream produces
 /// an unrecoverable error.

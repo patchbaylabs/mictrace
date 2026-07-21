@@ -135,6 +135,21 @@ pub enum CheckState {
     Attention,
 }
 
+/// spec/03 §3.6's `mark`/`edit` permission bits, as named by
+/// `Event::Denied` (TODO M4.9) when a client's `Command` was refused
+/// server-side for lacking one of them. Deliberately has **no** `Listen`
+/// variant: `listen` is granted unconditionally to every paired client
+/// (spec/03 §3.6 "listen (always)") and can never be revoked or denied —
+/// `mictrace_server::net::pairing::Permissions::listen` always returns
+/// `true` by construction, see that method's own doc comment — so there is
+/// nothing a `Listen` variant here could ever mean.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum DeniedPermission {
+    Mark,
+    Edit,
+}
+
 /// spec/04 §4.1's Notebook entry `target: Channel | Actor | Show`. `Notebook`
 /// itself doesn't exist in `mictrace-core` yet (lands M5.11) — see this
 /// module's doc comment.

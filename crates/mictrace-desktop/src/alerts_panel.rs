@@ -455,11 +455,21 @@ pub fn build_alert_rows<'a>(
 /// (an empty `fd_captures` map). An event whose `kind`/`status` this build
 /// doesn't recognize is skipped, same convention [`network_card_tints`]
 /// follows.
+///
+/// `mark_allowed` is TODO M4.9's affordance-gating heuristic
+/// (`mictrace_server::net::client_session::DenialState::mark_allowed`,
+/// spec/03 §3.6): `false` once this connection has seen at least one
+/// `Event::Denied { permission: Mark, .. }`. ANDed straight into `ackable`
+/// — the exact field [`show`] already uses to hide the ack/dismiss buttons
+/// on a row Ack/Dismiss isn't legal for (an already-resolved alert), so a
+/// mark-denied connection reuses that same hide-don't-disable mechanism
+/// rather than needing new UI in [`show`] for this.
 pub fn build_network_alert_rows(
     alerts: &[mictrace_proto::AlertEvent],
     channels: &[mictrace_proto::ChannelSnapshot],
     now: SampleTime,
     sample_rate: u32,
+    mark_allowed: bool,
 ) -> Vec<AlertRowVm> {
     let core_events: Vec<mictrace_core::alerts::AlertEvent> = alerts
         .iter()
@@ -469,13 +479,19 @@ pub fn build_network_alert_rows(
         .iter()
         .map(mictrace_core::wire::channel_entry_from_proto)
         .collect();
-    build_alert_rows(
+    let mut rows = build_alert_rows(
         core_events.iter(),
         &core_channels,
         now,
         sample_rate,
         &HashMap::new(),
-    )
+    );
+    if !mark_allowed {
+        for row in &mut rows {
+            row.ackable = false;
+        }
+    }
+    rows
 }
 
 /// User actions the panel produces this frame — `show()` collects clicks
@@ -1010,7 +1026,7 @@ mod tests {
             2,
             mictrace_proto::AlertStatus::Active,
         )];
-        let rows = build_network_alert_rows(&wire, &wire_channels(), 480_000, 48_000);
+        let rows = build_network_alert_rows(&wire, &wire_channels(), 480_000, 48_000, true);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id, 9);
         assert!(rows[0].channel_label.contains("Ben"));
@@ -1037,7 +1053,7 @@ mod tests {
                 mictrace_proto::AlertStatus::Active,
             ),
         ];
-        let rows = build_network_alert_rows(&wire, &wire_channels(), 0, 48_000);
+        let rows = build_network_alert_rows(&wire, &wire_channels(), 0, 48_000, true);
         assert_eq!(rows[0].id, 5);
         assert_eq!(rows[1].id, 1);
     }
@@ -1058,7 +1074,30 @@ mod tests {
                 mictrace_proto::AlertStatus::Cleared,
             ),
         ];
-        let rows = build_network_alert_rows(&wire, &wire_channels(), 0, 48_000);
+        let rows = build_network_alert_rows(&wire, &wire_channels(), 0, 48_000, true);
         assert!(rows.iter().all(|r| !r.ackable));
+    }
+
+    /// TODO M4.9: `mark_allowed = false` (this connection has already seen
+    /// a mark denial) must hide ack/dismiss on every row, even one that
+    /// would otherwise be `ackable` (`Active`) — the affordance-gating
+    /// heuristic overrides the lifecycle-based `ackable` computation, it
+    /// doesn't just add to it.
+    #[test]
+    fn build_network_alert_rows_mark_denied_hides_ack_dismiss_on_every_row() {
+        let wire = vec![wire_alert(
+            1,
+            mictrace_proto::AlertKind::Peak,
+            2,
+            mictrace_proto::AlertStatus::Active,
+        )];
+        let allowed = build_network_alert_rows(&wire, &wire_channels(), 0, 48_000, true);
+        assert!(allowed[0].ackable, "sanity: allowed when mark is granted");
+
+        let denied = build_network_alert_rows(&wire, &wire_channels(), 0, 48_000, false);
+        assert!(
+            !denied[0].ackable,
+            "must hide ack/dismiss once mark is denied"
+        );
     }
 }
