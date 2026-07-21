@@ -13,23 +13,10 @@ mod patch_editor;
 mod settings;
 mod show_file;
 mod timeline_window;
+mod version;
 mod viewmodel;
 
 use app::MictraceApp;
-
-/// `debug_assertions` is on for `cargo run`/`make dev` (no optimizations —
-/// among other things, this is why starting a large-channel-count session
-/// takes visibly longer: `mictrace_engine::replay`'s per-channel ring
-/// zero-init only collapses to a fast lazy-zeroed allocation when LLVM's
-/// optimizer actually runs) and off for `cargo run --release`/`make prod`.
-/// Surfaced in both the startup log and the window title so it's obvious
-/// after launch which one is running, not just from the command used to
-/// start it.
-const BUILD_KIND: &str = if cfg!(debug_assertions) {
-    "debug"
-} else {
-    "release"
-};
 
 /// Only the debug build's title gets the suffix — release stays the plain
 /// "mictrace" a show-facing window should have.
@@ -42,18 +29,30 @@ fn window_title() -> String {
 }
 
 fn main() -> eframe::Result<()> {
-    let cli_options = match cli::parse(std::env::args().skip(1)) {
-        Ok(options) => options,
+    let cli_action = match cli::parse(std::env::args().skip(1)) {
+        Ok(action) => action,
         Err(message) => {
             eprintln!("{message}");
             std::process::exit(2);
         }
     };
+    let cli_options = match cli_action {
+        cli::Action::PrintVersion => {
+            println!(
+                "mictrace {} ({} build)",
+                version::VERSION,
+                version::BUILD_KIND
+            );
+            return Ok(());
+        }
+        cli::Action::Run(options) => options,
+    };
 
     let log_ring = mictrace_core::diagnostics::init_tracing();
     tracing::info!(
         replay_window_secs = cli_options.replay_window_secs,
-        build = BUILD_KIND,
+        version = version::VERSION,
+        build = version::BUILD_KIND,
         "mictrace starting"
     );
 
