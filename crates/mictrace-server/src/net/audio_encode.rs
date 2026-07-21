@@ -64,7 +64,18 @@ pub async fn run(
     };
 
     let mut interval = tokio::time::interval(FRAME_INTERVAL);
-    interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    // Burst, not Delay: this loop's *average* firing rate must match the
+    // engine's 50 frames/s production rate or the tap ring backs up and
+    // overwrite-oldest silently drops audio. On Windows, an unraised timer
+    // resolution quantizes a 20 ms sleep to ~31 ms — with `Delay` the missed
+    // ticks are simply lost and the encoder permanently under-consumes
+    // (~36% of samples dropped; caught by CI's
+    // `audio_datagram_clock_is_monotonic_...` test on windows-latest).
+    // `Burst` fires the missed ticks back-to-back on the next wake, so the
+    // long-run rate stays 50/s on every platform; the catch-up burst is at
+    // most a tick-quantum's worth of frames (1–2), well within the ring's
+    // ~85 ms headroom.
+    interval.set_missed_tick_behavior(MissedTickBehavior::Burst);
 
     let mut pcm = vec![0f32; FRAME_SAMPLES];
     let mut seq: u32 = 0;
