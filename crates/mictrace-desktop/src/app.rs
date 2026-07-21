@@ -6207,12 +6207,16 @@ impl eframe::App for MictraceApp {
             );
         }
 
-        // 30 Hz repaint while audio is running (05 §5.10) or a start is in
+        // 30 Hz repaint while audio is running (05 §5.10), a start is in
         // flight — the latter so `poll_audio_start` actually gets called
         // again promptly once the background replay-ring build lands,
-        // rather than waiting on the next unrelated input event to redraw.
-        // Fully event-driven (no repaint request) once stopped/idle.
-        if self.audio.is_some() || self.pending_audio_start.is_some() {
+        // rather than waiting on the next unrelated input event to redraw —
+        // or a client connection is live, since the FD/level cards there are
+        // fed by a background `tokio` task mutating shared state that egui
+        // never learns about on its own (same reasoning as the Diagnostics
+        // viewport's timer above). Fully event-driven (no repaint request)
+        // once stopped/idle/disconnected.
+        if self.audio.is_some() || self.pending_audio_start.is_some() || client_mode {
             ctx.request_repaint_after(Duration::from_millis(33));
         }
     }
