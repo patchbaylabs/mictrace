@@ -43,8 +43,8 @@ use crate::timeline_window::{
 };
 use crate::viewmodel::{
     apply_card_click, apply_solo_mode_click, build_channel_cards, build_network_channel_cards,
-    build_transport_strip, card_waveform_amplitudes, crosshair_at, drag_select_range, export_range,
-    fd_amplitudes, fd_score_fraction, marker_fraction, resolve_double_click_revert,
+    build_transport_strip, card_waveform_amplitudes, card_window, crosshair_at, drag_select_range,
+    export_range, fd_amplitudes, fd_score_fraction, marker_fraction, resolve_double_click_revert,
     scrub_seek_sample, scrub_window_amplitudes, timeline_points_from_network_windowed,
     ChannelCardVm, ListenState,
 };
@@ -4199,21 +4199,16 @@ impl MictraceApp {
                             .waveforms
                             .snapshot_channel(card.channel, &mut self.waveform_columns);
                         let width_px = rect.width().round().max(1.0) as usize;
-                        // `LatestWaveforms` is sized to the session's full
-                        // replay window (M2.2's `--replay-seconds`, default
-                        // 300 s), not the card's ~60 s view (this struct's
-                        // own doc comment: "the card takes only the newest
-                        // CARD_WAVEFORM_COLUMNS") -- slice to just that
-                        // newest slice before re-decimating, or a longer
-                        // replay window silently time-zooms this card out
-                        // relative to the client-mode card's fixed ~60 s
-                        // `NetworkWaveforms` ring (spec/05 §5.2's
-                        // client-mode card parity).
-                        let newest = &self.waveform_columns[self
-                            .waveform_columns
-                            .len()
-                            .saturating_sub(CARD_WAVEFORM_COLUMNS)..];
-                        card_waveform_amplitudes(newest, width_px, &mut self.waveform_amps);
+                        // Slice to the card's ~60 s view through the shared
+                        // `card_window` helper (see its doc comment: both
+                        // modes' rings hold the full replay window, and the
+                        // two card paths slicing independently is how the
+                        // time-zoom parity bug shipped twice).
+                        card_waveform_amplitudes(
+                            card_window(&self.waveform_columns),
+                            width_px,
+                            &mut self.waveform_amps,
+                        );
                         let count = self.waveform_amps.len().max(1) as f32;
                         let stroke =
                             egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(120, 200, 140));
@@ -4441,8 +4436,14 @@ impl MictraceApp {
                             .network_waveforms()
                             .snapshot_channel(card.channel as u16, &mut self.waveform_columns);
                         let width_px = rect.width().round().max(1.0) as usize;
+                        // Same shared ~60 s `card_window` slice as the
+                        // server-mode card above: since M4.14's
+                        // `ReplayConfig` resize this ring holds the full
+                        // replay window too, so an unsliced snapshot would
+                        // time-zoom this card out 5x relative to the
+                        // server's (spec/05 §5.2 client-mode card parity).
                         card_waveform_amplitudes(
-                            &self.waveform_columns,
+                            card_window(&self.waveform_columns),
                             width_px,
                             &mut self.waveform_amps,
                         );

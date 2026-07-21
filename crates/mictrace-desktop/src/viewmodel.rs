@@ -12,7 +12,7 @@ use mictrace_engine::decimate::{TimelinePoint, WaveformColumn};
 use mictrace_engine::meters::MeterFrame;
 use mictrace_engine::mixbus::ListenSelection;
 use mictrace_engine::transport::TransportState;
-use mictrace_server::engine_thread::TransportSnapshot;
+use mictrace_server::engine_thread::{TransportSnapshot, CARD_WAVEFORM_COLUMNS};
 
 use crate::alerts_panel::AlertTint;
 
@@ -272,6 +272,22 @@ pub fn timeline_points_from_network_windowed(
             fd_score: row.point.fd_score,
         };
     }
+}
+
+/// The card's ~60 s view of a waveform snapshot (spec/05 §5.2 "Window ≈ last
+/// 60 s"): the newest [`CARD_WAVEFORM_COLUMNS`] columns, or the whole slice
+/// when it's shorter. Both card paint paths — server mode's `LatestWaveforms`
+/// snapshot and client mode's `NetworkWaveforms` one — must slice through
+/// this one helper before [`card_waveform_amplitudes`]: both rings are sized
+/// to the session's full replay window (server since M2.2's
+/// `--replay-seconds`, client since M4.14's `ReplayConfig` resize), so
+/// feeding an unsliced snapshot silently time-zooms that mode's card out
+/// relative to the other's — the exact misreading spec/05 §5.2's client-mode
+/// card parity block forbids. This bug shipped twice from the two call sites
+/// slicing independently (caught server-side at M4.12 review, reintroduced
+/// client-side by M4.14's resize) — hence one shared definition.
+pub fn card_window(columns: &[WaveformColumn]) -> &[WaveformColumn] {
+    &columns[columns.len().saturating_sub(CARD_WAVEFORM_COLUMNS)..]
 }
 
 /// Re-decimates the engine's signed min/max waveform columns to the card's
@@ -792,6 +808,35 @@ mod tests {
 
     fn column(min: f32, max: f32) -> WaveformColumn {
         WaveformColumn { min, max }
+    }
+
+    #[test]
+    fn card_window_takes_exactly_the_newest_card_columns_of_a_full_ring() {
+        // A full-replay-window snapshot (300 s @ 60 col/s, the shape both
+        // modes' rings hold — server since M2.2, client since M4.14's
+        // ReplayConfig resize) must shrink to the card's ~60 s view, keeping
+        // the NEWEST columns: this is the twice-shipped time-zoom parity bug
+        // (spec/05 §5.2) the helper exists to pin.
+        let full: Vec<WaveformColumn> = (0..CARD_WAVEFORM_COLUMNS + 10)
+            .map(|i| column(0.0, i as f32))
+            .collect();
+        let window = card_window(&full);
+        assert_eq!(window.len(), CARD_WAVEFORM_COLUMNS);
+        assert_eq!(window[0].max, 10.0);
+        assert_eq!(
+            window.last().unwrap().max,
+            (CARD_WAVEFORM_COLUMNS + 9) as f32
+        );
+    }
+
+    #[test]
+    fn card_window_passes_a_younger_than_sixty_seconds_snapshot_through() {
+        // A young session/connection with fewer columns than the card view
+        // renders everything it has — no panic, no padding here (the flat
+        // left pad is card_waveform_amplitudes' empty-input job).
+        let young: Vec<WaveformColumn> = (0..5).map(|i| column(0.0, i as f32)).collect();
+        assert_eq!(card_window(&young).len(), 5);
+        assert!(card_window(&[]).is_empty());
     }
 
     #[test]
