@@ -1294,6 +1294,48 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       Implemented by a Sonnet 5 subagent; reviewed by Fable.)_
 - [ ] **M4.10** ⛔ HUMAN WiFi soak: 4 clients, 30 min, show-grade WiFi — no desync,
       < 1 conceal/min, reconnect < 3 s
+- [ ] **M4.11** Client FD sparkline: fixed, index-aligned window matching server mode
+      (05 §5.2's client-mode card parity)
+      _(Bug found 2026-07-21: the painting code is shared, but the data windows
+      differ. Server mode's `LatestTimeline::snapshot_channel` always returns the
+      full fixed window (`--replay-seconds` points, silent-filled where history
+      hasn't been recorded), so the card FD sparkline has a constant time scale
+      with now at the right edge. Client mode's `NetworkTimeline` is a compacting
+      `VecDeque` of only the rows actually received — `fd_amplitudes` then
+      stretches however many rows exist across the full row width, so for the
+      first 5 min after connect/reconnect (epoch reset clears the ring) the
+      client's sparkline is time-zoomed relative to the server's, and lost 1 Hz
+      datagrams silently compact the time axis. Fix in the view-model layer
+      (`timeline_points_from_network` or a successor): rebuild a fixed
+      `TIMELINE_RING_LEN`-point window, placing each `TimelineRow` by its absolute
+      `index` with unfilled positions reading as the silent point (fd 0), newest
+      row at the right edge — after which `fd_amplitudes` renders identically in
+      both modes. Pure view-model change + tests; no wire change.)_
+- [ ] **M4.12** Waveform streaming: `WAVEFORM = 4` datagrams (quantized i8 min/max
+      columns, all channels), client-side column ring, card half-waveform row in
+      client mode (03 §3.2 "Waveform streaming", 05 §5.2's client-mode card parity)
+      _(Closes M4.8's doc'd "no waveform row (not streamed)" gap. Design is fixed
+      in spec/03 §3.2: bare `WaveformBatch { first_column: u64, channels: u16,
+      cols: u8, data: Vec<i8> }` payload (channel-major, dense channel ids,
+      `q = round(clamp(x,−1,1)·127)`), ≤ 2 columns per datagram to stay under the
+      QUIC datagram MTU at 128 channels (~130 kbps/client), per-kind seq, no
+      backfill — fresh Welcome resets the ring and the ~60 s window fills in real
+      time. Pieces: proto (`datagram_kind::WAVEFORM`, `WaveformBatch` +
+      encode/decode + golden-byte tests — in-place v1 amendment, `PROTO_VER`
+      stays 1 per the M4.3/M4.6 precedent, spec/03 already updated per X.5);
+      server (`net/broadcast.rs` third arm polling `LatestWaveforms` newly
+      completed columns by absolute index at the existing ≥30 Hz cadence);
+      client (`net/client_audio.rs` datagram loop handles the kind into a new
+      `NetworkWaveforms` — fixed 60 s per-channel ring addressed by absolute
+      column index like `LatestWaveforms`, NOT a compacting deque (M4.11's
+      lesson), unwritten/lost columns read `{0, 0}`, reset on fresh Welcome);
+      desktop (client-mode grid replaces the "no waveform (remote)" placeholder
+      with the same `card_waveform_amplitudes` paint path server mode uses,
+      dimmed by the meters' > 1 s staleness rule). Tests: proto round-trip +
+      golden bytes + quantization bounds, loopback integration (real
+      engine_thread → NetworkServer → ClientSession, columns arrive
+      index-aligned), epoch-reset case. Timeline/scrub windows stay
+      server-mode-only — replay needs `RequestReplay`, out of scope.)_
 
 **Gate:** 07 §M4 acceptance (M4.10).
 

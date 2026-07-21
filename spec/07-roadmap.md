@@ -47,7 +47,8 @@ X.11.)
 ## M4 — Network: server + desktop clients
 
 `mictrace-proto`, QUIC server/client, mDNS + pairing, state sync, Opus listening,
-permissions, reconnect. Desktop app gains client mode.
+permissions, reconnect, waveform streaming (every channel's card half-waveform on
+clients — 03 §3.2, 05 §5.2's client-mode card parity). Desktop app gains client mode.
 
 **Accept:** 4 clients on show-grade WiFi, 30 min soak: no desync (state hash check),
 audio dropout rate < 1 conceal/min, client reconnect restores selection in < 3 s.

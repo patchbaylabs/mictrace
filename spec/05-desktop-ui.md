@@ -63,6 +63,18 @@ Full card contents:
   at a glance — flat line = silence, spikes = program — without the visual noise of
   a mirrored waveform at card size. Window ≈ last 60 s, re-decimated UI-side to the
   card's pixel width.
+- **Client-mode card parity**: a client's card renders the same rows the server's
+  does, from network frames — meters from `MeterBatch`, the half-waveform from
+  `WAVEFORM` datagrams (03 §3.2, quantized columns), the FD sparkline from
+  `TimelineBatch`. Every history row plots on a **fixed, index-aligned time
+  window** identical to server mode's (waveform ≈ 60 s, FD = the timeline window):
+  points/columns are placed by their absolute decimator index, and positions not
+  (yet) received — a young connection, a lost datagram — read as silence/score 0.
+  Never compact received points to the plot width: stretching whatever has arrived
+  across the full row makes the same signal draw at a different time scale than
+  the server shows, which misreads at a glance (a card must look the same on every
+  screen in the booth). Staleness dims the row (same > 1 s-behind-server-clock
+  rule as the meter bar).
 - Colors: group color on the edge + name chip; alert states tint the whole card
   (peak = red flash, FD = amber, silence = blue-grey, battery/RF = badge icons).
 - **Card clicks are moded by a global Solo toggle** (lives in the transport strip,
