@@ -11,12 +11,14 @@
 //! consumer (iOS/`mictrace-ffi`, M4.8+) would be premature — doc-noted here
 //! for whoever does that extraction later.
 //!
-//! **Nothing in `mictrace-desktop` calls this yet.** M4.4 (mDNS browse UI)
-//! and M4.8 (real desktop client mode, `--connect`) are what actually wire
-//! an operator-facing "connect to a server" flow on top of it; for now this
-//! module's only consumers are this crate's own loopback integration tests
-//! (`tests/network.rs`), which need a real client-side QUIC connection to
-//! exercise the server's M4.3 pairing gate end to end.
+//! `mictrace-desktop`'s Connect window (TODO M4.4) now drives this module
+//! through the higher-level [`crate::net::client_session::ClientSession`]
+//! state machine, not directly — this module stays the low-level "build a
+//! `quinn::ClientConfig`/dial a connection" layer both `ClientSession` and
+//! this crate's own loopback integration tests (`tests/network.rs`) share.
+//! Real desktop **client mode** (`--connect`, engine-fed views rendering
+//! network frames) is still M4.8's job — M4.4 only proves connect→pair→
+//! Welcome end to end and lets an operator initiate it from the UI.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -114,21 +116,40 @@ pub enum ConnectError {
 /// Builds the `quinn::ClientConfig` a connection dials with: `identity`'s
 /// mutual-TLS cert (spec/03 §3.1's client-identity design — see
 /// `identity::ServerIdentity::quinn_server_config`'s doc comment for the
-/// server side of the same mechanism) plus `tofu`'s pin-or-first-use
-/// verifier.
-pub fn client_config(
+/// server side of the same mechanism) plus `verifier`'s pin-or-first-use
+/// policy.
+///
+/// Takes the verifier as an already-`Arc`'d handle (rather than building
+/// one internally, as [`client_config`] does) so a caller that needs to
+/// read `verifier`'s state *after* the handshake — `net::client_session`'s
+/// `observed_fingerprint_hex()` read once `Welcome` arrives, to persist a
+/// first-use pairing (`tofu::TofuVerifier::trust_on_first_use`'s doc
+/// comment on why that must happen only after pairing, never merely after
+/// the handshake) — can keep its own clone of the `Arc` instead of losing
+/// it inside this function.
+pub fn client_config_with_verifier(
     identity: &ClientIdentity,
-    tofu: TofuVerifier,
+    verifier: Arc<TofuVerifier>,
 ) -> Result<quinn::ClientConfig, IdentityError> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let rustls_config = rustls::ClientConfig::builder()
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(tofu))
+        .with_custom_certificate_verifier(verifier)
         .with_client_auth_cert(identity.cert_chain(), identity.private_key())
         .map_err(|err| IdentityError::TlsConfig(err.to_string()))?;
     let quic_config = QuicClientConfig::try_from(rustls_config)
         .map_err(|err| IdentityError::TlsConfig(err.to_string()))?;
     Ok(quinn::ClientConfig::new(Arc::new(quic_config)))
+}
+
+/// Convenience wrapper over [`client_config_with_verifier`] for callers
+/// (this crate's own loopback tests, `net::client::tests` below) that don't
+/// need to keep a handle to the verifier afterward.
+pub fn client_config(
+    identity: &ClientIdentity,
+    tofu: TofuVerifier,
+) -> Result<quinn::ClientConfig, IdentityError> {
+    client_config_with_verifier(identity, Arc::new(tofu))
 }
 
 /// Binds a fresh client `quinn::Endpoint` on an OS-chosen ephemeral port
@@ -147,7 +168,19 @@ pub async fn connect(
     identity: &ClientIdentity,
     tofu: TofuVerifier,
 ) -> Result<(quinn::Endpoint, quinn::Connection), ConnectError> {
-    let client_cfg = client_config(identity, tofu)?;
+    connect_with_verifier(addr, identity, Arc::new(tofu)).await
+}
+
+/// Same as [`connect`], but takes an already-`Arc`'d verifier — see
+/// [`client_config_with_verifier`]'s doc comment for why `net::
+/// client_session::ClientSession` needs this variant instead of the plain
+/// one.
+pub async fn connect_with_verifier(
+    addr: SocketAddr,
+    identity: &ClientIdentity,
+    verifier: Arc<TofuVerifier>,
+) -> Result<(quinn::Endpoint, quinn::Connection), ConnectError> {
+    let client_cfg = client_config_with_verifier(identity, verifier)?;
     let unspecified = SocketAddr::new(
         if addr.is_ipv4() {
             IpAddr::V4(Ipv4Addr::UNSPECIFIED)

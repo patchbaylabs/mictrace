@@ -1023,7 +1023,49 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       Implemented by a Sonnet 5 subagent (resumed once after a mid-task
       connection drop); security-path review (gate exit paths, verifier
       signature checks, TOFU-persist timing) by Fable.)_
-- [ ] **M4.4** mDNS announce (`_mictrace._udp.local`) + client-side browse/connect UI
+- [x] (2026-07-20) **M4.4** mDNS announce (`_mictrace._udp.local`) + client-side browse/connect UI
+      _(New `net/mdns.rs`: `MdnsAnnounce` wraps `mdns_sd::ServiceDaemon` (own
+      background thread, no tokio needed — held alongside `NetworkServer`'s
+      runtime, registered in `spawn`, unregistered first in `shutdown`); TXT
+      records ver/name/chn/cert per spec/03 §3.1, built/parsed by pure
+      unit-tested helpers shared with the desktop browse UI, garbage-tolerant
+      so a hostile/out-of-date LAN peer can't crash discovery. Announce
+      failure is surfaced-but-nonfatal (`MdnsStatus` in Diagnostics), same
+      convention as a bind failure. `name` = machine hostname
+      (`sysinfo::System::host_name`, already a dep) — no show/project-name
+      concept exists in core yet; doc-noted scope cut, as is no live TXT
+      re-announce when the channel count changes mid-session.
+      New `net/client_session.rs` (deliberately M4.8's foundation):
+      `ClientSession` owns its own tokio runtime as an opaque UI-thread
+      handle (the `NetworkServer` shape), drives Hello → (PairRequired →
+      operator-typed `Command::Pair` →) Welcome, exposes
+      Connecting/PairingRequired/Connected/Failed/Closed snapshots; QUIC
+      app-close codes 1–4 mapped to operator-readable reasons, with a real
+      select!-race fix — a read error can beat `connection.closed()`, so it
+      falls back to `close_reason()` rather than losing the close code to a
+      generic "connection lost". TOFU pin policy in one place
+      (`resolve_verifier`): pinned only when the mDNS-advertised cert
+      fingerprint is already in the store; manual host:port entry never
+      consults the store (no advertised cert); observed fingerprint persisted
+      via `TofuStore::remember` only after a genuine first *pairing* (state
+      passed through PairingRequired), honoring tofu.rs's contract — a
+      manual-entry MITM can't get trusted because it can never show the
+      operator its pairing code. Disconnect = drop (bounded runtime
+      shutdown). Events past Welcome/PairRequired logged + dropped
+      (M4.5/M4.8 consume them). New desktop `connect_window.rs` (+ Connect
+      toolbar button, deferred viewport per §5.1): live mDNS browse list
+      (name/address/channels + version-mismatch warning per spec's
+      "warn before connecting"), manual host:port fallback, pairing-code
+      entry when PairingRequired, Connected info + Disconnect, Failed +
+      reason; one `ClientSession` at a time, new connect drops the old. 29
+      new tests: 11 mdns unit (TXT build/parse/garbage/mismatch/hostname
+      sanitize), 5 client_session unit (close-code map, verifier policy), 4
+      loopback integration via real `ClientSession` (pair-success + TOFU
+      persist, wrong-code-exhausted, pre-paired pinned, version-refusal
+      reason), 8 connect-window view-model, 1 #[ignore]d real-multicast
+      round-trip (CI containers often block multicast — manual run only).
+      spec/05 §5.1/§5.9 updated; spec/03 untouched (already accurate).
+      Implemented by a Sonnet 5 subagent; reviewed by Fable.)_
 - [ ] **M4.5** State sync: `Welcome{StateSnapshot}` + `StateDelta` broadcast; server's
       own UI uses the identical command path (04 §4.6); state-hash desync check
 - [ ] **M4.6** Audio streaming: per-listener Opus encode (48 kHz, RESTRICTED_LOWDELAY,

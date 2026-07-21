@@ -169,6 +169,15 @@ impl TofuVerifier {
         Self::new(None)
     }
 
+    /// Whether this verifier pins a specific expected fingerprint (`true`)
+    /// or is trust-on-first-use (`false`) — a pure read of which
+    /// constructor built it, useful for callers (and tests, e.g.
+    /// `client_session::resolve_verifier`'s own) that want to assert
+    /// *which* policy was chosen without driving a real TLS handshake.
+    pub fn is_pinned(&self) -> bool {
+        self.expected_fingerprint_hex.is_some()
+    }
+
     fn new(expected_fingerprint_hex: Option<String>) -> Self {
         let _ = rustls::crypto::ring::default_provider().install_default();
         Self {

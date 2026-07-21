@@ -29,8 +29,9 @@ use mictrace_proto::{
     PROTO_VER,
 };
 use mictrace_server::net::client::{self, ClientIdentity};
+use mictrace_server::net::client_session::{resolve_verifier, ClientSession, ClientSessionState};
 use mictrace_server::net::pairing::PairedClientsStore;
-use mictrace_server::net::tofu::TofuVerifier;
+use mictrace_server::net::tofu::{TofuStore, TofuVerifier};
 use mictrace_server::net::{
     ClockSource, IdentityError, NetworkConfig, NetworkServer, PlaceholderClock, ServerIdentity,
 };
@@ -59,8 +60,16 @@ fn fresh_client_identity() -> ClientIdentity {
 fn start_test_server(paired: PairedClientsStore) -> NetworkServer {
     let identity = fresh_identity().expect("build test identity");
     let clock: Arc<dyn ClockSource> = Arc::new(PlaceholderClock::default());
-    NetworkServer::spawn(NetworkConfig { port: 0 }, &identity, 48_000, clock, paired)
-        .expect("server must bind on an OS-chosen ephemeral port")
+    NetworkServer::spawn(
+        NetworkConfig { port: 0 },
+        &identity,
+        "Test Server",
+        16,
+        48_000,
+        clock,
+        paired,
+    )
+    .expect("server must bind on an OS-chosen ephemeral port")
 }
 
 /// Generates a fresh client identity, pre-pairs it into `store` with kind-
@@ -634,4 +643,277 @@ async fn wait_until<F: Fn() -> bool>(timeout: Duration, cond: F) {
     })
     .await
     .expect("condition must become true within the timeout");
+}
+
+// --- ClientSession loopback tests (TODO M4.4, spec/03 §3.1) ---------------
+//
+// `start_test_server` above already exercises `NetworkServer::spawn`'s
+// mDNS-announce attempt for every test in this file (best-effort, non-
+// fatal — see `net::mdns`'s module doc comment); none of the assertions
+// below depend on it succeeding, so these stay safe in a sandboxed CI
+// container with no real multicast.
+
+/// Like `start_test_server`, but also returns the server's own SPKI
+/// fingerprint — the ClientSession tests need it to pre-seed a `TofuStore`
+/// for the "pre-paired + pinned" case, which `start_test_server` alone
+/// doesn't expose (nothing else in this file needs a server's own
+/// fingerprint back).
+fn start_test_server_with_fingerprint(paired: PairedClientsStore) -> (NetworkServer, String) {
+    let identity = fresh_identity().expect("build test identity");
+    let fingerprint = identity.fingerprint_hex();
+    let clock: Arc<dyn ClockSource> = Arc::new(PlaceholderClock::default());
+    let server = NetworkServer::spawn(
+        NetworkConfig { port: 0 },
+        &identity,
+        "Test Server",
+        16,
+        48_000,
+        clock,
+        paired,
+    )
+    .expect("server must bind on an OS-chosen ephemeral port");
+    (server, fingerprint)
+}
+
+/// Polls `session.state()` until `pred` matches, returning that state —
+/// same "no event to await, poll with a failsafe timeout" rationale as
+/// `wait_for_registered_client`/`wait_for_pending_code` above.
+async fn wait_for_state<F: Fn(&ClientSessionState) -> bool>(
+    session: &ClientSession,
+    pred: F,
+) -> ClientSessionState {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        loop {
+            let state = session.state();
+            if pred(&state) {
+                return state;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("ClientSession state must reach the expected condition")
+}
+
+/// The core M4.4 flow end to end: an unpaired `ClientSession` sees
+/// `PairingRequired`, submitting the correct code (read the same way
+/// Settings→Network would) reaches `Connected`, and — since this was the
+/// *first* pairing — the server's fingerprint lands in the `TofuStore`
+/// (`ClientSession`'s doc comment: "persist-only-after-pairing").
+#[tokio::test]
+async fn client_session_pairs_with_the_correct_code_and_reaches_connected() {
+    let store = PairedClientsStore::load_or_default_at(None);
+    let (server, server_fingerprint) = start_test_server_with_fingerprint(store);
+    let identity = fresh_client_identity();
+    let tofu_store = TofuStore::load_or_default_at(None);
+    let verifier = Arc::new(resolve_verifier(None, &tofu_store));
+
+    let session = ClientSession::connect(
+        loopback_addr(&server),
+        identity,
+        verifier,
+        Some(tofu_store.clone()),
+        "Test Client".into(),
+        Some("Test Server".into()),
+        PROTO_VER,
+    )
+    .expect("build client session");
+
+    let state = wait_for_state(&session, |s| {
+        matches!(s, ClientSessionState::PairingRequired)
+    })
+    .await;
+    assert!(matches!(state, ClientSessionState::PairingRequired));
+
+    let code = wait_for_pending_code(&server).await;
+    session.submit_pairing_code(code);
+
+    let state = wait_for_state(&session, |s| {
+        matches!(
+            s,
+            ClientSessionState::Connected { .. } | ClientSessionState::Failed { .. }
+        )
+    })
+    .await;
+    match state {
+        ClientSessionState::Connected { sample_rate, .. } => assert_eq!(sample_rate, 48_000),
+        other => panic!("expected Connected, got {other:?}"),
+    }
+    assert!(
+        tofu_store.get(&server_fingerprint).is_some(),
+        "a successful first pairing must persist the server's fingerprint"
+    );
+
+    // `ClientSession::drop` blocks (briefly) to shut down its own tokio
+    // runtime (`ClientSession`'s `Drop` impl doc comment) — same "run a
+    // blocking teardown via `spawn_blocking`, never inline in an async
+    // test" convention `NetworkServer::shutdown` calls already use above.
+    tokio::task::spawn_blocking(move || drop(session))
+        .await
+        .expect("ClientSession drop must not panic");
+    tokio::task::spawn_blocking(move || server.shutdown())
+        .await
+        .expect("shutdown must not panic");
+}
+
+/// A wrong code leaves the state at `PairingRequired` (spec/03 §3.1: "wrong
+/// code just means waiting again"); three in a row closes with
+/// `PAIRING_FAILED`, surfaced as `Failed` with a human-readable reason, and
+/// the fingerprint is never persisted.
+#[tokio::test]
+async fn client_session_wrong_code_then_exhausted_reaches_failed() {
+    let store = PairedClientsStore::load_or_default_at(None);
+    let server = start_test_server(store);
+    let identity = fresh_client_identity();
+    let tofu_store = TofuStore::load_or_default_at(None);
+    let verifier = Arc::new(resolve_verifier(None, &tofu_store));
+
+    let session = ClientSession::connect(
+        loopback_addr(&server),
+        identity,
+        verifier,
+        Some(tofu_store.clone()),
+        "Fumbling Client".into(),
+        None,
+        PROTO_VER,
+    )
+    .expect("build client session");
+
+    wait_for_state(&session, |s| {
+        matches!(s, ClientSessionState::PairingRequired)
+    })
+    .await;
+    let correct_code = wait_for_pending_code(&server).await;
+    let wrong_code = if correct_code == "000000" {
+        "111111"
+    } else {
+        "000000"
+    };
+
+    session.submit_pairing_code(wrong_code.to_string());
+    // Give the server a moment to process the wrong guess, then confirm the
+    // state hasn't moved on to anything else — a single wrong code must not
+    // fail or close the connection by itself (spec/03 §3.1's "3 wrong
+    // attempts").
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(session.state(), ClientSessionState::PairingRequired);
+
+    session.submit_pairing_code(wrong_code.to_string());
+    session.submit_pairing_code(wrong_code.to_string());
+
+    let state = wait_for_state(&session, |s| matches!(s, ClientSessionState::Failed { .. })).await;
+    match state {
+        ClientSessionState::Failed { reason } => assert!(
+            reason.contains("pairing failed"),
+            "expected a pairing-failed reason, got: {reason}"
+        ),
+        other => panic!("expected Failed, got {other:?}"),
+    }
+    assert!(tofu_store.snapshot().is_empty());
+
+    // `ClientSession::drop` blocks (briefly) to shut down its own tokio
+    // runtime (`ClientSession`'s `Drop` impl doc comment) — same "run a
+    // blocking teardown via `spawn_blocking`, never inline in an async
+    // test" convention `NetworkServer::shutdown` calls already use above.
+    tokio::task::spawn_blocking(move || drop(session))
+        .await
+        .expect("ClientSession drop must not panic");
+    tokio::task::spawn_blocking(move || server.shutdown())
+        .await
+        .expect("shutdown must not panic");
+}
+
+/// A client whose fingerprint the server already has paired — and whose
+/// `TofuStore` already pins that server's fingerprint — connects straight
+/// to `Connected`, with no `PairingRequired` in between.
+#[tokio::test]
+async fn client_session_pre_paired_and_pinned_reaches_connected_directly() {
+    let store = PairedClientsStore::load_or_default_at(None);
+    let (server, server_fingerprint) = start_test_server_with_fingerprint(store.clone());
+    let identity = paired_client_identity(&store, "Known Desktop", ClientKind::Desktop);
+
+    let tofu_store = TofuStore::load_or_default_at(None);
+    tofu_store.remember(server_fingerprint.clone(), "Test Server".into());
+    let verifier = Arc::new(resolve_verifier(Some(&server_fingerprint), &tofu_store));
+    assert!(
+        verifier.is_pinned(),
+        "a known fingerprint must resolve to a pinned verifier"
+    );
+
+    let session = ClientSession::connect(
+        loopback_addr(&server),
+        identity,
+        verifier,
+        Some(tofu_store),
+        "Known Desktop".into(),
+        Some("Test Server".into()),
+        PROTO_VER,
+    )
+    .expect("build client session");
+
+    let state = wait_for_state(&session, |s| {
+        matches!(
+            s,
+            ClientSessionState::Connected { .. } | ClientSessionState::Failed { .. }
+        )
+    })
+    .await;
+    assert!(
+        matches!(state, ClientSessionState::Connected { .. }),
+        "expected Connected, got {state:?}"
+    );
+
+    // `ClientSession::drop` blocks (briefly) to shut down its own tokio
+    // runtime (`ClientSession`'s `Drop` impl doc comment) — same "run a
+    // blocking teardown via `spawn_blocking`, never inline in an async
+    // test" convention `NetworkServer::shutdown` calls already use above.
+    tokio::task::spawn_blocking(move || drop(session))
+        .await
+        .expect("ClientSession drop must not panic");
+    tokio::task::spawn_blocking(move || server.shutdown())
+        .await
+        .expect("shutdown must not panic");
+}
+
+/// A client offering an older `proto_ver` than the server's minimum is
+/// refused with close code 1 (spec/03 §3.3) — surfaced as `Failed` with the
+/// human-readable mapping `describe_close_code` provides, not a raw code.
+#[tokio::test]
+async fn client_session_version_refusal_reaches_failed_with_reason() {
+    let store = PairedClientsStore::load_or_default_at(None);
+    let server = start_test_server(store);
+    let identity = fresh_client_identity();
+    let tofu_store = TofuStore::load_or_default_at(None);
+    let verifier = Arc::new(resolve_verifier(None, &tofu_store));
+
+    let session = ClientSession::connect(
+        loopback_addr(&server),
+        identity,
+        verifier,
+        Some(tofu_store),
+        "Old Client".into(),
+        None,
+        0, // Older than any real server's minimum proto_ver.
+    )
+    .expect("build client session");
+
+    let state = wait_for_state(&session, |s| matches!(s, ClientSessionState::Failed { .. })).await;
+    match state {
+        ClientSessionState::Failed { reason } => assert!(
+            reason.contains("newer client"),
+            "expected a version-refusal reason, got: {reason}"
+        ),
+        other => panic!("expected Failed, got {other:?}"),
+    }
+
+    // `ClientSession::drop` blocks (briefly) to shut down its own tokio
+    // runtime (`ClientSession`'s `Drop` impl doc comment) — same "run a
+    // blocking teardown via `spawn_blocking`, never inline in an async
+    // test" convention `NetworkServer::shutdown` calls already use above.
+    tokio::task::spawn_blocking(move || drop(session))
+        .await
+        .expect("ClientSession drop must not panic");
+    tokio::task::spawn_blocking(move || server.shutdown())
+        .await
+        .expect("shutdown must not panic");
 }

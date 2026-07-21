@@ -69,6 +69,9 @@ pub enum UiCommand {
     /// own in-frame "✕" button (it's borderless, so there's no OS close
     /// control to rely on alone).
     CloseBigLtcWindow,
+    /// Closes the Connect window (spec/03 §3.1, TODO M4.4). Not key-bound —
+    /// same `close_requested` path as `ClosePatchEditor`.
+    CloseConnectWindow,
 }
 
 /// Maps a key press to a `UiCommand`, or `None` if this key isn't bound.
