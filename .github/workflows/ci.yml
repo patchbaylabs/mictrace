@@ -4,6 +4,10 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Lets release.yml gate its build/sign/notarize jobs on this same suite
+  # (fmt/clippy/test/dep-direction/bench-compare/calibrate-check/miri)
+  # instead of duplicating it, so a tagged release can't skip a CI gate.
+  workflow_call:
 
 env:
   CARGO_TERM_COLOR: always
