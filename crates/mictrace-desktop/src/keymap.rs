@@ -41,9 +41,9 @@ pub enum UiCommand {
     /// Never toggles back off, even if that channel is already soloed —
     /// unlike a card click. Not key-bound — produced by clicking/dragging
     /// in a channel's waveform/scrub window (spec/05 §5.3): scrubbing there
-    /// is meant to be "click a moment, hear it" WaveTool-style, so every
-    /// click in that channel's own window keeps it audible rather than
-    /// silencing it on alternating clicks.
+    /// is meant to be click-a-moment-to-hear-it, so every click in that
+    /// channel's own window keeps it audible rather than silencing it on
+    /// alternating clicks.
     SoloChannel(u32),
     /// Closes the Patch Editor viewport. Not key-bound — produced when its
     /// deferred viewport closure observes `close_requested` (e.g. the
@@ -53,6 +53,9 @@ pub enum UiCommand {
     /// Closes the Diagnostics viewport. Not key-bound — same
     /// `close_requested` path as `ClosePatchEditor`.
     CloseDiagnostics,
+    /// Closes the About viewport. Not key-bound — same `close_requested`
+    /// path as `ClosePatchEditor`.
+    CloseAbout,
     /// Closes one channel's waveform/scrub window. Not key-bound — same
     /// `close_requested` path as `ClosePatchEditor`, scoped to the channel
     /// whose viewport was closed.

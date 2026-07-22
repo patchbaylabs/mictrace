@@ -182,6 +182,19 @@ RUSTFLAGS="--cfg loom" cargo test --release -p mictrace-engine
 Agent-facing repo conventions (setup, workflow, code style, PR rules) live in
 [`AGENTS.md`](AGENTS.md).
 
+## Trademarks and non-affiliation
+
+mictrace is an independent, community-developed project. It is not affiliated with,
+authorized by, sponsored by, or endorsed by Shure, Sennheiser, Audinate (Dante), or any
+other manufacturer. Product and company names are trademarks or registered trademarks of
+their respective owners, and are used here only to describe interoperability — never to
+imply any affiliation or endorsement.
+
+Where mictrace communicates with a manufacturer's receivers, it does so over publicly
+documented or independently observed protocols; see
+[`crates/mictrace-telemetry/PROVENANCE.md`](crates/mictrace-telemetry/PROVENANCE.md) for
+how each integration was derived.
+
 ## License
 
 Licensing is split by crate:
