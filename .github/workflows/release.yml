@@ -5,6 +5,10 @@ on:
     tags:
       - 'v*'
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: write
 
@@ -32,10 +36,29 @@ jobs:
       - id: version
         run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
 
+  # Creates the GitHub Release once, as a draft, before any OS build starts.
+  # Previously each build-* job called softprops/action-gh-release
+  # independently and let it create-or-update the release; since all three
+  # run in parallel, they raced to create it, which is how tag v0.0.1 ended
+  # up with two releases (one an empty draft). Creating it exactly once
+  # here and having the build jobs only ever append assets to the existing
+  # release removes that race. It stays a draft until publish-release below
+  # flips it, so a partially-built release is never visible to users.
+  create-release:
+    name: Create draft release
+    runs-on: ubuntu-latest
+    needs: [compute-version]
+    steps:
+      - name: Create draft release
+        uses: softprops/action-gh-release@v3
+        with:
+          draft: true
+          name: ${{ github.ref_name }}
+
   build-linux:
     name: Build Linux (x86_64)
     runs-on: ubuntu-latest
-    needs: [compute-version]
+    needs: [compute-version, create-release]
     env:
       MICTRACE_VERSION: ${{ needs.compute-version.outputs.version }}
     steps:
@@ -68,7 +91,7 @@ jobs:
   build-windows:
     name: Build Windows (x86_64)
     runs-on: windows-latest
-    needs: [compute-version]
+    needs: [compute-version, create-release]
     env:
       MICTRACE_VERSION: ${{ needs.compute-version.outputs.version }}
     steps:
@@ -96,9 +119,15 @@ jobs:
   build-macos:
     name: Build macOS (universal)
     runs-on: macos-latest
-    needs: [compute-version]
+    needs: [compute-version, create-release]
     env:
       MICTRACE_VERSION: ${{ needs.compute-version.outputs.version }}
+      # cpal's CoreAudio backend needs 14.6+; pinned explicitly rather than
+      # left to the runner's default SDK deployment target so the compiled
+      # binary's real minimum always matches what Info.plist declares below
+      # (LSMinimumSystemVersion), instead of silently drifting whenever
+      # GitHub updates macos-latest's bundled Xcode/SDK.
+      MACOSX_DEPLOYMENT_TARGET: "14.6"
     steps:
       - uses: actions/checkout@v7
 
@@ -147,46 +176,131 @@ jobs:
       - name: Build (aarch64-apple-darwin)
         run: cargo build --release --target aarch64-apple-darwin -p mictrace-desktop
 
-      # No Tauri/cargo-bundle config exists in this repo (mictrace-desktop is
-      # a plain eframe binary, not an .app bundle) — ship a lipo'd universal
-      # binary covering both Intel and Apple Silicon rather than two zips.
-      - name: Combine into universal binary
+      # Assembles a real .app bundle (Contents/{MacOS,Resources,Info.plist})
+      # instead of shipping a bare lipo'd Mach-O binary. Two problems that
+      # traced back to shipping a raw binary: (1) a raw executable can't have
+      # a notarization ticket stapled into it, so Gatekeeper had to check the
+      # ticket online on first launch -- when that check didn't go through
+      # cleanly, users got the "Apple could not verify... malware" dialog
+      # instead of a clean launch; (2) Finder has no app to open for a bare
+      # Unix executable, so double-clicking it handed the file to the user's
+      # default terminal emulator, which then exec'd mictrace, which then
+      # opened its own eframe/egui window -- looking like "a terminal app
+      # that launches a terminal that launches egui" instead of a normal Mac
+      # app. A signed, notarized, ticket-stapled .app fixes both.
+      - name: Assemble .app bundle
         run: |
-          mkdir -p dist
-          lipo -create -output dist/mictrace \
+          set -euo pipefail
+          APP=dist/mictrace.app
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+
+          lipo -create -output "$APP/Contents/MacOS/mictrace" \
             target/x86_64-apple-darwin/release/mictrace \
             target/aarch64-apple-darwin/release/mictrace
-          lipo -info dist/mictrace
+          lipo -info "$APP/Contents/MacOS/mictrace"
+          chmod +x "$APP/Contents/MacOS/mictrace"
+
+          # app-icon.png is 427x427; sips upscales past that for the larger
+          # icon slots below, which is a cosmetic tradeoff (soft edges at
+          # 512/1024), not a functional one.
+          ICONSET="$RUNNER_TEMP/AppIcon.iconset"
+          mkdir -p "$ICONSET"
+          for spec in "16 icon_16x16" "32 icon_16x16@2x" "32 icon_32x32" "64 icon_32x32@2x" \
+                      "128 icon_128x128" "256 icon_128x128@2x" "256 icon_256x256" \
+                      "512 icon_256x256@2x" "512 icon_512x512" "1024 icon_512x512@2x"; do
+            set -- $spec
+            sips -z "$1" "$1" app-icon.png --out "$ICONSET/$2.png" >/dev/null
+          done
+          iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
+
+          cat > "$APP/Contents/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>CFBundleName</key>
+              <string>mictrace</string>
+              <key>CFBundleDisplayName</key>
+              <string>mictrace</string>
+              <key>CFBundleIdentifier</key>
+              <string>org.mictrace.mictrace</string>
+              <key>CFBundleVersion</key>
+              <string>${MICTRACE_VERSION}</string>
+              <key>CFBundleShortVersionString</key>
+              <string>${MICTRACE_VERSION}</string>
+              <key>CFBundleExecutable</key>
+              <string>mictrace</string>
+              <key>CFBundleIconFile</key>
+              <string>AppIcon</string>
+              <key>CFBundlePackageType</key>
+              <string>APPL</string>
+              <key>CFBundleInfoDictionaryVersion</key>
+              <string>6.0</string>
+              <key>LSMinimumSystemVersion</key>
+              <string>14.6</string>
+              <key>LSApplicationCategoryType</key>
+              <string>public.app-category.utilities</string>
+              <key>NSHighResolutionCapable</key>
+              <true/>
+              <key>NSMicrophoneUsageDescription</key>
+              <string>mictrace needs audio input access to monitor wireless microphone receivers.</string>
+          </dict>
+          </plist>
+          PLIST
 
       # Reads the Developer ID identity out of the keychain just imported
-      # above rather than hardcoding a name/team ID in this file.
-      - name: Sign universal binary
+      # above rather than hardcoding a name/team ID in this file. Signs the
+      # bundle as a whole; there are no nested frameworks/plugins to sign
+      # separately, just the one main executable codesign seals in when it
+      # signs the .app.
+      - name: Sign .app bundle
         run: |
           IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | grep 'Developer ID Application' | head -n1 | sed -E 's/.*"(.*)"/\1/')
-          codesign --force --options runtime --timestamp --sign "$IDENTITY" dist/mictrace
+          codesign --force --options runtime --timestamp --sign "$IDENTITY" dist/mictrace.app
+          codesign --verify --deep --strict --verbose=2 dist/mictrace.app
 
-      # Raw binaries (unlike .app/.dmg/.pkg) can't have a notarization ticket
-      # stapled into them, so Gatekeeper checks the ticket online the first
-      # time someone runs it — that's still enough to clear the "unidentified
-      # developer" warning, it just needs network access on first launch.
-      - name: Prepare asset
-        run: ditto -c -k --keepParent dist/mictrace mictrace-macos-universal.zip
-
-      # Apple's notary service only accepts zip/dmg/pkg, so this notarizes
-      # the exact zip prepared above — the same file that gets uploaded as
-      # the release asset below.
-      - name: Notarize universal binary
+      # Apple's notary service only accepts zip/dmg/pkg, so this zips the
+      # signed .app purely to submit it -- that zip is discarded afterward,
+      # it's not the release asset.
+      - name: Notarize .app bundle
         env:
           APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
         run: |
-          xcrun notarytool submit mictrace-macos-universal.zip \
+          ditto -c -k --keepParent dist/mictrace.app "$RUNNER_TEMP/mictrace-notarize.zip"
+          xcrun notarytool submit "$RUNNER_TEMP/mictrace-notarize.zip" \
             --key "$RUNNER_TEMP/apple_api_key.p8" \
             --key-id "$APPLE_API_KEY" \
             --issuer "$APPLE_API_ISSUER" \
             --wait
 
+      # Staples the notarization ticket directly onto the .app so Gatekeeper
+      # can verify it offline at first launch, instead of needing a working
+      # online ticket check the way the old raw-binary build did.
+      - name: Staple and verify
+        run: |
+          xcrun stapler staple dist/mictrace.app
+          xcrun stapler validate dist/mictrace.app
+          spctl --assess --type execute -vv dist/mictrace.app
+
+      - name: Prepare asset
+        run: ditto -c -k --keepParent dist/mictrace.app mictrace-macos-universal.zip
+
       - name: Upload Release Asset
         uses: softprops/action-gh-release@v3
         with:
           files: mictrace-macos-universal.zip
+
+  # Flips the release from draft to published only once all three OS builds
+  # have succeeded and uploaded their assets, so a partially-built release
+  # (e.g. only the Linux asset present because the macOS signing step is
+  # still running) is never visible to users.
+  publish-release:
+    name: Publish release
+    runs-on: ubuntu-latest
+    needs: [build-linux, build-windows, build-macos]
+    steps:
+      - name: Publish release
+        uses: softprops/action-gh-release@v3
+        with:
+          draft: false

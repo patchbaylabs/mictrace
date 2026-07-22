@@ -9,6 +9,10 @@ on:
   # instead of duplicating it, so a tagged release can't skip a CI gate.
   workflow_call:
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
 
