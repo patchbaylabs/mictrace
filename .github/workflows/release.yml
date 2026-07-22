@@ -252,12 +252,37 @@ jobs:
       # above rather than hardcoding a name/team ID in this file. Signs the
       # bundle as a whole; there are no nested frameworks/plugins to sign
       # separately, just the one main executable codesign seals in when it
-      # signs the .app.
+      # signs the .app. --options runtime (needed for notarization) locks the
+      # process out of protected resources by default -- macos-entitlements.plist's
+      # com.apple.security.device.audio-input is what lets the hardened-runtime
+      # bundle actually request mic input; without it cpal gets nothing and no
+      # TCC prompt ever appears, even though Info.plist declares
+      # NSMicrophoneUsageDescription (that string only supplies the prompt's
+      # text -- the entitlement is what allows the prompt at all).
       - name: Sign .app bundle
         run: |
           IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | grep 'Developer ID Application' | head -n1 | sed -E 's/.*"(.*)"/\1/')
-          codesign --force --options runtime --timestamp --sign "$IDENTITY" dist/mictrace.app
+          echo "IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
+          codesign --force --options runtime --timestamp --entitlements macos-entitlements.plist --sign "$IDENTITY" dist/mictrace.app
           codesign --verify --deep --strict --verbose=2 dist/mictrace.app
+
+      # Hard gate, not just a log: com.apple.security.device.audio-input is
+      # what lets the hardened-runtime bundle request mic input at all (see
+      # the comment on the sign step above). If a future change to this
+      # workflow drops --entitlements, or macos-entitlements.plist itself
+      # loses the key, audio capture goes silently dead in the shipped app
+      # with no error anywhere -- exactly the bug this section was added to
+      # fix. Fail the build instead of shipping that regression.
+      - name: Verify audio-input entitlement is present
+        run: |
+          set -euo pipefail
+          codesign -d --entitlements :- dist/mictrace.app > "$RUNNER_TEMP/entitlements.plist"
+          cat "$RUNNER_TEMP/entitlements.plist"
+          value=$(/usr/libexec/PlistBuddy -c "Print :com.apple.security.device.audio-input" "$RUNNER_TEMP/entitlements.plist" 2>/dev/null || true)
+          if [ "$value" != "true" ]; then
+            echo "::error::com.apple.security.device.audio-input entitlement missing (or false) on the signed .app -- audio capture would be silently blocked under hardened runtime"
+            exit 1
+          fi
 
       # Apple's notary service only accepts zip/dmg/pkg, so this zips the
       # signed .app purely to submit it -- that zip is discarded afterward,
@@ -277,19 +302,52 @@ jobs:
       # Staples the notarization ticket directly onto the .app so Gatekeeper
       # can verify it offline at first launch, instead of needing a working
       # online ticket check the way the old raw-binary build did.
-      - name: Staple and verify
+      - name: Staple and verify .app
         run: |
           xcrun stapler staple dist/mictrace.app
           xcrun stapler validate dist/mictrace.app
           spctl --assess --type execute -vv dist/mictrace.app
 
-      - name: Prepare asset
-        run: ditto -c -k --keepParent dist/mictrace.app mictrace-macos-universal.zip
+      # Ships as a DMG instead of a zip: a folder view with mictrace.app next
+      # to a symlink to /Applications, the standard drag-to-install layout.
+      # The .app inside is already signed/notarized/stapled at this point;
+      # the DMG container gets its own sign/notarize/staple pass below so
+      # opening it doesn't trigger a separate online Gatekeeper check.
+      - name: Assemble DMG
+        run: |
+          set -euo pipefail
+          STAGING="$RUNNER_TEMP/dmg-staging"
+          mkdir -p "$STAGING"
+          cp -R dist/mictrace.app "$STAGING/"
+          ln -s /Applications "$STAGING/Applications"
+          hdiutil create -volname "mictrace" -srcfolder "$STAGING" -ov -format UDZO mictrace-macos-universal.dmg
+
+      - name: Sign DMG
+        run: |
+          codesign --force --timestamp --sign "$IDENTITY" mictrace-macos-universal.dmg
+          codesign --verify --strict --verbose=2 mictrace-macos-universal.dmg
+
+      - name: Notarize DMG
+        env:
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          xcrun notarytool submit mictrace-macos-universal.dmg \
+            --key "$RUNNER_TEMP/apple_api_key.p8" \
+            --key-id "$APPLE_API_KEY" \
+            --issuer "$APPLE_API_ISSUER" \
+            --wait
+
+      - name: Staple and verify DMG
+        run: |
+          xcrun stapler staple mictrace-macos-universal.dmg
+          xcrun stapler validate mictrace-macos-universal.dmg
+          spctl -a -t open --context context:primary-signature -vv mictrace-macos-universal.dmg
 
       - name: Upload Release Asset
         uses: softprops/action-gh-release@v3
         with:
-          files: mictrace-macos-universal.zip
+          files: mictrace-macos-universal.dmg
 
   # Flips the release from draft to published only once all three OS builds
   # have succeeded and uploaded their assets, so a partially-built release
