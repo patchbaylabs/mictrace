@@ -24,7 +24,7 @@ or jump to the document you need:
 
 - [x] Software monitoring (input → local headphones)
 - [x] 128 channels from any sound source (CoreAudio/WASAPI/ALSA device, incl. Dante VSC)
-- [ ] Server + up to 4 clients, each listening independently
+- [x] Server + up to 4 clients, each listening independently
 - [ ] Free macOS and iOS remote apps
 - [ ] Audio streaming over WiFi to iOS
 - [x] Instant Replay: 5 minutes of audio per channel, always recording

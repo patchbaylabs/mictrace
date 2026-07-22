@@ -1,3 +1,9 @@
+// Release builds run as a normal windowed app on Windows, no console
+// popping up behind it; debug builds keep the console subsystem so
+// `tracing` output and panics are still visible when running from a
+// terminal (`make dev`). No-op on non-Windows targets.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod alerts_panel;
 mod app;
 mod cli;
