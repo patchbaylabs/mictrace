@@ -20,7 +20,7 @@
 //! behavior M4.2's tests originally asserted. The pairing-specific tests
 //! below exercise the six-digit-code dialog end to end instead.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -141,10 +141,13 @@ fn paired_client_identity(
     identity
 }
 
-/// `NetworkServer::spawn` binds `0.0.0.0` (every interface) — a valid bind
-/// address but not a valid one to *connect* to (quinn rejects "unspecified"
-/// remote addresses outright). Tests always dial the server back over
-/// loopback instead, keeping only the OS-assigned port from `local_addr()`.
+/// `NetworkServer::spawn` binds `0.0.0.0` (every interface) by default —
+/// `NetworkConfig::listen_addrs` empty, the default in every test here
+/// except `listen_addrs_binds_one_endpoint_per_address_and_both_accept_clients`
+/// — a valid bind address but not a valid one to *connect* to (quinn
+/// rejects "unspecified" remote addresses outright). Tests always dial the
+/// server back over loopback instead, keeping only the OS-assigned port
+/// from `local_addr()`.
 fn loopback_addr(server: &NetworkServer) -> SocketAddr {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), server.local_addr().port())
 }
@@ -166,7 +169,14 @@ async fn connect_with_tofu(
     tofu: TofuVerifier,
 ) -> (quinn::Endpoint, quinn::Connection) {
     let client_cfg = client::client_config(identity, tofu).expect("build test client config");
-    let unspecified = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+    // The client endpoint's own bind address must match `addr`'s family —
+    // an IPv4-unspecified socket can't dial an IPv6 target and vice versa
+    // (exercised by the multi-interface `listen_addrs` test below, which
+    // connects to both an IPv4 and an IPv6 server address).
+    let unspecified = match addr {
+        SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+        SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+    };
     let mut endpoint = quinn::Endpoint::client(unspecified).expect("bind client endpoint");
     endpoint.set_default_client_config(client_cfg);
     let connection = tokio::time::timeout(TEST_TIMEOUT, async {
@@ -243,6 +253,78 @@ async fn hello_handshake_receives_welcome() {
 
     drop((send, recv));
     endpoint.close(0u32.into(), b"test done");
+    tokio::task::spawn_blocking(move || server.shutdown())
+        .await
+        .expect("shutdown must not panic");
+}
+
+/// `NetworkConfig::listen_addrs` lets an operator restrict which interfaces
+/// the server binds (Settings→Network's "Listen on" picker, spec/05 §5.9)
+/// instead of always binding every interface. Exercises the multi-endpoint
+/// bind path end to end without depending on the CI runner's real interface
+/// list: IPv4 loopback and IPv6 loopback are two distinct addresses every
+/// OS in this workspace's CI matrix (Linux/macOS/Windows) binds by default.
+#[tokio::test]
+async fn listen_addrs_binds_one_endpoint_per_address_and_both_accept_clients() {
+    let store = PairedClientsStore::load_or_default_at(None);
+    let identity = fresh_identity().expect("build test identity");
+    let server = NetworkServer::spawn(
+        NetworkConfig {
+            port: 0,
+            listen_addrs: vec![
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                IpAddr::V6(Ipv6Addr::LOCALHOST),
+            ],
+            ..NetworkConfig::default()
+        },
+        &identity,
+        "Test Server",
+        16,
+        48_000,
+        Arc::new(PlaceholderClock::default()),
+        store.clone(),
+        ClientAudioTaps::new(240),
+        Vec::new(),
+        300,
+    )
+    .expect("server must bind both loopback addresses");
+
+    let addrs = server.local_addrs().to_vec();
+    assert_eq!(addrs.len(), 2, "one endpoint per listen_addrs entry");
+    assert!(addrs.iter().any(SocketAddr::is_ipv4));
+    assert!(addrs.iter().any(SocketAddr::is_ipv6));
+    assert_eq!(
+        server.local_addr(),
+        addrs[0],
+        "local_addr is the first entry"
+    );
+
+    for addr in &addrs {
+        let client_identity =
+            paired_client_identity(&store, "Multi-bind Tester", ClientKind::Desktop);
+        let (client_endpoint, connection) = connect(*addr, &client_identity).await;
+        let (mut send, mut recv) = connection.open_bi().await.expect("open control stream");
+        send_command(
+            &mut send,
+            &Command::Hello {
+                proto_ver: PROTO_VER,
+                name: "Multi-bind Tester".into(),
+                kind: ClientKind::Desktop,
+            },
+        )
+        .await;
+        let mut decoder = FrameDecoder::new();
+        let event = recv_event(&mut recv, &mut decoder)
+            .await
+            .unwrap_or_else(|| panic!("server must reply on {addr}, not close the stream"));
+        assert!(
+            matches!(event, Event::Welcome { .. }),
+            "expected Welcome on {addr}, got {event:?}"
+        );
+        drop((send, recv));
+        client_endpoint.close(0u32.into(), b"test done");
+    }
+
     tokio::task::spawn_blocking(move || server.shutdown())
         .await
         .expect("shutdown must not panic");

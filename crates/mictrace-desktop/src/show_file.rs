@@ -26,6 +26,7 @@ use mictrace_core::project::{Project, ProjectError};
 use serde::{Deserialize, Serialize};
 
 use crate::alerts_panel::AlertSoundSettings;
+use crate::network_settings::ListenSettings;
 use crate::settings::AudioSettings;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -38,6 +39,12 @@ pub struct ShowFile {
     pub alert_thresholds: AlertThresholds,
     #[serde(default)]
     pub alert_sound_settings: AlertSoundSettings,
+    /// Settings→Network's "Listen on" interface picker
+    /// (`network_settings::ListenSettings`'s doc comment covers why this
+    /// machine-specific setting is still persisted here, matching
+    /// `audio_settings`).
+    #[serde(default)]
+    pub network_listen: ListenSettings,
 }
 
 fn backup_path(path: &Path) -> PathBuf {

@@ -215,16 +215,20 @@ listen-through + rights affirmation to include audio) — see
   round-trip display, clock-slip counter.
 - **Patch editor**: two-column drag mapping (device inputs ↔ channels), bulk tools
   ("map 1:1", "shift by N").
-- **Network**: server name, port, paired clients list (name, kind, fingerprint
-  prefix, last seen) with permission toggles (`listen` shown always-on/disabled, 03
-  §3.6) + revoke, pending pairing requests with the live 6-digit code + operator-side
-  Cancel, and the server's own SPKI fingerprint (small, selectable — so a tech can
-  cross-check a client's pin, 03 §3.1). mDNS announce landed at M4.4 (`_mictrace._udp.
-  local`, TXT `ver`/`name`/`chn`/`cert`); the announced `name` is the machine hostname
-  and the port is still the `--port` CLI flag — no in-app editing of either yet, a
-  scope cut for a later milestone. The Connect window (§5.1) is the client side: mDNS
-  browse list + manual `host:port` fallback, version-mismatch warning, pairing-code
-  entry, one active connection at a time.
+- **Network**: server name, port, a "Listen on" interface picker (03 §3.1: an "All
+  interfaces" toggle, on by default, that when unchecked reveals a checkbox per
+  network interface — checking one or more restricts the QUIC server to binding just
+  those, applied the next time the session is started), paired clients list (name,
+  kind, fingerprint prefix, last seen) with permission toggles (`listen` shown
+  always-on/disabled, 03 §3.6) + revoke, pending pairing requests with the live
+  6-digit code + operator-side Cancel, and the server's own SPKI fingerprint (small,
+  selectable — so a tech can cross-check a client's pin, 03 §3.1). mDNS announce
+  landed at M4.4 (`_mictrace._udp.local`, TXT `ver`/`name`/`chn`/`cert`); the
+  announced `name` is the machine hostname and the port is still the `--port` CLI
+  flag — no in-app editing of either yet, a scope cut for a later milestone. The
+  Connect window (§5.1) is the client side: mDNS browse list + manual `host:port`
+  fallback, version-mismatch warning, pairing-code entry, one active connection at a
+  time.
 - **Alerts**: per-kind alert sound (off / soft / loud — §5.8); global thresholds
   with per-group override matrix.
 - **Telemetry**: add/edit receiver sources (type, IP), binding table, live probe.

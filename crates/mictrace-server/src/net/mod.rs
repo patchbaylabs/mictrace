@@ -88,6 +88,7 @@ pub mod error;
 pub(crate) mod history;
 pub mod identity;
 pub mod inbox;
+pub mod interfaces;
 pub mod jitter;
 pub mod mdns;
 pub mod pairing;
@@ -127,7 +128,7 @@ pub const DEFAULT_PORT: u16 = 48620;
 /// session Stop never visibly hangs the UI thread.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct NetworkConfig {
     /// UDP port to bind. `0` asks the OS to pick an ephemeral free port —
     /// what the loopback integration tests use so parallel test runs never
@@ -140,6 +141,19 @@ pub struct NetworkConfig {
     /// own validation. A live Settings-UI knob to edit this per session is
     /// a deferred scope cut (TODO M4.6) — this default is enough for v1.
     pub bitrate_bps: u32,
+    /// Which interface addresses to bind (Settings→Network's "Listen on",
+    /// spec/05 §5.9). Empty = bind every interface (`Ipv4Addr::UNSPECIFIED`,
+    /// today's only behavior); non-empty = bind exactly these addresses,
+    /// one `quinn::Endpoint` per address, all requesting `port` — see
+    /// [`NetworkServer::spawn`]'s doc comment for the all-or-nothing bind
+    /// contract when one of several addresses fails. Real Settings→Network
+    /// usage always pairs a non-empty `listen_addrs` with an explicit
+    /// non-zero `port` (the operator picks *which* interfaces, not an
+    /// ephemeral one) — `port: 0` (OS-assigned) is only ever combined with
+    /// multiple `listen_addrs` in this crate's own tests, where each
+    /// address then gets its own independently OS-assigned port rather
+    /// than a shared one.
+    pub listen_addrs: Vec<IpAddr>,
 }
 
 impl Default for NetworkConfig {
@@ -147,6 +161,7 @@ impl Default for NetworkConfig {
         Self {
             port: DEFAULT_PORT,
             bitrate_bps: crate::audio_codec::DEFAULT_BITRATE_BPS,
+            listen_addrs: Vec::new(),
         }
     }
 }
@@ -220,7 +235,11 @@ impl ClockSource for PlaceholderClock {
 /// directly.
 pub struct NetworkServer {
     runtime: tokio::runtime::Runtime,
-    endpoint: quinn::Endpoint,
+    /// One bound endpoint per address in `NetworkConfig::listen_addrs`
+    /// (or a single `Ipv4Addr::UNSPECIFIED` entry when that list is empty)
+    /// — see [`spawn`](Self::spawn)'s doc comment for the all-or-nothing
+    /// bind contract across this list.
+    endpoints: Vec<quinn::Endpoint>,
     registry: ClientRegistry,
     pending_pairings: pairing::PendingPairings,
     /// Decoded `Command`s from every connected client, waiting for
@@ -232,7 +251,9 @@ pub struct NetworkServer {
     /// broadcast (TODO M4.5) — see [`snapshot::SharedSnapshot`]'s module
     /// doc comment.
     latest_snapshot: SharedSnapshot,
-    local_addr: SocketAddr,
+    /// Every address actually bound, in the same order as `endpoints` —
+    /// see [`local_addr`](Self::local_addr)/[`local_addrs`](Self::local_addrs).
+    local_addrs: Vec<SocketAddr>,
     /// `None` when registration failed at spawn time — see `mdns_error`
     /// for why, surfaced together as [`mdns::MdnsStatus`] via
     /// [`mdns_status`](Self::mdns_status).
@@ -266,11 +287,18 @@ pub struct NetworkServer {
 }
 
 impl NetworkServer {
-    /// Binds the QUIC endpoint on `config.port` and starts accepting
-    /// connections in the background. Never panics on a bind failure
-    /// (port in use, permission denied on a low port, etc.) — always
-    /// returns `Err` instead, after logging (TODO.md M4.2: "Bind failure =
-    /// a surfaced error, never a panic").
+    /// Binds a QUIC endpoint on `config.port` for every address in
+    /// `config.listen_addrs` (or a single `Ipv4Addr::UNSPECIFIED` — every
+    /// interface — bind when that list is empty, the historical default)
+    /// and starts accepting connections on each in the background. Never
+    /// panics on a bind failure (port in use, permission denied on a low
+    /// port, an interface that's since gone away, etc.) — always returns
+    /// `Err` instead, after logging (TODO.md M4.2: "Bind failure = a
+    /// surfaced error, never a panic"). Binding is all-or-nothing: if any
+    /// address in a multi-address `listen_addrs` fails, every endpoint
+    /// already bound for this call is closed before returning `Err`, so a
+    /// caller never ends up silently listening on fewer interfaces than it
+    /// asked for.
     ///
     /// `sample_rate`/`clock` feed every connection's `Welcome`/`Pong` (see
     /// [`ClockSource`]'s doc comment). `paired` is a clone of the
@@ -324,7 +352,18 @@ impl NetworkServer {
             .map_err(NetworkError::Runtime)?;
 
         let server_config = identity.quinn_server_config()?;
-        let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), config.port);
+        let bind_addrs: Vec<SocketAddr> = if config.listen_addrs.is_empty() {
+            vec![SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                config.port,
+            )]
+        } else {
+            config
+                .listen_addrs
+                .iter()
+                .map(|ip| SocketAddr::new(*ip, config.port))
+                .collect()
+        };
 
         // `Endpoint::server` isn't `async`, but it registers a
         // `tokio::net::UdpSocket` with *some* tokio reactor internally as
@@ -332,20 +371,43 @@ impl NetworkServer {
         // context (`enter()`), not merely be called before handing a
         // future to it, or it panics reaching for a runtime that isn't
         // there yet.
-        let endpoint = {
+        let mut endpoints = Vec::with_capacity(bind_addrs.len());
+        let mut local_addrs = Vec::with_capacity(bind_addrs.len());
+        let bind_result = {
             let _guard = runtime.enter();
-            quinn::Endpoint::server(server_config, bind_addr).map_err(|source| {
-                tracing::error!(%bind_addr, error = %source, "failed to bind QUIC endpoint");
-                NetworkError::Bind {
-                    addr: bind_addr,
-                    source,
+            (|| {
+                for &bind_addr in &bind_addrs {
+                    let endpoint = quinn::Endpoint::server(server_config.clone(), bind_addr)
+                        .map_err(|source| {
+                            tracing::error!(%bind_addr, error = %source, "failed to bind QUIC endpoint");
+                            NetworkError::Bind {
+                                addr: bind_addr,
+                                source,
+                            }
+                        })?;
+                    let local_addr =
+                        endpoint.local_addr().map_err(|source| NetworkError::Bind {
+                            addr: bind_addr,
+                            source,
+                        })?;
+                    endpoints.push(endpoint);
+                    local_addrs.push(local_addr);
                 }
-            })?
+                Ok(())
+            })()
         };
-        let local_addr = endpoint.local_addr().map_err(|source| NetworkError::Bind {
-            addr: bind_addr,
-            source,
-        })?;
+        if let Err(err) = bind_result {
+            // All-or-nothing: tear down whatever already bound in this call
+            // before surfacing the error, so a caller never ends up
+            // silently listening on a subset of what it asked for.
+            for endpoint in &endpoints {
+                endpoint.close(
+                    connection::close_code::SERVER_SHUTDOWN.into(),
+                    b"partial bind failure",
+                );
+            }
+            return Err(err);
+        }
 
         let registry = ClientRegistry::default();
         let pending_pairings = pairing::PendingPairings::default();
@@ -367,17 +429,24 @@ impl NetworkServer {
             history_sources: history_sources.clone(),
         });
 
-        runtime.spawn(accept_loop(endpoint.clone(), registry.clone(), ctx));
+        for endpoint in &endpoints {
+            runtime.spawn(accept_loop(endpoint.clone(), registry.clone(), ctx.clone()));
+        }
 
-        tracing::info!(%local_addr, "QUIC server listening");
+        tracing::info!(?local_addrs, "QUIC server listening");
 
         // Best-effort mDNS announce (spec/03 §3.1, TODO M4.4) — a failure
         // here (no multicast on this network, a sandboxed environment)
         // never blocks or tears down the QUIC server that's already
-        // listening above; see `mdns`'s module doc comment.
+        // listening above; see `mdns`'s module doc comment. Announcing
+        // `local_addrs[0]`'s port is correct for real usage (a non-zero
+        // `config.port` is identical across every bound endpoint — see
+        // `NetworkConfig::listen_addrs`'s doc comment); only a `port: 0`
+        // multi-address bind (test-only) could see per-endpoint ports
+        // diverge, in which case this announces just one of them.
         let (mdns, mdns_error) = match mdns::MdnsAnnounce::start(
             server_name,
-            local_addr.port(),
+            local_addrs[0].port(),
             channel_count,
             &identity.fingerprint_hex(),
         ) {
@@ -390,12 +459,12 @@ impl NetworkServer {
 
         Ok(Self {
             runtime,
-            endpoint,
+            endpoints,
             registry,
             pending_pairings,
             command_inbox,
             latest_snapshot,
-            local_addr,
+            local_addrs,
             mdns,
             mdns_error,
             audio_taps,
@@ -512,10 +581,21 @@ impl NetworkServer {
         }
     }
 
-    /// The bound address — in particular the actual OS-assigned port when
-    /// `config.port` was `0`.
+    /// The first bound address — in particular the actual OS-assigned port
+    /// when `config.port` was `0`. Every address in [`local_addrs`]
+    /// (Self::local_addrs) shares this same port, so this is a safe
+    /// stand-in wherever a caller only ever cared about one address (the
+    /// single-interface default case, still the common one).
     pub fn local_addr(&self) -> SocketAddr {
-        self.local_addr
+        self.local_addrs[0]
+    }
+
+    /// Every address this server actually bound — one per
+    /// `NetworkConfig::listen_addrs` entry (or the single default entry
+    /// when that was empty). Settings→Network/Diagnostics can show the
+    /// full list; most callers just want [`local_addr`](Self::local_addr).
+    pub fn local_addrs(&self) -> &[SocketAddr] {
+        &self.local_addrs
     }
 
     /// A cloneable handle to the connected-client table (join/leave
@@ -559,13 +639,16 @@ impl NetworkServer {
         self.latest_snapshot.clone()
     }
 
-    /// Closes the endpoint (every connected client sees a clean
+    /// Closes every bound endpoint (every connected client sees a clean
     /// `ApplicationClosed`/`ConnectionError`, matching spec/03 §3.7's
     /// "server restart: clients rediscover via mDNS, re-handshake"
     /// expectation rather than a bare timeout), waits briefly for that to
     /// land, then tears the runtime down. Blocking — called from the UI
     /// thread at session end, same convention as
-    /// `capture::stop_all_on_this_thread`.
+    /// `capture::stop_all_on_this_thread`. The single `SHUTDOWN_GRACE`
+    /// budget covers *all* endpoints together, not one grace period per
+    /// endpoint — a multi-interface session shuts down no slower than a
+    /// single-interface one.
     pub fn shutdown(self) {
         // Unregister the mDNS announce first (TODO M4.4) — best-effort/
         // non-blocking (`MdnsAnnounce::stop`'s doc comment), so a client
@@ -574,13 +657,20 @@ impl NetworkServer {
         if let Some(mdns) = self.mdns {
             mdns.stop();
         }
-        self.endpoint.close(
-            connection::close_code::SERVER_SHUTDOWN.into(),
-            b"server shutting down",
-        );
-        let endpoint = self.endpoint.clone();
+        for endpoint in &self.endpoints {
+            endpoint.close(
+                connection::close_code::SERVER_SHUTDOWN.into(),
+                b"server shutting down",
+            );
+        }
+        let endpoints = self.endpoints.clone();
         self.runtime.block_on(async move {
-            let _ = tokio::time::timeout(SHUTDOWN_GRACE, endpoint.wait_idle()).await;
+            let _ = tokio::time::timeout(SHUTDOWN_GRACE, async move {
+                for endpoint in endpoints {
+                    endpoint.wait_idle().await;
+                }
+            })
+            .await;
         });
         self.runtime.shutdown_timeout(SHUTDOWN_GRACE);
     }

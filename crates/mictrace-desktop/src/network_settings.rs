@@ -1,9 +1,10 @@
 //! Settings→Network (spec/05-desktop-ui.md §5.9: "server name, port, paired
 //! clients list with permission toggles + revoke, pairing-code display",
-//! TODO M4.3): pending pairing requests (name/kind/addr + the live
-//! six-digit code + Cancel), the paired-clients list (fingerprint prefix,
-//! last seen, per-row `mark`/`edit` checkboxes + Revoke), and this server's
-//! own SPKI fingerprint so a technician can cross-check it against what a
+//! TODO M4.3): a "Listen on" interface picker ([`ListenSettings`]), pending
+//! pairing requests (name/kind/addr + the live six-digit code + Cancel),
+//! the paired-clients list (fingerprint prefix, last seen, per-row
+//! `mark`/`edit` checkboxes + Revoke), and this server's own SPKI
+//! fingerprint so a technician can cross-check it against what a
 //! connecting client shows.
 //!
 //! Pure view-model logic (row formatting) lives here, unit-testable without
@@ -15,13 +16,19 @@
 //! it returns the operator's clicks as a `Vec<NetworkAction>` for the
 //! caller to queue and apply next frame, rather than mutating anything
 //! directly (`alerts_panel::show`'s `Vec<AlertAction>` return shape, same
-//! idea).
+//! idea). [`ListenSettings`] is the one exception: it's a settings value
+//! edited in place through `&mut`, same convention `settings::show` uses
+//! for `AudioSettings` — see that struct's doc comment for why.
 //!
 //! **Permission checkboxes only edit the stored bits.** Enforcement (M4.9)
 //! isn't wired to anything here — see `net::pairing`'s module doc comment.
 
+use std::net::IpAddr;
+
 use mictrace_proto::ClientKind;
+use mictrace_server::net::interfaces::InterfaceInfo;
 use mictrace_server::net::pairing::{PairedClient, PendingPairing};
+use serde::{Deserialize, Serialize};
 
 /// One operator action from this screen — applied by `app.rs` against
 /// `MictraceApp::paired_clients` (and, if a session is running, the live
@@ -40,6 +47,31 @@ pub enum NetworkAction {
     },
     /// The operator-side refusal Cancel button on a pending row.
     CancelPending(u64),
+}
+
+/// Settings→Network's "Listen on" interface picker (spec/05 §5.9): which
+/// address(es) the QUIC server binds. Persisted in the show file
+/// (`show_file::ShowFile::network_listen`) the same way `AudioSettings`
+/// is — machine-specific like a device name, re-validated against a live
+/// `enumerate_interfaces()` call every time Settings→Network renders rather
+/// than trusted blindly, so a `selected` address from a show file opened on
+/// a different machine just doesn't show as checked instead of erroring.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ListenSettings {
+    /// `true` (the default) = ignore `selected` and bind every interface —
+    /// today's only behavior before this setting existed. `false` reveals
+    /// the per-interface checkboxes and restricts the bind to `selected`.
+    pub all_interfaces: bool,
+    pub selected: Vec<IpAddr>,
+}
+
+impl Default for ListenSettings {
+    fn default() -> Self {
+        Self {
+            all_interfaces: true,
+            selected: Vec::new(),
+        }
+    }
 }
 
 /// The first 8 hex characters of a SPKI fingerprint — spec/05 §5.9's
@@ -86,20 +118,80 @@ fn kind_label(kind: ClientKind) -> &'static str {
     }
 }
 
+/// The "Listen on" section: an "All interfaces" toggle (on by default,
+/// today's only behavior) that, when unchecked, reveals a checkbox per
+/// `InterfaceInfo` — see [`ListenSettings`]'s doc comment for why this
+/// mutates `listen` directly rather than returning actions.
+fn show_listen_settings(
+    ui: &mut egui::Ui,
+    listen: &mut ListenSettings,
+    interfaces: &[InterfaceInfo],
+    session_running: bool,
+) {
+    ui.label("Listen on");
+    if session_running {
+        ui.colored_label(
+            egui::Color32::from_rgb(255, 179, 0),
+            "Changes here apply the next time the session is started \
+             (Stop, then Start again).",
+        );
+    }
+    ui.checkbox(&mut listen.all_interfaces, "All interfaces (default)");
+
+    if !listen.all_interfaces {
+        if interfaces.is_empty() {
+            ui.small("No interfaces found — falling back to all interfaces.");
+        } else {
+            for iface in interfaces {
+                let mut checked = listen.selected.contains(&iface.addr);
+                let label = if iface.is_loopback {
+                    format!("{} — {} (loopback)", iface.name, iface.addr)
+                } else {
+                    format!("{} — {}", iface.name, iface.addr)
+                };
+                if ui.checkbox(&mut checked, label).changed() {
+                    if checked {
+                        listen.selected.push(iface.addr);
+                    } else {
+                        listen.selected.retain(|addr| addr != &iface.addr);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Renders Settings→Network into `ui`. `server_fingerprint_hex` is `None`
 /// when the server's TLS identity failed to load at startup (Diagnostics
 /// already surfaces why — see `MictraceApp::network_identity_error`).
 /// `now_unix_s` backs [`relative_time_label`]'s "last seen" column.
+///
+/// `listen`/`interfaces` back the "Listen on" picker: `listen` is mutated
+/// directly (same same-frame `&mut`-param convention `settings::show` uses
+/// for `AudioSettings`, not the deferred `Vec<NetworkAction>` this
+/// function's other rows use — this is a settings *value*, not a discrete
+/// operator action to replay), `interfaces` is a fresh
+/// `interfaces::enumerate_interfaces()` call the caller makes once per
+/// frame this window is open. `session_running` only gates the "changes
+/// apply on next start" banner, same convention as `settings::show`'s
+/// `audio_running`.
+#[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut egui::Ui,
     pending: &[PendingPairing],
     paired: &[PairedClient],
     server_fingerprint_hex: Option<&str>,
     now_unix_s: u64,
+    listen: &mut ListenSettings,
+    interfaces: &[InterfaceInfo],
+    session_running: bool,
 ) -> Vec<NetworkAction> {
     let mut actions = Vec::new();
 
     ui.heading("Settings — Network");
+    ui.separator();
+
+    show_listen_settings(ui, listen, interfaces, session_running);
     ui.separator();
 
     ui.label("This server's fingerprint (cross-check it against what a connecting client shows):");
