@@ -20,18 +20,23 @@
 use muda::accelerator::{Accelerator, Code, Modifiers};
 use muda::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 
-/// Which File menu item was clicked, resolved from `MenuEvent`'s opaque
+/// Which native menu item was clicked, resolved from `MenuEvent`'s opaque
 /// `MenuId` back to something `app.rs` can match on without depending on
 /// `muda` types itself outside this module. No `Quit` variant: the app
 /// menu's `PredefinedMenuItem::quit` calls macOS's native `terminate:`
 /// directly (see `NativeMenu::install`'s doc comment) — the app never sees
 /// a `MenuEvent` for it, so there's nothing for `poll()` to report.
+///
+/// `About` lives in the app menu, not File (the conventional macOS home for
+/// it); the rest are the File menu's items. They share one enum because they
+/// share one `MenuEvent` stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileMenuAction {
     New,
     Open,
     Save,
     SaveAs,
+    About,
 }
 
 /// Owns every `Menu`/`Submenu`/`MenuItem` for as long as the native menu
@@ -49,10 +54,12 @@ pub struct NativeMenu {
     _menu: Menu,
     _app_menu: Submenu,
     _file_menu: Submenu,
+    _about_item: MenuItem,
     _new_item: MenuItem,
     _open_item: MenuItem,
     _save_item: MenuItem,
     _save_as_item: MenuItem,
+    about_id: MenuId,
     new_id: MenuId,
     open_id: MenuId,
     save_id: MenuId,
@@ -72,9 +79,22 @@ impl NativeMenu {
         // *first* submenu appended to the menu bar (matches `muda`'s own
         // winit example) — `PredefinedMenuItem::quit` wires the OS-native
         // "Quit <app>" behavior/shortcut (⌘Q) with no event handling needed
-        // on our end.
-        let app_menu = Submenu::with_items("mictrace", true, &[&PredefinedMenuItem::quit(None)])
-            .expect("building the app menu");
+        // on our end. "About mictrace" sits at the top, the conventional
+        // macOS home for it, separated from Quit below; unlike Quit it's a
+        // plain `MenuItem` we handle ourselves (poll → `FileMenuAction::About`)
+        // so it can open our own window with the trademark disclaimer rather
+        // than the system's standard about panel.
+        let about_item = MenuItem::new("About mictrace", true, None);
+        let app_menu = Submenu::with_items(
+            "mictrace",
+            true,
+            &[
+                &about_item,
+                &PredefinedMenuItem::separator(),
+                &PredefinedMenuItem::quit(None),
+            ],
+        )
+        .expect("building the app menu");
 
         let new_item = MenuItem::new(
             "New",
@@ -100,6 +120,7 @@ impl NativeMenu {
             )),
         );
 
+        let about_id = about_item.id().clone();
         let new_id = new_item.id().clone();
         let open_id = open_item.id().clone();
         let save_id = save_item.id().clone();
@@ -128,10 +149,12 @@ impl NativeMenu {
             _menu: menu,
             _app_menu: app_menu,
             _file_menu: file_menu,
+            _about_item: about_item,
             _new_item: new_item,
             _open_item: open_item,
             _save_item: save_item,
             _save_as_item: save_as_item,
+            about_id,
             new_id,
             open_id,
             save_id,
@@ -144,7 +167,9 @@ impl NativeMenu {
     /// shape as `pending_ui_commands`.
     pub fn poll(&self) -> Option<FileMenuAction> {
         let event = MenuEvent::receiver().try_recv().ok()?;
-        Some(if event.id == self.new_id {
+        Some(if event.id == self.about_id {
+            FileMenuAction::About
+        } else if event.id == self.new_id {
             FileMenuAction::New
         } else if event.id == self.open_id {
             FileMenuAction::Open

@@ -960,6 +960,7 @@ pub struct MictraceApp {
     /// `--replay-seconds` at startup and applied to every session.
     replay_window_secs: u64,
     show_diagnostics: bool,
+    show_about: bool,
     show_patch_editor: bool,
     show_settings: bool,
     /// Settings→Audio's device pickers/buffer-size choice (spec/05 §5.9,
@@ -1570,6 +1571,7 @@ impl MictraceApp {
             client_output_attempted: false,
             client_output_error: None,
             show_diagnostics: false,
+            show_about: false,
             show_patch_editor: false,
             show_settings: false,
             audio_settings: Arc::new(Mutex::new(audio_settings)),
@@ -3607,6 +3609,10 @@ impl MictraceApp {
                 self.show_diagnostics = false;
                 return;
             }
+            UiCommand::CloseAbout => {
+                self.show_about = false;
+                return;
+            }
             UiCommand::CloseSettings => {
                 self.show_settings = false;
                 return;
@@ -3696,6 +3702,7 @@ impl MictraceApp {
             | UiCommand::TransportSeek(_)
             | UiCommand::ClosePatchEditor
             | UiCommand::CloseDiagnostics
+            | UiCommand::CloseAbout
             | UiCommand::CloseSettings
             | UiCommand::CloseBigLtcWindow
             | UiCommand::CloseConnectWindow
@@ -4559,7 +4566,7 @@ impl MictraceApp {
     /// as two stacked lanes:
     /// - **Level** (M2): mirrored min/max waveform, click/drag-to-scrub. A
     ///   plain click solos that channel and seeks there in one motion
-    ///   (microphone-tracking-tool-style — see `UiCommand::SoloChannel`'s doc comment);
+    ///   (click-a-moment-to-hear-it — see `UiCommand::SoloChannel`'s doc comment);
     ///   hovering (not dragging) shows a crosshair with the time/level/FD
     ///   score at that instant (M3.13's level readout, FD score joined as
     ///   of TODO M3.15 — `crate::viewmodel::crosshair_at`) — spec/05 §5.3's
@@ -5001,8 +5008,8 @@ impl MictraceApp {
 
                         // Level lane (spec/05 §5.3 item 1): bipolar
                         // waveform, mirrored above/below a center baseline
-                        // (microphone-tracking-tool-style — unlike the card's collapsed-to-
-                        // unipolar half-waveform, M2.6). Local scratch
+                        // (unlike the card's collapsed-to-unipolar
+                        // half-waveform, M2.6). Local scratch
                         // buffers rather than reusing `self`'s card scratch:
                         // this closure has no access to `self`, and a
                         // per-repaint allocation here is fine — this is UI
@@ -6212,6 +6219,12 @@ impl eframe::App for MictraceApp {
                         ui.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                 });
+                ui.menu_button("Help", |ui| {
+                    if ui.button("About mictrace").clicked() {
+                        self.show_about = true;
+                        ui.close();
+                    }
+                });
             });
         });
         // Same actions, dispatched from the native File menu's click events
@@ -6227,6 +6240,7 @@ impl eframe::App for MictraceApp {
                 crate::native_menu::FileMenuAction::Open => self.open_show(),
                 crate::native_menu::FileMenuAction::Save => self.save_show(),
                 crate::native_menu::FileMenuAction::SaveAs => self.save_show_as(),
+                crate::native_menu::FileMenuAction::About => self.show_about = true,
             }
         }
         ctx.input(|i| {
@@ -7048,6 +7062,34 @@ impl eframe::App for MictraceApp {
         // (spec/05 §5.2, M3.16 — see `show_card`); opening a different
         // channel's window replaces it rather than stacking another one.
         self.show_waveform_windows(&ctx);
+
+        if self.show_about {
+            let pending = self.pending_ui_commands.clone();
+            ctx.show_viewport_deferred(
+                egui::ViewportId::from_hash_of("about"),
+                egui::ViewportBuilder::default()
+                    .with_title("About mictrace")
+                    .with_inner_size([460.0, 340.0])
+                    .with_resizable(false),
+                move |ui, _class| {
+                    let ctx = ui.ctx().clone();
+                    // Same `close_requested` handling as Diagnostics: the OS
+                    // close button only requests the viewport close, so queue
+                    // a command to flip `show_about` back off rather than
+                    // letting it be recreated next frame.
+                    if ctx.input(|i| i.viewport().close_requested()) {
+                        pending
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push(UiCommand::CloseAbout);
+                        ctx.request_repaint_of(egui::ViewportId::ROOT);
+                    }
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        crate::about_window::show(ui);
+                    });
+                },
+            );
+        }
 
         if self.show_diagnostics {
             self.refresh_diagnostics_stats();
