@@ -1845,3 +1845,99 @@ consistent; snapshot round-trip; fusion + drift tests).
 - [ ] **X.11** FD quality track (ongoing, non-gating): fixture precision ≥ 0.9 /
       recall ≥ 0.8 per class on the real corpus — improves in parallel with M4+,
       never blocks a milestone gate.
+- [ ] **X.12** Per-channel level normalization for FD (prerequisite for M3.4+ /
+      §X.11 fixture quality; engine-pure, RT-safe). **The problem:** input gain is
+      staged so each channel's _loudest_ moment just misses clipping, but talent
+      dynamic range is enormous, so "normal" absolute level varies wildly both
+      _across_ channels and _within_ one channel over time. Measured on the
+      `mineable/` show (per-actor mono stems, 48 kHz, ~110 min each):
+
+      | stem            | gated loudness (I) | range (LRA) | true peak |
+      | --------------- | ------------------ | ----------- | --------- |
+      | `GIRL_001_1`    | −30.0 LUFS         | 25.4 LU     | −0.0 dBTP |
+      | `GUY_001_1`     | −31.7 LUFS         | 24.3 LU     |  0.0 dBTP |
+      | `EX GIRL_001_1` | −29.6 LUFS         | 24.5 LU     | −0.0 dBTP |
+
+      Every stem is gain-staged to the same ~0 dBFS peak ceiling, yet the gated
+      loudness of _active speech_ spans ~2 LU across actors and — the load-bearing
+      number — each stem's own **LRA is ~24–25 LU**. An actor who whispers dialogue
+      and belts in numbers gets their gain trimmed for the belt, so their spoken
+      passages sit ~20 dB lower in absolute dBFS than a consistently-moderate actor's
+      do. Consequence for FD: the _same physical fault_ (a connector click, a capsule
+      rattle) lands at a completely different absolute amplitude depending on which
+      channel it's on and whether that actor is quiet or loud _at that instant_ —
+      exactly the failure mode flagged earlier (a detector whose constants were fit on
+      a hot bench fixture silently under- or over-fires on a 20 dB-quieter real
+      channel).
+
+      spec/08 §8.8 already commits to self-normalizing baselines in principle; this
+      task makes that promise actually cover the **level-gated** features and the
+      **calibration**, which is where it currently leaks:
+
+      1. **Per-channel adaptive level reference (the shared primitive).** One
+         RT-safe, allocation-free, no-FFT per-tick running estimator of the channel's
+         active-speech level — gated RMS / noise-floor-relative percentile in the
+         spirit of §8.8's min-statistics floor and the R128 gate, self-seeding within
+         minutes like the rest of Tier 1. Every level-dependent feature keys off _this_,
+         never a shipped absolute dBFS constant:
+         - `rattle`'s "**high** envelope" gate and `click_low`'s "**low** envelope"
+           gate (02 §2.5) become "loud/quiet _relative to this channel's own recent
+           envelope distribution_", not an absolute threshold. Otherwise a belter's
+           gain-trimmed loud passage never crosses an absolute "high" gate and
+           `rattle` misses it, while `click_low`'s "quiet" gate misclassifies a
+           moderate actor's normal speech. These two features share one envelope
+           classifier — specify it once.
+         - `env_ceiling` measures crest-factor collapse relative to the channel's own
+           established peak/RMS, not a fixed sub-0 dBFS number.
+      2. **What's already safe — state it, don't re-solve it.** `dropout` (>30 dB
+         _relative_ collapse), `click_rate` (MAD-relative per block), `hf_ratio` /
+         `moisture` (fire on _change_ vs. the channel's own baseline) are ratio/change
+         detectors and are level-invariant by construction. The fix is scoped to the
+         envelope-_gated_ features and the anchored constants above.
+      3. **Normalize the FD view, never the signal.** Normalization is an FD-internal
+         concept only. Meters, replay ring, waveforms, WAV export, and LTC must keep
+         seeing the true on-the-wire level (02 §2.1 absolute-sample-time / true-level
+         invariants) — do **not** apply a normalizing gain to the raw block. FD carries
+         its own per-channel level estimate alongside the raw samples.
+      4. **Calibration must be level-robust (this is the "trained on a louder clip"
+         fix).** Extend the `fixture_gen` augmentation axis (spec/08 §8.9 consumer #3)
+         to sweep each fixture across a gain range spanning real-world staging (≈ −24…+6
+         dB), and require `cargo xtask calibrate`'s chosen operating points +
+         `fd_defaults.rs` to satisfy the precision/recall gate at _every_ level, not
+         just the recorded one. A detector that only meets the gate at bench level is
+         not shipped.
+
+      **Perf (checked against the current `fd.rs`):** near-zero runtime cost — the
+      per-channel level reference X.12 needs **already exists** as `FdChannel`'s
+      `envelope_ewma` (the slow per-channel RMS envelope `click_low` already thresholds
+      against), maintained by an O(1) scalar EWMA update per tick. The runtime changes
+      are relativizations, not new work:
+      - `rattle` today gates on `rms_db > RATTLE_GATE_DB` (`-12.0` dBFS, absolute — the
+        bug) → swap for a gate against the existing `envelope_ewma`: one scalar
+        comparison for another, **no new per-sample pass**.
+      - `env_ceiling` is already level-invariant (crest = `peak_db − rms_db`, a
+        ratio); only its `ENV_CEILING_MIN_PEAK_DB` near-silence floor might relativize.
+      - At most one extra scalar EWMA/tick/channel if a distinct "loud reference" is
+        wanted separate from the slow-RMS one — still O(1), not per-sample.
+
+      Against the dominant per-tick cost (the 4-way one-pole band-split loop,
+      ~960 filter ops/240-sample block/channel), this is <0.1% of the tick: ~90 µs
+      current 128-ch tick vs. the 1.25 ms hard ceiling (`baseline_ns.txt`, ~14×
+      headroom), so `--bench tick` won't move. **The real cost is offline, not
+      runtime:** `cargo xtask calibrate`'s gain-augmentation sweep does ≈N× the work
+      (N gain steps), and the level-invariance fixture test lengthens the CI `cargo
+      test` run — neither touches the RT path or the bench gate. The one variant that
+      would add a *measurable* (still low-single-digit-%) cost is choosing a gated/
+      percentile "active-speech level" reference over the plain leaky-RMS envelope:
+      that needs a small per-channel ring of recent block-RMS + a running percentile —
+      still **per-block, not per-sample**.
+
+      **Tests:** (a) a level-invariance test — one fixture replayed at N gain offsets
+      must yield the same detections (same run count / class); (b) a cross-channel test
+      — `rattle` fires on a gain-trimmed belter's loud passage even though its absolute
+      dBFS is _below_ a moderate actor's ordinary speech.
+
+      Normative capability ⇒ update spec in the same PR (spec wins over this file):
+      fold the per-channel level reference and the loud/quiet-gate relativization into
+      02 §2.5 + 08 §8.8's "self-normalizing baselines", and the gain-augmentation
+      requirement into 08 §8.9's calibration/consumer-#3 text.
