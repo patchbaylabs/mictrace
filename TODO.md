@@ -1,4 +1,3 @@
-
 # mictrace — Implementation Backlog
 
 Agent-executable task list derived from `spec/` (normative — when this file and the
@@ -71,7 +70,7 @@ second viewport animates on all three.
       `JoinHandle::is_finished()` for a correctness-critical visibility guarantee it
       doesn't document providing; fixed by only asserting after `join()`. Loom
       coverage lives in `ring::loom_tests`, run via `RUSTFLAGS="--cfg loom" cargo
-    test --release -p mictrace-engine --lib ring::loom_tests`; miri wired into CI
+  test --release -p mictrace-engine --lib ring::loom_tests`; miri wired into CI
       as the `miri` job.)_
 - [x] (2026-07-14) **M1.2** `engine/meters.rs`: 300 ms RMS window, per-tick peak, peak-hold
       1.5 s / 20 dB/s decay, sticky clip flag (02 §2.4). Synthetic-signal unit tests
@@ -451,7 +450,7 @@ updated to match.)
       line ("This crate only ever computes per-channel features and scores
       from samples"). Free constants (`k` multipliers, gates, time constants)
       are documented placeholders, not calibrated data -- that's `cargo xtask
-    calibrate` (M3.7) once the seed corpus (M3.4) exists. 22 unit tests
+  calibrate` (M3.7) once the seed corpus (M3.4) exists. 22 unit tests
       with hand-rolled synthetic signals (sine/impulse/noise/clipped/bursty)
       plus two reusing M3.3's `fixture_gen` generators (`gated_dropout`,
       `hf_rolloff_ramp`) for `dropout`/`hf_ratio`.)_
@@ -470,7 +469,7 @@ updated to match.)
       contribution, then a fixed-weight linear combination (weights sum to
       1.0) into the final score; `env_ceiling` is excluded per spec/02
       §2.5's "feeds a gain advisory, not the fault score". `alert = score >
-      60` (`FD_ALERT_THRESHOLD`). Normalization references and fusion
+    60` (`FD_ALERT_THRESHOLD`). Normalization references and fusion
       weights are placeholders pending `cargo xtask calibrate` (M3.7),
       matching M3.5's own precedent for free constants. Wiring
       `FdFusion`/`MoistureDetector` into `tick.rs`'s live pipeline is left
@@ -605,7 +604,7 @@ updated to match.)
       message + suggested action (08 §8.7); unit-tested as a pure function
       _(New `mictrace_core::diagnosis` module — named to avoid colliding with the
       existing unrelated `diagnostics` tracing-ring-buffer module. `diagnose(FaultClass,
-    &DiagnosisEvidence) -> Diagnosis` is pure; `DiagnosisEvidence` reuses
+  &DiagnosisEvidence) -> Diagnosis` is pure; `DiagnosisEvidence` reuses
       `crate::alerts::LikelyCause` rather than a new type. A private per-`FaultClass`
       `Template` table is matched exhaustively over all 14 08 §8.1 taxonomy rows (spec's
       own "~9 classes" undercounts it), honoring `marked_events.rs`'s doc-comment promise
@@ -694,32 +693,32 @@ updated to match.)
       "core logic testable without a UI context" convention — plus a
       standard seven-segment glyph table (`digit_segments`, `SEGMENT_
       ENDPOINTS`) as plain data so `app.rs`is the only place touching
-   `egui::Painter`. `app.rs` gained: a borderless (`with*decorations
+ `egui::Painter`. `app.rs` gained: a borderless (`with*decorations
       (false)`), resizable deferred viewport ("Big LTC") with its own in-
-      frame "✕"/"Always on top" controls (no OS titlebar to rely on;
-      `close_requested()` still honored too) painting a giant seven-segment
-      `HH:MM:SS:FF` that scales to fill the window, dimmed on/off colors +
-      a "FREE <age>" badge while freewheeling past the decoder's own grace
-      period (`LtcFrame::locked == false`), and dashes for "never decoded
-      anything"; plus a monospace mini `LTC HH:MM:SS:FF ...` readout + "Big
-      LTC" toggle button in the main window's toolbar row. 12 unit tests in
-      `ltc_window.rs` (no-signal dashes, locked digit/fps formatting, every
-      fps label, freewheel age-from-fps, drop-frame carry-through, the full
-      0-9 digit-segment table pinned against the standard seven-segment
-      encoding incl. rejection of non-digit/non-dash chars, and a
-      unit-square sanity check on the segment geometry table).
-      Two deliberate scope cuts (spec is normative; both mirror this
-      branch's own established precedent for "the decoder/detector module
-      exists but nothing feeds it a live reading yet" — M3.9-M3.13's
-      identical `fd_score`/FD-lane cut): (1) no live LTC source — `engine/
-      ltc.rs`'s `LtcDecoder` (M3.8) is still a standalone module, not wired
-      into `tick.rs`'s per-channel pipeline, and `ltc_source: bool` (spec/04
-      §4.1) lives on the full `Channel` entity `mictrace_core::project::
+    frame "✕"/"Always on top" controls (no OS titlebar to rely on;
+    `close_requested()`still honored too) painting a giant seven-segment
+   `HH:MM:SS:FF` that scales to fill the window, dimmed on/off colors +
+    a "FREE <age>" badge while freewheeling past the decoder's own grace
+    period (`LtcFrame::locked == false`), and dashes for "never decoded
+    anything"; plus a monospace mini `LTC HH:MM:SS:FF ...`readout + "Big
+    LTC" toggle button in the main window's toolbar row. 12 unit tests in
+   `ltc_window.rs`(no-signal dashes, locked digit/fps formatting, every
+    fps label, freewheel age-from-fps, drop-frame carry-through, the full
+    0-9 digit-segment table pinned against the standard seven-segment
+    encoding incl. rejection of non-digit/non-dash chars, and a
+    unit-square sanity check on the segment geometry table).
+    Two deliberate scope cuts (spec is normative; both mirror this
+    branch's own established precedent for "the decoder/detector module
+    exists but nothing feeds it a live reading yet" — M3.9-M3.13's
+    identical`fd_score`/FD-lane cut): (1) no live LTC source — `engine/
+      ltc.rs`'s `LtcDecoder`(M3.8) is still a standalone module, not wired
+    into`tick.rs`'s per-channel pipeline, and `ltc_source: bool`(spec/04
+    §4.1) lives on the full`Channel`entity`mictrace_core::project::
       ChannelEntry`'s own doc comment defers to "M3-M5" — there is nowhere
-      yet to designate *which* channel is the LTC source. That's real-time
+      yet to designate *which\* channel is the LTC source. That's real-time
       engine/core integration work this task's own TODO line doesn't list
       ("UI: Big LTC window ... + transport-strip mini LTC"); `build_ltc_
-      readout` takes an `Option<LtcFrame>` so it renders correctly the
+    readout` takes an `Option<LtcFrame>` so it renders correctly the
       moment a later task feeds it one — `app.rs` always passes `None`
       today (`MictraceApp::ltc_frame`), which is the spec-correct "no
       signal" state, not a stub. (2) the spec/05 §5.5 clause "also rendered
@@ -733,66 +732,65 @@ updated to match.)
       strip" — the always-visible scrub-bar strip that revision describes
       was deliberately removed for crowding the grid, and no replacement
       always-visible bar exists to add an LTC readout to instead. No
-      `mictrace-engine`/hot-tick-path code touched, so no bench run needed.)_
+      `mictrace-engine`/hot-tick-path code touched, so no bench run needed.)\_
 - [x] (2026-07-18) **M3.15** FD score joins the 1 Hz timeline series + card FD sparkline
       _(This is the "FD fusion isn't wired into `tick.rs`'s per-channel pipeline"
       wiring M3.9/M3.12/M3.13/M3.14's own doc comments all deferred here. `mictrace_
-      engine::decimate`: `TimelinePoint` gains `fd_score: f32`; `ChannelDecimator::
-      process_block` takes a new `fd_score: f32` argument (the caller's already-
-      fused score for this block — the decimator doesn't recompute it) and folds it
-      into the completed 1 Hz point via **max**, not mean, matching `peak_db`'s
-      "worst case survives" semantics so a sub-second fault doesn't get averaged
-      away. `mictrace-server::engine_thread`: the tick loop now builds one
-      `FdChannel`/`FdFusion` pair per channel (alongside the existing per-channel
-      decimators) and runs both every tick over the just-drained live block plus
-      that tick's meter `rms_db` (`carrier_present: None` — no telemetry source
-      exists yet, spec/02 §2.5's documented "optional input" default), feeding the
-      fused score into the decimator. Two new latest-wins publish structures mirror
-      the existing `LatestMeters`/`LatestWaveforms` pattern: `LatestFd` (every
-      channel's fused score, published every tick — not gated behind the 30 Hz
-      meter-emit cadence like `LatestMeters`, since an O(channel_count) copy is the
-      same cost class `LatestWaveforms::append` already pays unconditionally, and
-      the fusion state itself must advance every tick regardless) and
-      `LatestTimeline` (the 1 Hz `TimelinePoint` series, one fixed ring per channel
-      sized to `replay_window_secs` exactly like `LatestWaveforms`). `mictrace-
-      desktop`: `evaluate_alerts` now joins `session.fd.snapshot()` by channel into
-      `ChannelReading::fd_score` instead of the hardcoded `None` M3.9/M3.12 left as
-      a placeholder — `AlertKind::Fd` can fire live now. New `viewmodel::
-      fd_amplitudes` (bucket-max re-decimation to pixel width, same convention as
-      `card_waveform_amplitudes`) feeds two consumers: the channel grid card grew an
-      "FD" sparkline row under the half-waveform (spec/05 §5.2's "FD ▁▁▂▁▆▁",
-      amber, reusing `self`-owned scratch buffers for the allocation-free-once-
-      settled paint path the waveform row already established), and the Timeline
-      window's FD lane (M3.13's geometry-only placeholder) now paints a real area
-      chart from `LatestTimeline` instead of the "no live FD score source yet
-      (M3.15)" text. The level lane's crosshair (M3.13, `viewmodel::crosshair_at`)
-      also gains the FD score at the hovered instant now that a real series
-      exists — spec/05 §5.3's "hover = crosshair with values at that instant"
-      covers the stacked lanes together, so this is one readout appended to the
-      existing time/dBFS label rather than a second crosshair on the FD lane
-      itself; M3.13's doc comment deferring this ("shows '—' … until M3.15 lands a
-      real source") is resolved, not carried forward. One deliberate scope cut,
-      documented in `timeline_window.rs`'s
-      module doc: `feature_samples_from_pcm` (a marked event's embedded
-      `FeatureSlice`) still reports neutral FD-derived placeholders — a live score
-      series exists now, but that function samples arbitrary drag-selected *raw
-      replay PCM*, which doesn't line up with the decimator's own absolute 1-second
-      point boundaries unless the range happens to start exactly on one; aligning
-      the two is a distinct problem this task's own scope ("the 1 Hz timeline series
-      + card FD sparkline") doesn't cover. 4 new unit tests in `decimate.rs`
-      (score joins the point, defaults to zero, takes the max within a point not the
-      last value, resets after a point completes), 6 in `engine_thread.rs`
-      (`LatestFd` publish/snapshot/overwrite, `LatestTimeline` snapshot/wraparound/
-      unknown-channel, plus a live-thread wiring test — a sustained DC bias
-      deterministically drives `dc_offset` above zero, avoiding a flaky dependency on
-      exact click/dropout timing — confirming the real spawned tick thread actually
-      publishes a nonzero score and a matching timeline point end to end), and 3 in
-      `viewmodel.rs` (`fd_amplitudes` bucket-max/wider-than-input/empty-input,
-      mirroring `card_waveform_amplitudes`'s own test shape). `cargo bench -p
-      mictrace-engine --bench tick` re-run as due diligence since `decimate.rs`'s own
-      module doc calls `process_block` a tick-path function (61.2 µs, unchanged from
-      baseline — that bench target doesn't exercise the decimator at all, so this
-      change couldn't have moved it; `tick.rs`/`EngineTick` itself was not touched).)_
+      engine::decimate`: `TimelinePoint`gains`fd*score: f32`; `ChannelDecimator::
+      process_block`takes a new`fd_score: f32`argument (the caller's already-
+    fused score for this block — the decimator doesn't recompute it) and folds it
+    into the completed 1 Hz point via **max**, not mean, matching`peak_db`'s
+    "worst case survives" semantics so a sub-second fault doesn't get averaged
+    away. `mictrace-server::engine_thread`: the tick loop now builds one
+    `FdChannel`/`FdFusion`pair per channel (alongside the existing per-channel
+    decimators) and runs both every tick over the just-drained live block plus
+    that tick's meter`rms_db` (`carrier_present: None`— no telemetry source
+    exists yet, spec/02 §2.5's documented "optional input" default), feeding the
+    fused score into the decimator. Two new latest-wins publish structures mirror
+    the existing`LatestMeters`/`LatestWaveforms`pattern:`LatestFd`(every
+    channel's fused score, published every tick — not gated behind the 30 Hz
+    meter-emit cadence like`LatestMeters`, since an O(channel_count) copy is the
+    same cost class `LatestWaveforms::append`already pays unconditionally, and
+    the fusion state itself must advance every tick regardless) and
+   `LatestTimeline`(the 1 Hz`TimelinePoint`series, one fixed ring per channel
+    sized to`replay_window_secs`exactly like`LatestWaveforms`). `mictrace-
+      desktop`: `evaluate_alerts`now joins`session.fd.snapshot()`by channel into
+   `ChannelReading::fd_score`instead of the hardcoded`None`M3.9/M3.12 left as
+    a placeholder —`AlertKind::Fd`can fire live now. New`viewmodel::
+      fd_amplitudes`(bucket-max re-decimation to pixel width, same convention as
+   `card_waveform_amplitudes`) feeds two consumers: the channel grid card grew an
+    "FD" sparkline row under the half-waveform (spec/05 §5.2's "FD ▁▁▂▁▆▁",
+    amber, reusing `self`-owned scratch buffers for the allocation-free-once-
+    settled paint path the waveform row already established), and the Timeline
+    window's FD lane (M3.13's geometry-only placeholder) now paints a real area
+    chart from `LatestTimeline`instead of the "no live FD score source yet
+    (M3.15)" text. The level lane's crosshair (M3.13,`viewmodel::crosshair_at`)
+    also gains the FD score at the hovered instant now that a real series
+    exists — spec/05 §5.3's "hover = crosshair with values at that instant"
+    covers the stacked lanes together, so this is one readout appended to the
+    existing time/dBFS label rather than a second crosshair on the FD lane
+    itself; M3.13's doc comment deferring this ("shows '—' … until M3.15 lands a
+    real source") is resolved, not carried forward. One deliberate scope cut,
+    documented in `timeline_window.rs`'s
+    module doc: `feature_samples_from_pcm`(a marked event's embedded
+   `FeatureSlice`) still reports neutral FD-derived placeholders — a live score
+    series exists now, but that function samples arbitrary drag-selected *raw
+    replay PCM*, which doesn't line up with the decimator's own absolute 1-second
+    point boundaries unless the range happens to start exactly on one; aligning
+    the two is a distinct problem this task's own scope ("the 1 Hz timeline series
+    + card FD sparkline") doesn't cover. 4 new unit tests in `decimate.rs`    (score joins the point, defaults to zero, takes the max within a point not the
+    last value, resets after a point completes), 6 in`engine_thread.rs`
+    (`LatestFd`publish/snapshot/overwrite,`LatestTimeline`snapshot/wraparound/
+    unknown-channel, plus a live-thread wiring test — a sustained DC bias
+    deterministically drives`dc_offset`above zero, avoiding a flaky dependency on
+    exact click/dropout timing — confirming the real spawned tick thread actually
+    publishes a nonzero score and a matching timeline point end to end), and 3 in
+   `viewmodel.rs` (`fd_amplitudes`bucket-max/wider-than-input/empty-input,
+    mirroring`card_waveform_amplitudes`'s own test shape). `cargo bench -p
+      mictrace-engine --bench tick`re-run as due diligence since`decimate.rs`'s own
+    module doc calls `process_block`a tick-path function (61.2 µs, unchanged from
+    baseline — that bench target doesn't exercise the decimator at all, so this
+    change couldn't have moved it;`tick.rs`/`EngineTick` itself was not touched).)*
 - [x] (2026-07-18) **M3.16** Grid interaction rework to moded solo (05 §5.2 rev. 2026-07-17):
       global Solo toggle in the transport strip (`S`, amber when armed, active-solo
       count badge, ⌥-click/`⇧S` clears); armed = click toggles solo with accent
@@ -824,7 +822,7 @@ updated to match.)
       `ToggleMultiFocused` (Space/⌘-Space on the focused card) were left as-is —
       out of this task's explicitly click-scoped rework. `cargo fmt --all`,
       `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test
-    --workspace` all clean.)_
+  --workspace` all clean.)_
 
 - [x] (2026-07-20) **M3.17** FD event capture buffer: a second, independent in-RAM
       buffer per open `AlertKind::Fd` event, filled starting 5 s before the alert fires
@@ -834,7 +832,7 @@ updated to match.)
       `FdCapture` — `samples: Vec<i16>` reserved once at `begin` to
       `FD_CAPTURE_MAX_SECS` (65 s = 5 s pre-roll + 60 s post-roll, matching 08 §8.9's
       "alert time ± 60 s" bundle convention) and never grown after; `begin(reader,
-      alert_at)` back-fills the pre-roll from a `ReplayReader`, clamped to
+    alert_at)` back-fills the pre-roll from a `ReplayReader`, clamped to
       `valid_range()` (short pre-roll near session start, or already-overwritten
       history — both start at the actual clamped time, never padded); `poll(reader)`
       appends up to the write cursor and sets `truncated` at the cap; `freeze()` stops
@@ -891,7 +889,7 @@ updated to match.)
       `FdCaptureStore::remove`, not through `AlertEngine::dismiss`, which isn't
       legal once `Cleared`) is the only way to free a `Cleared` row's capture.
       spec/08 §8.10 and spec/05 §5.8 updated to match. `cargo fmt --all`, `cargo
-      clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`
+    clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`
       all clean.)_
 
 **Gate:** 07 §M3 — LTC locks within 2 frames on all fps fixtures; every fired alert
@@ -977,7 +975,7 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       revoke + per-client permissions (listen/mark/edit) in Settings (03, 05 §5.9)
       _(Design decision the spec left open, made at review: **client identity is a
       client-side TLS certificate** (mutual self-signed TLS) — `Hello{proto_ver,
-      name, kind}` deliberately carries no identifier and a name string is
+    name, kind}` deliberately carries no identifier and a name string is
       spoofable, so the revocable paired-clients list is keyed by the SHA-256
       SPKI fingerprint of the client's cert, reusing M4.2's exact
       restart-stable-keypair mechanism (factored into a shared
@@ -992,8 +990,7 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       recorded in spec/03's wire-details block. Pairing gate (connection.rs, at
       M4.2's doc-marked insertion point): known fingerprint → `touch`
       (name/kind/last-seen refreshed, operator permission edits preserved) →
-      silent Welcome; unknown → 6-digit code (`rand::random_range`, zero-padded)
-      + `PendingPairing` published for the UI + parked wait — 60 s timeout, 3
+      silent Welcome; unknown → 6-digit code (`rand::random_range`, zero-padded) + `PendingPairing` published for the UI + parked wait — 60 s timeout, 3
       attempts, `oneshot` operator-cancel — then `pair()` + Welcome or close
       `PAIRING_FAILED=3`; pending entry removed on every exit path. Revocation
       effective at next connect AND proactively closes a live revoked client
@@ -1002,7 +999,7 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       `net/pairing.rs` (`paired_clients.json`) + `net/tofu.rs`
       (`tofu_servers.json`) over a shared `net/persist.rs` atomic temp+rename
       JSON helper, `#[serde(default)]` forward-tolerant; `Permissions{mark,
-      edit}` — listen is not even a stored field, `listen()` returns
+    edit}` — listen is not even a stored field, `listen()` returns
       `const true` (nothing, including a hand-edited file, can flip it).
       `TofuVerifier` pins the server SPKI on reconnect (mismatch = hard TLS
       failure before any app data; real signature verification retained, so a
@@ -1084,7 +1081,7 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       thread: connection.rs pushes decoded Commands into a bounded
       `CommandInbox` (cap 256, drop-newest-with-warn, never blocks the
       runtime); `MictraceApp::dispatch_command(CommandOrigin::{Server,
-      Client(id)}, Command)` drains it every frame — the ONE chokepoint,
+    Client(id)}, Command)` drains it every frame — the ONE chokepoint,
       with M4.9's permission-check insertion point doc-marked at its top.
       Server UI now routes its own mutations through the identical path per 04
       §4.6: alerts-panel Ack/Dismiss/Ack-all → `Command::AckAlert`, timeline
@@ -1119,11 +1116,11 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       storage), 12 pure dispatcher units, proto StateHash round-trip. 682
       workspace tests green. Implemented by a Sonnet 5 subagent; reviewed by
       Fable.)_
-- [x] (2026-07-20) **M4.6** Audio streaming: per-listener Opus encode (48 kHz, RESTRICTED_LOWDELAY,
+- [x] (2026-07-20) **M4.6** Audio streaming: per-listener Opus encode (48 kHz, RESTRICTED*LOWDELAY,
       64 kbps default) over datagrams; client jitter buffer (2–4 frames adaptive) +
       concealment counting (03)
-      _(`DatagramHeader` gained `kind: u8` (`datagram_kind::{AUDIO=1, METERS=2,
-      TIMELINE=3}` — the latter two reserved for M4.7); another in-place
+      *(`DatagramHeader` gained `kind: u8` (`datagram_kind::{AUDIO=1, METERS=2,
+    TIMELINE=3}` — the latter two reserved for M4.7); another in-place
       amendment of unreleased v1, recorded in spec/03's wire details (X.5);
       M4.1 golden-byte tests byte-for-byte unmodified. New
       `mictrace-server::audio_stream` (deliberately at the crate root, NOT
@@ -1144,7 +1141,7 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       `audio_codec.rs`; `audiopus_sys` vendors libopus via cmake —
       `.cargo/config.toml` sets `CMAKE_POLICY_VERSION_MINIMUM=3.5` since
       libopus's bundled CMakeLists predates CMake 4's floor), 48 kHz mono
-      RESTRICTED_LOWDELAY, bitrate from `NetworkConfig::bitrate_bps` (default
+      RESTRICTED*LOWDELAY, bitrate from `NetworkConfig::bitrate_bps` (default
       64 000, clamped 32k–128k; Settings-UI knob deferred, doc-noted); send
       failures logged-and-dropped per §3.7 ("its Opus stream pauses"); clock
       is a per-connection monotonic sample counter until M4.7 unifies with
@@ -1167,7 +1164,7 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       → non-silent decoded PCM, zero conceals once steady; suite re-run 8×
       for flakiness). One pre-existing datagram test fixed for the now-always-on
       encoder traffic. 137 server lib + 22 integration tests. Implemented by
-      a Sonnet 5 subagent; reviewed by Fable.)_
+      a Sonnet 5 subagent; reviewed by Fable.)*
 - [x] (2026-07-20) **M4.7** Clock sync: Ping/Pong EWMA offset; client renders meter/timeline frames
       on the server sample clock (03)
       _(Real server sample clock: `engine_thread::EngineClock` (`Arc<AtomicU64>`,
@@ -1258,7 +1255,7 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       green. Implemented by a Sonnet 5 subagent; reviewed by Fable.)_
 - [x] (2026-07-20) **M4.9** Command permission enforcement server-side + graceful deny UX
       _(Wire: `Event::Denied{permission, detail}` + `#[non_exhaustive]
-      DeniedPermission{Mark, Edit}` appended to unreleased v1 (M4.3/M4.6's
+    DeniedPermission{Mark, Edit}` appended to unreleased v1 (M4.3/M4.6's
       amendment precedent, spec/03 updated per X.5; golden-byte tests
       byte-for-byte unmodified, one new golden added). Deliberately no
       `Listen` variant — spec §3.6's "listen (always)", structurally
@@ -1322,7 +1319,7 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       client mode (03 §3.2 "Waveform streaming", 05 §5.2's client-mode card parity)
       _(Closes M4.8's doc'd "no waveform row (not streamed)" gap. Design is fixed
       in spec/03 §3.2: bare `WaveformBatch { first_column: u64, channels: u16,
-      cols: u8, data: Vec<i8> }` payload (channel-major, dense channel ids,
+    cols: u8, data: Vec<i8> }` payload (channel-major, dense channel ids,
       `q = round(clamp(x,−1,1)·127)`), ≤ 2 columns per datagram to stay under the
       QUIC datagram MTU at 128 channels (~130 kbps/client), per-kind seq, no
       backfill — fresh Welcome resets the ring and the ~60 s window fills in real
@@ -1354,7 +1351,7 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       lesson) — reset on every fresh Welcome; and the client-mode card's
       "no waveform (remote)" placeholder became the real half-waveform row on
       the server-mode paint path, dimmed when stale. Doc-worthy deviations:
-      `NetworkWaveforms::push` is `pub` (unlike its Network* siblings) so the
+      `NetworkWaveforms::push` is `pub` (unlike its Network\* siblings) so the
       desktop parity test can feed a real instance, and the ring is fixed at
       60 s to match the card window regardless of the server's
       `--replay-seconds`. 25 new tests (proto goldens/quantization, server
@@ -1661,22 +1658,23 @@ consistent; snapshot round-trip; fusion + drift tests).
   while collectively drift-correcting against the audio clock — not 128
   independent watermark state machines.)\_
 
-      **Design constraint, not a straight port of `watermark_action`:** the
-      output ring's compensator only affects what reaches the speakers/monitor
-      mix — nothing downstream cares. The input ring feeds *everything*
-      (meters, replay writer, decimator, and eventually FD/LTC detection in
-      M3), all keyed to one shared absolute-sample-time clock (`transport.rs`'s
-      doc comment: "absolute sample times on the engine-start clock shared with
-      meters/timeline/alerts"). Running `watermark_action` independently per
-      channel ring — each of up to 128 crossing its own watermark at a
-      slightly different tick — would let channels drift out of phase with
-      *each other*, which matters more here than a bit of added latency:
-      cross-channel alignment is load-bearing once LTC/FD land. The fix needs
-      to make one correction decision per tick (e.g. off the worst-case/a
-      reference channel's occupancy) and apply it uniformly to every channel's
-      ring in the same tick, so all channels stay time-aligned with each other
-      while collectively drift-correcting against the audio clock — not 128
-      independent watermark state machines.)_
+  **Design constraint, not a straight port of `watermark_action`:** the
+  output ring's compensator only affects what reaches the speakers/monitor
+  mix — nothing downstream cares. The input ring feeds _everything_
+  (meters, replay writer, decimator, and eventually FD/LTC detection in
+  M3), all keyed to one shared absolute-sample-time clock (`transport.rs`'s
+  doc comment: "absolute sample times on the engine-start clock shared with
+  meters/timeline/alerts"). Running `watermark_action` independently per
+  channel ring — each of up to 128 crossing its own watermark at a
+  slightly different tick — would let channels drift out of phase with
+  _each other_, which matters more here than a bit of added latency:
+  cross-channel alignment is load-bearing once LTC/FD land. The fix needs
+  to make one correction decision per tick (e.g. off the worst-case/a
+  reference channel's occupancy) and apply it uniformly to every channel's
+  ring in the same tick, so all channels stay time-aligned with each other
+  while collectively drift-correcting against the audio clock — not 128
+  independent watermark state machines.)\_
+
 - [x] (2026-07-18) **X.9** `cargo xtask mine <dir>` — offline FD candidate-mining over existing
       multitrack show recordings, to bootstrap the seed corpus from real audio
       (spec/08 §8.8, §8.9) without hours of manual listening. Walks `<dir>` for
@@ -1689,31 +1687,28 @@ consistent; snapshot round-trip; fusion + drift tests).
       review aid only — a sidecar the human loads next to the show in a DAW to jump
       marker-to-marker, audition, and keep only the real faults. The whole show WAV
       is input to the finder and **never** enters the corpus.
-      Reuse — don't duplicate:
-      - `fixture_gate::stream_events` already streams one mono channel through the
-        real `EngineTick` path (same block size as live audio) and returns fired
-        runs as `(start_s, end_s)` intervals — the mining sweep *is* this sweep,
-        emitting intervals as candidates instead of scoring them against known
-        regions.
-      - `FdFusion`/`FdChannel` are the real detector (per-tick `FdFeatures` from
-        `FdChannel::process_block`, fused to a per-tick `FdScore` by
-        `FdFusion::process`). Note: there is **no** real FD-wired detector closure
-        anywhere yet — `tests/fixture_gate.rs` uses a `|_| false` placeholder — so
-        the score-capturing sweep (gap 1) must do this wiring itself; it is not a
-        closure you can lift from existing code.
-      - The label-track format is exactly what `xtask/label_track.rs` parses and
-        `fixture new --labels` consumes — the loop closes with existing tooling.
+      Reuse — don't duplicate: - `fixture_gate::stream_events` already streams one mono channel through the
+      real `EngineTick` path (same block size as live audio) and returns fired
+      runs as `(start_s, end_s)` intervals — the mining sweep _is_ this sweep,
+      emitting intervals as candidates instead of scoring them against known
+      regions. - `FdFusion`/`FdChannel` are the real detector (per-tick `FdFeatures` from
+      `FdChannel::process_block`, fused to a per-tick `FdScore` by
+      `FdFusion::process`). Note: there is **no** real FD-wired detector closure
+      anywhere yet — `tests/fixture_gate.rs` uses a `|_| false` placeholder — so
+      the score-capturing sweep (gap 1) must do this wiring itself; it is not a
+      closure you can lift from existing code. - The label-track format is exactly what `xtask/label_track.rs` parses and
+      `fixture new --labels` consumes — the loop closes with existing tooling.
 
-     **Gap 1 — score-capturing sweep (lives in `mictrace-engine`, pure, no I/O).**
-      `stream_events` returns *boolean* `(start_s, end_s)` intervals — no score, so
-      candidates can't be ranked or labeled. Add a sibling that wires FD and keeps
-      the peak score + dominant feature per run. Put it in a new module
-      `crates/mictrace-engine/src/mine.rs` (register `pub mod mine;` in `lib.rs`) —
-      it belongs in the engine, not xtask, both to match the `calibrate` engine-pure
-      / xtask-I/O split and because it needs `meters::linear_to_db` (which is
-      `pub(crate)`, reachable only from inside the engine) to compute the `rms_db`
-      that `FdFusion::process` requires. Target API:
-      
+  **Gap 1 — score-capturing sweep (lives in `mictrace-engine`, pure, no I/O).**
+  `stream_events` returns _boolean_ `(start_s, end_s)` intervals — no score, so
+  candidates can't be ranked or labeled. Add a sibling that wires FD and keeps
+  the peak score + dominant feature per run. Put it in a new module
+  `crates/mictrace-engine/src/mine.rs` (register `pub mod mine;` in `lib.rs`) —
+  it belongs in the engine, not xtask, both to match the `calibrate` engine-pure
+  / xtask-I/O split and because it needs `meters::linear_to_db` (which is
+  `pub(crate)`, reachable only from inside the engine) to compute the `rms_db`
+  that `FdFusion::process` requires. Target API:
+
       ```rust
       // crates/mictrace-engine/src/mine.rs
       #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1739,15 +1734,16 @@ consistent; snapshot round-trip; fusion + drift tests).
           samples: &[f32], sample_rate: u32, block_len: usize, config: FdConfig,
       ) -> Vec<Candidate>;
       ```
-      For `dominant`: `FdFusion`'s per-feature contributions (`click_rate_s`,
-      `hf_ratio_s`, …, `moisture_s`) are private. Add a small
-      `pub fn FdFusion::dominant_feature(&self) -> DominantFeature` that argmaxes
-      them (this reflects what actually drove the fused score *including* hysteresis,
-      which a raw-`FdFeatures` argmax would not) and sample it at the run's
-      peak-score tick. Unit-test `mine_channel` with `fixture_gen` signals
-      (`impulse_train` → `ClickRate`, `gated_dropout` → `Dropout`,
-      `hf_rolloff_ramp` → `HfRatio`) asserting run count, `peak_score` ordering, and
-      dominant feature.
+
+  For `dominant`: `FdFusion`'s per-feature contributions (`click_rate_s`,
+  `hf_ratio_s`, …, `moisture_s`) are private. Add a small
+  `pub fn FdFusion::dominant_feature(&self) -> DominantFeature` that argmaxes
+  them (this reflects what actually drove the fused score _including_ hysteresis,
+  which a raw-`FdFeatures` argmax would not) and sample it at the run's
+  peak-score tick. Unit-test `mine_channel` with `fixture_gen` signals
+  (`impulse_train` → `ClickRate`, `gated_dropout` → `Dropout`,
+  `hf_rolloff_ramp` → `HfRatio`) asserting run count, `peak_score` ordering, and
+  dominant feature.
 
   **xtask wiring (`cargo xtask mine`).** New module `xtask/src/mine.rs` with
   `pub fn run(args: &[String]) -> anyhow::Result<()>`, mirroring
@@ -1758,7 +1754,7 @@ consistent; snapshot round-trip; fusion + drift tests).
   to `pub`** (or add a thin public `fn` alongside it) and reuse it rather than
   writing a second decoder — calls `mine_channel`, and writes one Audacity-format
   label track per track (`start\tend\tlabel`, e.g. `12.40\t12.95\tscp=87
-    moisture`), candidates sorted by `peak_score` descending. `xtask/Cargo.toml`
+  moisture`), candidates sorted by `peak_score` descending. `xtask/Cargo.toml`
   already depends on `mictrace-engine`; no new dep needed for the core path.
   (Optional nicety: map `DominantFeature` → likely `FaultClass` via
   `mictrace-core`'s M3.11 diagnosis rule table for friendlier labels — this is
@@ -1779,35 +1775,36 @@ consistent; snapshot round-trip; fusion + drift tests).
   (alongside §8.9's Phase 1 bench-record and Phase 2 app-is-the-rig) in the
   same PR — spec wins over this file, so update it there too.
 
-     **xtask wiring (`cargo xtask mine`).** New module `xtask/src/mine.rs` with
-      `pub fn run(args: &[String]) -> anyhow::Result<()>`, mirroring
-      `xtask/src/fixture_gen.rs`'s shape. In `xtask/src/main.rs`: add `mod mine;` and
-      a `Some("mine") => mine::run(&args[1..]),` dispatch arm, and a usage line in
-      `print_usage()`. `run` walks `<dir>` for `*.wav` (per-track monos), decodes
-      each via the engine's mono WAV reader — **promote `fixture_gate::read_mono_wav`
-      to `pub`** (or add a thin public `fn` alongside it) and reuse it rather than
-      writing a second decoder — calls `mine_channel`, and writes one Audacity-format
-      label track per track (`start\tend\tlabel`, e.g. `12.40\t12.95\tfd=87
-      moisture`), candidates sorted by `peak_score` descending. `xtask/Cargo.toml`
-      already depends on `mictrace-engine`; no new dep needed for the core path.
-      (Optional nicety: map `DominantFeature` → likely `FaultClass` via
-      `mictrace-core`'s M3.11 diagnosis rule table for friendlier labels — this is
-      the *only* part that would add a `mictrace-core` dep to xtask, so keep it
-      behind that clearly-optional line.)
-      **Rights caveat (load-bearing):** live-show recordings are rights-encumbered
-      (§8.6 — copyrighted performance, actors' voices, possibly Equity/SAG). This
-      tool is local/offline (no network — consistent with the no-WAN story), but
-      *what actually gets PR'd to the public corpus stays a per-show human
-      rights-clearance decision*, never automated. Many candidates will be
-      non-fault look-alikes (applause, plosives, kisses near lavs) — still valuable
-      as `clean/` gauntlet negatives, not waste. Runs on placeholder
-      `FdConfig::default()` until M3.4 + `calibrate` land a real `fd_defaults.rs`
-      — fine for mining (it over-fires, the human filters); nice flywheel: mine →
-      curate first real fixtures → `calibrate` → sharper detector → re-mine.
-      If this lands as a normative capability, add it to spec/08 §8.9 as a fourth
-      "programmatic consumption" consumer / a third seed-corpus acquisition path
-      (alongside §8.9's Phase 1 bench-record and Phase 2 app-is-the-rig) in the
-      same PR — spec wins over this file, so update it there too.
+  **xtask wiring (`cargo xtask mine`).** New module `xtask/src/mine.rs` with
+  `pub fn run(args: &[String]) -> anyhow::Result<()>`, mirroring
+  `xtask/src/fixture_gen.rs`'s shape. In `xtask/src/main.rs`: add `mod mine;` and
+  a `Some("mine") => mine::run(&args[1..]),` dispatch arm, and a usage line in
+  `print_usage()`. `run` walks `<dir>` for `*.wav` (per-track monos), decodes
+  each via the engine's mono WAV reader — **promote `fixture_gate::read_mono_wav`
+  to `pub`** (or add a thin public `fn` alongside it) and reuse it rather than
+  writing a second decoder — calls `mine_channel`, and writes one Audacity-format
+  label track per track (`start\tend\tlabel`, e.g. `12.40\t12.95\tfd=87
+    moisture`), candidates sorted by `peak_score` descending. `xtask/Cargo.toml`
+  already depends on `mictrace-engine`; no new dep needed for the core path.
+  (Optional nicety: map `DominantFeature` → likely `FaultClass` via
+  `mictrace-core`'s M3.11 diagnosis rule table for friendlier labels — this is
+  the _only_ part that would add a `mictrace-core` dep to xtask, so keep it
+  behind that clearly-optional line.)
+  **Rights caveat (load-bearing):** live-show recordings are rights-encumbered
+  (§8.6 — copyrighted performance, actors' voices, possibly Equity/SAG). This
+  tool is local/offline (no network — consistent with the no-WAN story), but
+  _what actually gets PR'd to the public corpus stays a per-show human
+  rights-clearance decision_, never automated. Many candidates will be
+  non-fault look-alikes (applause, plosives, kisses near lavs) — still valuable
+  as `clean/` gauntlet negatives, not waste. Runs on placeholder
+  `FdConfig::default()` until M3.4 + `calibrate` land a real `fd_defaults.rs`
+  — fine for mining (it over-fires, the human filters); nice flywheel: mine →
+  curate first real fixtures → `calibrate` → sharper detector → re-mine.
+  If this lands as a normative capability, add it to spec/08 §8.9 as a fourth
+  "programmatic consumption" consumer / a third seed-corpus acquisition path
+  (alongside §8.9's Phase 1 bench-record and Phase 2 app-is-the-rig) in the
+  same PR — spec wins over this file, so update it there too.
+
 - [x] (2026-07-19) **X.10** Patch Editor: per-channel name text fields (05 §5.2/§5.9).
       Show file save/load — channel names, patch, audio/alert settings — via a new
       `mictrace-desktop::show_file::ShowFile` wrapping `mictrace_core::project::Project`
@@ -1858,86 +1855,83 @@ consistent; snapshot round-trip; fusion + drift tests).
       | `GUY_001_1`     | −31.7 LUFS         | 24.3 LU     |  0.0 dBTP |
       | `EX GIRL_001_1` | −29.6 LUFS         | 24.5 LU     | −0.0 dBTP |
 
-      Every stem is gain-staged to the same ~0 dBFS peak ceiling, yet the gated
-      loudness of _active speech_ spans ~2 LU across actors and — the load-bearing
-      number — each stem's own **LRA is ~24–25 LU**. An actor who whispers dialogue
-      and belts in numbers gets their gain trimmed for the belt, so their spoken
-      passages sit ~20 dB lower in absolute dBFS than a consistently-moderate actor's
-      do. Consequence for FD: the _same physical fault_ (a connector click, a capsule
-      rattle) lands at a completely different absolute amplitude depending on which
-      channel it's on and whether that actor is quiet or loud _at that instant_ —
-      exactly the failure mode flagged earlier (a detector whose constants were fit on
-      a hot bench fixture silently under- or over-fires on a 20 dB-quieter real
-      channel).
+  Every stem is gain-staged to the same ~0 dBFS peak ceiling, yet the gated
+  loudness of _active speech_ spans ~2 LU across actors and — the load-bearing
+  number — each stem's own **LRA is ~24–25 LU**. An actor who whispers dialogue
+  and belts in numbers gets their gain trimmed for the belt, so their spoken
+  passages sit ~20 dB lower in absolute dBFS than a consistently-moderate actor's
+  do. Consequence for FD: the _same physical fault_ (a connector click, a capsule
+  rattle) lands at a completely different absolute amplitude depending on which
+  channel it's on and whether that actor is quiet or loud _at that instant_ —
+  exactly the failure mode flagged earlier (a detector whose constants were fit on
+  a hot bench fixture silently under- or over-fires on a 20 dB-quieter real
+  channel).
 
-      spec/08 §8.8 already commits to self-normalizing baselines in principle; this
-      task makes that promise actually cover the **level-gated** features and the
-      **calibration**, which is where it currently leaks:
+  spec/08 §8.8 already commits to self-normalizing baselines in principle; this
+  task makes that promise actually cover the **level-gated** features and the
+  **calibration**, which is where it currently leaks:
 
-      1. **Per-channel adaptive level reference (the shared primitive).** One
-         RT-safe, allocation-free, no-FFT per-tick running estimator of the channel's
-         active-speech level — gated RMS / noise-floor-relative percentile in the
-         spirit of §8.8's min-statistics floor and the R128 gate, self-seeding within
-         minutes like the rest of Tier 1. Every level-dependent feature keys off _this_,
-         never a shipped absolute dBFS constant:
-         - `rattle`'s "**high** envelope" gate and `click_low`'s "**low** envelope"
-           gate (02 §2.5) become "loud/quiet _relative to this channel's own recent
-           envelope distribution_", not an absolute threshold. Otherwise a belter's
-           gain-trimmed loud passage never crosses an absolute "high" gate and
-           `rattle` misses it, while `click_low`'s "quiet" gate misclassifies a
-           moderate actor's normal speech. These two features share one envelope
-           classifier — specify it once.
-         - `env_ceiling` measures crest-factor collapse relative to the channel's own
-           established peak/RMS, not a fixed sub-0 dBFS number.
-      2. **What's already safe — state it, don't re-solve it.** `dropout` (>30 dB
-         _relative_ collapse), `click_rate` (MAD-relative per block), `hf_ratio` /
-         `moisture` (fire on _change_ vs. the channel's own baseline) are ratio/change
-         detectors and are level-invariant by construction. The fix is scoped to the
-         envelope-_gated_ features and the anchored constants above.
-      3. **Normalize the FD view, never the signal.** Normalization is an FD-internal
-         concept only. Meters, replay ring, waveforms, WAV export, and LTC must keep
-         seeing the true on-the-wire level (02 §2.1 absolute-sample-time / true-level
-         invariants) — do **not** apply a normalizing gain to the raw block. FD carries
-         its own per-channel level estimate alongside the raw samples.
-      4. **Calibration must be level-robust (this is the "trained on a louder clip"
-         fix).** Extend the `fixture_gen` augmentation axis (spec/08 §8.9 consumer #3)
-         to sweep each fixture across a gain range spanning real-world staging (≈ −24…+6
-         dB), and require `cargo xtask calibrate`'s chosen operating points +
-         `fd_defaults.rs` to satisfy the precision/recall gate at _every_ level, not
-         just the recorded one. A detector that only meets the gate at bench level is
-         not shipped.
+  1. **Per-channel adaptive level reference (the shared primitive).** One
+     RT-safe, allocation-free, no-FFT per-tick running estimator of the channel's
+     active-speech level — gated RMS / noise-floor-relative percentile in the
+     spirit of §8.8's min-statistics floor and the R128 gate, self-seeding within
+     minutes like the rest of Tier 1. Every level-dependent feature keys off _this_,
+     never a shipped absolute dBFS constant:
+     - `rattle`'s "**high** envelope" gate and `click_low`'s "**low** envelope"
+       gate (02 §2.5) become "loud/quiet _relative to this channel's own recent
+       envelope distribution_", not an absolute threshold. Otherwise a belter's
+       gain-trimmed loud passage never crosses an absolute "high" gate and
+       `rattle` misses it, while `click_low`'s "quiet" gate misclassifies a
+       moderate actor's normal speech. These two features share one envelope
+       classifier — specify it once.
+     - `env_ceiling` measures crest-factor collapse relative to the channel's own
+       established peak/RMS, not a fixed sub-0 dBFS number.
+  2. **What's already safe — state it, don't re-solve it.** `dropout` (>30 dB
+     _relative_ collapse), `click_rate` (MAD-relative per block), `hf_ratio` /
+     `moisture` (fire on _change_ vs. the channel's own baseline) are ratio/change
+     detectors and are level-invariant by construction. The fix is scoped to the
+     envelope-_gated_ features and the anchored constants above.
+  3. **Normalize the FD view, never the signal.** Normalization is an FD-internal
+     concept only. Meters, replay ring, waveforms, WAV export, and LTC must keep
+     seeing the true on-the-wire level (02 §2.1 absolute-sample-time / true-level
+     invariants) — do **not** apply a normalizing gain to the raw block. FD carries
+     its own per-channel level estimate alongside the raw samples.
+  4. **Calibration must be level-robust (this is the "trained on a louder clip"
+     fix).** Extend the `fixture_gen` augmentation axis (spec/08 §8.9 consumer #3)
+     to sweep each fixture across a gain range spanning real-world staging (≈ −24…+6
+     dB), and require `cargo xtask calibrate`'s chosen operating points +
+     `fd_defaults.rs` to satisfy the precision/recall gate at _every_ level, not
+     just the recorded one. A detector that only meets the gate at bench level is
+     not shipped.
 
-      **Perf (checked against the current `fd.rs`):** near-zero runtime cost — the
-      per-channel level reference X.12 needs **already exists** as `FdChannel`'s
-      `envelope_ewma` (the slow per-channel RMS envelope `click_low` already thresholds
-      against), maintained by an O(1) scalar EWMA update per tick. The runtime changes
-      are relativizations, not new work:
-      - `rattle` today gates on `rms_db > RATTLE_GATE_DB` (`-12.0` dBFS, absolute — the
-        bug) → swap for a gate against the existing `envelope_ewma`: one scalar
-        comparison for another, **no new per-sample pass**.
-      - `env_ceiling` is already level-invariant (crest = `peak_db − rms_db`, a
-        ratio); only its `ENV_CEILING_MIN_PEAK_DB` near-silence floor might relativize.
-      - At most one extra scalar EWMA/tick/channel if a distinct "loud reference" is
-        wanted separate from the slow-RMS one — still O(1), not per-sample.
+  **Perf (checked against the current `fd.rs`):** near-zero runtime cost — the
+  per-channel level reference X.12 needs **already exists** as `FdChannel`'s
+  `envelope_ewma` (the slow per-channel RMS envelope `click_low` already thresholds
+  against), maintained by an O(1) scalar EWMA update per tick. The runtime changes
+  are relativizations, not new work: - `rattle` today gates on `rms_db > RATTLE_GATE_DB` (`-12.0` dBFS, absolute — the
+  bug) → swap for a gate against the existing `envelope_ewma`: one scalar
+  comparison for another, **no new per-sample pass**. - `env_ceiling` is already level-invariant (crest = `peak_db − rms_db`, a
+  ratio); only its `ENV_CEILING_MIN_PEAK_DB` near-silence floor might relativize. - At most one extra scalar EWMA/tick/channel if a distinct "loud reference" is
+  wanted separate from the slow-RMS one — still O(1), not per-sample.
 
-      Against the dominant per-tick cost (the 4-way one-pole band-split loop,
-      ~960 filter ops/240-sample block/channel), this is <0.1% of the tick: ~90 µs
-      current 128-ch tick vs. the 1.25 ms hard ceiling (`baseline_ns.txt`, ~14×
-      headroom), so `--bench tick` won't move. **The real cost is offline, not
-      runtime:** `cargo xtask calibrate`'s gain-augmentation sweep does ≈N× the work
-      (N gain steps), and the level-invariance fixture test lengthens the CI `cargo
-      test` run — neither touches the RT path or the bench gate. The one variant that
-      would add a *measurable* (still low-single-digit-%) cost is choosing a gated/
-      percentile "active-speech level" reference over the plain leaky-RMS envelope:
-      that needs a small per-channel ring of recent block-RMS + a running percentile —
-      still **per-block, not per-sample**.
+  Against the dominant per-tick cost (the 4-way one-pole band-split loop,
+  ~960 filter ops/240-sample block/channel), this is <0.1% of the tick: ~90 µs
+  current 128-ch tick vs. the 1.25 ms hard ceiling (`baseline_ns.txt`, ~14×
+  headroom), so `--bench tick` won't move. **The real cost is offline, not
+  runtime:** `cargo xtask calibrate`'s gain-augmentation sweep does ≈N× the work
+  (N gain steps), and the level-invariance fixture test lengthens the CI `cargo
+    test` run — neither touches the RT path or the bench gate. The one variant that
+  would add a _measurable_ (still low-single-digit-%) cost is choosing a gated/
+  percentile "active-speech level" reference over the plain leaky-RMS envelope:
+  that needs a small per-channel ring of recent block-RMS + a running percentile —
+  still **per-block, not per-sample**.
 
-      **Tests:** (a) a level-invariance test — one fixture replayed at N gain offsets
-      must yield the same detections (same run count / class); (b) a cross-channel test
-      — `rattle` fires on a gain-trimmed belter's loud passage even though its absolute
-      dBFS is _below_ a moderate actor's ordinary speech.
+  **Tests:** (a) a level-invariance test — one fixture replayed at N gain offsets
+  must yield the same detections (same run count / class); (b) a cross-channel test
+  — `rattle` fires on a gain-trimmed belter's loud passage even though its absolute
+  dBFS is _below_ a moderate actor's ordinary speech.
 
-      Normative capability ⇒ update spec in the same PR (spec wins over this file):
-      fold the per-channel level reference and the loud/quiet-gate relativization into
-      02 §2.5 + 08 §8.8's "self-normalizing baselines", and the gain-augmentation
-      requirement into 08 §8.9's calibration/consumer-#3 text.
+  Normative capability ⇒ update spec in the same PR (spec wins over this file):
+  fold the per-channel level reference and the loud/quiet-gate relativization into
+  02 §2.5 + 08 §8.8's "self-normalizing baselines", and the gain-augmentation
+  requirement into 08 §8.9's calibration/consumer-#3 text.
