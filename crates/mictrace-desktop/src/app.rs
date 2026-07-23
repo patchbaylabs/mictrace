@@ -34,7 +34,7 @@ use crate::connect_window;
 use crate::deny_toast::DenyToast;
 use crate::keymap::{command_for_key, UiCommand};
 use crate::ltc_window::{build_ltc_readout, digit_segments, LtcReadoutState, SEGMENT_ENDPOINTS};
-use crate::network_settings;
+use crate::network_settings::{self, ListenSettings};
 use crate::patch_editor;
 use crate::settings::{self, AudioSettings};
 use crate::show_file::{self, ShowFile};
@@ -968,6 +968,10 @@ pub struct MictraceApp {
     /// so it mutates through this lock instead — see `patch_editor`'s
     /// viewport block for the established pattern.
     audio_settings: Arc<Mutex<AudioSettings>>,
+    /// Settings→Network's "Listen on" interface picker (spec/05 §5.9). Same
+    /// `Arc<Mutex<>>`-for-the-deferred-viewport-closure reasoning as
+    /// `audio_settings`.
+    network_listen: Arc<Mutex<ListenSettings>>,
     diagnostics_stats: Option<DiagnosticsStats>,
     diagnostics_last_refresh: Instant,
     /// See [`OccupancyHistory`]. Sampled on the same cadence as
@@ -1472,6 +1476,7 @@ impl MictraceApp {
         let mut audio_settings = AudioSettings::default();
         let mut alert_thresholds = AlertThresholds::default();
         let mut alert_sound_settings = AlertSoundSettings::default();
+        let mut network_listen = ListenSettings::default();
         // "open the previously opened show file when opening, if it doesn't
         // exist then start new" — the remembered path is only ever written
         // by a successful Save/Save As/Open (see `show_file::remember_last_show_path`),
@@ -1487,6 +1492,7 @@ impl MictraceApp {
                         audio_settings = show.audio_settings;
                         alert_thresholds = show.alert_thresholds;
                         alert_sound_settings = show.alert_sound_settings;
+                        network_listen = show.network_listen;
                         current_show_path = Some(last_path);
                     }
                     Err(e) => {
@@ -1573,6 +1579,7 @@ impl MictraceApp {
             show_patch_editor: false,
             show_settings: false,
             audio_settings: Arc::new(Mutex::new(audio_settings)),
+            network_listen: Arc::new(Mutex::new(network_listen)),
             diagnostics_stats: None,
             diagnostics_last_refresh: Instant::now(),
             occupancy_history: OccupancyHistory::default(),
@@ -1654,6 +1661,11 @@ impl MictraceApp {
                 .alert_sound_settings
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()),
+            network_listen: self
+                .network_listen
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone(),
         }
     }
 
@@ -1683,6 +1695,10 @@ impl MictraceApp {
             .alert_sound_settings
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = show.alert_sound_settings;
+        *self
+            .network_listen
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = show.network_listen;
     }
 
     /// File menu "New": discards the current show in memory (back to a
@@ -1708,6 +1724,10 @@ impl MictraceApp {
             .alert_sound_settings
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = AlertSoundSettings::default();
+        *self
+            .network_listen
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = ListenSettings::default();
         self.current_show_path = None;
         self.show_file_error = None;
     }
@@ -2009,8 +2029,24 @@ impl MictraceApp {
         let network = if self.network_enabled {
             match &self.network_identity {
                 Some(identity) => {
+                    // Settings→Network's "Listen on" picker
+                    // (`network_settings::ListenSettings`'s doc comment):
+                    // `all_interfaces` (the default) means an empty
+                    // `listen_addrs`, i.e. bind every interface exactly
+                    // like before this setting existed.
+                    let listen = self
+                        .network_listen
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    let listen_addrs = if listen.all_interfaces {
+                        Vec::new()
+                    } else {
+                        listen.selected.clone()
+                    };
+                    drop(listen);
                     let config = mictrace_server::net::NetworkConfig {
                         port: self.network_port,
+                        listen_addrs,
                         ..mictrace_server::net::NetworkConfig::default()
                     };
                     // TODO M4.7: the real engine tick sample clock (spec/03
@@ -6780,6 +6816,13 @@ impl eframe::App for MictraceApp {
                 .network_identity
                 .as_ref()
                 .map(|identity| identity.fingerprint_hex());
+            let network_listen = self.network_listen.clone();
+            // Re-enumerated every frame this window is open, same
+            // fresh-every-frame convention `network_paired`'s `.snapshot()`
+            // just above already follows — cheap (a syscall, no
+            // allocation-heavy work), and picks up a NIC that comes up/down
+            // while Settings is sitting open.
+            let interfaces = mictrace_server::net::interfaces::enumerate_interfaces();
             let pending_network_actions = self.pending_network_actions.clone();
             let window_sizes = self.window_sizes.clone();
             let initial_size = window_sizes
@@ -6835,13 +6878,19 @@ impl eframe::App for MictraceApp {
                                     .duration_since(std::time::UNIX_EPOCH)
                                     .map(|d| d.as_secs())
                                     .unwrap_or(0);
+                                let mut listen_guard =
+                                    network_listen.lock().unwrap_or_else(|p| p.into_inner());
                                 let actions = network_settings::show(
                                     ui,
                                     &network_pending,
                                     &network_paired,
                                     network_server_fingerprint.as_deref(),
                                     now_unix_s,
+                                    &mut listen_guard,
+                                    &interfaces,
+                                    audio_running,
                                 );
+                                drop(listen_guard);
                                 if !actions.is_empty() {
                                     pending_network_actions
                                         .lock()

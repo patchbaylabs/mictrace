@@ -6,6 +6,12 @@ pairing-code trust (see § Security).
 
 ## 3.1 Discovery & pairing
 
+- **Listen interface**: the server binds every network interface
+  (`0.0.0.0`) by default. Settings→Network's "Listen on" picker (§5.9) lets
+  an operator restrict this to one or more specific interfaces instead
+  (e.g. LAN only, not a VPN/public NIC also present on the machine) — the
+  server then binds one QUIC endpoint per selected interface, all on the
+  same port, so clients on any of them connect identically.
 - Server announces `_mictrace._udp.local` via mDNS with TXT records:
   `ver`, `name` (show name), `chn` (channel count), `cert` (SPKI fingerprint).
 - Client UI lists discovered servers; manual `host:port` entry as fallback (for VLANs

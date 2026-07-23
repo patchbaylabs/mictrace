@@ -1488,6 +1488,35 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       tests. Implemented by a Sonnet 5 subagent; reviewed by a 3-lens Fable
       panel (workflow).)_
 
+- [x] (2026-07-22) **M4.16** Settings→Network "Listen on" interface picker: restrict
+      which network interface(s) the QUIC server binds (03 §3.1, 05 §5.9)
+      _(New scope, not previously in spec/TODO — an operator wants to keep the
+      server off a VPN/public NIC also present on the machine and listen only on
+      the LAN interface(s). `mictrace-server`: new `net::interfaces` module
+      (`if-addrs` dep) enumerating `(interface name, address, is_loopback)`
+      tuples, mirroring `device::enumerate_devices`'s shape.
+      `NetworkConfig` gains `listen_addrs: Vec<IpAddr>` (empty = every
+      interface, `Ipv4Addr::UNSPECIFIED` — unchanged default behavior).
+      `NetworkServer` moves from one `quinn::Endpoint` to
+      `Vec<quinn::Endpoint>`/`Vec<SocketAddr>` (one bind per selected
+      address, one `accept_loop` task each, all sharing the same
+      registry/connection context); bind is all-or-nothing — any one
+      address failing tears down every endpoint already bound in that call
+      before returning `Err`, keeping the existing "bind failure = surfaced
+      error, never a panic" contract. `shutdown` closes/`wait_idle`s every
+      endpoint inside one shared `SHUTDOWN_GRACE` budget. `mictrace-desktop`:
+      new `network_settings::ListenSettings` (an explicit "All interfaces"
+      toggle, on by default, plus a `Vec<IpAddr>` selection revealed when
+      unchecked) rendered as a new "Listen on" section in Settings→Network,
+      persisted in the show file alongside `AudioSettings` (machine-specific
+      like a device name — re-validated against a live enumeration every
+      render rather than trusted blindly). Wired into `NetworkConfig` at
+      session-start. Tests: `interfaces::enumerate_interfaces` never panics;
+      a new loopback integration test binds both an IPv4 and an IPv6
+      loopback address via `listen_addrs` and confirms a client can connect
+      through either. Implemented by Claude Sonnet 5 in an interactive
+      session (workflow).)_
+
 **Gate:** 07 §M4 acceptance (M4.10).
 
 ## M5 — Telemetry + show tooling (spec/07 §M5)
