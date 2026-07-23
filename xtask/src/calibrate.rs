@@ -20,6 +20,18 @@
 //!   "Hand-edited constants are rejected in review"), and this is how CI
 //!   proves nobody hand-edited it since the last real regeneration.
 //!
+//! ## Level-robust calibration (TODO.md X.12 part 4)
+//!
+//! The sweep itself (`mictrace_engine::calibrate::sweep`/`evaluate_candidate`)
+//! now scores every candidate against the corpus re-scaled at every offset in
+//! [`mictrace_engine::calibrate::CALIBRATION_GAIN_SWEEP_DB`], and only
+//! chooses a candidate that clears the §8.8 acceptance gate at *every*
+//! offset -- this module doesn't pass the axis in (it's baked into the
+//! engine sweep so there's exactly one definition), but does record it in
+//! the generated provenance header, alongside the corpus hash, so it's
+//! visible what range a shipped `fd_defaults.rs` was actually proven robust
+//! across.
+//!
 //! ## Staying green without the corpus
 //!
 //! `fixtures.lock` pins a real `mictrace-fixtures` revision (M0.6), but that
@@ -36,7 +48,9 @@
 //! verify from then on.
 
 use crate::fixtures_lock::FixturesLock;
-use mictrace_engine::calibrate::{default_candidate_grid, sweep, CandidateOutcome};
+use mictrace_engine::calibrate::{
+    default_candidate_grid, sweep, CandidateOutcome, CALIBRATION_GAIN_SWEEP_DB,
+};
 use mictrace_engine::fd::FdConfig;
 use mictrace_engine::fixture_gate::{
     is_corpus_synced, load_corpus, ACCEPTANCE_MIN_PRECISION, ACCEPTANCE_MIN_RECALL,
@@ -246,6 +260,19 @@ fn generate_source(lock: &FixturesLock, chosen: &CandidateOutcome) -> String {
     let _ = writeln!(out, "//");
     let _ = writeln!(out, "// corpus: {}@{}", lock.repo, lock.revision);
     let _ = writeln!(out, "// corpus_hash: {}", lock.content_hash);
+    let _ = writeln!(
+        out,
+        "// gain_sweep_db: {} -- every candidate below was required to clear the gate at",
+        format_gain_axis()
+    );
+    let _ = writeln!(
+        out,
+        "// *every* one of these offsets (TODO.md X.12 part 4), not just the corpus's own"
+    );
+    let _ = writeln!(
+        out,
+        "// recorded (0 dB) level; the per-class scores that follow are that 0 dB run's own."
+    );
     let _ = writeln!(out, "// generated: {}", today_utc_date());
     let _ = writeln!(out, "//");
     let _ = writeln!(out, "// per-class scores at the chosen operating point:");
@@ -307,6 +334,18 @@ fn generate_source(lock: &FixturesLock, chosen: &CandidateOutcome) -> String {
     let _ = writeln!(out, "}};");
 
     out
+}
+
+/// Renders [`CALIBRATION_GAIN_SWEEP_DB`] as `[-24.0, -18.0, ..., 6.0] dB` for
+/// the provenance header -- a plain `{:?}` on the `[f32; N]` would work too,
+/// but spelling out the unit inline keeps the header self-explanatory
+/// without a reader having to chase the constant's own doc comment.
+fn format_gain_axis() -> String {
+    let values: Vec<String> = CALIBRATION_GAIN_SWEEP_DB
+        .iter()
+        .map(|db| format!("{db:.1}"))
+        .collect();
+    format!("[{}] dB", values.join(", "))
 }
 
 /// Today's date as `YYYY-MM-DD` (UTC), for the provenance header's

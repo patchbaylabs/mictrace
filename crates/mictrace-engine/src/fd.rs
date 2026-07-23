@@ -92,6 +92,61 @@
 //!   combination of already-smooth signals is smooth.
 //! - `env_ceiling` never joins the fusion sum: spec/02 §2.5's feature table
 //!   says it "feeds a gain advisory, not the fault score" explicitly.
+//!
+//! ## Per-channel level normalization (X.12)
+//!
+//! Input gain is staged so each channel's *loudest* moment just misses
+//! clipping, but talent dynamic range is enormous (a real show's per-actor
+//! stems can carry ~24-25 LU of loudness range each), so "normal" absolute
+//! level varies wildly both across channels and within one channel over
+//! time. A detector fit against an absolute dBFS constant silently
+//! under-fires on a quiet passage of a loud channel and over-fires on a
+//! moderate passage of a quiet one. Every level-*gated* feature below keys
+//! off a self-normalizing per-channel reference instead of a shipped
+//! absolute number; features that are ratio/change detectors already avoid
+//! this problem by construction and are unchanged.
+//!
+//! **Level-invariant by construction, no change needed:** `dropout` (a >30 dB
+//! *relative* collapse against this channel's own recent envelope, not an
+//! absolute floor), `click_rate` (thresholded against the block's own MAD),
+//! `hf_ratio`/`moisture` (fire on *change* vs. the channel's own baseline,
+//! never an absolute ratio), `dc_offset` (a signed mean, not a level), and
+//! `mute_stuck` (already relative to the tracked noise floor).
+//!
+//! **The envelope classifier (relativized here):** `click_low` and `rattle`
+//! are specified once as sharing a single "quiet vs. loud relative to this
+//! channel's own recent envelope distribution" classifier (spec/02 §2.5):
+//! - **Quiet side** (`click_low`): already level-relative before X.12 --
+//!   thresholds against `envelope_ewma`, the slow per-channel RMS envelope.
+//!   Untouched by this task.
+//! - **Loud side** (`rattle`): `FdChannel::block_is_loud` is the one place
+//!   this is decided. A block is "loud" only if its `rms_db` is within
+//!   [`RATTLE_LOUD_MARGIN_DB`] of `loud_ref_db` -- a second, slower
+//!   self-normalizing reference tracking this channel's own recent loud
+//!   passages (distinct from `envelope_ewma`, which decays too fast at
+//!   [`CLICK_LOW_ENVELOPE_TAU_S`] = 0.5 s to characterize "loud" the way a
+//!   60 s release does) -- *and* at least [`RATTLE_ABOVE_FLOOR_DB`] above
+//!   the tracked noise floor, so a silent channel's decayed `loud_ref_db`
+//!   can't open the gate on noise. `loud_ref_db` updates once per block from
+//!   `rms_db` with asymmetric time constants ([`LOUD_REF_ATTACK_TAU_S`] = 2 s
+//!   up, [`LOUD_REF_RELEASE_TAU_S`] = 60 s down) and seeds from the first
+//!   block exactly like `envelope_ewma`/`click_history_seeded`. As with that
+//!   existing pattern, the gate is evaluated against `loud_ref_db` *before*
+//!   the block updates it, so a block can't open the gate it's judged by.
+//!
+//! `env_ceiling` (already level-invariant in its *shape* -- crest factor is
+//! a ratio) had one absolute floor left: a block needed *some* absolute peak
+//! level to be a ceiling candidate at all. That floor is now relative to the
+//! tracked noise floor too ([`ENV_CEILING_ABOVE_FLOOR_DB`]), so a
+//! gain-trimmed TX limiter ceiling well under the old -40 dBFS floor is
+//! still detectable.
+//!
+//! Per spec/02 §2.1 / spec/08 §8.8's "normalize the FD view, never the
+//! signal": every reference above (`loud_ref_db`, `envelope_ewma`,
+//! `noise_floor_db`) lives only in this crate's per-channel FD state and is
+//! never used to apply gain to the raw sample block -- meters, the replay
+//! ring, waveforms, WAV export, and LTC all keep seeing the true on-the-wire
+//! level.
 
 use std::collections::VecDeque;
 
@@ -128,9 +183,34 @@ pub const CLICK_LOW_ENVELOPE_TAU_S: f32 = 0.5;
 /// product of quiet audio rather than fake history, and is left for
 /// calibration to size properly rather than hand-tuned here.
 pub const MIN_CLICK_THRESHOLD: f32 = 1.0e-4;
-/// Block RMS gate above which `rattle` counts clicks at all (spec/08 §8.2:
-/// "gated to a **high** envelope -- clicks only on loud passages").
-pub const RATTLE_GATE_DB: f32 = -12.0;
+
+/// Attack time constant for `loud_ref_db`, the self-normalizing "this
+/// channel's own loud reference" `rattle` gates against (spec/08 §8.8,
+/// X.12): rises this fast when a block's `rms_db` exceeds it, so a genuinely
+/// louder passage is recognized as the new normal within a couple of seconds
+/// rather than the release's minute-scale decay.
+pub const LOUD_REF_ATTACK_TAU_S: f32 = 2.0;
+/// Release time constant for `loud_ref_db`: falls this much slower when a
+/// block's `rms_db` is below it, so a single quiet passage doesn't
+/// immediately drag the loud reference down and reopen `rattle`'s gate on
+/// ordinary quiet speech (mirrors the attack/slow-release shape this
+/// module's internal `hysteresis_step` helper uses for fusion, just with
+/// much longer per-channel-level time constants).
+pub const LOUD_REF_RELEASE_TAU_S: f32 = 60.0;
+/// `rattle`'s gate (X.12, replacing the absolute `RATTLE_GATE_DB` this
+/// module previously shipped): a block counts as "loud" only if its `rms_db`
+/// is within this many dB of the channel's own `loud_ref_db` -- relative to
+/// *this channel's* recent loud passages, not a fixed dBFS number, so a
+/// gain-trimmed belter's own loud passages still qualify even when they sit
+/// well under a moderate actor's absolute level.
+pub const RATTLE_LOUD_MARGIN_DB: f32 = 6.0;
+/// The second half of `rattle`'s gate: a block must also read at least this
+/// far above the tracked noise floor to count as "loud" -- keeps a
+/// silent/near-silent channel's decayed `loud_ref_db` (which can leak down
+/// arbitrarily far during a long quiet stretch) from opening the gate on
+/// ordinary noise-floor hiss once `rms_db` happens to sit within
+/// [`RATTLE_LOUD_MARGIN_DB`] of that decayed reference.
+pub const RATTLE_ABOVE_FLOOR_DB: f32 = 20.0;
 
 /// One-pole split point for `hf_ratio` (spec/02 §2.5: "energy above 8 kHz").
 pub const HF_SPLIT_HZ: f32 = 8_000.0;
@@ -171,10 +251,14 @@ pub const MUTE_MARGIN_DB: f32 = 3.0;
 /// block "collapsed" -- comfortably under normal speech's ~12-20 dB
 /// (spec/08 §8.8).
 pub const ENV_CEILING_CREST_DB: f32 = 6.0;
-/// A block must have at least this much peak level to be a ceiling
-/// candidate at all -- keeps near-silence (crest factor ~0 dB, but no
-/// program present) from reading as a collapsed ceiling.
-pub const ENV_CEILING_MIN_PEAK_DB: f32 = -40.0;
+/// A block must peak at least this far above the tracked noise floor to be
+/// a ceiling candidate at all (X.12, replacing the absolute
+/// `ENV_CEILING_MIN_PEAK_DB` this module previously shipped) -- keeps
+/// near-silence (crest factor ~0 dB, but no program present) from reading as
+/// a collapsed ceiling, while still detecting a gain-trimmed TX limiter
+/// ceiling that sits well under -40 dBFS on an otherwise quiet channel
+/// (that's the point of relativizing this, not a regression).
+pub const ENV_CEILING_ABOVE_FLOOR_DB: f32 = 20.0;
 /// How tightly the peak must repeat, block to block, to count as the *same*
 /// consistent ceiling (spec/02 §2.5: "a consistent ceiling").
 pub const ENV_CEILING_LEVEL_TOLERANCE_DB: f32 = 1.0;
@@ -382,6 +466,15 @@ pub struct FdChannel {
     /// placeholder zero, which would otherwise collapse `click_low`'s
     /// threshold to `MIN_CLICK_THRESHOLD` on the very first block.
     envelope_seeded: bool,
+    /// `rattle`'s self-normalizing "loud reference" (X.12, module doc's
+    /// "Per-channel level normalization" section): a slow (asymmetric
+    /// attack/release) EWMA of `rms_db` tracking this channel's own recent
+    /// loud passages, distinct from the faster `envelope_ewma`.
+    loud_ref_db: f32,
+    /// Set once `loud_ref_db` has been seeded from a real block's `rms_db`,
+    /// mirroring `envelope_seeded`/`click_history_seeded` -- avoids EWMA-ing
+    /// up from a placeholder zero on the first block.
+    loud_ref_seeded: bool,
 
     // --- hf_ratio / lf_thump band splits ---
     hf_lp: OnePole,
@@ -431,6 +524,8 @@ impl FdChannel {
             abs_scratch: Vec::new(),
             envelope_ewma: 0.0,
             envelope_seeded: false,
+            loud_ref_db: FLOOR_DB,
+            loud_ref_seeded: false,
             hf_lp: OnePole::default(),
             hf_coeffs: one_pole_coeffs(HF_SPLIT_HZ, sample_rate),
             lf_lp: OnePole::default(),
@@ -451,6 +546,19 @@ impl FdChannel {
 
     fn dropout_capacity_samples(&self) -> usize {
         (((DROPOUT_LOOKBACK_MS / 1000.0) * self.sample_rate as f32) as usize).max(1)
+    }
+
+    /// The loud side of the shared envelope classifier (module doc's "Per-
+    /// channel level normalization" section): a block counts as "loud" for
+    /// `rattle` only if it's within [`RATTLE_LOUD_MARGIN_DB`] of this
+    /// channel's own `loud_ref_db` *and* at least [`RATTLE_ABOVE_FLOOR_DB`]
+    /// above the tracked noise floor -- the second clause keeps a silent
+    /// channel's decayed `loud_ref_db` from opening the gate on noise. The
+    /// one place this decision is made, per spec/02 §2.5's "these two
+    /// features share one envelope classifier".
+    fn block_is_loud(&self, rms_db: f32) -> bool {
+        rms_db >= self.loud_ref_db - RATTLE_LOUD_MARGIN_DB
+            && rms_db >= self.noise_floor_db + RATTLE_ABOVE_FLOOR_DB
     }
 
     /// Builds the continuous (state carried across block boundaries)
@@ -522,6 +630,23 @@ impl FdChannel {
         let peak = samples.iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));
         let peak_db = linear_to_db(peak);
 
+        // --- noise floor: minimum-statistics tracker (spec/08 §8.4/§8.8) ---
+        // Moved ahead of `rattle`/`env_ceiling` (X.12): both now gate against
+        // this channel's tracked floor, so it must be current -- unlike
+        // `loud_ref_db` below, which `rattle` deliberately reads *before*
+        // this block updates it. `mute_stuck`'s telemetry-gated bool still
+        // reads `self.noise_floor_db` further down, unaffected by the move
+        // since the value is only written once per block.
+        if !self.noise_floor_initialized {
+            self.noise_floor_db = rms_db;
+            self.noise_floor_initialized = true;
+        } else {
+            self.noise_floor_db += NOISE_FLOOR_LEAK_DB_PER_S * dt;
+            if rms_db < self.noise_floor_db {
+                self.noise_floor_db = rms_db;
+            }
+        }
+
         // --- click_rate / click_low / rattle: shared outlier scan ---
         let mad_threshold = self.scan_click_magnitudes(samples);
         let mad_count = self
@@ -558,11 +683,33 @@ impl FdChannel {
         // against (spec/08 §8.8's "isn't masked").
         self.envelope_ewma += envelope_alpha * (rms - self.envelope_ewma);
 
-        let rattle = if rms_db > RATTLE_GATE_DB {
+        if !self.loud_ref_seeded {
+            // As with `envelope_seeded`: seed from this block's own RMS
+            // rather than EWMA-ing up from a placeholder zero, which would
+            // otherwise read the first block as arbitrarily "loud" relative
+            // to a decayed reference.
+            self.loud_ref_db = rms_db;
+            self.loud_ref_seeded = true;
+        }
+        // Gate-then-update: `block_is_loud` reads `loud_ref_db` *before*
+        // this block updates it below, matching `envelope_ewma`'s
+        // convention, so a block can't open the gate it's judged by.
+        let rattle = if self.block_is_loud(rms_db) {
             rate_per_sec(mad_count, dt)
         } else {
             0.0
         };
+        let loud_ref_tau_s = if rms_db > self.loud_ref_db {
+            LOUD_REF_ATTACK_TAU_S
+        } else {
+            LOUD_REF_RELEASE_TAU_S
+        };
+        let loud_ref_alpha = if dt > 0.0 {
+            1.0 - (-dt / loud_ref_tau_s).exp()
+        } else {
+            0.0
+        };
+        self.loud_ref_db += loud_ref_alpha * (rms_db - self.loud_ref_db);
 
         // --- hf_ratio / lf_thump: one-pole band splits ---
         let mut high_energy = 0.0f64;
@@ -626,22 +773,15 @@ impl FdChannel {
             false
         };
 
-        // --- mute_stuck: minimum-statistics noise floor + telemetry gate ---
-        if !self.noise_floor_initialized {
-            self.noise_floor_db = rms_db;
-            self.noise_floor_initialized = true;
-        } else {
-            self.noise_floor_db += NOISE_FLOOR_LEAK_DB_PER_S * dt;
-            if rms_db < self.noise_floor_db {
-                self.noise_floor_db = rms_db;
-            }
-        }
+        // --- mute_stuck: telemetry gate against the tracked noise floor
+        // (updated above, ahead of `rattle`) ---
         let mute_stuck =
             carrier_present == Some(true) && rms_db <= self.noise_floor_db + MUTE_MARGIN_DB;
 
         // --- env_ceiling: sustained, consistent, collapsed crest factor ---
         let crest_db = peak_db - rms_db;
-        let candidate = crest_db < ENV_CEILING_CREST_DB && peak_db > ENV_CEILING_MIN_PEAK_DB;
+        let candidate = crest_db < ENV_CEILING_CREST_DB
+            && peak_db >= self.noise_floor_db + ENV_CEILING_ABOVE_FLOOR_DB;
         if candidate {
             let level_consistent =
                 (peak_db - self.ceiling_level_db).abs() < ENV_CEILING_LEVEL_TOLERANCE_DB;
@@ -1126,8 +1266,12 @@ impl FdFusion {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixture_gate::{
+        score_events, stream_events, RegionScore, DEFAULT_BLOCK_LEN, DEFAULT_OVERLAP_TOLERANCE_S,
+    };
     use crate::fixture_gen::{
-        gated_dropout, hf_rolloff_ramp, GatedDropoutConfig, HfRolloffRampConfig,
+        gated_dropout, hf_rolloff_ramp, impulse_train, GatedDropoutConfig, GeneratedFixture,
+        HfRolloffRampConfig, ImpulseTrainConfig,
     };
 
     const SR: u32 = 48_000;
@@ -1493,44 +1637,220 @@ mod tests {
         assert_eq!(last, 0.0);
     }
 
+    // --- rattle / env_ceiling shared level-history builders (X.12) ---
+    //
+    // Both features now gate on this channel's *own* tracked references
+    // (`loud_ref_db`/`noise_floor_db`), not an absolute dBFS constant, so
+    // their tests must first establish a per-channel level history rather
+    // than relying on one block's absolute level.
+
+    const RATTLE_BLOCK_LEN: usize = 240;
+    /// Amplitude used for the "quiet" phase that establishes a low tracked
+    /// noise floor (~ -80 dBFS) before a loud passage or click arrives.
+    const SETTLE_QUIET_AMP: f32 = 1.0e-4;
+    /// Amplitude used for the "loud" phase that settles `loud_ref_db`
+    /// (~ -20 dBFS) -- deliberately far under full scale, matching the
+    /// gain-trimmed-belter scenario X.12 targets (TODO.md task X.12).
+    const SETTLE_LOUD_AMP: f32 = 0.1;
+
+    /// Feeds `blocks` constant-amplitude blocks so the noise floor
+    /// (near-instant: it's initialized from the very first block) and
+    /// envelope trackers settle on a real, non-placeholder level.
+    fn settle_quiet_phase(fd: &mut FdChannel, amp: f32, blocks: usize) {
+        let block = vec![amp; RATTLE_BLOCK_LEN];
+        for _ in 0..blocks {
+            fd.process_block(&block, None);
+        }
+    }
+
+    /// Establishes a full rattle level history on a fresh channel: a quiet
+    /// phase (settles a low noise floor), then a sustained loud phase long
+    /// enough (5x [`LOUD_REF_ATTACK_TAU_S`]) for `loud_ref_db` to settle
+    /// near `loud_amp`'s own level.
+    fn settle_loud_reference(fd: &mut FdChannel, quiet_amp: f32, loud_amp: f32) {
+        settle_quiet_phase(fd, quiet_amp, 20);
+        let loud_block = vec![loud_amp; RATTLE_BLOCK_LEN];
+        let loud_blocks =
+            (5.0 * LOUD_REF_ATTACK_TAU_S * SR as f32 / RATTLE_BLOCK_LEN as f32) as usize;
+        for _ in 0..loud_blocks {
+            fd.process_block(&loud_block, None);
+        }
+    }
+
     // --- rattle ---
 
     #[test]
     fn rattle_fires_on_clicks_only_during_loud_passages() {
+        // Establish this channel's own level history first (X.12: rattle's
+        // gate is relative to loud_ref_db/noise_floor_db, not an absolute
+        // -12 dBFS), then hit it with a click during its own loud passage.
         let mut fd = FdChannel::new(0, SR);
-        let mut loud_click = vec![0.5f32; 240];
+        settle_loud_reference(&mut fd, SETTLE_QUIET_AMP, SETTLE_LOUD_AMP);
+        let mut loud_click = vec![SETTLE_LOUD_AMP; RATTLE_BLOCK_LEN];
         loud_click[50] = -0.98;
         let frame = fd.process_block(&loud_click, None);
         assert!(
             frame.rattle > 0.0,
-            "expected rattle on a click within a loud block, got {}",
+            "expected rattle on a click within this channel's own loud passage, got {}",
             frame.rattle
         );
     }
 
     #[test]
     fn rattle_is_silent_for_the_same_click_pattern_at_low_level() {
+        // Same settled channel as above (its loud reference is established),
+        // but the click itself lands during a *quiet* passage -- proportionally
+        // identical click, but well under loud_ref_db, so the gate must stay
+        // shut regardless of the click's own sharpness.
         let mut fd = FdChannel::new(0, SR);
-        let mut quiet_click = vec![0.05f32; 240];
+        settle_loud_reference(&mut fd, SETTLE_QUIET_AMP, SETTLE_LOUD_AMP);
+        let mut quiet_click = vec![SETTLE_QUIET_AMP; RATTLE_BLOCK_LEN];
         quiet_click[50] = -0.098; // same proportions as the loud case, scaled down
         let frame = fd.process_block(&quiet_click, None);
         assert_eq!(
             frame.rattle, 0.0,
-            "rattle must stay silent when the block isn't loud"
+            "rattle must stay silent when the block isn't loud relative to this channel"
+        );
+    }
+
+    #[test]
+    fn rattle_fires_on_a_gain_trimmed_channels_own_loud_passage_below_the_old_absolute_gate() {
+        // New (X.12): the old absolute RATTLE_GATE_DB (-12 dBFS) would have
+        // missed this entirely -- this channel's own "loud" passages sit at
+        // ~-24 dBFS, below that absolute floor, exactly the gain-trimmed-
+        // belter failure mode TODO.md X.12 documents. The true tracked noise
+        // floor (SETTLE_QUIET_AMP, ~-80 dBFS -- room/electrical noise, not
+        // this actor's ordinary speech level) stays far enough below both
+        // that RATTLE_ABOVE_FLOOR_DB's backstop isn't what's under test here.
+        let loud_amp = 0.063; // ~ -24 dBFS "loud" passages, under the old -12 dBFS absolute gate
+        let mut fd = FdChannel::new(0, SR);
+        settle_loud_reference(&mut fd, SETTLE_QUIET_AMP, loud_amp);
+        let mut loud_click = vec![loud_amp; RATTLE_BLOCK_LEN];
+        loud_click[50] = -0.98;
+        let frame = fd.process_block(&loud_click, None);
+        assert!(
+            frame.rattle > 0.0,
+            "expected rattle on a click during this channel's own ~-24 dBFS loud passage \
+             (below the old absolute -12 dBFS gate), got {}",
+            frame.rattle
+        );
+    }
+
+    #[test]
+    fn rattle_stays_zero_on_the_same_channels_quiet_passages() {
+        // Same channel/settling as the previous test (loud_ref settled at
+        // ~-24 dBFS); identical impulse, but during the channel's own
+        // ordinary (~-40 dBFS) speech passages -- must stay silent even
+        // though -40 dBFS could plausibly exceed some *other* channel's
+        // absolute gate.
+        let ordinary_amp = 0.01; // ~ -40 dBFS "ordinary" passages
+        let loud_amp = 0.063;
+        let mut fd = FdChannel::new(0, SR);
+        settle_loud_reference(&mut fd, SETTLE_QUIET_AMP, loud_amp);
+        let mut quiet_click = vec![ordinary_amp; RATTLE_BLOCK_LEN];
+        quiet_click[50] = -0.098;
+        let frame = fd.process_block(&quiet_click, None);
+        assert_eq!(
+            frame.rattle, 0.0,
+            "rattle must stay silent on this channel's own quiet passages, got {}",
+            frame.rattle
+        );
+    }
+
+    #[test]
+    fn rattle_stays_zero_on_a_silence_only_channel_with_tiny_noise_impulses() {
+        // New (X.12): a channel that has never had a genuinely loud passage
+        // -- loud_ref_db decays down to sit near the same tiny level as
+        // noise_floor_db, so the first gate clause alone (rms_db within
+        // RATTLE_LOUD_MARGIN_DB of loud_ref_db) would trivially pass on
+        // noise. The RATTLE_ABOVE_FLOOR_DB backstop against noise_floor_db
+        // must be what keeps this silent.
+        let mut fd = FdChannel::new(0, SR);
+        settle_quiet_phase(&mut fd, SETTLE_QUIET_AMP, 50);
+        let mut tiny_click = vec![SETTLE_QUIET_AMP; RATTLE_BLOCK_LEN];
+        tiny_click[50] = 20.0 * SETTLE_QUIET_AMP; // sharp, but still tiny in absolute terms
+        let frame = fd.process_block(&tiny_click, None);
+        assert_eq!(
+            frame.rattle, 0.0,
+            "a silence-only channel's tiny noise impulses must never rattle, got {}",
+            frame.rattle
         );
     }
 
     #[test]
     fn rattle_is_zero_on_clean_loud_audio() {
+        // This is a regression guard that only means something with the
+        // gate OPEN: establish this channel's own level history first (quiet
+        // phase, then the same 0.7-amp/500 Hz sine long enough for
+        // loud_ref_db to settle near it) so `rms_db >= noise_floor_db +
+        // RATTLE_ABOVE_FLOOR_DB` is true for the measured blocks below --
+        // otherwise the backstop clause shuts the gate and this would pass
+        // vacuously regardless of whether clean program material false-fires
+        // the MAD scan.
         let mut fd = FdChannel::new(0, SR);
-        let mut last = 1.0f32;
+        settle_quiet_phase(&mut fd, SETTLE_QUIET_AMP, 20);
         let mut phase = 0.0;
+        let settle_blocks =
+            (5.0 * LOUD_REF_ATTACK_TAU_S * SR as f32 / RATTLE_BLOCK_LEN as f32) as usize;
+        for _ in 0..settle_blocks {
+            let block = sine_block(0.7, 500.0, SR, RATTLE_BLOCK_LEN, phase);
+            phase += 2.0 * std::f32::consts::PI * 500.0 * (RATTLE_BLOCK_LEN as f32 / SR as f32);
+            fd.process_block(&block, None);
+        }
+        let mut last = 1.0f32;
         for _ in 0..10 {
-            let block = sine_block(0.7, 500.0, SR, 240, phase);
-            phase += 2.0 * std::f32::consts::PI * 500.0 * (240.0 / SR as f32);
+            let block = sine_block(0.7, 500.0, SR, RATTLE_BLOCK_LEN, phase);
+            phase += 2.0 * std::f32::consts::PI * 500.0 * (RATTLE_BLOCK_LEN as f32 / SR as f32);
             last = fd.process_block(&block, None).rattle;
         }
         assert_eq!(last, 0.0, "clean loud audio should never rattle");
+    }
+
+    // --- X.12 acceptance test (b): cross-channel ---
+
+    #[test]
+    fn cross_channel_rattle_fires_on_belters_loud_passage_below_moderates_ordinary_speech() {
+        // TODO.md X.12 acceptance test (b): the *same physical fault* (an
+        // identical impulse burst) lands on two channels with very different
+        // gain staging. The "belter" is trimmed so its own loud passages sit
+        // near -24 dBFS (its ordinary speech nearer -40 dBFS, its true
+        // noise floor near -80 dBFS); the "moderate" channel's ordinary
+        // speech sits near -18 dBFS -- *above* the belter's loud passage in
+        // absolute terms. rattle must still fire on the belter's own loud
+        // passage (relative to its *own* history via `loud_ref_db`), and
+        // must not fire on the moderate channel's clean, ordinary speech.
+        let belter_loud_amp = 0.063; // ~ -24 dBFS
+        let moderate_ordinary_amp = 0.125; // ~ -18 dBFS
+        assert!(
+            belter_loud_amp < moderate_ordinary_amp,
+            "the scenario requires the belter's loud passage to sit below the \
+             moderate channel's ordinary speech in absolute terms"
+        );
+
+        let mut belter = FdChannel::new(0, SR);
+        settle_loud_reference(&mut belter, SETTLE_QUIET_AMP, belter_loud_amp);
+        let mut belter_click = vec![belter_loud_amp; RATTLE_BLOCK_LEN];
+        belter_click[50] = -0.98;
+        let belter_frame = belter.process_block(&belter_click, None);
+        assert!(
+            belter_frame.rattle > 0.0,
+            "expected rattle on the belter's own ~-24 dBFS loud passage, below the \
+             moderate channel's ~-18 dBFS ordinary speech, got {}",
+            belter_frame.rattle
+        );
+
+        let mut moderate = FdChannel::new(0, SR);
+        // The moderate channel's "ordinary" level *is* its everyday speech
+        // here -- no separate loud passage in this scenario, so its own
+        // history settles at moderate_ordinary_amp throughout.
+        settle_quiet_phase(&mut moderate, moderate_ordinary_amp, 20);
+        let moderate_clean = vec![moderate_ordinary_amp; RATTLE_BLOCK_LEN];
+        let moderate_frame = moderate.process_block(&moderate_clean, None);
+        assert_eq!(
+            moderate_frame.rattle, 0.0,
+            "the moderate channel's clean ordinary speech must not rattle, got {}",
+            moderate_frame.rattle
+        );
     }
 
     // --- env_ceiling ---
@@ -1548,20 +1868,33 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn env_ceiling_fires_after_a_sustained_consistent_collapsed_crest() {
+    /// Runs a settled channel (quiet phase to establish a low noise floor,
+    /// then a sustained hard-limited ceiling) and returns whether
+    /// `env_ceiling` fired at any point.
+    fn run_settled_ceiling(quiet_amp: f32, ceiling: f32) -> bool {
         let mut fd = FdChannel::new(0, SR);
-        let block_len = 240;
-        let ticks_needed = ((ENV_CEILING_SUSTAIN_S + 1.0) * SR as f32 / block_len as f32) as usize;
+        settle_quiet_phase(&mut fd, quiet_amp, 20);
+        let ticks_needed =
+            ((ENV_CEILING_SUSTAIN_S + 1.0) * SR as f32 / RATTLE_BLOCK_LEN as f32) as usize;
         let mut phase = 0.0;
         let mut fired = false;
         for _ in 0..ticks_needed {
-            let block = hard_limited_block(0.7, 300.0, SR, block_len, phase);
-            phase += 2.0 * std::f32::consts::PI * 300.0 * (block_len as f32 / SR as f32);
+            let block = hard_limited_block(ceiling, 300.0, SR, RATTLE_BLOCK_LEN, phase);
+            phase += 2.0 * std::f32::consts::PI * 300.0 * (RATTLE_BLOCK_LEN as f32 / SR as f32);
             if fd.process_block(&block, None).env_ceiling {
                 fired = true;
             }
         }
+        fired
+    }
+
+    #[test]
+    fn env_ceiling_fires_after_a_sustained_consistent_collapsed_crest() {
+        // Establish a low noise floor first (X.12: the ceiling candidate
+        // gate is now relative to the tracked floor, not an absolute
+        // -40 dBFS), then hold a consistent, collapsed-crest ceiling well
+        // above it for longer than ENV_CEILING_SUSTAIN_S.
+        let fired = run_settled_ceiling(SETTLE_QUIET_AMP, 0.7);
         assert!(
             fired,
             "expected env_ceiling after {ENV_CEILING_SUSTAIN_S}s of a consistent, collapsed ceiling"
@@ -1569,9 +1902,29 @@ mod tests {
     }
 
     #[test]
+    fn env_ceiling_fires_on_a_ceiling_below_the_old_absolute_peak_floor() {
+        // New (X.12): a ceiling around -46 dBFS, below the deleted
+        // ENV_CEILING_MIN_PEAK_DB (-40 dBFS) absolute floor that would have
+        // excluded it outright -- still 34 dB above this channel's own
+        // (far lower) tracked noise floor, so it must still fire. This is
+        // the point of relativizing the gate, not a regression.
+        let fired = run_settled_ceiling(SETTLE_QUIET_AMP, 0.005);
+        assert!(
+            fired,
+            "expected env_ceiling on a sustained ceiling below the old absolute -40 dBFS floor"
+        );
+    }
+
+    #[test]
     fn env_ceiling_never_fires_on_a_bursty_high_crest_signal() {
         let mut fd = FdChannel::new(0, SR);
-        let block_len = 240;
+        // Establish a low noise floor first so the bursts below are genuine
+        // ceiling *candidates* (comfortably above the floor) -- otherwise
+        // the very first burst would seed the floor at its own level and
+        // trivially fail the "candidate" gate regardless of burstiness,
+        // which would test the wrong thing.
+        settle_quiet_phase(&mut fd, SETTLE_QUIET_AMP, 20);
+        let block_len = RATTLE_BLOCK_LEN;
         let ticks_needed = ((ENV_CEILING_SUSTAIN_S + 1.0) * SR as f32 / block_len as f32) as usize;
         let mut fired = false;
         for i in 0..ticks_needed {
@@ -1961,5 +2314,132 @@ mod tests {
             moisture_last.score,
             control_last.score
         );
+    }
+
+    // --- X.12 acceptance test (a): level invariance ---
+    //
+    // TODO.md X.12: "one fixture replayed at N gain offsets must yield the
+    // same detections (same run count / class)". Streams a synthetic
+    // fixture through the real `FdChannel` feature path at every gain
+    // offset, and requires the scored detections to be bit-for-bit
+    // identical to the unscaled run.
+    //
+    // Scored against a single feature (the fixture class's own ground-truth
+    // signature), not `FdFusion::alert`. `FdFusion::alert` is deliberately
+    // only reachable by *several* features firing at once (see
+    // `fusion_alert_stays_false_for_a_single_weak_feature`: a single
+    // saturated feature tops out well under `FD_ALERT_THRESHOLD` --
+    // `click_rate`'s own weight is 0.15 of the 0-100 scale, `dropout`'s is
+    // 0.20). A single-fault-class synthetic fixture like `impulse_train` or
+    // `gated_dropout` only ever drives the one or two features that are its
+    // actual physical signature, so the fused score never approaches 60 no
+    // matter how the fixture is tuned or how long the fault runs -- an
+    // invariance assertion over `.alert` here would either be vacuously true
+    // (constant-false at every gain, passing regardless of whether
+    // invariance holds) or require contriving extra co-occurring feature
+    // activity that doesn't match the fixture's labeled class. Scoring the
+    // class's own feature directly (`click_rate` for `impulse_train`,
+    // `dropout` for `gated_dropout`) both avoids that dead end and matches
+    // the module doc's own "level-invariant by construction" claim for
+    // exactly these two features (see the "Per-channel level normalization
+    // (X.12)" doc comment above).
+
+    /// Gain offsets spanning real-world staging variance (TODO.md X.12:
+    /// "a gain range spanning real-world staging (~ -24...+6 dB)"), applied
+    /// as a pure amplitude scale with *no* clamping -- the FD view must stay
+    /// level-invariant even past 0 dBFS, not just within it.
+    const LEVEL_INVARIANCE_GAIN_OFFSETS_DB: [f32; 6] = [-24.0, -18.0, -12.0, -6.0, 0.0, 6.0];
+
+    fn scale_by_db(samples: &[f32], gain_db: f32) -> Vec<f32> {
+        let gain = 10f32.powf(gain_db / 20.0);
+        samples.iter().map(|&s| s * gain).collect()
+    }
+
+    /// Builds the real FD path's per-tick feature stage -- `FdChannel`
+    /// alone, at `FdConfig::default()` -- and reduces each tick's
+    /// [`FdFeatures`] to a single fired/not-fired bool via `judge`. A fresh
+    /// instance per call, matching `run_fixture_gate`'s "state like
+    /// hysteresis timers doesn't leak between unrelated recordings".
+    fn fd_feature_detector(
+        sample_rate: u32,
+        judge: fn(&FdFeatures) -> bool,
+    ) -> impl FnMut(&[f32]) -> bool {
+        let mut channel = FdChannel::new(0, sample_rate);
+        move |block: &[f32]| judge(&channel.process_block(block, None))
+    }
+
+    /// Streams `gen`'s samples, scaled by `gain_db`, through the real FD
+    /// feature path and scores the resulting `judge`-fired detections
+    /// against `gen`'s ground-truth regions.
+    fn score_at_gain(
+        gen: &GeneratedFixture,
+        gain_db: f32,
+        judge: fn(&FdFeatures) -> bool,
+    ) -> RegionScore {
+        let scaled = scale_by_db(&gen.samples, gain_db);
+        let detector = fd_feature_detector(gen.fixture.rate, judge);
+        let events = stream_events(&scaled, gen.fixture.rate, DEFAULT_BLOCK_LEN, detector);
+        score_events(&events, &gen.fixture.regions, DEFAULT_OVERLAP_TOLERANCE_S)
+    }
+
+    /// Asserts every gain in [`LEVEL_INVARIANCE_GAIN_OFFSETS_DB`] scores
+    /// identically to the unscaled (0 dB) run, for the feature `judge`
+    /// reduces each tick's [`FdFeatures`] to. Also asserts the 0 dB
+    /// reference itself is a genuine, non-trivial detection run -- a
+    /// constant-false detector trivially "passes" invariance without
+    /// exercising anything X.12 cares about.
+    fn assert_level_invariant_across_gains(gen: &GeneratedFixture, judge: fn(&FdFeatures) -> bool) {
+        let reference = score_at_gain(gen, 0.0, judge);
+        assert!(
+            reference.true_positives > 0 && reference.regions_hit > 0,
+            "{}: the 0 dB reference run never produced a genuine detection ({:?}) -- \
+             asserting invariance over a detector that never fires proves nothing",
+            gen.fixture.class,
+            reference
+        );
+        for &gain_db in &LEVEL_INVARIANCE_GAIN_OFFSETS_DB {
+            let score = score_at_gain(gen, gain_db, judge);
+            assert_eq!(
+                score, reference,
+                "{} detections changed at gain offset {gain_db} dB: got {:?}, want {:?} \
+                 (0 dB reference)",
+                gen.fixture.class, score, reference
+            );
+        }
+    }
+
+    #[test]
+    fn fd_click_rate_is_level_invariant_across_gain_offsets_for_impulse_train() {
+        // Baseline/impulse amplitudes chosen so that even at the lowest
+        // offset (-24 dB) the click's 2nd-order-difference median clears
+        // MIN_CLICK_THRESHOLD's float floor by a wide margin (X.12: "that
+        // floor guards numerical noise, not level robustness") --
+        // baseline_amplitude=0.05 scaled by -24 dB (~0.063x) still sits
+        // around 0.003, two orders of magnitude above the 1.0e-4 floor.
+        let cfg = ImpulseTrainConfig {
+            sample_rate: SR,
+            duration_s: 8.0,
+            impulse_rate_hz: 2.0,
+            impulse_amplitude: 0.9,
+            baseline_amplitude: 0.05,
+            seed: 11,
+        };
+        let gen = impulse_train(cfg);
+        assert_level_invariant_across_gains(&gen, |f| f.click_rate > 0.0);
+    }
+
+    #[test]
+    fn fd_dropout_is_level_invariant_across_gain_offsets_for_gated_dropout() {
+        let cfg = GatedDropoutConfig {
+            sample_rate: SR,
+            duration_s: 8.0,
+            program_amplitude: 0.5,
+            tone_hz: 220.0,
+            num_dropouts: 3,
+            dropout_duration_s: 0.15,
+            collapse_time_s: 0.005,
+        };
+        let gen = gated_dropout(cfg);
+        assert_level_invariant_across_gains(&gen, |f| f.dropout);
     }
 }
