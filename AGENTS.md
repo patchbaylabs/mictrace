@@ -126,6 +126,9 @@ Linux/macOS/Windows, with four jobs that must all pass:
 
 ## Pull Request Guidelines
 
+- Every commit must carry a DCO `Signed-off-by:` trailer (`git commit -s`) — the DCO
+  workflow blocks PRs without it. Local clones may have a `prepare-commit-msg` hook
+  that adds it automatically; use `-s` explicitly when in doubt (fresh clones, CI).
 - One task in `TODO.md` ≈ one PR. Check off the corresponding item with the merge date
   (`[x] (YYYY-MM-DD)`) as part of the PR.
 - Every PR touching `mictrace-engine`: no `unwrap`/`expect` (clippy denies these), the
