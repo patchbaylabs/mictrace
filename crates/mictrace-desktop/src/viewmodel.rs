@@ -321,8 +321,8 @@ pub fn card_waveform_amplitudes(columns: &[WaveformColumn], width_px: usize, out
 
 /// Re-decimates the engine's signed min/max waveform columns to a scrub
 /// window's pixel width, keeping the sign (spec/05 §5.3's per-channel scrub
-/// window mirrors the waveform above/below a center baseline, microphone-tracking-tool-
-/// style — unlike the card's collapsed-to-unipolar half-waveform, M2.6).
+/// window mirrors the waveform above/below a center baseline — unlike the
+/// card's collapsed-to-unipolar half-waveform, M2.6).
 /// Bucketing is otherwise identical to [`card_waveform_amplitudes`]: each
 /// pixel takes the *extremes* over its bucket of columns (`min` of mins,
 /// `max` of maxes) so a short transient survives shrinking, `out` is

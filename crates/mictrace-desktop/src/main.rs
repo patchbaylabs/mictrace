@@ -4,6 +4,7 @@
 // terminal (`make dev`). No-op on non-Windows targets.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod about_window;
 mod alerts_panel;
 mod app;
 mod cli;

@@ -1,0 +1,53 @@
+name: DCO
+
+# Verifies every commit in a pull request carries a `Signed-off-by` trailer
+# matching its author, per CONTRIBUTING.md's Developer Certificate of Origin
+# requirement. Self-contained (no third-party action) so the check itself
+# doesn't add a supply-chain dependency.
+on:
+  pull_request:
+
+concurrency:
+  group: dco-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  dco-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Need the full range between base and head to inspect every commit.
+          fetch-depth: 0
+      - name: Check Signed-off-by on each commit
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          fail=0
+          # Walk each commit in the PR range. Skip merge commits (2+ parents):
+          # they're integration points, not authored contributions.
+          for sha in $(git rev-list --no-merges "$BASE_SHA..$HEAD_SHA"); do
+            author="$(git show -s --format='%an <%ae>' "$sha")"
+            subject="$(git show -s --format='%s' "$sha")"
+            signoffs="$(git show -s --format='%(trailers:key=Signed-off-by,valueonly)' "$sha")"
+            if [ -z "$signoffs" ]; then
+              echo "::error::Missing Signed-off-by on ${sha:0:12} \"$subject\" (author: $author)"
+              fail=1
+              continue
+            fi
+            if ! printf '%s\n' "$signoffs" | grep -qxF "$author"; then
+              echo "::error::Signed-off-by does not match author on ${sha:0:12} \"$subject\""
+              echo "  author:   $author"
+              echo "  sign-off: $(printf '%s' "$signoffs" | tr '\n' ';')"
+              fail=1
+            fi
+          done
+          if [ "$fail" -ne 0 ]; then
+            echo ""
+            echo "Fix with: git rebase --signoff $BASE_SHA && git push --force-with-lease"
+            echo "See CONTRIBUTING.md for details."
+            exit 1
+          fi
+          echo "All commits carry a matching Signed-off-by."
