@@ -29,6 +29,7 @@ rand.workspace = true
 x509-parser.workspace = true
 mdns-sd.workspace = true
 opus.workspace = true
+if-addrs.workspace = true
 
 [dev-dependencies]
 quinn.workspace = true
