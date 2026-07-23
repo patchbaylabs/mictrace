@@ -11,6 +11,23 @@
 //! anything but the real corpus, per §8.5's "nothing synthetic counts toward
 //! acceptance").
 //!
+//! ## Level-robust calibration (X.12 part 4)
+//!
+//! TODO.md X.12's "calibration must be level-robust" fix lives entirely in
+//! [`evaluate_candidate`]: every candidate is scored not once but once per
+//! offset in [`CALIBRATION_GAIN_SWEEP_DB`] -- the whole corpus re-scaled by
+//! [`crate::fixture_gen::scale_samples_by_gain_db`] before each pass, mirroring
+//! the same real-world staging range this crate's fd.rs level-invariance
+//! fixture tests already sweep. A candidate's overall
+//! [`CandidateOutcome::meets_gate`] is `true` only if *every* gain's own
+//! per-class gate check passes ("a detector that only meets the gate at bench
+//! level is not shipped"); [`CandidateOutcome::margin`] is the *worst* (not
+//! best) margin across gains, so [`sweep`]'s "most robust point" ranking
+//! means level-robust, not just bench-robust. Per-gain detail survives on
+//! [`CandidateOutcome::per_gain`] for diagnostics/provenance. [`sweep`]
+//! itself is unchanged code -- it inherits this behavior automatically by
+//! calling [`evaluate_candidate`].
+//!
 //! ## What's swept, and what isn't
 //!
 //! spec/08 §8.8's "what remains" free after physics-derived and self-normalizing
@@ -45,8 +62,18 @@
 
 use crate::fd::{FdChannel, FdConfig, FdFusion};
 use crate::fixture_gate::{score_events, stream_events, ClassReport, LoadedFixture, RegionScore};
+use crate::fixture_gen::scale_samples_by_gain_db;
 use crate::meters::ChannelMeter;
 use std::collections::BTreeMap;
+
+/// Gain offsets, in dB, every calibration candidate must clear the §8.8
+/// acceptance gate at *simultaneously* (TODO.md X.12 part 4: "calibration
+/// must be level-robust ... require `cargo xtask calibrate`'s chosen
+/// operating points ... to satisfy the precision/recall gate at every
+/// level, not just the recorded one"). Spans real-world staging variance --
+/// the same range this crate's fd.rs level-invariance fixture tests sweep,
+/// and spec/08 §8.9's gain-augmentation axis for consumer #3.
+pub const CALIBRATION_GAIN_SWEEP_DB: [f32; 6] = [-24.0, -18.0, -12.0, -6.0, 0.0, 6.0];
 
 /// Builds a fresh per-fixture detector (`ChannelMeter` + `FdChannel` +
 /// `FdFusion`, all wired to `config` and `sample_rate`) that turns one raw
@@ -72,45 +99,80 @@ fn detector_for(sample_rate: u32, config: FdConfig) -> impl FnMut(&[f32]) -> boo
     }
 }
 
-/// One candidate [`FdConfig`] evaluated against the corpus: its per-class
-/// reports and whether it clears the §8.8 acceptance gate for *every* class
-/// that has fixtures.
+/// One candidate config's outcome at a single gain offset applied to the
+/// whole corpus before scoring (TODO.md X.12 part 4) -- the per-gain
+/// building block [`evaluate_candidate`] assembles into
+/// [`CandidateOutcome::per_gain`].
 #[derive(Debug, Clone)]
-pub struct CandidateOutcome {
-    pub config: FdConfig,
+pub struct GainOutcome {
+    pub gain_db: f32,
     pub reports: Vec<ClassReport>,
     /// `true` iff `reports` is non-empty and every class in it meets the
-    /// gate -- a corpus with zero labeled fault classes can never produce a
-    /// chosen candidate, rather than vacuously "passing" on nothing.
+    /// gate at this gain alone.
     pub meets_gate: bool,
     /// Sum, across classes, of `(precision - min_precision) + (recall -
-    /// min_recall)` -- how far above the gate's minimums this candidate
-    /// sits. Used only to rank candidates that already meet the gate; not
-    /// meaningful as an absolute score.
+    /// min_recall)` at this gain alone.
     pub margin: f64,
 }
 
+/// One candidate [`FdConfig`] evaluated against the corpus at every gain in
+/// [`CALIBRATION_GAIN_SWEEP_DB`] (X.12 part 4): its per-class reports and
+/// whether it clears the §8.8 acceptance gate for *every* class that has
+/// fixtures, at *every* gain.
+#[derive(Debug, Clone)]
+pub struct CandidateOutcome {
+    pub config: FdConfig,
+    /// The 0 dB gain's own reports -- the corpus's recorded (unscaled)
+    /// level, kept at top level for provenance/display (`xtask`'s
+    /// `generate_source` prints these). Falls back to the first entry in
+    /// [`Self::per_gain`] should [`CALIBRATION_GAIN_SWEEP_DB`] ever lose
+    /// its 0.0 dB entry.
+    pub reports: Vec<ClassReport>,
+    /// `true` iff every entry in [`Self::per_gain`] meets the gate -- a
+    /// corpus with zero labeled fault classes, or a candidate that only
+    /// meets the gate at some gains, can never produce a chosen candidate.
+    pub meets_gate: bool,
+    /// The *worst* (minimum) margin across every gain in
+    /// [`Self::per_gain`], not the best -- ranking [`sweep`]'s candidates by
+    /// their worst case is what makes "most robust point" mean level-robust
+    /// rather than merely bench-robust.
+    pub margin: f64,
+    /// This candidate's outcome at every gain in [`CALIBRATION_GAIN_SWEEP_DB`].
+    pub per_gain: Vec<GainOutcome>,
+}
+
 /// Scores one candidate `config` against every already-decoded `fixtures`
-/// entry, per the module doc's class-vs-clean-negative rule (same rule
-/// [`crate::fixture_gate::score_corpus`] uses) -- reimplemented over
-/// per-fixture-sample-rate detectors rather than calling `score_corpus`
-/// directly, since a sweep needs a *fresh, correctly-sample-rated* detector
-/// per fixture and `score_corpus`'s `make_detector` closure isn't told which
-/// fixture it's about to run against.
-pub fn evaluate_candidate(
+/// entry at one fixed gain, per the module doc's class-vs-clean-negative
+/// rule (same rule [`crate::fixture_gate::score_corpus`] uses) --
+/// reimplemented over per-fixture-sample-rate detectors rather than calling
+/// `score_corpus` directly, since a sweep needs a *fresh, correctly-
+/// sample-rated* detector per fixture and `score_corpus`'s `make_detector`
+/// closure isn't told which fixture it's about to run against. Scales each
+/// fixture's samples by `gain_db` (X.12 part 4) before scoring -- skipped at
+/// exactly 0 dB so the unscaled (0 dB) pass never pays for a redundant
+/// clone of every fixture's samples.
+fn evaluate_candidate_at_gain(
     fixtures: &[LoadedFixture],
+    gain_db: f32,
     block_len: usize,
     tolerance_s: f64,
     min_precision: f64,
     min_recall: f64,
     config: FdConfig,
-) -> CandidateOutcome {
+) -> GainOutcome {
     let mut by_class: BTreeMap<String, RegionScore> = BTreeMap::new();
     let mut clean_false_positives = 0u32;
 
     for entry in fixtures {
+        let scaled;
+        let samples: &[f32] = if gain_db == 0.0 {
+            &entry.samples
+        } else {
+            scaled = scale_samples_by_gain_db(&entry.samples, gain_db);
+            &scaled
+        };
         let detector = detector_for(entry.sample_rate, config);
-        let events = stream_events(&entry.samples, entry.sample_rate, block_len, detector);
+        let events = stream_events(samples, entry.sample_rate, block_len, detector);
 
         if entry.fixture.regions.is_empty() {
             clean_false_positives += events.len() as u32;
@@ -141,11 +203,62 @@ pub fn evaluate_candidate(
         })
         .sum();
 
+    GainOutcome {
+        gain_db,
+        reports,
+        meets_gate,
+        margin,
+    }
+}
+
+/// Scores one candidate `config` against every already-decoded `fixtures`
+/// entry, at *every* gain in [`CALIBRATION_GAIN_SWEEP_DB`] (TODO.md X.12
+/// part 4): the whole corpus is re-scaled once per gain
+/// ([`crate::fixture_gen::scale_samples_by_gain_db`]) and re-scored from
+/// scratch, so a candidate that only satisfies the acceptance gate at the
+/// corpus's recorded (bench) level is never mistaken for one that satisfies
+/// it in general.
+pub fn evaluate_candidate(
+    fixtures: &[LoadedFixture],
+    block_len: usize,
+    tolerance_s: f64,
+    min_precision: f64,
+    min_recall: f64,
+    config: FdConfig,
+) -> CandidateOutcome {
+    let per_gain: Vec<GainOutcome> = CALIBRATION_GAIN_SWEEP_DB
+        .iter()
+        .map(|&gain_db| {
+            evaluate_candidate_at_gain(
+                fixtures,
+                gain_db,
+                block_len,
+                tolerance_s,
+                min_precision,
+                min_recall,
+                config,
+            )
+        })
+        .collect();
+
+    let meets_gate = !per_gain.is_empty() && per_gain.iter().all(|g| g.meets_gate);
+    let margin = per_gain
+        .iter()
+        .map(|g| g.margin)
+        .fold(f64::INFINITY, f64::min);
+    let reports = per_gain
+        .iter()
+        .find(|g| g.gain_db == 0.0)
+        .or_else(|| per_gain.first())
+        .map(|g| g.reports.clone())
+        .unwrap_or_default();
+
     CandidateOutcome {
         config,
         reports,
         meets_gate,
         margin,
+        per_gain,
     }
 }
 
@@ -390,6 +503,182 @@ mod tests {
         }
     }
 
+    // --- X.12 part 4: level-robust calibration ---
+
+    /// A corpus with periodic, deliberately tiny impulses over a near-silent
+    /// noise floor: at 0 dB, each impulse's 2nd-order difference (~2x the
+    /// impulse amplitude) clears `MIN_CLICK_THRESHOLD` (`crate::fd`'s
+    /// absolute float floor, "guards numerical noise, not level
+    /// robustness") comfortably and is recalled; scaled down by this axis's
+    /// -24 dB offset (~0.063x), that same difference sinks *below* that
+    /// same absolute floor and is missed entirely. Exactly the "detector
+    /// whose constants were fit on a hot bench fixture silently under-fires
+    /// on a quieter real channel" failure mode TODO.md X.12 documents,
+    /// reproduced here as a genuine (not hypothetical) level-non-robustness
+    /// for the sweep to catch. Paired with a silent clean fixture so a
+    /// permissive threshold's precision isn't capped by anything but this
+    /// candidate's own recall behavior.
+    fn borderline_click_corpus() -> Vec<LoadedFixture> {
+        let clicks = impulse_train(ImpulseTrainConfig {
+            sample_rate: 48_000,
+            duration_s: 10.0,
+            impulse_rate_hz: 1.0,
+            impulse_amplitude: 0.0005,
+            baseline_amplitude: 1.0e-6,
+            seed: 42,
+        });
+        vec![
+            LoadedFixture {
+                fixture: clicks.fixture,
+                sample_rate: 48_000,
+                samples: clicks.samples,
+            },
+            silent_clean_fixture(48_000, 4.0),
+        ]
+    }
+
+    /// Same shape as [`borderline_click_corpus`], but at an impulse/baseline
+    /// level comfortably clear of the absolute click-detection floor at
+    /// every gain in [`CALIBRATION_GAIN_SWEEP_DB`] -- the accepted
+    /// counterpart, sized the same way `fd.rs`'s own level-invariance
+    /// fixture tests size their impulses.
+    fn robust_click_corpus() -> Vec<LoadedFixture> {
+        let clicks = impulse_train(ImpulseTrainConfig {
+            sample_rate: 48_000,
+            duration_s: 10.0,
+            impulse_rate_hz: 1.0,
+            impulse_amplitude: 0.9,
+            baseline_amplitude: 0.05,
+            seed: 42,
+        });
+        vec![
+            LoadedFixture {
+                fixture: clicks.fixture,
+                sample_rate: 48_000,
+                samples: clicks.samples,
+            },
+            silent_clean_fixture(48_000, 4.0),
+        ]
+    }
+
+    #[test]
+    fn evaluate_candidate_rejects_a_config_that_only_meets_the_gate_at_0db() {
+        let fixtures = borderline_click_corpus();
+        let config = FdConfig {
+            alert_threshold: 2.0,
+            ..FdConfig::default()
+        };
+        let outcome = evaluate_candidate(
+            &fixtures,
+            DEFAULT_BLOCK_LEN,
+            0.25,
+            ACCEPTANCE_MIN_PRECISION,
+            ACCEPTANCE_MIN_RECALL,
+            config,
+        );
+
+        let at_0db = outcome
+            .per_gain
+            .iter()
+            .find(|g| g.gain_db == 0.0)
+            .unwrap_or_else(|| panic!("0 dB must be in CALIBRATION_GAIN_SWEEP_DB"));
+        assert!(
+            at_0db.meets_gate,
+            "the 0 dB entry must meet the gate on its own for this test to prove \
+             anything about gain-robustness rejection: {:?}",
+            at_0db.reports
+        );
+
+        let at_neg24db = outcome
+            .per_gain
+            .iter()
+            .find(|g| g.gain_db == -24.0)
+            .unwrap_or_else(|| panic!("-24 dB must be in CALIBRATION_GAIN_SWEEP_DB"));
+        assert!(
+            !at_neg24db.meets_gate,
+            "expected the -24 dB entry to miss the gate (borderline click amplitude \
+             sinking under crate::fd's absolute MIN_CLICK_THRESHOLD floor), got {:?}",
+            at_neg24db.reports
+        );
+
+        assert!(
+            !outcome.meets_gate,
+            "a candidate that fails at -24 dB must not meet the overall gate even \
+             though it passes at 0 dB, got per_gain={:?}",
+            outcome.per_gain
+        );
+    }
+
+    #[test]
+    fn evaluate_candidate_accepts_a_config_that_meets_the_gate_at_every_gain() {
+        let fixtures = robust_click_corpus();
+        let config = FdConfig {
+            alert_threshold: 2.0,
+            ..FdConfig::default()
+        };
+        let outcome = evaluate_candidate(
+            &fixtures,
+            DEFAULT_BLOCK_LEN,
+            0.25,
+            ACCEPTANCE_MIN_PRECISION,
+            ACCEPTANCE_MIN_RECALL,
+            config,
+        );
+
+        assert_eq!(
+            outcome.per_gain.len(),
+            CALIBRATION_GAIN_SWEEP_DB.len(),
+            "every axis offset must be evaluated"
+        );
+        for gain in &outcome.per_gain {
+            assert!(
+                gain.meets_gate,
+                "expected the robust candidate to clear the gate at {} dB, got {:?}",
+                gain.gain_db, gain.reports
+            );
+        }
+        assert!(
+            outcome.meets_gate,
+            "a candidate that clears the gate at every gain must meet the overall gate"
+        );
+    }
+
+    #[test]
+    fn sweep_rejects_the_borderline_candidate_and_chooses_the_robust_one() {
+        let config = FdConfig {
+            alert_threshold: 2.0,
+            ..FdConfig::default()
+        };
+
+        let borderline_outcome = sweep(
+            &borderline_click_corpus(),
+            DEFAULT_BLOCK_LEN,
+            0.25,
+            ACCEPTANCE_MIN_PRECISION,
+            ACCEPTANCE_MIN_RECALL,
+            &[config],
+        );
+        assert_eq!(
+            borderline_outcome.chosen, None,
+            "sweep must reject a candidate that fails the gate at -24 dB even though \
+             its bench-level (0 dB) run alone would pass"
+        );
+
+        let robust_outcome = sweep(
+            &robust_click_corpus(),
+            DEFAULT_BLOCK_LEN,
+            0.25,
+            ACCEPTANCE_MIN_PRECISION,
+            ACCEPTANCE_MIN_RECALL,
+            &[config],
+        );
+        assert_eq!(
+            robust_outcome.chosen,
+            Some(0),
+            "sweep must choose a candidate that clears the gate at every gain"
+        );
+    }
+
     #[test]
     fn debug_max_score() {
         let fixtures = small_corpus();
@@ -610,6 +899,7 @@ mod tests {
             reports: vec![],
             meets_gate,
             margin,
+            per_gain: vec![],
         }
     }
 
