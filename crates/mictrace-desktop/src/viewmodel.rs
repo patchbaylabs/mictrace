@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
+use mictrace_core::groups::{self, Group, GroupColor};
 use mictrace_core::project::ChannelEntry;
 use mictrace_engine::decimate::{TimelinePoint, WaveformColumn};
 use mictrace_engine::meters::MeterFrame;
@@ -46,17 +47,145 @@ pub struct ChannelCardVm {
     /// (`build_channel_cards`), where meters come straight off the live
     /// engine tick with nothing in between to go stale.
     pub stale: bool,
+    /// RF antenna A signal strength, dBm (spec/05 §5.2's card mock "RF A
+    /// ▂▄▆", TODO M5.4) — `None` when this channel is unbound or no
+    /// telemetry has ever arrived for it. Joined from the latest
+    /// `mictrace_proto::TelemetryUpdate` whose `channel` matches this card
+    /// ([`join_channel_telemetry`]) — never a fake `0`, per spec/05 §5.2's
+    /// "unbound... reads as silence" rule extended to telemetry.
+    pub rf_a_dbm: Option<i16>,
+    /// RF antenna B signal strength, dBm — `None` both when unbound and
+    /// when the bound receiver only reports a single antenna (diversity-less
+    /// hardware) — see `mictrace_proto::TelemetryUpdate::rf_b_dbm`.
+    pub rf_b_dbm: Option<i16>,
+    /// Audio/RF quality, normalized 0-5 across protocols (spec/05 §5.2's "Q
+    /// ●●●●○").
+    pub quality: Option<u8>,
+    /// Battery level, percent (spec/05 §5.2's "🔋 74%").
+    pub battery: Option<u8>,
+    /// Whether the bound receiver channel currently reports an RF carrier
+    /// present — `None` when unbound (there is no receiver channel to ask).
+    pub carrier: Option<bool>,
+    /// This channel's group color (spec/04 §4.1's "color-inherit-from-
+    /// group": a channel has no independent color, only its group's — spec/
+    /// 05 §5.2's "group color on the edge + name chip"), `None` when
+    /// ungrouped — the card paints no color edge at all, never a fake
+    /// default swatch.
+    pub group_color: Option<GroupColor>,
+    /// spec/04 §4.2's tri-state mic-check mark (TODO M5.10), rendered as a
+    /// small corner badge on the card in **both** modes (green = checked,
+    /// amber = attention, nothing when unchecked) — the at-a-glance
+    /// mic-check state outside the full §5.6 overlay. Collapsed to a plain
+    /// three-way enum: the card badge has no use for `Checked`'s `by`/`at`.
+    pub mic_check: CardMicCheck,
+    /// The channel's actor display name (spec/05 §5.2), used to compute
+    /// the initials placeholder shown whenever no headshot renders
+    /// (`crate::card_photo::initials_for`) — `None` when the channel has
+    /// no actor bound at all; `Some("")` when it has one but every field
+    /// (including name) is still blank. Both reach `initials_for` the same
+    /// way, which falls back to the channel `name` above rather than
+    /// showing a blank card (mirrors `mictrace_core::actor::ActorProfile::
+    /// is_empty`'s doc comment: "the card grid uses this to decide 'show
+    /// the initials placeholder' vs. 'this channel has a real actor
+    /// bound'").
+    pub actor_name: Option<String>,
+    /// The actor's headshot, relative to the project directory (spec/04
+    /// §4.6's `ActorProfile::photo`) — resolved to an absolute,
+    /// texture-cache-ready path by `app.rs` at paint time (it, not this
+    /// pure view-model layer, owns `current_show_path`/the project
+    /// directory). **Always `None` in client mode**
+    /// (`build_network_channel_cards`): headshot bytes never ride the wire
+    /// (`mictrace_proto::types::ChannelSnapshot::actor`'s own doc
+    /// comment), so a client card always falls through to the initials
+    /// placeholder regardless of whether the server-side actor has a
+    /// photo — spec/05 §5.2's client-mode card parity, extended to the
+    /// photo overlay.
+    pub photo_relative: Option<String>,
+}
+
+/// [`ChannelCardVm::mic_check`]'s three-way badge state — spec/04 §4.2's
+/// tri-state with `Checked`'s payload dropped (the badge only colors).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CardMicCheck {
+    #[default]
+    Unchecked,
+    Checked,
+    Attention,
+}
+
+impl CardMicCheck {
+    /// From the core state ([`build_channel_cards`]'s server-mode input).
+    pub fn from_core(state: &mictrace_core::mic_check::CheckState) -> Self {
+        match state {
+            mictrace_core::mic_check::CheckState::Unchecked => Self::Unchecked,
+            mictrace_core::mic_check::CheckState::Checked { .. } => Self::Checked,
+            mictrace_core::mic_check::CheckState::Attention => Self::Attention,
+        }
+    }
+
+    /// From the wire state ([`build_network_channel_cards`]'s client-mode
+    /// input). `proto::CheckState` is `#[non_exhaustive]`; a future variant
+    /// this build predates reads as `Unchecked` — the badge never claims a
+    /// state it can't interpret (same fallback as `mictrace_core::wire::
+    /// mic_check_state_from_proto`).
+    pub fn from_proto(state: &mictrace_proto::CheckState) -> Self {
+        match state {
+            mictrace_proto::CheckState::Unchecked => Self::Unchecked,
+            mictrace_proto::CheckState::Checked { .. } => Self::Checked,
+            mictrace_proto::CheckState::Attention => Self::Attention,
+            _ => Self::Unchecked,
+        }
+    }
+}
+
+/// One channel's telemetry fields (spec/05 §5.2/§5.3, TODO M5.4), joined
+/// against the active telemetry holder's latest snapshot — the single pure
+/// join both [`build_channel_cards`] (server mode, `LatestTelemetry::
+/// snapshot`) and [`build_network_channel_cards`] (client mode,
+/// `NetworkTelemetry::snapshot`) run through, so a card's RF/battery/quality
+/// row reads identically in both modes (spec/05 §5.2's client-mode card
+/// parity, extended to telemetry the same way the rest of this module's
+/// helpers already are). A `channel` unmatched by any update (unbound, or no
+/// telemetry has ever arrived) reads as every field `None` — never a fake
+/// zero (spec/05 §5.2 "unbound... reads as silence").
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ChannelTelemetryVm {
+    pub rf_a_dbm: Option<i16>,
+    pub rf_b_dbm: Option<i16>,
+    pub quality: Option<u8>,
+    pub battery: Option<u8>,
+    pub carrier: Option<bool>,
+}
+
+pub fn join_channel_telemetry(
+    channel: u32,
+    telemetry: &[mictrace_proto::TelemetryUpdate],
+) -> ChannelTelemetryVm {
+    let channel_id = channel as mictrace_proto::ChannelId;
+    match telemetry.iter().find(|u| u.channel == Some(channel_id)) {
+        Some(update) => ChannelTelemetryVm {
+            rf_a_dbm: update.rf_a_dbm,
+            rf_b_dbm: update.rf_b_dbm,
+            quality: update.quality,
+            battery: update.battery,
+            carrier: Some(update.carrier),
+        },
+        None => ChannelTelemetryVm::default(),
+    }
 }
 
 /// Snapshots the channel grid: one card per configured channel, joined
 /// against the latest meter frame for that channel (missing meters — e.g. an
-/// unpatched channel — read as silence, never panic) and this frame's
-/// per-channel alert tint (M3.12, spec/05 §5.2).
+/// unpatched channel — read as silence, never panic), this frame's
+/// per-channel alert tint (M3.12, spec/05 §5.2), and its group color (spec/04
+/// §4.1, TODO M5.9 — `None` when ungrouped).
 pub fn build_channel_cards(
     channels: &[ChannelEntry],
     meters: &[MeterFrame],
     selection: &ListenSelection,
     alert_tints: &HashMap<u32, AlertTint>,
+    telemetry: &[mictrace_proto::TelemetryUpdate],
+    groups: &[Group],
 ) -> Vec<ChannelCardVm> {
     channels
         .iter()
@@ -69,6 +198,10 @@ pub fn build_channel_cards(
                 }
                 _ => ListenState::None,
             };
+            let tele = join_channel_telemetry(u32::from(ch.id), telemetry);
+            let group_color = groups::group_for_channel(groups, ch.id)
+                .and_then(|gid| groups.iter().find(|g| g.id == gid))
+                .map(|g| g.color);
             ChannelCardVm {
                 channel: u32::from(ch.id),
                 name: ch.name.clone(),
@@ -78,6 +211,15 @@ pub fn build_channel_cards(
                 listen,
                 alert_tint: alert_tints.get(&u32::from(ch.id)).copied(),
                 stale: false,
+                rf_a_dbm: tele.rf_a_dbm,
+                rf_b_dbm: tele.rf_b_dbm,
+                quality: tele.quality,
+                group_color,
+                battery: tele.battery,
+                carrier: tele.carrier,
+                mic_check: CardMicCheck::from_core(&ch.mic_check),
+                actor_name: ch.actor.as_ref().map(|a| a.name.clone()),
+                photo_relative: ch.actor.as_ref().and_then(|a| a.photo.clone()),
             }
         })
         .collect()
@@ -133,6 +275,8 @@ pub fn build_network_channel_cards(
     sample_rate: u32,
     selection: &ListenSelection,
     alert_tints: &HashMap<u32, AlertTint>,
+    telemetry: &[mictrace_proto::TelemetryUpdate],
+    groups: &[mictrace_proto::GroupEntry],
 ) -> Vec<ChannelCardVm> {
     channels
         .iter()
@@ -151,6 +295,11 @@ pub fn build_network_channel_cards(
                 }
                 None => true,
             };
+            let tele = join_channel_telemetry(channel, telemetry);
+            let group_color = groups
+                .iter()
+                .find(|g| g.members.contains(&ch.id))
+                .map(|g| GroupColor::new(g.color.r, g.color.g, g.color.b, g.color.a));
             ChannelCardVm {
                 channel,
                 name: ch.name.clone(),
@@ -160,6 +309,17 @@ pub fn build_network_channel_cards(
                 listen,
                 alert_tint: alert_tints.get(&channel).copied(),
                 stale,
+                rf_a_dbm: tele.rf_a_dbm,
+                rf_b_dbm: tele.rf_b_dbm,
+                quality: tele.quality,
+                group_color,
+                battery: tele.battery,
+                carrier: tele.carrier,
+                mic_check: CardMicCheck::from_proto(&ch.mic_check),
+                actor_name: ch.actor.as_ref().map(|a| a.name.clone()),
+                // Never resolvable client-side -- see `ChannelCardVm::
+                // photo_relative`'s doc comment.
+                photo_relative: None,
             }
         })
         .collect()
@@ -716,10 +876,16 @@ mod tests {
             ChannelEntry {
                 id: 1,
                 name: "Anna".into(),
+                mic_link: None,
+                mic_check: Default::default(),
+                actor: None,
             },
             ChannelEntry {
                 id: 2,
                 name: "Ben".into(),
+                mic_link: None,
+                mic_check: Default::default(),
+                actor: None,
             },
         ]
     }
@@ -728,9 +894,61 @@ mod tests {
         HashMap::new()
     }
 
+    /// spec/04 §4.2's tri-state on the card badge (TODO M5.10), both
+    /// builders: server mode from the core state, client mode from the
+    /// wire snapshot — the badge must read identically on every screen in
+    /// the booth (spec/05 §5.2's client-mode card parity rule).
+    #[test]
+    fn card_mic_check_badge_reflects_the_tri_state_in_both_modes() {
+        let mut chans = channels();
+        chans[0].mic_check = mictrace_core::mic_check::CheckState::Checked {
+            by: "Cole".into(),
+            at: 1,
+        };
+        chans[1].mic_check = mictrace_core::mic_check::CheckState::Attention;
+        let cards = build_channel_cards(&chans, &[], &ListenSelection::None, &no_tints(), &[], &[]);
+        assert_eq!(cards[0].mic_check, CardMicCheck::Checked);
+        assert_eq!(cards[1].mic_check, CardMicCheck::Attention);
+
+        let snapshots = vec![
+            mictrace_proto::ChannelSnapshot::new(
+                1,
+                "Anna".into(),
+                mictrace_proto::CheckState::Checked {
+                    by: "Cole".into(),
+                    at: 1,
+                },
+            ),
+            mictrace_proto::ChannelSnapshot::new(
+                2,
+                "Ben".into(),
+                mictrace_proto::CheckState::Attention,
+            ),
+        ];
+        let network_cards = build_network_channel_cards(
+            &snapshots,
+            None,
+            None,
+            48_000,
+            &ListenSelection::None,
+            &no_tints(),
+            &[],
+            &[],
+        );
+        assert_eq!(network_cards[0].mic_check, CardMicCheck::Checked);
+        assert_eq!(network_cards[1].mic_check, CardMicCheck::Attention);
+    }
+
     #[test]
     fn card_reads_silence_when_no_meter_frame_present() {
-        let cards = build_channel_cards(&channels(), &[], &ListenSelection::None, &no_tints());
+        let cards = build_channel_cards(
+            &channels(),
+            &[],
+            &ListenSelection::None,
+            &no_tints(),
+            &[],
+            &[],
+        );
         assert_eq!(cards.len(), 2);
         assert_eq!(cards[0].rms_db, FLOOR_DB);
         assert_eq!(cards[0].listen, ListenState::None);
@@ -745,7 +963,14 @@ mod tests {
             peak_db: -6.1,
             clip: true,
         }];
-        let cards = build_channel_cards(&channels(), &meters, &ListenSelection::None, &no_tints());
+        let cards = build_channel_cards(
+            &channels(),
+            &meters,
+            &ListenSelection::None,
+            &no_tints(),
+            &[],
+            &[],
+        );
         assert_eq!(cards[1].rms_db, -18.2);
         assert_eq!(cards[1].peak_db, -6.1);
         assert!(cards[1].clip);
@@ -755,12 +980,19 @@ mod tests {
 
     #[test]
     fn card_listen_state_reflects_selection() {
-        let cards = build_channel_cards(&channels(), &[], &ListenSelection::solo(2), &no_tints());
+        let cards = build_channel_cards(
+            &channels(),
+            &[],
+            &ListenSelection::solo(2),
+            &no_tints(),
+            &[],
+            &[],
+        );
         assert_eq!(cards[0].listen, ListenState::None);
         assert_eq!(cards[1].listen, ListenState::Soloed);
 
         let multi = ListenSelection::multi([(1, 1.0)]);
-        let cards = build_channel_cards(&channels(), &[], &multi, &no_tints());
+        let cards = build_channel_cards(&channels(), &[], &multi, &no_tints(), &[], &[]);
         assert_eq!(cards[0].listen, ListenState::Multi);
         assert_eq!(cards[1].listen, ListenState::None);
     }
@@ -769,9 +1001,173 @@ mod tests {
     fn card_carries_its_channels_alert_tint() {
         let mut tints = HashMap::new();
         tints.insert(2, AlertTint::Fd);
-        let cards = build_channel_cards(&channels(), &[], &ListenSelection::None, &tints);
+        let cards = build_channel_cards(&channels(), &[], &ListenSelection::None, &tints, &[], &[]);
         assert_eq!(cards[0].alert_tint, None);
         assert_eq!(cards[1].alert_tint, Some(AlertTint::Fd));
+    }
+
+    /// spec/05 §5.2's headshot overlay (TODO M5.12): server mode carries
+    /// both the actor's name (for the initials placeholder fallback) and
+    /// its project-relative photo path through to the card unchanged, and
+    /// a channel with no actor bound at all reads as `None`/`None` rather
+    /// than panicking or defaulting to some fake value.
+    #[test]
+    fn card_carries_its_channels_actor_name_and_relative_photo_path() {
+        let mut chans = channels();
+        chans[1].actor = Some(mictrace_core::actor::ActorProfile {
+            name: "Anna".into(),
+            role: "Lead".into(),
+            photo: Some("actors/anna.jpg".into()),
+            pronouns: None,
+            notes: Vec::new(),
+        });
+        let cards = build_channel_cards(&chans, &[], &ListenSelection::None, &no_tints(), &[], &[]);
+        assert_eq!(cards[0].actor_name, None);
+        assert_eq!(cards[0].photo_relative, None);
+        assert_eq!(cards[1].actor_name, Some("Anna".to_string()));
+        assert_eq!(cards[1].photo_relative, Some("actors/anna.jpg".to_string()));
+    }
+
+    /// Client mode carries the actor *name* the same way (it's part of
+    /// `mictrace_proto::ChannelSnapshot`, wire-synced), but never a
+    /// resolvable photo path -- `mictrace_proto::types::ChannelSnapshot::
+    /// actor`'s own doc comment: headshot bytes never ride the wire, so a
+    /// client-mode card must always fall through to the initials
+    /// placeholder regardless of whether the server-side actor has a
+    /// photo (spec/05 §5.2's client-mode card parity, extended to the
+    /// photo overlay).
+    #[test]
+    fn network_card_carries_actor_name_but_never_a_photo_path() {
+        let snapshots = vec![
+            mictrace_proto::ChannelSnapshot::new(
+                1,
+                "Anna".into(),
+                mictrace_proto::CheckState::Unchecked,
+            )
+            .with_actor(Some(mictrace_proto::ActorProfileEntry::new(
+                "Anna".into(),
+                "Lead".into(),
+                None,
+                Some("actors/anna.jpg".into()),
+            ))),
+            mictrace_proto::ChannelSnapshot::new(
+                2,
+                "Ben".into(),
+                mictrace_proto::CheckState::Unchecked,
+            ),
+        ];
+        let cards = build_network_channel_cards(
+            &snapshots,
+            None,
+            None,
+            48_000,
+            &ListenSelection::None,
+            &no_tints(),
+            &[],
+            &[],
+        );
+        assert_eq!(cards[0].actor_name, Some("Anna".to_string()));
+        assert_eq!(
+            cards[0].photo_relative, None,
+            "headshot bytes never ride the wire -- a client card must never carry a resolvable \
+             photo path even when the server-side actor has one"
+        );
+        assert_eq!(cards[1].actor_name, None);
+        assert_eq!(cards[1].photo_relative, None);
+    }
+
+    #[test]
+    fn card_joins_matching_telemetry_by_channel() {
+        let telemetry = vec![mictrace_proto::TelemetryUpdate::new(
+            "mock:demo".into(),
+            0,
+            Some(2),
+            Some(74),
+            Some(-45),
+            Some(-48),
+            Some(4),
+            true,
+        )];
+        let cards = build_channel_cards(
+            &channels(),
+            &[],
+            &ListenSelection::None,
+            &no_tints(),
+            &telemetry,
+            &[],
+        );
+        // Unbound channel 1 reads every telemetry field as absent, never a
+        // fake zero (spec/05 §5.2 "unbound... reads as silence").
+        assert_eq!(cards[0].rf_a_dbm, None);
+        assert_eq!(cards[0].rf_b_dbm, None);
+        assert_eq!(cards[0].quality, None);
+        assert_eq!(cards[0].battery, None);
+        assert_eq!(cards[0].carrier, None);
+        // The bound channel 2 picks up the matching update's fields.
+        assert_eq!(cards[1].rf_a_dbm, Some(-45));
+        assert_eq!(cards[1].rf_b_dbm, Some(-48));
+        assert_eq!(cards[1].quality, Some(4));
+        assert_eq!(cards[1].battery, Some(74));
+        assert_eq!(cards[1].carrier, Some(true));
+    }
+
+    #[test]
+    fn card_telemetry_is_absent_with_an_empty_telemetry_snapshot() {
+        let cards = build_channel_cards(
+            &channels(),
+            &[],
+            &ListenSelection::None,
+            &no_tints(),
+            &[],
+            &[],
+        );
+        for card in &cards {
+            assert_eq!(card.rf_a_dbm, None);
+            assert_eq!(card.rf_b_dbm, None);
+            assert_eq!(card.quality, None);
+            assert_eq!(card.battery, None);
+            assert_eq!(card.carrier, None);
+        }
+    }
+
+    #[test]
+    fn join_channel_telemetry_matches_only_the_bound_channel() {
+        let telemetry = vec![
+            mictrace_proto::TelemetryUpdate::new(
+                "mock:demo".into(),
+                0,
+                Some(4),
+                Some(90),
+                Some(-40),
+                Some(-42),
+                Some(5),
+                true,
+            ),
+            // A second, still-unbound receiver channel from the same source
+            // must never be confused with the bound one above.
+            mictrace_proto::TelemetryUpdate::new(
+                "mock:demo".into(),
+                1,
+                None,
+                Some(10),
+                Some(-90),
+                None,
+                Some(1),
+                false,
+            ),
+        ];
+        let bound = join_channel_telemetry(4, &telemetry);
+        assert_eq!(bound.rf_a_dbm, Some(-40));
+        assert_eq!(bound.rf_b_dbm, Some(-42));
+        assert_eq!(bound.quality, Some(5));
+        assert_eq!(bound.battery, Some(90));
+        assert_eq!(bound.carrier, Some(true));
+
+        let unbound = join_channel_telemetry(7, &telemetry);
+        assert_eq!(unbound, ChannelTelemetryVm::default());
+
+        let empty = join_channel_telemetry(4, &[]);
+        assert_eq!(empty, ChannelTelemetryVm::default());
     }
 
     #[test]
@@ -1505,6 +1901,8 @@ mod tests {
             48_000,
             &ListenSelection::None,
             &no_tints(),
+            &[],
+            &[],
         );
         assert_eq!(cards.len(), 2);
         assert_eq!(cards[0].rms_db, FLOOR_DB);
@@ -1527,6 +1925,8 @@ mod tests {
             48_000,
             &ListenSelection::None,
             &no_tints(),
+            &[],
+            &[],
         );
         assert_eq!(cards[1].rms_db, -18.2);
         assert_eq!(cards[1].peak_db, -6.1);
@@ -1546,6 +1946,8 @@ mod tests {
             48_000,
             &ListenSelection::None,
             &no_tints(),
+            &[],
+            &[],
         );
         // clock=0, estimated now = 10_000_000 samples (~208s) later --
         // comfortably past the 1s threshold.
@@ -1561,6 +1963,8 @@ mod tests {
             48_000,
             &ListenSelection::solo(2),
             &no_tints(),
+            &[],
+            &[],
         );
         assert_eq!(cards[0].listen, ListenState::None);
         assert_eq!(cards[1].listen, ListenState::Soloed);
@@ -1577,9 +1981,42 @@ mod tests {
             48_000,
             &ListenSelection::None,
             &tints,
+            &[],
+            &[],
         );
         assert_eq!(cards[0].alert_tint, None);
         assert_eq!(cards[1].alert_tint, Some(AlertTint::Peak));
+    }
+
+    #[test]
+    fn network_card_joins_matching_telemetry_by_channel() {
+        let telemetry = vec![mictrace_proto::TelemetryUpdate::new(
+            "mock:demo".into(),
+            0,
+            Some(2),
+            Some(60),
+            Some(-50),
+            None,
+            Some(3),
+            true,
+        )];
+        let cards = build_network_channel_cards(
+            &wire_channels(),
+            None,
+            None,
+            48_000,
+            &ListenSelection::None,
+            &no_tints(),
+            &telemetry,
+            &[],
+        );
+        assert_eq!(cards[0].rf_a_dbm, None);
+        assert_eq!(cards[0].battery, None);
+        assert_eq!(cards[1].rf_a_dbm, Some(-50));
+        assert_eq!(cards[1].rf_b_dbm, None);
+        assert_eq!(cards[1].quality, Some(3));
+        assert_eq!(cards[1].battery, Some(60));
+        assert_eq!(cards[1].carrier, Some(true));
     }
 
     #[test]

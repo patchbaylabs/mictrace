@@ -10,25 +10,36 @@
 //! (`Vec`/`HashMap`) freely; the `mictrace-engine` no-alloc/no-unwrap rules
 //! are specific to the audio callback path and don't apply to this crate.
 //!
-//! Scope cuts (spec is normative; TODO M3.9 covers "peak/FD/silence kinds"
-//! specifically):
-//! - `AlertKind` includes `Battery`/`LowRf` per spec/04 §4.3's enum, but this
-//!   module only *evaluates* Peak/Fd/Silence — Battery/LowRf need
-//!   `TelemetrySample` (spec/04 §4.5), which doesn't land until M5.1. The
-//!   variants exist now so `AlertThresholds`/wire shapes don't need a
-//!   breaking change later, matching the "don't need a release to accept a
-//!   new class" spirit already used elsewhere in this codebase (e.g.
-//!   `mictrace_engine::fixture::Fixture::class`).
-//! - `likely_cause` is present on every `AlertEvent` (spec/04 §4.3) but is
-//!   always `Unknown` here: RF-correlation fusion (spec/08 §8.3) is
-//!   explicitly scoped as "the M3/M5 boundary" and needs telemetry types
-//!   that don't exist yet. "No telemetry bound -> `Unknown`" is spec's own
-//!   v1 default, so this is a real (if temporary) value, not a stub.
-//! - Per-group overrides are keyed by a placeholder [`GroupId`] the caller
-//!   supplies — the real `Group` entity lands in M5.9. `AlertConfig`'s
-//!   resolution order (channel override, then group override, then global)
-//!   is spec-correct today; wiring it to actual channel/group membership is
-//!   a later integration task.
+//! `Battery`/`LowRf` (TODO M5.5, spec/04 §4.3) are evaluated the same way,
+//! fed from a [`TelemetryReading`] (spec/04 §4.5's `TelemetrySample`,
+//! resolved to a channel by the server's telemetry poller) alongside each
+//! [`ChannelReading`] — see [`AlertEngine::evaluate`]'s Battery/LowRf blocks
+//! for the exact rules and the spec lines they cite. Unbound channels simply
+//! never get a `ChannelReading::telemetry` reading at all (spec/04 §4.5:
+//! "Unbound channels simply have no RF/battery/quality series or alerts"),
+//! so they never evaluate these two kinds — no separate "is this channel
+//! bound" check needed here.
+//!
+//! Scope cuts (spec is normative):
+//! - `likely_cause` RF-correlation fusion (TODO M5.6, spec/08 §8.3) is
+//!   implemented below (see [`AlertEngine::evaluate`]'s Fd-firing branch and
+//!   [`classify_window`]) — only [`AlertKind::Fd`] events are ever
+//!   classified away from `Unknown`. `Battery`/`LowRf` events always carry
+//!   `Unknown`: fusion classifies *other* kinds' events by correlating them
+//!   with RF, it doesn't classify RF events themselves (they describe the RF
+//!   link directly). `Peak`/`Silence` also always stay `Unknown` — spec/08
+//!   §8.3's rule fires "when an FD event (dropout, click burst, pumping)
+//!   fires", and `AlertKind::Fd` (formerly `Scp`) is exactly that: the fused
+//!   Tier-1 score (spec/02 §2.5) that rolls every audio-domain fault feature
+//!   (dropout, click burst, pumping, `mute_stuck`, ...) into one alert kind.
+//!   Peak/Silence are level-domain conditions, not FD events.
+//! - Per-group overrides are keyed by [`GroupId`] (now `crate::groups::
+//!   Group`'s real id, M5.9 — see that re-export's own doc comment).
+//!   `AlertConfig`'s resolution order (channel override, then group
+//!   override, then global) is spec-correct; the host resolves each
+//!   channel's live `group` via `crate::groups::group_for_channel` before
+//!   calling [`AlertConfig::thresholds_for`] (`mictrace-desktop`'s
+//!   `evaluate_alerts`).
 //! - `Acked`/`Dismissed`'s `by` field is a plain `String` (a display name)
 //!   rather than spec's `ClientName` — that type doesn't exist anywhere in
 //!   the codebase yet (it's introduced with M4's network/proto layer).
@@ -42,11 +53,15 @@ use mictrace_engine::meters::MeterFrame;
 
 pub use crate::patch::ChannelId;
 
-/// Placeholder key for per-group threshold overrides (spec/04 §4.3's
-/// `AlertConfig`). The real `Group` entity (spec/04 §4.1) lands in M5.9;
-/// until then callers that don't group channels can simply always pass
-/// `None` to [`AlertConfig::thresholds_for`].
-pub type GroupId = u32;
+/// Key for per-group threshold overrides (spec/04 §4.3's `AlertConfig`).
+/// Previously a placeholder `u32` alias defined right here (this module's
+/// doc comment used to read "the real `Group` entity lands in M5.9") — the
+/// real `crate::groups::Group` entity now exists (M5.9), so this just
+/// re-exports its id type, the same "placeholder promoted to the real
+/// thing" move `crate::mic_inventory::MicAssetId` made for
+/// `crate::marked_events` at M5.7. Callers that don't group a channel can
+/// still simply always pass `None` to [`AlertConfig::thresholds_for`].
+pub use crate::groups::GroupId;
 
 /// Samples since engine start — the same clock `mictrace_engine::replay`
 /// uses (spec/02 §2.3).
@@ -175,10 +190,42 @@ pub enum AlertError {
     NotActive(u64),
 }
 
+/// One channel's freshly resolved receiver telemetry for this evaluation
+/// call — the subset of spec/04 §4.5's `TelemetrySample` that Battery/LowRf
+/// evaluation needs (`quality`/`source_id`/`rx_channel` aren't consulted by
+/// any `AlertThresholds` field, so they stay out of this type; a caller
+/// already has the full `TelemetryUpdate` for anything else it needs). A
+/// per-field `None` means "this receiver protocol/reading doesn't report
+/// that metric this tick", not "channel unbound" — an unbound channel
+/// instead passes `ChannelReading::telemetry = None` entirely (spec/04
+/// §4.5's "Unbound channels simply have no RF/battery/quality series or
+/// alerts").
+#[derive(Debug, Clone, Copy)]
+pub struct TelemetryReading {
+    /// Percent, 0-100, normalized across protocols (spec/04 §4.5).
+    pub battery: Option<u8>,
+    /// RF antenna A signal strength, dBm (spec/04 §4.5).
+    pub rf_a_dbm: Option<i16>,
+    /// RF antenna B signal strength, dBm (spec/04 §4.5).
+    pub rf_b_dbm: Option<i16>,
+    /// Whether the receiver currently sees a carrier at all (spec/04 §4.5)
+    /// — unlike the two fields above this is never `Option`; every
+    /// `TelemetrySample`/`TelemetryUpdate` carries a real `bool` here.
+    pub carrier: bool,
+    /// Audio/RF quality, normalized 0-5 across protocols (spec/04 §4.5). Not
+    /// consulted by `AlertThresholds` (no spec'd numeric field for it, see
+    /// this struct's original doc note above), but RF-correlation fusion
+    /// (spec/08 §8.3: "either antenna below `rf_min_dbm` or quality drop")
+    /// reads it via [`classify_window`] — the one caller of this field.
+    pub quality: Option<u8>,
+}
+
 /// One evaluation cycle's input for one channel: whatever the host has
-/// freshly computed this call (a live `MeterFrame`, an FD score, or both —
-/// either may be `None` if that signal isn't available for this channel,
-/// e.g. no FD fusion running yet, per M3.6's own scope cut).
+/// freshly computed this call (a live `MeterFrame`, an FD score, resolved
+/// telemetry, or any subset of the three — each may be `None` if that
+/// signal isn't available for this channel, e.g. no FD fusion running yet
+/// (M3.6's own scope cut) or no receiver bound to this channel (spec/04
+/// §4.5)).
 #[derive(Debug, Clone, Copy)]
 pub struct ChannelReading {
     pub channel: ChannelId,
@@ -192,6 +239,9 @@ pub struct ChannelReading {
     pub meter: Option<MeterFrame>,
     /// FD fused score, `0.0..=100.0` (`mictrace_engine::fd::FdScore::score`).
     pub fd_score: Option<f32>,
+    /// This channel's resolved receiver telemetry this tick, if any is
+    /// bound (spec/04 §4.5) — drives `AlertKind::Battery`/`AlertKind::LowRf`.
+    pub telemetry: Option<TelemetryReading>,
 }
 
 /// `at - 10s .. at + 5s` (spec/04 §4.3), clamped to `0` so an alert in the
@@ -265,6 +315,100 @@ const FD_CLEAR_MARGIN: f32 = 5.0;
 const FD_CLEAR_HOLD_S: f32 = 2.0;
 const SILENCE_CLEAR_MARGIN_DB: f32 = 3.0;
 const SILENCE_CLEAR_HOLD_S: f32 = 1.0;
+// Telemetry-driven kinds poll at 500ms-1-4Hz (spec/04 §4.5), an order of
+// magnitude coarser than the audio-domain kinds above, so a slightly wider
+// clear margin/hold matters more here to avoid flapping on ordinary receiver
+// jitter -- still free constants pending calibration, same precedent as the
+// margins/holds above.
+const BATTERY_CLEAR_MARGIN_PCT: u8 = 5;
+const BATTERY_CLEAR_HOLD_S: f32 = 2.0;
+const RF_CLEAR_MARGIN_DBM: i16 = 5;
+const RF_CLEAR_HOLD_S: f32 = 2.0;
+
+// --- RF-correlation fusion (TODO M5.6, spec/08 §8.3) ------------------------
+
+/// spec/08 §8.3: "look up RF A/B and quality over the surrounding ±2 s".
+pub const RF_FUSION_WINDOW_S: f32 = 2.0;
+
+/// spec/08 §8.3's "quality drop" clause has no numeric threshold anywhere in
+/// spec (unlike `rf_min_dbm`, which is a real `AlertThresholds` field);
+/// `quality` is a receiver-normalized 0-5 scale (spec/04 §4.5) and this rule
+/// only needs "clearly bad", not an operator-tunable value, so this is a free
+/// constant — same precedent as `PEAK_CLEAR_MARGIN_DB` etc. above — rather
+/// than a new `AlertThresholds` field, which would mean wire/proto churn for
+/// a number nothing lets an operator configure.
+/// `mictrace_telemetry::mock::Effect::CarrierLoss` forces quality to 0 and
+/// `Effect::QualityTo` can set any 0-5 value directly; 1 reads as "badly
+/// degraded" without requiring a full carrier loss.
+const FUSION_QUALITY_DROP_MAX: u8 = 1;
+
+/// `RF_FUSION_WINDOW_S` converted to samples at `sample_rate`, rounded to
+/// the nearest sample.
+fn fusion_window_samples(sample_rate: u32) -> SampleTime {
+    (f64::from(sample_rate) * f64::from(RF_FUSION_WINDOW_S)).round() as SampleTime
+}
+
+/// spec/08 §8.3: only an FD event fuses with telemetry — see this module's
+/// top-of-file doc comment for why `Peak`/`Silence` (level-domain, not FD)
+/// and `Battery`/`LowRf` (the RF signal itself) are excluded.
+fn fusable(kind: AlertKind) -> bool {
+    matches!(kind, AlertKind::Fd)
+}
+
+/// spec/08 §8.3's per-sample "RF dip" test: either antenna below
+/// `rf_min_dbm`, a quality drop, or lost carrier.
+fn is_rf_dip(thresholds: &AlertThresholds, reading: &TelemetryReading) -> bool {
+    let worst_rf_dbm = [reading.rf_a_dbm, reading.rf_b_dbm]
+        .into_iter()
+        .flatten()
+        .min();
+    let rf_bad = worst_rf_dbm.is_some_and(|dbm| dbm < thresholds.rf_min_dbm);
+    let quality_bad = reading
+        .quality
+        .is_some_and(|q| q <= FUSION_QUALITY_DROP_MAX);
+    !reading.carrier || rf_bad || quality_bad
+}
+
+/// spec/08 §8.3's fusion rule, evaluated over one channel's retained
+/// telemetry samples inside a ±2 s window: any coincident dip ([`is_rf_dip`])
+/// anywhere in the window classifies `RfLink`; telemetry present throughout
+/// with no dip classifies `Hardware`; no telemetry at all in the window
+/// classifies `Unknown` ("No telemetry bound -> `Unknown`", spec/08 §8.3 —
+/// extended here to "no telemetry observed in the window", since a bound but
+/// silent/never-polled receiver is observationally identical).
+fn classify_window<'a>(
+    thresholds: &AlertThresholds,
+    samples: impl Iterator<Item = &'a TelemetryReading>,
+) -> LikelyCause {
+    let mut seen = false;
+    for reading in samples {
+        seen = true;
+        if is_rf_dip(thresholds, reading) {
+            return LikelyCause::RfLink;
+        }
+    }
+    if seen {
+        LikelyCause::Hardware
+    } else {
+        LikelyCause::Unknown
+    }
+}
+
+/// A still-open FD alert that didn't classify `RfLink` at raise time
+/// (backward lookback only) — tracked so a dip landing in the *forward* half
+/// of spec/08 §8.3's ±2 s window can still upgrade it
+/// ([`AlertEngine::advance_pending_fusion`]). Dropped once either a
+/// qualifying dip is seen (classification revises to `RfLink`) or
+/// `window_close` passes without one (classification stands as already set
+/// at raise time — this task's design brief: only upgrades toward `RfLink`
+/// are revised, not downgrades).
+#[derive(Debug, Clone, Copy)]
+struct PendingFusion {
+    event_id: u64,
+    channel: ChannelId,
+    window_start: SampleTime,
+    window_close: SampleTime,
+}
 
 /// Per-channel/per-kind threshold evaluation, hysteresis, and the
 /// `Active -> Acked|Dismissed -> Cleared` lifecycle (spec/04 §4.3).
@@ -277,6 +421,20 @@ pub struct AlertEngine {
     open: HashMap<(ChannelId, AlertKind), usize>,
     /// Full history, insertion order; an event's `id` is its index.
     events: Vec<AlertEvent>,
+    /// Per-channel retained telemetry, oldest-first, pruned to the last
+    /// `RF_FUSION_WINDOW_S` on every push (TODO M5.6, spec/08 §8.3) — the
+    /// backward half of the fusion window an Fd event classifies from at
+    /// raise time.
+    telemetry_ring: HashMap<ChannelId, Vec<(SampleTime, TelemetryReading)>>,
+    /// FD events still eligible for a forward-window upgrade to `RfLink`.
+    pending_fusion: Vec<PendingFusion>,
+    /// Events whose `likely_cause` was just revised, awaiting
+    /// [`AlertEngine::drain_cause_revisions`].
+    revisions: Vec<AlertEvent>,
+    /// Per-`(channel, kind)` dismissal tally (TODO M5.13, spec/08 §8.5) —
+    /// see this file's "Threshold suggestions" section below for the full
+    /// design.
+    dismissal_counts: HashMap<(ChannelId, AlertKind), u32>,
 }
 
 impl AlertEngine {
@@ -287,6 +445,10 @@ impl AlertEngine {
             hysteresis: HashMap::new(),
             open: HashMap::new(),
             events: Vec::new(),
+            telemetry_ring: HashMap::new(),
+            pending_fusion: Vec::new(),
+            revisions: Vec::new(),
+            dismissal_counts: HashMap::new(),
         }
     }
 
@@ -326,6 +488,18 @@ impl AlertEngine {
         let thresholds = self.config.thresholds_for(reading.channel, reading.group);
         let mut fired = Vec::new();
 
+        // Fusion bookkeeping (TODO M5.6, spec/08 §8.3): recorded before any
+        // kind evaluates below so a dip landing in *this exact* reading is
+        // already visible to an Fd alert that fires this same call (a
+        // coincident dip and dropout in the same tick must classify
+        // `RfLink` immediately, not on the next call), and so any FD event
+        // still awaiting a forward-window upgrade
+        // (`self.pending_fusion`) gets checked against the freshest sample.
+        if let Some(telemetry) = reading.telemetry {
+            self.push_telemetry_sample(reading.channel, reading.at, telemetry);
+        }
+        self.advance_pending_fusion(reading.channel, reading.at, thresholds);
+
         if let Some(meter) = reading.meter {
             if let Some(e) = self.step_kind(
                 reading.channel,
@@ -337,6 +511,7 @@ impl AlertEngine {
                 meter.peak_db < thresholds.peak_dbfs - PEAK_CLEAR_MARGIN_DB,
                 0.0,
                 PEAK_CLEAR_HOLD_S,
+                thresholds,
             ) {
                 fired.push(e);
             }
@@ -351,6 +526,7 @@ impl AlertEngine {
                 meter.rms_db > thresholds.silence_dbfs + SILENCE_CLEAR_MARGIN_DB,
                 f32::from(thresholds.silence_hold_s),
                 SILENCE_CLEAR_HOLD_S,
+                thresholds,
             ) {
                 fired.push(e);
             }
@@ -368,8 +544,87 @@ impl AlertEngine {
                 score < threshold - FD_CLEAR_MARGIN,
                 0.0,
                 FD_CLEAR_HOLD_S,
+                thresholds,
             ) {
                 fired.push(e);
+            }
+        }
+
+        if let Some(telemetry) = reading.telemetry {
+            // `AlertKind::Battery`, spec/04 §4.3: `battery_min: u8 // default
+            // 20% (or bars, per receiver scale)`. A `None` reading (this
+            // protocol/tick didn't report battery) is skipped entirely
+            // rather than treated as bad or good -- "battery unknown never
+            // alerts", and it also leaves the hysteresis dwell exactly
+            // where it was rather than resetting it on a momentary gap.
+            if let Some(battery) = telemetry.battery {
+                if let Some(e) = self.step_kind(
+                    reading.channel,
+                    AlertKind::Battery,
+                    reading.at,
+                    reading.dt_s,
+                    f32::from(battery),
+                    battery < thresholds.battery_min,
+                    battery
+                        >= thresholds
+                            .battery_min
+                            .saturating_add(BATTERY_CLEAR_MARGIN_PCT),
+                    0.0,
+                    BATTERY_CLEAR_HOLD_S,
+                    thresholds,
+                ) {
+                    fired.push(e);
+                }
+            }
+
+            // `AlertKind::LowRf`, spec/04 §4.3: `rf_min_dbm: i16 // default
+            // -85`. spec/08 §8.3's RF-correlation-fusion rule reads "**RF
+            // dip coincident** (either antenna below `rf_min_dbm` or
+            // quality drop)" -- reused here as the direct threshold test:
+            // "either" is worst-antenna-below-threshold, not
+            // best-antenna (a diversity receiver picking its stronger
+            // antenna doesn't mean a weak one isn't itself a real problem
+            // worth surfacing). `quality` isn't part of `AlertThresholds`
+            // (no spec'd threshold field for it), so it isn't consulted
+            // here.
+            //
+            // Carrier loss: neither spec/04 §4.3 nor spec/08 §8.3 assigns
+            // `carrier: false` to a specific `AlertKind` -- per this task's
+            // design brief, it contributes to `LowRf`: a lost carrier is a
+            // strictly worse condition than a merely-weak one, and RF is
+            // the only kind spec's telemetry model connects to a carrier
+            // signal at all.
+            let worst_rf_dbm: Option<i16> = [telemetry.rf_a_dbm, telemetry.rf_b_dbm]
+                .into_iter()
+                .flatten()
+                .min();
+            // Only evaluate when there's actually a signal to evaluate:
+            // either an antenna reading, or an explicit carrier-loss flag.
+            // A channel whose protocol reports neither (carrier `true` with
+            // both antennas `None`) has nothing to test, same "skip rather
+            // than guess" rule the battery branch above follows.
+            if !telemetry.carrier || worst_rf_dbm.is_some() {
+                let raw_bad = !telemetry.carrier
+                    || worst_rf_dbm.is_some_and(|dbm| dbm < thresholds.rf_min_dbm);
+                let raw_fine = telemetry.carrier
+                    && worst_rf_dbm.is_none_or(|dbm| {
+                        dbm >= thresholds.rf_min_dbm.saturating_add(RF_CLEAR_MARGIN_DBM)
+                    });
+                let value = worst_rf_dbm.map_or(f32::NEG_INFINITY, f32::from);
+                if let Some(e) = self.step_kind(
+                    reading.channel,
+                    AlertKind::LowRf,
+                    reading.at,
+                    reading.dt_s,
+                    value,
+                    raw_bad,
+                    raw_fine,
+                    0.0,
+                    RF_CLEAR_HOLD_S,
+                    thresholds,
+                ) {
+                    fired.push(e);
+                }
             }
         }
 
@@ -388,6 +643,7 @@ impl AlertEngine {
         raw_fine: bool,
         trigger_hold_s: f32,
         clear_hold_s: f32,
+        thresholds: AlertThresholds,
     ) -> Option<AlertEvent> {
         let key = (channel, kind);
         let hysteresis = self.hysteresis.entry(key).or_insert_with(Hysteresis::new);
@@ -396,6 +652,15 @@ impl AlertEngine {
 
         if !was_active && now_active {
             let id = self.events.len() as u64;
+            // RF-correlation fusion (TODO M5.6, spec/08 §8.3): classified
+            // from the backward half of the ±2 s window at raise time;
+            // `Battery`/`LowRf`/`Peak`/`Silence` events (`fusable` is
+            // `false`) stay `Unknown`, spec's own v1 default.
+            let likely_cause = if fusable(kind) {
+                self.classify_and_register_pending(id, channel, at, thresholds)
+            } else {
+                LikelyCause::Unknown
+            };
             let event = AlertEvent {
                 id,
                 kind,
@@ -403,7 +668,7 @@ impl AlertEngine {
                 at,
                 value,
                 replay_range: replay_range(at, self.sample_rate),
-                likely_cause: LikelyCause::Unknown,
+                likely_cause,
                 status: AlertStatus::Active,
             };
             self.events.push(event.clone());
@@ -423,6 +688,124 @@ impl AlertEngine {
         None
     }
 
+    /// Appends this tick's telemetry to `channel`'s ring, pruned to the
+    /// backward half of spec/08 §8.3's ±2 s fusion window (older samples can
+    /// never be part of a *future* Fd event's lookback, so they're dropped
+    /// eagerly rather than left to grow unbounded — this crate does ordinary
+    /// allocation, but "ordinary" doesn't mean "unbounded").
+    fn push_telemetry_sample(
+        &mut self,
+        channel: ChannelId,
+        at: SampleTime,
+        reading: TelemetryReading,
+    ) {
+        let window = fusion_window_samples(self.sample_rate);
+        let ring = self.telemetry_ring.entry(channel).or_default();
+        ring.push((at, reading));
+        let cutoff = at.saturating_sub(window);
+        ring.retain(|(t, _)| *t >= cutoff);
+    }
+
+    /// The backward-lookback classification for a freshly-firing Fd event
+    /// (spec/08 §8.3), and — if that didn't already resolve `RfLink` —
+    /// registers the event as [`PendingFusion`] so a dip landing in the
+    /// forward half of the window can still upgrade it
+    /// ([`Self::advance_pending_fusion`]).
+    fn classify_and_register_pending(
+        &mut self,
+        event_id: u64,
+        channel: ChannelId,
+        at: SampleTime,
+        thresholds: AlertThresholds,
+    ) -> LikelyCause {
+        let window = fusion_window_samples(self.sample_rate);
+        let window_start = at.saturating_sub(window);
+        let cause = {
+            let ring = self.telemetry_ring.get(&channel);
+            classify_window(
+                &thresholds,
+                ring.into_iter()
+                    .flatten()
+                    .filter(|(t, _)| *t >= window_start && *t <= at)
+                    .map(|(_, r)| r),
+            )
+        };
+        if cause != LikelyCause::RfLink {
+            self.pending_fusion.push(PendingFusion {
+                event_id,
+                channel,
+                window_start,
+                window_close: at.saturating_add(window),
+            });
+        }
+        cause
+    }
+
+    /// Re-checks every still-pending Fd event on `channel` against its
+    /// window as of `at` (spec/08 §8.3, TODO M5.6): a qualifying dip
+    /// anywhere in `[window_start, min(at, window_close)]` revises the
+    /// event's `likely_cause` to `RfLink` (queued for
+    /// [`Self::drain_cause_revisions`]) and drops it from `pending_fusion`;
+    /// otherwise, once `at` passes `window_close` without one, the event is
+    /// dropped unchanged — the classification already set at raise time
+    /// stands (only upgrades toward `RfLink` are revised, never downgrades;
+    /// see [`PendingFusion`]'s doc comment).
+    fn advance_pending_fusion(
+        &mut self,
+        channel: ChannelId,
+        at: SampleTime,
+        thresholds: AlertThresholds,
+    ) {
+        if self.pending_fusion.iter().all(|p| p.channel != channel) {
+            return;
+        }
+        let ring = self
+            .telemetry_ring
+            .get(&channel)
+            .cloned()
+            .unwrap_or_default();
+        let mut to_revise = Vec::new();
+        let mut still_pending = Vec::with_capacity(self.pending_fusion.len());
+        for pending in self.pending_fusion.drain(..) {
+            if pending.channel != channel {
+                still_pending.push(pending);
+                continue;
+            }
+            let end = at.min(pending.window_close);
+            let cause = classify_window(
+                &thresholds,
+                ring.iter()
+                    .filter(|(t, _)| *t >= pending.window_start && *t <= end)
+                    .map(|(_, r)| r),
+            );
+            if cause == LikelyCause::RfLink {
+                to_revise.push(pending.event_id);
+            } else if at < pending.window_close {
+                still_pending.push(pending);
+            }
+        }
+        self.pending_fusion = still_pending;
+        for id in to_revise {
+            if let Some(event) = self.events.get_mut(id as usize) {
+                if event.likely_cause != LikelyCause::RfLink {
+                    event.likely_cause = LikelyCause::RfLink;
+                    self.revisions.push(event.clone());
+                }
+            }
+        }
+    }
+
+    /// Drains any `AlertEvent`s whose `likely_cause` was just revised to
+    /// `RfLink` by [`Self::advance_pending_fusion`] (TODO M5.6, spec/08
+    /// §8.3) — the revision must reach clients the same way a fresh fire or
+    /// a clear does, so the host broadcasts each of these as a
+    /// `DeltaPayload::AlertUpdated`, exactly like `evaluate`'s own
+    /// newly-fired return value. Call once per evaluation pass, after every
+    /// channel's `evaluate()` this cycle.
+    pub fn drain_cause_revisions(&mut self) -> Vec<AlertEvent> {
+        std::mem::take(&mut self.revisions)
+    }
+
     /// `Active -> Acked { by }`. Errors if the alert doesn't exist or isn't
     /// currently `Active`.
     pub fn ack(&mut self, id: u64, by: impl Into<String>) -> Result<(), AlertError> {
@@ -430,9 +813,20 @@ impl AlertEngine {
     }
 
     /// `Active -> Dismissed { by }`. Errors if the alert doesn't exist or
-    /// isn't currently `Active`.
+    /// isn't currently `Active`. Also ticks this `(channel, kind)`'s
+    /// dismissal tally (TODO M5.13, spec/08 §8.5) — *only* on a dismiss that
+    /// actually took effect (the `?` below), so a stale double-click on an
+    /// already-resolved alert (`AlertError::NotActive`) never inflates the
+    /// count.
     pub fn dismiss(&mut self, id: u64, by: impl Into<String>) -> Result<(), AlertError> {
-        self.transition(id, AlertStatus::Dismissed { by: by.into() })
+        self.transition(id, AlertStatus::Dismissed { by: by.into() })?;
+        if let Some(event) = self.events.get(id as usize) {
+            *self
+                .dismissal_counts
+                .entry((event.channel, event.kind))
+                .or_insert(0) += 1;
+        }
+        Ok(())
     }
 
     fn transition(&mut self, id: u64, new_status: AlertStatus) -> Result<(), AlertError> {
@@ -446,6 +840,193 @@ impl AlertEngine {
         event.status = new_status;
         Ok(())
     }
+
+    // --- Threshold suggestions from dismissal counts (TODO M5.13, spec/08
+    // §8.5) ------------------------------------------------------------
+
+    /// Every `(channel, kind)` whose dismissal tally has reached
+    /// `rule.dismiss_threshold` (spec/08 §8.5), sorted by channel then kind
+    /// for a stable render order (the backing `HashMap` iterates in
+    /// arbitrary order). `group_for_channel` resolves each channel's group
+    /// the same way `evaluate`'s own caller already does for
+    /// `ChannelReading::group` (`mictrace_core::groups::group_for_channel`
+    /// against the live group list) — passed in rather than assumed, since
+    /// this crate has no channel/group topology of its own.
+    pub fn threshold_suggestions(
+        &self,
+        rule: SuggestionRule,
+        group_for_channel: impl Fn(ChannelId) -> Option<GroupId>,
+    ) -> Vec<ThresholdSuggestion> {
+        let mut out: Vec<ThresholdSuggestion> = self
+            .dismissal_counts
+            .iter()
+            .filter(|(_, &count)| count >= rule.dismiss_threshold)
+            .map(|(&(channel, kind), &dismiss_count)| {
+                let current = self
+                    .config
+                    .thresholds_for(channel, group_for_channel(channel));
+                ThresholdSuggestion {
+                    channel,
+                    kind,
+                    dismiss_count,
+                    suggested: raise_threshold(current, kind),
+                }
+            })
+            .collect();
+        out.sort_by_key(|s| (s.channel, kind_sort_key(s.kind)));
+        out
+    }
+
+    /// Applies `suggestion`: writes its `suggested` thresholds into
+    /// `AlertConfig::channel_overrides` for `suggestion.channel` — the
+    /// existing per-channel override plumbing (spec/04 §4.1's
+    /// `alert_overrides: AlertThresholds?`), no new threshold system — then
+    /// [`Self::acknowledge_suggestion`]s it so the same `(channel, kind)`
+    /// doesn't immediately re-suggest off the tally that just triggered it.
+    pub fn apply_threshold_suggestion(&mut self, suggestion: &ThresholdSuggestion) {
+        self.config
+            .channel_overrides
+            .insert(suggestion.channel, suggestion.suggested);
+        self.acknowledge_suggestion(suggestion.channel, suggestion.kind);
+    }
+
+    /// Clears one `(channel, kind)`'s dismissal tally without applying
+    /// anything — the suggestion banner's "not now" affordance. Either way
+    /// (applied or waved off), a fresh `rule.dismiss_threshold` count of
+    /// *new* dismissals is required before this key suggests again, so a
+    /// tech isn't re-prompted on every subsequent dismissal once they've
+    /// already answered once.
+    pub fn acknowledge_suggestion(&mut self, channel: ChannelId, kind: AlertKind) {
+        self.dismissal_counts.remove(&(channel, kind));
+    }
+
+    /// Raw dismissal tally for one `(channel, kind)`, for callers/tests that
+    /// want the count without waiting for it to cross `rule.dismiss_threshold`.
+    pub fn dismissal_count(&self, channel: ChannelId, kind: AlertKind) -> u32 {
+        self.dismissal_counts
+            .get(&(channel, kind))
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+/// spec/08 §8.5: "Dismissal counts also drive local per-channel/per-venue
+/// threshold suggestions ('12 silence alerts dismissed on ch 40-48 — raise
+/// the threshold?')." Spec gives a worked example but — unlike spec/04
+/// §4.7's marked-incident `IncidentRule` (3 within 14 days) — no numeric
+/// trigger rule, so `dismiss_threshold` is a free, documented constant, same
+/// precedent as the hysteresis clear-margins above. Dismissal counts are
+/// cumulative for the life of the engine rather than windowed/decayed:
+/// nothing in §8.5 mentions a window the way §4.7 does, so there's no spec'd
+/// decay rule to implement.
+///
+/// "local" (spec/08 §8.5's own word, elaborated by §8.6's no-WAN/
+/// no-telemetry principle): counts and suggestions never leave this
+/// `AlertEngine`. They're not part of `AlertEvent` (never broadcast to
+/// clients as a `StateDelta`) and never written to the project file —
+/// exactly the "session-scoped, starts fresh each session" lifecycle
+/// `mictrace-desktop`'s `Session::alert_engine` field itself already
+/// documents for the rest of this engine's state.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SuggestionRule {
+    pub dismiss_threshold: u32,
+}
+
+impl Default for SuggestionRule {
+    fn default() -> Self {
+        Self {
+            dismiss_threshold: 5,
+        }
+    }
+}
+
+/// One `(channel, kind)`'s raised-threshold suggestion (spec/08 §8.5),
+/// ready to render or apply ([`AlertEngine::apply_threshold_suggestion`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ThresholdSuggestion {
+    pub channel: ChannelId,
+    pub kind: AlertKind,
+    pub dismiss_count: u32,
+    /// The channel's currently *effective* thresholds
+    /// (`AlertConfig::thresholds_for`: channel override, else group, else
+    /// global) with `kind`'s own field raised one step
+    /// ([`raise_threshold`]) — every other field is left exactly as it
+    /// resolved, so applying this doesn't silently reset thresholds the
+    /// channel had no complaints about.
+    pub suggested: AlertThresholds,
+}
+
+impl ThresholdSuggestion {
+    /// Rendered text in spec/08 §8.5's own worked-example style: "12
+    /// silence alerts dismissed on ch 41 — raise the threshold to -63.0
+    /// dBFS?" (`channel` is spec's 1-indexed display convention, matching
+    /// every other channel label in this codebase).
+    pub fn message(&self) -> String {
+        format!(
+            "{count} {kind} alert{plural} dismissed on ch {channel} — raise the threshold to {value}?",
+            count = self.dismiss_count,
+            kind = kind_message_label(self.kind),
+            plural = if self.dismiss_count == 1 { "" } else { "s" },
+            channel = self.channel + 1,
+            value = suggested_value_label(self.kind, self.suggested),
+        )
+    }
+}
+
+/// Sort key matching `AlertKind`'s own declaration order — the enum isn't
+/// `Ord` (nothing else needs it to be), so [`AlertEngine::threshold_
+/// suggestions`] maps through this rather than deriving `Ord` just for one
+/// caller.
+fn kind_sort_key(kind: AlertKind) -> u8 {
+    match kind {
+        AlertKind::Peak => 0,
+        AlertKind::Fd => 1,
+        AlertKind::Silence => 2,
+        AlertKind::Battery => 3,
+        AlertKind::LowRf => 4,
+    }
+}
+
+fn kind_message_label(kind: AlertKind) -> &'static str {
+    match kind {
+        AlertKind::Peak => "peak",
+        AlertKind::Fd => "FD",
+        AlertKind::Silence => "silence",
+        AlertKind::Battery => "battery",
+        AlertKind::LowRf => "RF",
+    }
+}
+
+fn suggested_value_label(kind: AlertKind, thresholds: AlertThresholds) -> String {
+    match kind {
+        AlertKind::Peak => format!("{:.1} dBFS", thresholds.peak_dbfs),
+        AlertKind::Silence => format!("{:.1} dBFS", thresholds.silence_dbfs),
+        AlertKind::Fd => format!("{}", thresholds.fd_score),
+        AlertKind::Battery => format!("{}%", thresholds.battery_min),
+        AlertKind::LowRf => format!("{} dBm", thresholds.rf_min_dbm),
+    }
+}
+
+/// spec/08 §8.5's "raise the threshold": makes `kind`'s evaluation less
+/// sensitive by one step, in whichever direction moves its firing boundary
+/// away from the alarm condition (spec never gives a step size). Reuses
+/// this module's own hysteresis clear-margin constants
+/// (`PEAK_CLEAR_MARGIN_DB` etc.) as that step — each already represents
+/// "one meaningful step" for its kind (the margin an alert must recover
+/// past before it clears), so this borrows that magnitude rather than
+/// inventing a second, unrelated free constant per kind.
+fn raise_threshold(current: AlertThresholds, kind: AlertKind) -> AlertThresholds {
+    let mut t = current;
+    match kind {
+        AlertKind::Peak => t.peak_dbfs += PEAK_CLEAR_MARGIN_DB,
+        AlertKind::Silence => t.silence_dbfs -= SILENCE_CLEAR_MARGIN_DB,
+        AlertKind::Fd => t.fd_score = t.fd_score.saturating_add(FD_CLEAR_MARGIN as u8),
+        AlertKind::Battery => {
+            t.battery_min = t.battery_min.saturating_sub(BATTERY_CLEAR_MARGIN_PCT)
+        }
+        AlertKind::LowRf => t.rf_min_dbm = t.rf_min_dbm.saturating_sub(RF_CLEAR_MARGIN_DBM),
+    }
+    t
 }
 
 #[cfg(test)]
@@ -469,6 +1050,49 @@ mod tests {
             dt_s,
             meter: Some(meter),
             fd_score: None,
+            telemetry: None,
+        }
+    }
+
+    fn telemetry(
+        battery: Option<u8>,
+        rf_a_dbm: Option<i16>,
+        rf_b_dbm: Option<i16>,
+        carrier: bool,
+    ) -> TelemetryReading {
+        telemetry_with_quality(battery, rf_a_dbm, rf_b_dbm, carrier, None)
+    }
+
+    fn telemetry_with_quality(
+        battery: Option<u8>,
+        rf_a_dbm: Option<i16>,
+        rf_b_dbm: Option<i16>,
+        carrier: bool,
+        quality: Option<u8>,
+    ) -> TelemetryReading {
+        TelemetryReading {
+            battery,
+            rf_a_dbm,
+            rf_b_dbm,
+            carrier,
+            quality,
+        }
+    }
+
+    fn telemetry_reading(
+        channel: ChannelId,
+        at: SampleTime,
+        dt_s: f32,
+        telemetry: TelemetryReading,
+    ) -> ChannelReading {
+        ChannelReading {
+            channel,
+            group: None,
+            at,
+            dt_s,
+            meter: None,
+            fd_score: None,
+            telemetry: Some(telemetry),
         }
     }
 
@@ -661,8 +1285,196 @@ mod tests {
             dt_s: 0.1,
             meter: None,
             fd_score: None,
+            telemetry: None,
         };
         assert!(engine.evaluate(&r).is_empty());
+    }
+
+    #[test]
+    fn battery_alert_fires_immediately_on_threshold_cross() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        let r = telemetry_reading(1, 0, 0.1, telemetry(Some(15), None, None, true));
+        let fired = engine.evaluate(&r);
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].kind, AlertKind::Battery);
+        assert_eq!(fired[0].status, AlertStatus::Active);
+        assert_eq!(fired[0].value, 15.0);
+        assert_eq!(fired[0].likely_cause, LikelyCause::Unknown);
+    }
+
+    #[test]
+    fn battery_alert_does_not_flap_while_recovered_reading_is_still_in_the_dead_band() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        let fired = engine.evaluate(&telemetry_reading(
+            1,
+            0,
+            0.1,
+            telemetry(Some(15), None, None, true),
+        ));
+        let id = fired[0].id;
+
+        // 22% is back above the 20% trigger threshold but still short of the
+        // clear margin (20 + 5 = 25) -- must not clear.
+        let fired = engine.evaluate(&telemetry_reading(
+            1,
+            48_000,
+            1.0,
+            telemetry(Some(22), None, None, true),
+        ));
+        assert!(fired.is_empty());
+        assert_eq!(engine.event(id).unwrap().status, AlertStatus::Active);
+    }
+
+    #[test]
+    fn battery_alert_clears_after_sustained_recovery_past_the_margin() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        let fired = engine.evaluate(&telemetry_reading(
+            1,
+            0,
+            0.1,
+            telemetry(Some(15), None, None, true),
+        ));
+        let id = fired[0].id;
+
+        // Past the clear margin (25%), but needs to hold for
+        // BATTERY_CLEAR_HOLD_S (2s) first.
+        engine.evaluate(&telemetry_reading(
+            1,
+            48_000,
+            1.0,
+            telemetry(Some(90), None, None, true),
+        ));
+        assert_eq!(engine.event(id).unwrap().status, AlertStatus::Active);
+
+        engine.evaluate(&telemetry_reading(
+            1,
+            96_000,
+            1.5,
+            telemetry(Some(90), None, None, true),
+        ));
+        assert_eq!(engine.event(id).unwrap().status, AlertStatus::Cleared);
+    }
+
+    #[test]
+    fn battery_unknown_never_alerts() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        // `battery: None` (this protocol/tick didn't report it) alongside an
+        // otherwise-healthy RF reading -- must not raise `Battery`, and must
+        // not synthesize a fake 0%.
+        let r = telemetry_reading(1, 0, 0.1, telemetry(None, Some(-40), Some(-40), true));
+        assert!(engine.evaluate(&r).is_empty());
+    }
+
+    #[test]
+    fn lowrf_alert_fires_when_either_antenna_dips_below_threshold() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        // Antenna A is well below -85 dBm even though B is strong -- "either
+        // antenna below rf_min_dbm" (spec/08 §8.3) fires on the worse one.
+        let r = telemetry_reading(1, 0, 0.1, telemetry(None, Some(-95), Some(-40), true));
+        let fired = engine.evaluate(&r);
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].kind, AlertKind::LowRf);
+        assert_eq!(fired[0].value, -95.0);
+    }
+
+    #[test]
+    fn lowrf_alert_clears_once_both_antennas_recover_past_the_margin_and_hold() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        let fired = engine.evaluate(&telemetry_reading(
+            1,
+            0,
+            0.1,
+            telemetry(None, Some(-95), Some(-40), true),
+        ));
+        let id = fired[0].id;
+
+        // -80 is still inside the dead band (threshold -85, margin 5 -> -80
+        // is the boundary, not past it) -- must not clear yet.
+        engine.evaluate(&telemetry_reading(
+            1,
+            48_000,
+            1.0,
+            telemetry(None, Some(-79), Some(-40), true),
+        ));
+        assert_eq!(engine.event(id).unwrap().status, AlertStatus::Active);
+
+        engine.evaluate(&telemetry_reading(
+            1,
+            96_000,
+            1.5,
+            telemetry(None, Some(-70), Some(-40), true),
+        ));
+        assert_eq!(engine.event(id).unwrap().status, AlertStatus::Cleared);
+    }
+
+    #[test]
+    fn lowrf_alert_fires_on_carrier_loss_even_with_strong_antenna_readings() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        let r = telemetry_reading(1, 0, 0.1, telemetry(None, Some(-40), Some(-40), false));
+        let fired = engine.evaluate(&r);
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].kind, AlertKind::LowRf);
+
+        // Carrier returns and antennas stay strong, held past
+        // RF_CLEAR_HOLD_S -- clears.
+        let id = fired[0].id;
+        engine.evaluate(&telemetry_reading(
+            1,
+            48_000,
+            1.0,
+            telemetry(None, Some(-40), Some(-40), true),
+        ));
+        engine.evaluate(&telemetry_reading(
+            1,
+            96_000,
+            1.5,
+            telemetry(None, Some(-40), Some(-40), true),
+        ));
+        assert_eq!(engine.event(id).unwrap().status, AlertStatus::Cleared);
+    }
+
+    #[test]
+    fn lowrf_produces_no_alert_when_carrier_present_and_no_antenna_reading_at_all() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        // Carrier true, no rf_a/rf_b reported by this protocol -- nothing to
+        // evaluate, must not fire (and must not fabricate a value).
+        let r = telemetry_reading(1, 0, 0.1, telemetry(Some(80), None, None, true));
+        assert!(engine.evaluate(&r).is_empty());
+    }
+
+    #[test]
+    fn telemetry_alerts_respect_per_channel_threshold_overrides() {
+        let mut config = AlertConfig::default();
+        config.channel_overrides.insert(
+            2,
+            AlertThresholds {
+                battery_min: 50,
+                rf_min_dbm: -60,
+                ..AlertThresholds::default()
+            },
+        );
+        let mut engine = AlertEngine::new(48_000, config);
+
+        // Channel 2's override (battery_min 50) fires at 40%, which is
+        // above the global default (20%).
+        let fired = engine.evaluate(&telemetry_reading(
+            2,
+            0,
+            0.1,
+            telemetry(Some(40), None, None, true),
+        ));
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].kind, AlertKind::Battery);
+
+        // Channel 3 has no override -- same 40% reading is fine against the
+        // global 20% default.
+        let fired = engine.evaluate(&telemetry_reading(
+            3,
+            0,
+            0.1,
+            telemetry(Some(40), None, None, true),
+        ));
+        assert!(fired.is_empty());
     }
 
     #[test]
@@ -762,5 +1574,437 @@ mod tests {
         engine.evaluate(&reading(1, 48_000, 1.0, meter(-10.0, -10.0)));
         engine.evaluate(&reading(1, 96_000, 1.5, meter(-10.0, -10.0)));
         assert!(!engine.open_events().any(|e| e.id == id));
+    }
+
+    // --- TODO M5.6: RF-correlation fusion (spec/08 §8.3) --------------------
+
+    fn fd_reading(
+        channel: ChannelId,
+        at: SampleTime,
+        dt_s: f32,
+        fd_score: f32,
+        telemetry: Option<TelemetryReading>,
+    ) -> ChannelReading {
+        ChannelReading {
+            channel,
+            group: None,
+            at,
+            dt_s,
+            meter: None,
+            fd_score: Some(fd_score),
+            telemetry,
+        }
+    }
+
+    /// Well below the default `rf_min_dbm` (-85) on both antennas.
+    fn dipped_telemetry() -> TelemetryReading {
+        telemetry(Some(90), Some(-95), Some(-98), true)
+    }
+
+    /// Comfortably above the default `rf_min_dbm`, carrier locked.
+    fn healthy_telemetry() -> TelemetryReading {
+        telemetry(Some(90), Some(-45), Some(-48), true)
+    }
+
+    /// The gate test's first half (TODO M5.6, spec/08 §8.3, TODO.md's own
+    /// wording: "scripted mock dip ... → classification"): an FD event
+    /// firing in the same tick as a qualifying RF dip classifies `RfLink`
+    /// immediately, no forward-window wait needed. `mictrace_server::net::
+    /// telemetry_poller`'s own tests exercise this same rule end-to-end
+    /// through the real `mictrace_telemetry::mock` scripting machinery
+    /// (`fusion_end_to_end_scripted_mock_rf_dip_classifies_rflink`) — this
+    /// is the pure-core half, preferred per this task's design brief.
+    #[test]
+    fn fd_fusion_classifies_rflink_when_a_dip_coincides_with_the_firing_tick() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        // A dip this deep also crosses `LowRf`'s own threshold in the same
+        // tick (expected, unrelated to fusion) -- find the `Fd` event
+        // specifically rather than assuming it's the only one that fired.
+        let fired = engine.evaluate(&fd_reading(1, 0, 0.1, 75.0, Some(dipped_telemetry())));
+        let fd_event = fired
+            .iter()
+            .find(|e| e.kind == AlertKind::Fd)
+            .expect("Fd alert must fire");
+        assert_eq!(fd_event.likely_cause, LikelyCause::RfLink);
+    }
+
+    /// The gate test's second half ("... vs. fixture dropout → both
+    /// classifications"): an FD event firing with solid, healthy telemetry
+    /// through the window classifies `Hardware` — point the tech at the mic,
+    /// not the RF. Mirrored end-to-end in `telemetry_poller`'s
+    /// `fusion_end_to_end_scripted_mock_healthy_rf_classifies_hardware`.
+    #[test]
+    fn fd_fusion_classifies_hardware_when_rf_is_solid_through_the_window() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        let fired = engine.evaluate(&fd_reading(1, 0, 0.1, 75.0, Some(healthy_telemetry())));
+        assert_eq!(fired[0].likely_cause, LikelyCause::Hardware);
+    }
+
+    /// spec/08 §8.3: "No telemetry bound -> `Unknown`" (v1's existing
+    /// default, preserved by fusion rather than replaced).
+    #[test]
+    fn fd_fusion_classifies_unknown_when_no_telemetry_is_bound() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        let fired = engine.evaluate(&fd_reading(1, 0, 0.1, 75.0, None));
+        assert_eq!(fired[0].likely_cause, LikelyCause::Unknown);
+    }
+
+    /// A dip more than 2s before the firing tick must not count — it's
+    /// pruned from the ring before the backward lookback even runs, so the
+    /// event classifies from the healthy telemetry that *is* still in
+    /// range, same as if the old dip had never happened.
+    #[test]
+    fn fd_fusion_dip_just_outside_the_backward_window_does_not_classify_rflink() {
+        let sample_rate = 48_000u32;
+        let window = u64::from(sample_rate) * 2;
+        let mut engine = AlertEngine::new(sample_rate, AlertConfig::default());
+
+        // A dip at t=0; the eventual raise is 1 sample more than 2s later.
+        engine.evaluate(&telemetry_reading(1, 0, 0.1, dipped_telemetry()));
+        let raise_at = window + 1;
+        let fired = engine.evaluate(&fd_reading(
+            1,
+            raise_at,
+            1.0,
+            75.0,
+            Some(healthy_telemetry()),
+        ));
+        assert_eq!(fired.len(), 1);
+        assert_eq!(
+            fired[0].likely_cause,
+            LikelyCause::Hardware,
+            "a dip just outside the ±2s window must not classify RfLink"
+        );
+    }
+
+    /// spec/08 §8.3's window "surrounds" the event — this task's design
+    /// brief extends that forward: an event raised `Hardware` from a
+    /// backward-only lookback can still upgrade to `RfLink` if a dip lands
+    /// within the forward 2s, and the revision must be drainable
+    /// (`drain_cause_revisions`) the same way a fresh fire is, so the host
+    /// can broadcast it to clients (`AlertUpdated`).
+    #[test]
+    fn fd_fusion_upgrades_to_rflink_when_a_dip_lands_within_the_forward_window() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        let fired = engine.evaluate(&fd_reading(1, 0, 0.1, 75.0, Some(healthy_telemetry())));
+        let id = fired[0].id;
+        assert_eq!(fired[0].likely_cause, LikelyCause::Hardware);
+        assert!(engine.drain_cause_revisions().is_empty(), "no revision yet");
+
+        // A dip lands 1.5s later -- still inside the forward half of the
+        // ±2s window (window closes at +2s).
+        engine.evaluate(&telemetry_reading(1, 72_000, 1.5, dipped_telemetry()));
+
+        let revised = engine.drain_cause_revisions();
+        assert_eq!(revised.len(), 1);
+        assert_eq!(revised[0].id, id);
+        assert_eq!(revised[0].likely_cause, LikelyCause::RfLink);
+        assert_eq!(
+            engine.event(id).unwrap().likely_cause,
+            LikelyCause::RfLink,
+            "the stored event itself must reflect the revision too"
+        );
+    }
+
+    /// The other side of the same coin: once the forward window closes
+    /// without ever seeing a dip, the raise-time classification stands
+    /// permanently — no revision, ever, even from telemetry read long after
+    /// the window closed.
+    #[test]
+    fn fd_fusion_does_not_upgrade_once_the_forward_window_closes_without_a_dip() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        let fired = engine.evaluate(&fd_reading(1, 0, 0.1, 75.0, Some(healthy_telemetry())));
+        let id = fired[0].id;
+        assert_eq!(fired[0].likely_cause, LikelyCause::Hardware);
+
+        // Still healthy right as the window closes (at = window_close).
+        engine.evaluate(&telemetry_reading(1, 96_000, 2.0, healthy_telemetry()));
+        assert!(engine.drain_cause_revisions().is_empty());
+        assert_eq!(
+            engine.event(id).unwrap().likely_cause,
+            LikelyCause::Hardware
+        );
+
+        // A dip arriving well after the window closed must not retroactively
+        // upgrade it.
+        engine.evaluate(&telemetry_reading(1, 200_000, 1.0, dipped_telemetry()));
+        assert!(engine.drain_cause_revisions().is_empty());
+        assert_eq!(
+            engine.event(id).unwrap().likely_cause,
+            LikelyCause::Hardware
+        );
+    }
+
+    /// spec/08 §8.3's other RfLink trigger: "quality drop", independent of
+    /// antenna dBm (both antennas here are perfectly healthy).
+    #[test]
+    fn fd_fusion_classifies_rflink_on_a_quality_drop_alone() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        let degraded = telemetry_with_quality(Some(90), Some(-45), Some(-48), true, Some(0));
+        let fired = engine.evaluate(&fd_reading(1, 0, 0.1, 75.0, Some(degraded)));
+        assert_eq!(fired[0].likely_cause, LikelyCause::RfLink);
+    }
+
+    /// This task's design brief: only `AlertKind::Fd` fuses.
+    /// `Peak`/`Battery`/`LowRf` stay `Unknown` even with a coincident dip in
+    /// the ring — Battery/LowRf describe the RF link itself, and Peak is
+    /// level-domain, not an FD event.
+    #[test]
+    fn only_fd_kind_gets_fusion_classification() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        let mut r = reading(1, 0, 0.1, meter(-0.5, -10.0));
+        r.telemetry = Some(TelemetryReading {
+            battery: Some(15),
+            ..dipped_telemetry()
+        });
+        let fired = engine.evaluate(&r);
+        assert_eq!(fired.len(), 3, "Peak, Battery, and LowRf should all fire");
+        for event in &fired {
+            assert_eq!(
+                event.likely_cause,
+                LikelyCause::Unknown,
+                "{:?} must never be fused",
+                event.kind
+            );
+        }
+    }
+
+    // --- TODO M5.13: threshold suggestions from dismissal counts (spec/08
+    // §8.5) ---------------------------------------------------------------
+
+    /// Fires a fresh Peak alert on `channel` at `start_at` (`peak_db` must
+    /// cross whatever `peak_dbfs` is *currently* in effect for `channel` —
+    /// a caller that just raised it via a suggestion needs a louder value
+    /// than the pre-raise default), dismisses it, then feeds enough
+    /// recovered readings to clear it (mirrors
+    /// `dismissed_alert_still_clears_when_condition_resolves`'s exact
+    /// timing) so the same channel can fire again — returns the next
+    /// collision-free `at` a caller can reuse.
+    fn fire_and_dismiss_peak(
+        engine: &mut AlertEngine,
+        channel: ChannelId,
+        start_at: SampleTime,
+        peak_db: f32,
+    ) -> SampleTime {
+        let id = engine.evaluate(&reading(channel, start_at, 0.1, meter(peak_db, -10.0)))[0].id;
+        engine.dismiss(id, "Cole").unwrap();
+        engine.evaluate(&reading(
+            channel,
+            start_at + 48_000,
+            1.0,
+            meter(-10.0, -10.0),
+        ));
+        engine.evaluate(&reading(
+            channel,
+            start_at + 96_000,
+            1.5,
+            meter(-10.0, -10.0),
+        ));
+        start_at + 96_000 + 48_000
+    }
+
+    #[test]
+    fn dismissal_count_ticks_only_on_dismiss_not_ack() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        let id = engine.evaluate(&reading(1, 0, 0.1, meter(-0.5, -10.0)))[0].id;
+        engine.ack(id, "Cole").unwrap();
+        assert_eq!(engine.dismissal_count(1, AlertKind::Peak), 0);
+        // Clear the acked alert first (same timing as
+        // `dismissed_alert_still_clears_when_condition_resolves`) so
+        // channel 1's hysteresis is fresh again -- otherwise the very next
+        // `evaluate` below sees no rising edge (it's already `condition ==
+        // true`) and fires nothing.
+        engine.evaluate(&reading(1, 48_000, 1.0, meter(-10.0, -10.0)));
+        engine.evaluate(&reading(1, 96_000, 1.5, meter(-10.0, -10.0)));
+        assert_eq!(engine.event(id).unwrap().status, AlertStatus::Cleared);
+
+        let mut at = 144_000u64;
+        at = fire_and_dismiss_peak(&mut engine, 1, at, -0.5);
+        assert_eq!(engine.dismissal_count(1, AlertKind::Peak), 1);
+        fire_and_dismiss_peak(&mut engine, 1, at, -0.5);
+        assert_eq!(engine.dismissal_count(1, AlertKind::Peak), 2);
+    }
+
+    #[test]
+    fn dismissal_count_is_independent_per_channel_and_kind() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        fire_and_dismiss_peak(&mut engine, 1, 0, -0.5);
+        fire_and_dismiss_peak(&mut engine, 2, 500_000, -0.5);
+        assert_eq!(engine.dismissal_count(1, AlertKind::Peak), 1);
+        assert_eq!(engine.dismissal_count(2, AlertKind::Peak), 1);
+        assert_eq!(engine.dismissal_count(1, AlertKind::Silence), 0);
+    }
+
+    #[test]
+    fn no_suggestion_below_the_dismiss_threshold() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        let mut at = 0u64;
+        for _ in 0..(SuggestionRule::default().dismiss_threshold - 1) {
+            at = fire_and_dismiss_peak(&mut engine, 1, at, -0.5);
+        }
+        assert!(engine
+            .threshold_suggestions(SuggestionRule::default(), |_| None)
+            .is_empty());
+    }
+
+    #[test]
+    fn suggestion_appears_exactly_at_the_dismiss_threshold_boundary() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        let mut at = 0u64;
+        for _ in 0..SuggestionRule::default().dismiss_threshold {
+            at = fire_and_dismiss_peak(&mut engine, 1, at, -0.5);
+        }
+        let suggestions = engine.threshold_suggestions(SuggestionRule::default(), |_| None);
+        assert_eq!(suggestions.len(), 1);
+        assert_eq!(suggestions[0].channel, 1);
+        assert_eq!(suggestions[0].kind, AlertKind::Peak);
+        assert_eq!(
+            suggestions[0].dismiss_count,
+            SuggestionRule::default().dismiss_threshold
+        );
+        // "raise the threshold" for Peak (fires when `peak_db >=
+        // peak_dbfs`) means less sensitive = a *higher* peak_dbfs.
+        assert_eq!(
+            suggestions[0].suggested.peak_dbfs,
+            AlertThresholds::default().peak_dbfs + PEAK_CLEAR_MARGIN_DB
+        );
+        // Every other field of the suggested override is untouched.
+        assert_eq!(
+            suggestions[0].suggested.silence_dbfs,
+            AlertThresholds::default().silence_dbfs
+        );
+    }
+
+    #[test]
+    fn raise_threshold_direction_matches_each_kinds_less_sensitive_side() {
+        let base = AlertThresholds::default();
+        assert_eq!(
+            raise_threshold(base, AlertKind::Peak).peak_dbfs,
+            base.peak_dbfs + PEAK_CLEAR_MARGIN_DB
+        );
+        // Silence fires when `rms_db <= silence_dbfs` -- less sensitive
+        // means a *lower* (more negative) silence_dbfs.
+        assert_eq!(
+            raise_threshold(base, AlertKind::Silence).silence_dbfs,
+            base.silence_dbfs - SILENCE_CLEAR_MARGIN_DB
+        );
+        // Fd fires when `score >= fd_score` -- less sensitive means higher.
+        assert_eq!(
+            raise_threshold(base, AlertKind::Fd).fd_score,
+            base.fd_score + FD_CLEAR_MARGIN as u8
+        );
+        // Battery fires when `battery < battery_min` -- less sensitive
+        // means a lower battery_min.
+        assert_eq!(
+            raise_threshold(base, AlertKind::Battery).battery_min,
+            base.battery_min - BATTERY_CLEAR_MARGIN_PCT
+        );
+        // LowRf fires when `dbm < rf_min_dbm` -- less sensitive means a
+        // lower rf_min_dbm.
+        assert_eq!(
+            raise_threshold(base, AlertKind::LowRf).rf_min_dbm,
+            base.rf_min_dbm - RF_CLEAR_MARGIN_DBM
+        );
+    }
+
+    #[test]
+    fn apply_threshold_suggestion_writes_channel_override_and_clears_the_tally() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        let mut at = 0u64;
+        for _ in 0..SuggestionRule::default().dismiss_threshold {
+            at = fire_and_dismiss_peak(&mut engine, 1, at, -0.5);
+        }
+        let suggestion = engine.threshold_suggestions(SuggestionRule::default(), |_| None)[0];
+
+        engine.apply_threshold_suggestion(&suggestion);
+
+        // The channel now has an explicit override reflecting the raise.
+        let raised_peak_dbfs = AlertThresholds::default().peak_dbfs + PEAK_CLEAR_MARGIN_DB;
+        assert_eq!(
+            engine.config().thresholds_for(1, None).peak_dbfs,
+            raised_peak_dbfs
+        );
+        // A channel with no dismissals is untouched.
+        assert_eq!(
+            engine.config().thresholds_for(2, None).peak_dbfs,
+            AlertThresholds::default().peak_dbfs
+        );
+        // The tally is gone, so the same key doesn't immediately re-suggest.
+        assert_eq!(engine.dismissal_count(1, AlertKind::Peak), 0);
+        assert!(engine
+            .threshold_suggestions(SuggestionRule::default(), |_| None)
+            .is_empty());
+
+        // A fresh threshold-worth of *new* dismissals suggests again --
+        // note the louder `peak_db` (0.5, not -0.5): the channel's
+        // effective threshold was just raised to `raised_peak_dbfs` (0.0),
+        // so the old -0.5 test value would no longer cross it at all.
+        for _ in 0..SuggestionRule::default().dismiss_threshold {
+            at = fire_and_dismiss_peak(&mut engine, 1, at, raised_peak_dbfs + 0.5);
+        }
+        assert_eq!(
+            engine
+                .threshold_suggestions(SuggestionRule::default(), |_| None)
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn acknowledge_suggestion_clears_the_tally_without_touching_config() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        let mut at = 0u64;
+        for _ in 0..SuggestionRule::default().dismiss_threshold {
+            at = fire_and_dismiss_peak(&mut engine, 1, at, -0.5);
+        }
+        assert_eq!(
+            engine
+                .threshold_suggestions(SuggestionRule::default(), |_| None)
+                .len(),
+            1
+        );
+
+        engine.acknowledge_suggestion(1, AlertKind::Peak);
+
+        assert_eq!(engine.dismissal_count(1, AlertKind::Peak), 0);
+        assert!(engine
+            .threshold_suggestions(SuggestionRule::default(), |_| None)
+            .is_empty());
+        // Unlike `apply_threshold_suggestion`, no override was written.
+        assert!(engine.config().channel_overrides.is_empty());
+        let _ = at;
+    }
+
+    #[test]
+    fn threshold_suggestion_message_matches_spec_08_8_5s_worked_example_style() {
+        let suggestion = ThresholdSuggestion {
+            channel: 40,
+            kind: AlertKind::Silence,
+            dismiss_count: 12,
+            suggested: AlertThresholds {
+                silence_dbfs: -63.0,
+                ..AlertThresholds::default()
+            },
+        };
+        assert_eq!(
+            suggestion.message(),
+            "12 silence alerts dismissed on ch 41 — raise the threshold to -63.0 dBFS?"
+        );
+    }
+
+    #[test]
+    fn threshold_suggestions_are_sorted_by_channel_then_kind() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        let mut at = 0u64;
+        for _ in 0..SuggestionRule::default().dismiss_threshold {
+            at = fire_and_dismiss_peak(&mut engine, 2, at, -0.5);
+        }
+        for _ in 0..SuggestionRule::default().dismiss_threshold {
+            at = fire_and_dismiss_peak(&mut engine, 1, at, -0.5);
+        }
+        let suggestions = engine.threshold_suggestions(SuggestionRule::default(), |_| None);
+        assert_eq!(suggestions.len(), 2);
+        assert_eq!(suggestions[0].channel, 1);
+        assert_eq!(suggestions[1].channel, 2);
     }
 }

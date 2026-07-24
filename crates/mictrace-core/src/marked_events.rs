@@ -9,10 +9,14 @@
 //! project file" specifically):
 //! - `mic: Option<MicAssetId>` resolves from a caller-supplied
 //!   `channel -> MicAssetId` snapshot rather than the full `MicAsset`
-//!   entity / `Project::channels`: the real mic inventory (spec/04 §4.7)
-//!   doesn't land until M5.7. This mirrors `crate::alerts`' identical
-//!   `GroupId`-placeholder deviation for the not-yet-existing `Group`
-//!   entity (M5.9) — [`MicAssetId`] is a plain `u32` for the same reason.
+//!   entity / `Project::channels`: as of M3.10, the real mic inventory
+//!   (spec/04 §4.7) hadn't landed yet, so [`MicAssetId`] started life here
+//!   as a plain `u32` placeholder (mirroring `crate::alerts`' identical
+//!   `GroupId`-placeholder deviation for the not-yet-existing `Group` entity,
+//!   M5.9). It now lands in [`crate::mic_inventory`] (M5.7) as the real
+//!   `MicAsset`/`ShowFingerprint` data model; this module re-exports that
+//!   definition (still a plain `u32`, so no behavior here changes) rather
+//!   than defining its own.
 //! - `author` / `note`'s [`NotebookEntryId`] are likewise placeholders
 //!   (`String`, `u64`): `ClientName` (M4's network/proto layer) and
 //!   `Notebook` (M5.11) don't exist in the codebase yet. `author` matches
@@ -53,13 +57,13 @@ use serde::{Deserialize, Serialize};
 pub use crate::alerts::SampleTime;
 pub use crate::patch::ChannelId;
 
+/// spec/04 §4.7's real `MicAsset` entity now lives in
+/// [`crate::mic_inventory`] (M5.7) — see this module's doc comment.
+pub use crate::mic_inventory::MicAssetId;
+
 /// Assigned by whatever store holds the `MarkedEvent` list — mirrors
 /// `crate::alerts::AlertEvent::id`'s plain `u64`.
 pub type MarkedEventId = u64;
-
-/// Placeholder for spec/04 §4.7's real `MicAsset` entity (lands M5.7) — see
-/// this module's doc comment.
-pub type MicAssetId = u32;
 
 /// Placeholder for spec/05's `Notebook` entries (lands M5.11) — see this
 /// module's doc comment.

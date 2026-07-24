@@ -5,20 +5,29 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod about_window;
+mod actor_photo;
 mod alerts_panel;
 mod app;
+mod card_photo;
 mod cli;
 mod connect_window;
+mod contribute_dialog;
 mod deny_toast;
 mod fd_capture_store;
+mod groups_panel;
 mod keymap;
 mod ltc_window;
+mod mic_asset_view;
+mod mic_check_view;
 #[cfg(target_os = "macos")]
 mod native_menu;
 mod network_settings;
+mod notebook_panel;
 mod patch_editor;
 mod settings;
 mod show_file;
+mod telemetry_history;
+mod telemetry_settings;
 mod timeline_window;
 mod version;
 mod viewmodel;

@@ -1518,38 +1518,222 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
 
 ## M5 — Telemetry + show tooling (spec/07 §M5)
 
-- [ ] **M5.1** `telemetry`: `ReceiverSource` trait + `TelemetrySample` + **mock source**
+- [x] (2026-07-23) **M5.1** `telemetry`: `ReceiverSource` trait + `TelemetrySample` + **mock source**
       (scripted scenarios incl. RF dips for fusion tests) (04 §4.5)
-- [ ] **M5.2** Shure SLP source (TCP :2202, `< GET/REP >` polling)
+      _(Types match 04 §4.5's shapes verbatim; `SourceId` is a string newtype so
+      persisted `ReceiverRef` bindings (M5.4) survive restarts. `mock.rs` is
+      deterministic via an injected `Clock` — `TestClock` is manually advanced,
+      `Clone`-able, and not test-gated, so M5.6's fusion tests can script exact
+      RF-dip windows cross-crate; `MockSource::demo()` gives dev/demo mode a
+      one-call scenario. `SourceProtocol` pre-seeds `ShureSlp`/`SennheiserSsc`
+      variants so M5.2/M5.3 don't churn the enum.)_
+- [x] (2026-07-23) **M5.2** Shure SLP source (TCP :2202, `< GET/REP >` polling)
       ⛔ HUMAN validation against real hardware
-- [ ] **M5.3** Sennheiser SSC source (JSON/UDP :45)
+      _(`shure_slp.rs`: pure, offline-unit-tested protocol layer (incremental
+      framer, `REP`/`SAMPLE` parsing for ULX-D/QLX-D, AD, and SLX-D families,
+      state fold, `TelemetrySample` conversion) under a thin I/O shell — one
+      background thread per source runs connect → `GET 0 ALL` →
+      `SET METER_RATE` → read/heartbeat → dead-man reconnect-with-backoff;
+      `poll()` only snapshots shared state and returns empty while
+      disconnected. Protocol facts from the MIT OSS reference
+      `bitfocus/companion-module-shure-wireless` — PROVENANCE.md entry filled
+      in; no code copied. **⛔ HUMAN validation still outstanding**: run
+      `cargo run -p mictrace-telemetry --example slp_probe -- <rx-ip>`
+      (read-only) against the live ULXD rig when its network is up — a first
+      attempt found the lab network unreachable. Key open question flagged in
+      PROVENANCE.md: ULX/QLX RF offset is raw−128 per the reference's code
+      but raw−120 per its comments; we follow the code pending measurement.)_
+- [x] (2026-07-23) **M5.3** Sennheiser SSC source (JSON/UDP :45)
       ⛔ HUMAN validation against real hardware
-- [ ] **M5.4** Binding UI: `ReceiverRef → ChannelId` table + live probe (05 §5.9);
+      _(`sennheiser_ssc.rs`, same architecture as M5.2's `shure_slp.rs`: pure
+      offline-tested protocol layer (hand-rolled depth-bounded JSON parser —
+      no `serde_json`, keeping the crate dependency-light — query builder,
+      reply parsing, state fold) under a UDP polling thread with a 5 s
+      dead-man "connected" flag. Implemented from Sennheiser's two official
+      public SSC developer guides (EW-DX 03/2023; Digital 6000 TI 1109 v2.2 —
+      exact titles/URLs in PROVENANCE.md). The two families' address trees
+      differ enough that `SscConfig` gained an explicit `SscFamily` field:
+      EW-DX has numeric RSSI/RSQI + TX battery percent; Digital 6000 exposes
+      no numeric RF metering at all, so its `rf_*`/`quality` are always None
+      and battery comes from the 4-bucket `skx/battery` string. **⛔ HUMAN
+      validation still outstanding** (no Sennheiser hardware available);
+      five documented interpretation choices flagged in PROVENANCE.md, probe
+      via `cargo run -p mictrace-telemetry --example ssc_probe -- <rx-ip>`.)_
+- [x] (2026-07-23) **M5.4** Binding UI: `ReceiverRef → ChannelId` table + live probe (05 §5.9);
       RF A/B + quality + battery on cards and as Timeline RF lanes (05 §5.2–5.3)
-- [ ] **M5.5** Battery/LowRf alerts with thresholds (04 §4.3)
-- [ ] **M5.6** RF-correlation fusion in the alert engine: `likely_cause`
+      _(Two commits. Plumbing: proto gains `TelemetryUpdate` + `Event::Telemetry`
+      (reliable control stream, like Alert — 1–4 Hz doesn't need datagram
+      semantics), source/binding wire types on StateSnapshot + additive delta
+      kind `TELEMETRY_CONFIG=7`, three appended Commands; core gains
+      `telemetry_cfg::BindingTable` (Patch-shaped) + `TelemetrySourceConfig`
+      persisted behind `#[serde(default)]`, canonically sorted into
+      `state_hash`; server gains the T3 poller (500 ms, `spawn_blocking`,
+      watch-channel config rebuilds with off-worker drops) + `LatestTelemetry`.
+      UI: RF A/B bars + quality dots + battery rows on cards (server & client
+      parity), Timeline RF lane (dBm polylines + quality heat strip, UI-side
+      600-sample history ring), Settings→Telemetry (source add/edit form,
+      binding grid per patch-editor pattern, live probe), client-side
+      `NetworkTelemetry` pipeline, dispatch wiring. Both halves passed a
+      multi-agent adversarial review; 14 confirmed findings fixed pre-commit
+      (worst: state snapshots published with empty telemetry config would
+      have force-reconnected every client on any telemetry edit).
+      Follow-up flagged: desktop has no autosave-dirty subsystem for ANY
+      dispatch handler (manual Save captures everything; spec 04 §4.6's 2 s
+      debounced autosave remains unimplemented app-wide, predating M5.4).)_
+- [x] (2026-07-24) **M5.5** Battery/LowRf alerts with thresholds (04 §4.3)
+      _(Evaluated in `core::alerts::AlertEngine` via the same Schmitt-trigger
+      + clear-dwell machinery Peak/Fd/Silence use — no parallel path; fed
+      per frame from the resolved-telemetry snapshot in `app.rs`'s existing
+      `evaluate_alerts` join (the same site every other kind evaluates at,
+      not the poller task). Battery: `< battery_min` (default 20%), clears
+      at +5% held 2 s; `battery: None` and unbound channels never alert.
+      LowRf: worst-of-A/B `< rf_min_dbm` (default −85 dBm) per 08 §8.3's
+      "either antenna" wording, `carrier: false` unconditionally bad
+      (documented inference — spec assigns carrier loss no explicit kind);
+      clears at +5 dBm held 2 s. Per-channel overrides work through the
+      pre-existing `AlertConfig::channel_overrides`. 18 new tests.)_
+- [x] (2026-07-24) **M5.6** RF-correlation fusion in the alert engine: `likely_cause`
       Unknown|RfLink|Hardware from ±2 s telemetry window; badge in alerts panel +
       timeline markers (08 §8.3). Test: scripted mock dip vs. fixture dropout → both
       classifications.
-- [ ] **M5.7** Mic inventory: `MicAsset`, `mic_link`, qualified-audio gating,
+      _(Pure in `core::alerts::AlertEngine`: per-channel ±2 s telemetry ring;
+      dip = either antenna < `rf_min_dbm` OR quality ≤ 1 (documented free
+      constant — spec gives "quality drop" no number) OR carrier loss.
+      Fd kind only (Battery/LowRf describe the link itself). Backward
+      lookback classifies at raise; a dip landing in the +2 s forward half
+      upgrades once to RfLink, and revisions broadcast via the existing
+      `AlertUpdated` path. Panel badge + cause-colored timeline markers in
+      both modes. Gate test per 07 §M5: scripted `Effect::RfDip` on the real
+      mock via TestClock → RfLink; same event with solid RF → Hardware; plus
+      no-telemetry→Unknown and outside-window→not-RfLink. `proto` already
+      carried `LikelyCause` — no wire change.)_
+- [x] (2026-07-24) **M5.7** Mic inventory: `MicAsset`, `mic_link`, qualified-audio gating,
       `ShowFingerprint` accumulation, EWMA+CUSUM drift → maintenance advisories;
       marked-incident count rule (3-in-14-days) (04 §4.7, 08 §8.4). Test: synthetic
       multi-show drift fixture triggers; cast-median normalization does not.
-- [ ] **M5.8** Mic-asset chip + history view (trends, incidents, advisories) in the
+      _(`core::mic_inventory` (30 tests): qualified-audio-gated
+      `FingerprintAccumulator` keyed per (channel, mic) so mid-show swaps
+      don't conflate physical mics; cast-median `rel_sensitivity_db` at
+      finalize; EWMA+CUSUM per stat; 3-in-14-days sliding window. Fed from
+      `evaluate_alerts`' existing loop, finalized on every explicit Save
+      (documented v1 simplification — no show-boundary signal exists yet).
+      Documented scope holds: advisories are a core value type logged via
+      tracing until M5.8's panel (an AlertKind variant would touch the wire);
+      raw `hf_ratio`/`click_rate` FdFeatures aren't host-surfaced yet so
+      those tick fields wire as None (accumulator paths unit-tested);
+      marked-incident calendar dates await a date-carrying integration;
+      `mic_link` not yet wire-synced (M5.8 UI territory).)_
+- [x] (2026-07-24) **M5.8** Mic-asset chip + history view (trends, incidents, advisories) in the
       Timeline header (05 §5.3)
-- [ ] **M5.9** Groups + colors + drag reorder; snapshots (per-group member state,
+      _(`mic_asset_view.rs`: pure trend/incident/label helpers (12 tests)
+      under thin egui painting; chip in the Timeline header opens a deferred-
+      viewport history view (per-stat trend polylines across shows, marked-
+      incident list, advisories via `evaluate_maintenance_advisories` on
+      open). Link/create/unlink mutate local state directly per the patch-
+      editor precedent — `mic_link`/inventory aren't wire-synced, so the
+      whole surface is server-mode-only (documented, same shape as "Export
+      hidden in client mode"). Also fixed a latent M5.7 bug: `apply_mark_
+      fault` resolved `MarkedEvent::mic` against an always-empty map, which
+      would have kept incident lists permanently empty; marked-incident
+      dates now stamp `Date::today()` at finalize (documented v1 anchor).
+      Swap auto-notes remain a tracing hook until M5.11's Notebook.)_
+- [x] (2026-07-24) **M5.9** Groups + colors + drag reorder; snapshots (per-group member state,
       atomic recall + auto note) (04 §4.4)
-- [ ] **M5.10** Mic check mode: tri-state cards, progress, group reset, keyboard,
+      _(`core::groups` (43 tests incl. the 07 §M5 gate's recall round-trip
+      and atomicity): Group/GroupColor with at-most-one-group membership,
+      Snapshot/MemberState, atomic `apply_snapshot`, auto-note hook (tracing
+      until M5.11). Group id/name/color/membership wire-sync via additive
+      `GROUPS_CHANGED=8` + 6 Commands following the M5.4 template (canonical
+      id-sort at emission AND mirror re-sort on apply — the M5.4 lessons,
+      verified); `state_hash` golden recomputed. Snapshots stay project-only;
+      recall's effects broadcast as ordinary ChannelUpdated deltas. UI:
+      groups panel (palette, rename, dnd reorder, snapshot save/recall,
+      server-mode-only per M5.8 precedent) + group-color card edge stripe in
+      both modes. Deferred per landing milestone: actor binding (M5.11),
+      mic-check reset policy (M5.10); listen trim omitted per spec's own
+      "Audio/DSP has no state to snapshot in v1". `AlertConfig`'s
+      placeholder GroupId is now the real one, and `evaluate_alerts`
+      resolves real group membership for overrides.)_
+- [x] (2026-07-24) **M5.10** Mic check mode: tri-state cards, progress, group reset, keyboard,
       multi-client sync, auto notebook entry (04 §4.2, 05 §5.6)
-- [ ] **M5.11** Notebook: entries/tags/filters/search, auto-entries muted style
+      _(`core::mic_check`: Unchecked/Checked{by,at}/Attention, space-tap
+      toggle, progress with Attention counting as done. Server-authoritative
+      sync per 04 §4.6: taps send a client-computed TARGET state (two
+      simultaneous taps converge instead of double-flipping), server
+      re-stamps `by`/`at` (spoofed values rejected), state rides
+      ChannelUpdated + the fleshed-out MicCheckReset delta (new additive
+      `Group` scope; Mark permission tier). Gate test per 07 §M5: two real
+      loopback-QUIC clients race 5 commands through the production dispatch
+      pipeline; both mirrors converge byte-identical with matching
+      state_hash. UI: overlay mode (big tri-state buttons, progress bar,
+      Reset all/group, Done) in BOTH modes — clients can tap; keyboard
+      Space/A/Esc via keymap; card corner badge + Timeline header line.
+      Reset policy landed on Snapshot::MemberState per spec 04 §4.4 (the
+      brief suggested Group — spec wins); completion note is a tracing hook
+      until M5.11, UTC-stamped.)_
+- [x] (2026-07-24) **M5.11** Notebook: entries/tags/filters/search, auto-entries muted style
       (05 §5.7); actor profile editing — name/role/headshot upload from card context
       menu (05 §5.2)
-- [ ] **M5.12** Card photo styles: thumbnail default + full-bleed with global opacity,
+      _(`core::notebook` + `core::actor` per 04 §4.1; Notebook persisted on
+      Project, entries sync via reused `Command::AddNote` + additive
+      `NOTEBOOK_ENTRY_ADDED=9` delta (mirror arm dedups by id + canonically
+      sorts, hash-sensitivity tested); actor name/role/pronouns/photo-path
+      sync via EditChannel patches. Headshot BYTES never ride the wire —
+      spec is silent on transfer, so client-mode cards show the initials
+      placeholder (documented scope cut); files copy collision-safe into
+      `<project>/actors/`. UI: notebook sidebar (search, tag chips, muted
+      auto rows, Add note), Timeline-header latest-note + Add note, card
+      right-click → Edit actor modal. All four auto-note tracing hooks
+      converted (mic swap / snapshot recall / mic-check complete /
+      maintenance advisories — the last also appends to `MicAsset.notes`).
+      Known hole ridden along with the existing "mic_link not wire-synced"
+      cut: the mic-swap note's call site can't broadcast, so connected
+      clients see it only on next snapshot.)_
+- [x] (2026-07-24) **M5.12** Card photo styles: thumbnail default + full-bleed with global opacity,
       scrim, alert-tint-above-photo; Settings→Appearance (05 §5.2, §5.9)
-- [ ] **M5.13** Threshold suggestions from dismissal counts (local, 08 §8.5)
-- [ ] **M5.14** `*.mtfixture` export: consent-gated dialog (Stream B default,
+      _(`card_photo.rs`: pure layer math (opacity/scrim/initials, 10 tests)
+      + `PhotoTextureCache` (path-keyed, failed decodes cached, reset on
+      File→Open/New); photo + scrim painted BEFORE the card Frame so the
+      existing alert-tint fill composites above per spec, no z-machinery.
+      Settings→Appearance: style toggle + global opacity slider, persisted
+      in the show file per the AudioSettings precedent. Documented
+      interpretation: spec's "thumbnail (as drawn above)" annotation reads
+      as full-card overlay, so both styles paint full-card at global
+      opacity and FullBleed alone adds the scrim — revisit visually if that
+      reads wrong. "Grid zoom default" omitted (no zoom levels exist yet).
+      `image` crate gained jpeg/gif/bmp features matching the upload
+      dialog's filter. Client cards inherit styles over the initials
+      placeholder (headshot bytes still don't ride the wire).)_
+- [x] (2026-07-24) **M5.13** Threshold suggestions from dismissal counts (local, 08 §8.5)
+      _(In `AlertEngine`: per-(channel, kind) dismissal tallies (only real
+      Active→Dismissed transitions count), suggestion at 5 dismissals
+      (documented free constant — spec gives a worked example, no numbers),
+      "raise" = one existing hysteresis clear-margin step per kind, Apply
+      writes the existing per-channel override then clears the tally,
+      "Not now" clears without applying. "Local" read as machine-local
+      session state matching the alert engine's existing ephemerality —
+      never rides the wire or the project file (08 §8.6's no-WAN principle).
+      Surfaces as a Suggestions section atop the alerts panel, server mode
+      only. 12 tests. Noted future extension: spec's "per-venue" aggregate
+      granularity.)_
+- [x] (2026-07-24) **M5.14** `*.mtfixture` export: consent-gated dialog (Stream B default,
       listen-through + rights affirmation for audio, PII strip) + [Contribute…] on
       alerts and marks (08 §8.6, 05 §5.8); `cargo xtask fixture import`
+      _(`core::mtfixture` (22 tests): Bundle (manifest/features/telemetry/
+      audio) in a hand-rolled stored-ZIP (`zip_store.rs` — no new dep,
+      matching the repo's hand-rolled RIFF precedent), `ConsentState`
+      machine (Stream B default; Stream A gates on play-exact-clip →
+      rights checkbox → export), PII strip per §8.6 incl. treating the
+      ack/dismiss operator name as PII. [Contribute…] on alert rows + a new
+      Marks section in the alerts panel (Timeline marker click-popups were
+      a pre-existing M3.13 cut); listen-through triggers the real
+      solo+seek transport path, gating on playback having been TRIGGERED
+      for the exact range, not completion-observed (documented cut).
+      `xtask fixture import` un-stubbed with a full export→import→
+      `fixture_gate::load_corpus` round-trip test; Stream B bundles print
+      maintainer-PR guidance (the WAV corpus layout has no audio-less
+      slot). telemetry.json carries a single current reading, not a 1 Hz
+      series — no sample-time-correlated telemetry history exists yet.)_
 
 **Gate:** 07 §M5 acceptance (mock/simulator drives RF end-to-end; parallel mic check
 consistent; snapshot round-trip; fusion + drift tests).

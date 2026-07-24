@@ -172,6 +172,7 @@ mod tests {
                 clip: false,
             }),
             fd_score: Some(90.0), // default threshold is 60
+            telemetry: None,
         };
         let fired = engine.evaluate(&reading);
         assert_eq!(fired.len(), 1);
@@ -227,6 +228,7 @@ mod tests {
             dt_s: 0.1,
             meter: None,
             fd_score: Some(90.0),
+            telemetry: None,
         };
         let id = engine.evaluate(&reading)[0].id;
 

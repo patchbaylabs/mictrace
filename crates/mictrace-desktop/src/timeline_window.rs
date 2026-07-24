@@ -34,11 +34,12 @@
 //!   replay ring's own samples with the identical RMS/peak math
 //!   `mictrace_engine::decimate::ChannelDecimator` uses.
 //! - The Timeline window's header (spec/05 §5.3: actor photo, role, mic-asset
-//!   chip, notebook note) needs `ActorProfile`/`MicAsset`/`Notebook` entities
-//!   that don't exist in this codebase yet (M5.7/M5.11) — mirrors
-//!   `mictrace_core::marked_events`' own identical placeholder rationale for
-//!   `MicAssetId`/`NotebookEntryId`. The window keeps M1/M2's plain channel-
-//!   name heading.
+//!   chip, notebook note) needs `ActorProfile`/`Notebook` entities that still
+//!   don't exist in this codebase (M5.11) — the window keeps M1/M2's plain
+//!   channel-name heading for the actor/role/note pieces. The mic-asset chip
+//!   itself now lands (M5.8, `crate::mic_asset_view`) since `MicAsset`
+//!   landed in M5.7 — see that module's own doc comment for the chip/history
+//!   view and why it's server-mode only.
 //! - A marker pin's own [Contribute…] action (spec/05 §5.3's last sentence)
 //!   is out of scope for the same reason `alerts_panel.rs` already cut it:
 //!   the fixture-export dialog it opens is M5.14.
@@ -48,6 +49,7 @@ use std::ops::Range;
 use mictrace_core::marked_events::{FaultClass, FeatureSample};
 use mictrace_engine::replay::i16_to_f32;
 
+use crate::mic_asset_view::MicLinkForm;
 use crate::viewmodel::amplitude_to_db;
 
 /// Per-channel Timeline window drag-select + mark-as-fault form state
@@ -75,6 +77,15 @@ pub struct TimelineDragState {
     /// an explicit "Clear selection" click) resolves it.
     pub selection: Option<Range<u64>>,
     pub mark_form: MarkForm,
+    /// The header's mic-asset chip menu's create-new-asset draft (spec/05
+    /// §5.3, M5.8) — see `crate::mic_asset_view::MicLinkForm`'s own doc
+    /// comment for why it rides along on this per-channel state rather than
+    /// its own map.
+    pub mic_link_form: MicLinkForm,
+    /// The header's `[Add note]` composer's draft text (spec/05 §5.3, TODO
+    /// M5.11) — same "rides along on this per-channel state rather than its
+    /// own map" shape as `mic_link_form`.
+    pub note_draft: String,
 }
 
 /// The drag-select toolbar's "Mark as fault" sub-form (spec/05 §5.3: "pops a

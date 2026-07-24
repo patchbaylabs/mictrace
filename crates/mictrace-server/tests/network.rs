@@ -1537,6 +1537,9 @@ fn sample_snapshot(channel_name: &str) -> StateSnapshot {
         vec![],
         vec![],
         vec![],
+        vec![],
+        vec![],
+        vec![],
     )
 }
 
@@ -3330,4 +3333,255 @@ async fn history_backfill_populates_a_late_joining_clients_rings_with_pre_connec
         .await
         .expect("shutdown must not panic");
     engine_handle.stop();
+}
+
+// --- Mic check multi-client convergence (TODO M5.10, spec/07 §M5) ----------
+
+/// The spec/07 §M5 acceptance gate for M5.10: "mic check by two clients
+/// simultaneously stays consistent."
+///
+/// Two real `ClientSession`s connect over loopback and fire racing
+/// mic-check commands — both tap the same channel at once, and one
+/// client's taps race the other's group reset. Consistency comes from
+/// spec/04 §4.6's server-authoritative pipeline, reproduced here exactly
+/// as `mictrace-desktop`'s `dispatch_command` runs it in production: the
+/// test drains the server's command inbox in **arrival order** (the single
+/// authoritative sequence — however the race actually interleaved on this
+/// run), applies each command with the same pure
+/// `net::mic_check_commands` functions the desktop dispatch handlers call
+/// (including the server-side `by` re-stamp), and broadcasts each
+/// resulting delta. Both mirrors must then converge to byte-identical
+/// state whose `state_hash` matches the server's — the same check the
+/// periodic `StateHash` desync broadcast performs in production.
+#[tokio::test]
+async fn mic_check_by_two_clients_simultaneously_stays_consistent() {
+    use mictrace_core::groups::{Group, GroupColor};
+    use mictrace_core::project::ChannelEntry;
+    use mictrace_server::net::mic_check_commands;
+
+    let store = PairedClientsStore::load_or_default_at(None);
+    let server = start_test_server(store.clone());
+
+    // The server-side authoritative model: 3 channels, group 0 = {1, 2}
+    // (channel 0 stays ungrouped so the same-card race below has a
+    // deterministic outcome to assert on).
+    let mut channels: Vec<ChannelEntry> = (0..3u16)
+        .map(|i| ChannelEntry {
+            id: i,
+            name: format!("Ch {}", i + 1),
+            mic_link: None,
+            mic_check: Default::default(),
+            actor: None,
+        })
+        .collect();
+    let groups = vec![Group {
+        id: 0,
+        name: "Stage L".into(),
+        color: GroupColor::default(),
+        members: vec![1, 2],
+    }];
+    let patch = mictrace_core::patch::Patch::new();
+    let bindings = mictrace_core::telemetry_cfg::BindingTable::new();
+    let build = |channels: &[ChannelEntry], groups: &[Group]| {
+        mictrace_core::wire::build_state_snapshot(
+            channels,
+            &patch,
+            std::iter::empty(),
+            &[],
+            &[],
+            &bindings,
+            groups,
+            &[],
+        )
+    };
+    // Seed the Welcome snapshot *before* either client connects, so both
+    // mirrors start from the same authoritative baseline.
+    server.latest_snapshot().publish(build(&channels, &groups));
+
+    let mut sessions = Vec::new();
+    for name in ["Client A", "Client B"] {
+        let identity = paired_client_identity(&store, name, ClientKind::Desktop);
+        let tofu_store = TofuStore::load_or_default_at(None);
+        let verifier = Arc::new(resolve_verifier(None, &tofu_store));
+        let session = ClientSession::connect(
+            loopback_addr(&server),
+            identity,
+            verifier,
+            Some(tofu_store),
+            name.into(),
+            Some("Test Server".into()),
+            PROTO_VER,
+        )
+        .expect("build client session");
+        wait_for_state(&session, |s| {
+            matches!(s, ClientSessionState::Connected { .. })
+        })
+        .await;
+        sessions.push(session);
+    }
+    let (session_a, session_b) = (&sessions[0], &sessions[1]);
+    // Mirrors are seeded a beat after `Connected` (same wait the M4.5
+    // mirror tests use) — both must hold the baseline before the race.
+    wait_until(TEST_TIMEOUT, || {
+        sessions.iter().all(|s| s.mirror().is_some())
+    })
+    .await;
+
+    // The race (spec/05 §5.6's "two people can split the stage and check
+    // in parallel"): both clients tap channel 0 at once; Client A's tap on
+    // channel 1 races Client B's whole-group reset; Client B also flags
+    // channel 2. Five commands, two connections, arbitrary interleave.
+    let checked = || Command::SetMicCheck {
+        channel: 0,
+        state: CheckState::Checked {
+            by: "spoofed — the server must re-stamp this".into(),
+            at: 999,
+        },
+    };
+    session_a.send_command(checked());
+    session_b.send_command(checked());
+    session_a.send_command(Command::SetMicCheck {
+        channel: 1,
+        state: CheckState::Checked {
+            by: String::new(),
+            at: 0,
+        },
+    });
+    session_b.send_command(Command::ResetMicCheck {
+        scope: mictrace_proto::MicCheckResetScope::Group(0),
+    });
+    session_b.send_command(Command::SetMicCheck {
+        channel: 2,
+        state: CheckState::Attention,
+    });
+
+    // The server dispatch loop, exactly as `mictrace-desktop` runs it:
+    // drain in arrival order — the single authoritative sequence — apply
+    // via the pure `net::mic_check_commands` functions (re-stamping `by`
+    // from the registry, like `command_actor_name`), broadcast each delta.
+    let mut processed = 0usize;
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        while processed < 5 {
+            for (client_id, command) in server.command_inbox().drain() {
+                let actor = server
+                    .registry()
+                    .snapshot()
+                    .into_iter()
+                    .find(|c| c.id == client_id)
+                    .map(|c| c.name)
+                    .unwrap_or_else(|| format!("client-{client_id}"));
+                match command {
+                    Command::SetMicCheck { channel, state } => {
+                        if let Some(delta) = mic_check_commands::apply_set_mic_check(
+                            &mut channels,
+                            channel,
+                            &state,
+                            &actor,
+                            0,
+                        ) {
+                            server.registry().broadcast_event(Event::Delta(
+                                StateDelta::encode(&delta).expect("encode delta"),
+                            ));
+                        }
+                        processed += 1;
+                    }
+                    Command::ResetMicCheck { scope } => {
+                        let (delta, _) = mic_check_commands::apply_mic_check_reset(
+                            &mut channels,
+                            &groups,
+                            scope,
+                        );
+                        server.registry().broadcast_event(Event::Delta(
+                            StateDelta::encode(&delta).expect("encode delta"),
+                        ));
+                        processed += 1;
+                    }
+                    // A reconnect-resent `Listen` or similar — not part of
+                    // this race.
+                    _ => {}
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("all five racing commands must reach the server inbox");
+
+    // The production `StateHash` desync check over the post-race state.
+    let final_snapshot = build(&channels, &groups);
+    let server_hash = mictrace_core::wire::state_hash(&final_snapshot);
+    server.latest_snapshot().publish(final_snapshot.clone());
+    server.registry().broadcast_event(Event::Delta(
+        StateDelta::encode(&DeltaPayload::StateHash(server_hash)).expect("encode hash"),
+    ));
+
+    wait_until(TEST_TIMEOUT, || {
+        sessions.iter().all(|s| {
+            s.mirror().is_some_and(|m| {
+                !m.desynced && mictrace_core::wire::state_hash(&m.snapshot) == server_hash
+            })
+        })
+    })
+    .await;
+
+    let mirror_a = session_a.mirror().expect("mirror a").snapshot;
+    let mirror_b = session_b.mirror().expect("mirror b").snapshot;
+    assert_eq!(
+        mirror_a, final_snapshot,
+        "client A's mirror must equal the server's authoritative state"
+    );
+    assert_eq!(
+        mirror_b, final_snapshot,
+        "client B's mirror must equal the server's authoritative state"
+    );
+    assert_eq!(mirror_a, mirror_b, "and therefore each other");
+
+    let state_of = |snap: &StateSnapshot, id: u16| {
+        snap.channels
+            .iter()
+            .find(|c| c.id == id)
+            .expect("channel present")
+            .mic_check
+            .clone()
+    };
+    // Channel 0 (ungrouped, tapped by both at once): client-computed
+    // Checked targets applied last-writer-wins — two simultaneous taps
+    // converge on Checked, never toggle each other back off, and `by` is
+    // the server-stamped registry name, never the spoofed wire value.
+    match state_of(&mirror_a, 0) {
+        CheckState::Checked { by, at } => {
+            assert!(
+                by == "Client A" || by == "Client B",
+                "by must be a server-stamped registry name, got {by:?}"
+            );
+            assert_eq!(at, 0, "at must be the server's clock, not the wire's 999");
+        }
+        other => panic!("channel 0 must converge on Checked, got {other:?}"),
+    }
+    // Channels 1/2 raced the group reset — which of tap/reset landed last
+    // depends on this run's real interleave, but each outcome set is
+    // closed, and (asserted byte-identically above) all three states agree.
+    assert!(
+        matches!(
+            state_of(&mirror_a, 1),
+            CheckState::Checked { .. } | CheckState::Unchecked
+        ),
+        "channel 1 must be the tap's Checked or the reset's Unchecked"
+    );
+    assert!(
+        matches!(
+            state_of(&mirror_a, 2),
+            CheckState::Attention | CheckState::Unchecked
+        ),
+        "channel 2 must be the flag's Attention or the reset's Unchecked"
+    );
+
+    for session in sessions {
+        tokio::task::spawn_blocking(move || drop(session))
+            .await
+            .expect("ClientSession drop must not panic");
+    }
+    tokio::task::spawn_blocking(move || server.shutdown())
+        .await
+        .expect("shutdown must not panic");
 }
