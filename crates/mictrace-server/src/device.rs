@@ -79,13 +79,33 @@ pub fn enumerate_devices() -> Vec<DeviceInfo> {
 
 /// The default host's default input device, if any (M1.5 `capture::start`
 /// needs the actual `cpal::Device` handle, not just its [`DeviceInfo`]).
+///
+/// Works around an upstream cpal bug (issue #21): on a machine with no input
+/// devices at all, `Host::default_input_device()` still returns
+/// `Some(Device)` — CoreAudio's default-device query succeeds but yields the
+/// `kAudioObjectUnknown` sentinel (`AudioObjectID(0)`), and cpal wraps it
+/// without checking. The first property query against that device (`name()`,
+/// `default_input_config()`, `build_input_stream()`) then fails with a raw,
+/// user-hostile `OSStatus`. `input_devices()` non-empty is the reliable
+/// emptiness test; requiring `default_input_config()` to succeed also catches
+/// the sentinel device if it somehow shows up alongside real ones.
 pub fn default_input_device() -> Option<cpal::Device> {
-    cpal::default_host().default_input_device()
+    let host = cpal::default_host();
+    host.input_devices().ok()?.next()?;
+    let device = host.default_input_device()?;
+    device.default_input_config().ok()?;
+    Some(device)
 }
 
-/// The default host's default output device, if any.
+/// The default host's default output device, if any. See
+/// `default_input_device`'s doc comment: same upstream cpal sentinel-device
+/// bug applies to output.
 pub fn default_output_device() -> Option<cpal::Device> {
-    cpal::default_host().default_output_device()
+    let host = cpal::default_host();
+    host.output_devices().ok()?.next()?;
+    let device = host.default_output_device()?;
+    device.default_output_config().ok()?;
+    Some(device)
 }
 
 /// Looks up a specific input or output device by its [`DeviceInfo::name`]
@@ -123,6 +143,21 @@ mod tests {
     fn enumerate_does_not_panic() {
         // CI runners may have zero audio devices; this must still return cleanly.
         let _ = enumerate_devices();
+    }
+
+    #[test]
+    fn default_device_none_iff_no_devices_enumerate() {
+        // Issue #21: on a host with zero real input/output devices, cpal can
+        // still hand back `Some(Device)` wrapping CoreAudio's
+        // `kAudioObjectUnknown` sentinel. `default_input_device`/
+        // `default_output_device` must agree with `enumerate_devices` about
+        // whether any usable device exists, rather than surfacing that
+        // sentinel as a live device.
+        let devices = enumerate_devices();
+        let has_input = devices.iter().any(|d| d.kind == DeviceKind::Input);
+        let has_output = devices.iter().any(|d| d.kind == DeviceKind::Output);
+        assert_eq!(default_input_device().is_some(), has_input);
+        assert_eq!(default_output_device().is_some(), has_output);
     }
 
     #[test]
