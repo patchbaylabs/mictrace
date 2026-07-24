@@ -1654,8 +1654,23 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       "Audio/DSP has no state to snapshot in v1". `AlertConfig`'s
       placeholder GroupId is now the real one, and `evaluate_alerts`
       resolves real group membership for overrides.)_
-- [ ] **M5.10** Mic check mode: tri-state cards, progress, group reset, keyboard,
+- [x] (2026-07-24) **M5.10** Mic check mode: tri-state cards, progress, group reset, keyboard,
       multi-client sync, auto notebook entry (04 §4.2, 05 §5.6)
+      _(`core::mic_check`: Unchecked/Checked{by,at}/Attention, space-tap
+      toggle, progress with Attention counting as done. Server-authoritative
+      sync per 04 §4.6: taps send a client-computed TARGET state (two
+      simultaneous taps converge instead of double-flipping), server
+      re-stamps `by`/`at` (spoofed values rejected), state rides
+      ChannelUpdated + the fleshed-out MicCheckReset delta (new additive
+      `Group` scope; Mark permission tier). Gate test per 07 §M5: two real
+      loopback-QUIC clients race 5 commands through the production dispatch
+      pipeline; both mirrors converge byte-identical with matching
+      state_hash. UI: overlay mode (big tri-state buttons, progress bar,
+      Reset all/group, Done) in BOTH modes — clients can tap; keyboard
+      Space/A/Esc via keymap; card corner badge + Timeline header line.
+      Reset policy landed on Snapshot::MemberState per spec 04 §4.4 (the
+      brief suggested Group — spec wins); completion note is a tracing hook
+      until M5.11, UTC-stamped.)_
 - [ ] **M5.11** Notebook: entries/tags/filters/search, auto-entries muted style
       (05 §5.7); actor profile editing — name/role/headshot upload from card context
       menu (05 §5.2)

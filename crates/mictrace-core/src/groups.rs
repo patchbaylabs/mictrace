@@ -48,10 +48,17 @@
 //! - `actor binding` — omitted. `ActorProfile`/a channel's actor link don't
 //!   exist as `mictrace-core` entities yet; they land with M5.11's "actor
 //!   profile editing... from card context menu" (TODO.md).
-//! - `mic-check reset policy` — omitted. Per-channel mic-check tracking
-//!   itself doesn't exist in `mictrace-core` yet (`mictrace_proto::
-//!   CheckState`'s own doc comment: "lands M5.10"); there is no live state
-//!   to snapshot a reset policy against.
+//! - `mic-check reset policy` — captured as of TODO M5.10 (`crate::
+//!   mic_check` landed per-channel mic-check tracking that milestone, which
+//!   is what this policy governs the recall of): [`MemberState::
+//!   mic_check_reset_policy`], a [`MicCheckResetPolicy`] applied uniformly
+//!   to every member of one snapshot rather than picked per member — there
+//!   is no per-member UI to set it individually yet (same "captured in the
+//!   data shape, no dedicated picker" scope cut `listen trim` below is
+//!   explicitly *not* getting, since that one is out of v1 scope entirely).
+//!   `#[serde(default)]` so snapshots saved before this task still load,
+//!   defaulting to [`MicCheckResetPolicy::ResetToUnchecked`] (that type's
+//!   own `#[default]`, see its doc comment for why that's the safe default).
 //! - `listen trim` — omitted, on different grounds than the two above: this
 //!   isn't a "lands later" gap, it's explicitly out of v1 scope by spec's
 //!   own words quoted above — "Audio/DSP has no state to snapshot in v1".
@@ -70,6 +77,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::alerts::{AlertConfig, AlertThresholds};
+use crate::mic_check::CheckState;
 use crate::patch::ChannelId;
 use crate::project::ChannelEntry;
 
@@ -259,6 +267,24 @@ pub fn reorder_group_members(
 
 // --- Snapshots (spec/04 §4.4) -----------------------------------------------
 
+/// spec/04 §4.4's "mic-check reset policy" — whether recalling a snapshot
+/// resets a member channel's live mic-check state ([`crate::mic_check::
+/// CheckState`]) back to `Unchecked`, or leaves it exactly where it is. See
+/// this module's top-of-file doc comment for the "uniform per snapshot, not
+/// per member" v1 scope cut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum MicCheckResetPolicy {
+    /// Recall leaves every member's current mic-check state untouched.
+    Preserve,
+    /// Recall resets every member's mic-check state to `Unchecked` — the
+    /// default: spec/04 §4.4's own example ("Act 1 cast" vs "Act 2 cast" on
+    /// shared beltpacks) is a cast swap, where a previous actor's "Checked"
+    /// mark is meaningless (misleading, even) for whoever is now wearing the
+    /// beltpack — forcing a recheck is the safe default.
+    #[default]
+    ResetToUnchecked,
+}
+
 /// One member channel's captured state inside a [`Snapshot`] — see this
 /// module's top-of-file doc comment for exactly which spec/04 §4.4 fields
 /// are captured here vs. deferred.
@@ -267,6 +293,11 @@ pub struct MemberState {
     pub channel: ChannelId,
     pub name: String,
     pub alert_overrides: Option<AlertThresholds>,
+    /// `#[serde(default)]` so snapshots saved before TODO M5.10 (no
+    /// `mic_check_reset_policy` key at all) still load — see this module's
+    /// top-of-file doc comment.
+    #[serde(default)]
+    pub mic_check_reset_policy: MicCheckResetPolicy,
 }
 
 /// spec/04 §4.4: "Scoped to a group. A snapshot stores, per member channel:
@@ -293,7 +324,9 @@ pub fn next_snapshot_id(snapshots: &[Snapshot]) -> SnapshotId {
 /// shape. `None` if `group` doesn't exist; a group with no members yet
 /// produces a snapshot with an empty `members` list rather than failing
 /// (recalling it later is simply a no-op, which is the right answer for "I
-/// saved before I'd assigned anyone").
+/// saved before I'd assigned anyone"). `mic_check_reset_policy` is stamped
+/// onto every captured member uniformly (this module's top-of-file doc
+/// comment on the v1 "no per-member picker yet" scope cut).
 pub fn take_snapshot(
     id: SnapshotId,
     groups: &[Group],
@@ -301,6 +334,7 @@ pub fn take_snapshot(
     alert_config: &AlertConfig,
     group: GroupId,
     name: String,
+    mic_check_reset_policy: MicCheckResetPolicy,
 ) -> Option<Snapshot> {
     let g = groups.iter().find(|g| g.id == group)?;
     let members = g
@@ -312,6 +346,7 @@ pub fn take_snapshot(
                 channel,
                 name: entry.name.clone(),
                 alert_overrides: alert_config.channel_overrides.get(&channel).copied(),
+                mic_check_reset_policy,
             })
         })
         .collect();
@@ -326,12 +361,17 @@ pub fn take_snapshot(
 
 /// One member channel's actually-changed fields, as diffed by
 /// [`apply_snapshot`] — what the host broadcasts (a `ChannelUpdated` delta
-/// per `name_changed` member) and folds into the auto Notebook note's text.
+/// per changed member) and folds into the auto Notebook note's text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemberChange {
     pub channel: ChannelId,
     pub name_changed: bool,
     pub alert_overrides_changed: bool,
+    /// Whether this member's mic-check state was reset to `Unchecked` by
+    /// [`MicCheckResetPolicy::ResetToUnchecked`] (spec/04 §4.4, TODO M5.10)
+    /// — `false` under `Preserve`, and `false` under `ResetToUnchecked` too
+    /// when the live state was already `Unchecked` (nothing to change).
+    pub mic_check_reset: bool,
 }
 
 /// spec/04 §4.4: "Recall applies atomically". Validates every member
@@ -340,7 +380,8 @@ pub struct MemberChange {
 /// the project is rejected wholesale (`None`) rather than applied to some
 /// members and not others (this task's design brief: "a failing/invalid
 /// member leaves nothing partially applied"). On success, restores every
-/// member's `name`/`alert_overrides` and the group's own `color`, and
+/// member's `name`/`alert_overrides`/mic-check state (per its
+/// `mic_check_reset_policy`, TODO M5.10) and the group's own `color`, and
 /// returns exactly which members actually changed (`Vec::is_empty()` when
 /// live state already matched the snapshot) — the auto-note/delta-broadcast
 /// input; see this module's own doc comment for which spec/04 §4.4 fields
@@ -382,11 +423,20 @@ pub fn apply_snapshot(
             }
         }
 
-        if name_changed || alert_overrides_changed {
+        let mic_check_reset = matches!(
+            member.mic_check_reset_policy,
+            MicCheckResetPolicy::ResetToUnchecked
+        ) && entry.mic_check != CheckState::Unchecked;
+        if mic_check_reset {
+            entry.mic_check = CheckState::Unchecked;
+        }
+
+        if name_changed || alert_overrides_changed || mic_check_reset {
             changes.push(MemberChange {
                 channel: member.channel,
                 name_changed,
                 alert_overrides_changed,
+                mic_check_reset,
             });
         }
     }
@@ -417,6 +467,7 @@ mod tests {
             id,
             name: name.to_string(),
             mic_link: None,
+            mic_check: Default::default(),
         }
     }
 
@@ -620,8 +671,16 @@ mod tests {
         let mut alert_config = AlertConfig::default();
         alert_config.channel_overrides.insert(1, thresholds(-3.0));
 
-        let snap = take_snapshot(0, &groups, &channels, &alert_config, 0, "Act 1 cast".into())
-            .expect("group exists");
+        let snap = take_snapshot(
+            0,
+            &groups,
+            &channels,
+            &alert_config,
+            0,
+            "Act 1 cast".into(),
+            MicCheckResetPolicy::default(),
+        )
+        .expect("group exists");
         assert_eq!(snap.color, GroupColor::opaque(200, 0, 0));
         assert_eq!(snap.members.len(), 2);
         assert_eq!(snap.members[0].name, "Anna");
@@ -633,7 +692,15 @@ mod tests {
     #[test]
     fn take_snapshot_unknown_group_is_none() {
         assert_eq!(
-            take_snapshot(0, &[], &[], &AlertConfig::default(), 99, "x".into()),
+            take_snapshot(
+                0,
+                &[],
+                &[],
+                &AlertConfig::default(),
+                99,
+                "x".into(),
+                MicCheckResetPolicy::default(),
+            ),
             None
         );
     }
@@ -653,8 +720,16 @@ mod tests {
         let mut alert_config = AlertConfig::default();
         alert_config.channel_overrides.insert(1, thresholds(-3.0));
 
-        let snap = take_snapshot(0, &groups, &channels, &alert_config, 0, "Act 1 cast".into())
-            .expect("group exists");
+        let snap = take_snapshot(
+            0,
+            &groups,
+            &channels,
+            &alert_config,
+            0,
+            "Act 1 cast".into(),
+            MicCheckResetPolicy::default(),
+        )
+        .expect("group exists");
 
         // Mutate everything the snapshot covers, away from the saved state.
         channels[0].name = "Someone Else".into();
@@ -692,8 +767,16 @@ mod tests {
         let mut channels = vec![channel(1, "Anna")];
         let mut alert_config = AlertConfig::default();
 
-        let snap = take_snapshot(0, &groups, &channels, &alert_config, 0, "Act 1 cast".into())
-            .expect("group exists");
+        let snap = take_snapshot(
+            0,
+            &groups,
+            &channels,
+            &alert_config,
+            0,
+            "Act 1 cast".into(),
+            MicCheckResetPolicy::default(),
+        )
+        .expect("group exists");
         let changes = apply_snapshot(&mut groups, &mut channels, &mut alert_config, &snap)
             .expect("valid recall");
         assert!(changes.is_empty());
@@ -712,8 +795,16 @@ mod tests {
         }];
         let mut channels = vec![channel(1, "Anna"), channel(2, "Ben")];
         let mut alert_config = AlertConfig::default();
-        let snap = take_snapshot(0, &groups, &channels, &alert_config, 0, "Act 1 cast".into())
-            .expect("group exists");
+        let snap = take_snapshot(
+            0,
+            &groups,
+            &channels,
+            &alert_config,
+            0,
+            "Act 1 cast".into(),
+            MicCheckResetPolicy::default(),
+        )
+        .expect("group exists");
 
         // Channel 2 vanishes from the project (e.g. patch shrank) and
         // channel 1's name is mutated away from the snapshot.
@@ -728,6 +819,87 @@ mod tests {
         assert_eq!(
             channels[0].name, "Changed",
             "must leave the surviving channel untouched too"
+        );
+    }
+
+    /// spec/04 §4.4's "mic-check reset policy" (TODO M5.10):
+    /// `ResetToUnchecked` forces a member's live mic-check state back to
+    /// `Unchecked` on recall, and reports it in the returned `MemberChange`.
+    #[test]
+    fn apply_snapshot_resets_mic_check_under_reset_to_unchecked_policy() {
+        let mut groups = vec![Group {
+            id: 0,
+            name: "Act 1".into(),
+            color: GroupColor::opaque(200, 0, 0),
+            members: vec![1],
+        }];
+        let mut channels = vec![channel(1, "Anna")];
+        let mut alert_config = AlertConfig::default();
+        let snap = take_snapshot(
+            0,
+            &groups,
+            &channels,
+            &alert_config,
+            0,
+            "Act 1 cast".into(),
+            MicCheckResetPolicy::ResetToUnchecked,
+        )
+        .expect("group exists");
+
+        // A later operator checks the mic between snapshot and recall.
+        channels[0].mic_check = CheckState::Checked {
+            by: "Cole".into(),
+            at: 480_000,
+        };
+
+        let changes = apply_snapshot(&mut groups, &mut channels, &mut alert_config, &snap)
+            .expect("valid recall");
+        assert_eq!(channels[0].mic_check, CheckState::Unchecked);
+        assert_eq!(changes.len(), 1);
+        assert!(changes[0].mic_check_reset);
+    }
+
+    /// The `Preserve` policy leaves a member's live mic-check state alone.
+    #[test]
+    fn apply_snapshot_preserves_mic_check_under_preserve_policy() {
+        let mut groups = vec![Group {
+            id: 0,
+            name: "Act 1".into(),
+            color: GroupColor::opaque(200, 0, 0),
+            members: vec![1],
+        }];
+        let mut channels = vec![channel(1, "Anna")];
+        let mut alert_config = AlertConfig::default();
+        let snap = take_snapshot(
+            0,
+            &groups,
+            &channels,
+            &alert_config,
+            0,
+            "Act 1 cast".into(),
+            MicCheckResetPolicy::Preserve,
+        )
+        .expect("group exists");
+
+        channels[0].mic_check = CheckState::Attention;
+
+        let changes = apply_snapshot(&mut groups, &mut channels, &mut alert_config, &snap)
+            .expect("valid recall");
+        assert_eq!(channels[0].mic_check, CheckState::Attention);
+        assert!(changes.is_empty(), "Preserve must not report a change");
+    }
+
+    /// A snapshot saved before TODO M5.10 (no `mic_check_reset_policy` key
+    /// in its members at all) must still load, defaulting to
+    /// `ResetToUnchecked` (this module's own doc comment on why that's the
+    /// safe default).
+    #[test]
+    fn member_state_without_mic_check_reset_policy_field_defaults_to_reset_to_unchecked() {
+        let json = r#"{"channel":1,"name":"Anna","alert_overrides":null}"#;
+        let member: MemberState = serde_json::from_str(json).expect("deserialize legacy member");
+        assert_eq!(
+            member.mic_check_reset_policy,
+            MicCheckResetPolicy::ResetToUnchecked
         );
     }
 
@@ -762,6 +934,7 @@ mod tests {
                 channel: 1,
                 name: "Anna".into(),
                 alert_overrides: Some(thresholds(-3.0)),
+                mic_check_reset_policy: MicCheckResetPolicy::Preserve,
             }],
         };
         let json = serde_json::to_string(&snapshot).expect("serialize");

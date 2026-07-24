@@ -30,8 +30,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::ProtoError;
 use crate::types::{
-    AlertEvent, ChannelSnapshot, GroupEntry, MarkedEvent, PatchEntry, ReceiverBindingEntry,
-    TelemetrySourceEntry,
+    AlertEvent, ChannelSnapshot, GroupEntry, GroupId, MarkedEvent, PatchEntry,
+    ReceiverBindingEntry, TelemetrySourceEntry,
 };
 
 /// Stable numeric tags for [`DeltaPayload`] variants. Never renumber an
@@ -71,15 +71,17 @@ pub mod delta_kind {
 }
 
 /// spec/04 §4.2: "Start mic check" resets channels to `Unchecked`, scoped
-/// to everything or one group. `Group` (spec/04 §4.1) now exists
-/// (`mictrace_core::groups::Group`, M5.9) but per-channel mic-check tracking
-/// itself doesn't land until M5.10 — v1 only ever sends `All` until then;
-/// `Group(GroupId)` is a natural non-breaking addition once mic-check
-/// tracking exists to actually reset.
+/// to everything or one group (spec/05 §5.6's "[Reset all], [Reset group
+/// ▾]"). `Group(GroupId)` was added at TODO M5.10, once per-channel
+/// mic-check tracking existed to actually reset — purely additive
+/// (`Group` appended after `All`, never renumbering it), same "no
+/// `PROTO_VER` bump" reasoning every other in-place v1 addition in this
+/// module already documents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum MicCheckResetScope {
     All,
+    Group(GroupId),
 }
 
 /// A decoded [`StateDelta`]'s meaning, or [`DeltaPayload::Unknown`] if
@@ -242,6 +244,14 @@ mod tests {
     fn mic_check_reset_round_trips() {
         let payload = DeltaPayload::MicCheckReset(MicCheckResetScope::All);
         let envelope = StateDelta::encode(&payload).expect("encode");
+        assert_eq!(envelope.decode().expect("decode"), payload);
+    }
+
+    #[test]
+    fn mic_check_reset_group_scope_round_trips() {
+        let payload = DeltaPayload::MicCheckReset(MicCheckResetScope::Group(3));
+        let envelope = StateDelta::encode(&payload).expect("encode");
+        assert_eq!(envelope.kind, delta_kind::MIC_CHECK_RESET);
         assert_eq!(envelope.decode().expect("decode"), payload);
     }
 

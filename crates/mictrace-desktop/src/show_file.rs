@@ -136,6 +136,7 @@ mod tests {
             id: 1,
             name: "Lav 12".into(),
             mic_link: None,
+            mic_check: Default::default(),
         });
         show.audio_settings.input_device = Some("Scarlett 18i20".into());
         show.alert_thresholds.fd_score = 42;

@@ -43,7 +43,12 @@ pub fn required_permission(command: &Command) -> Option<DeniedPermission> {
         Command::SetMicCheck { .. }
         | Command::AddNote { .. }
         | Command::AckAlert { .. }
-        | Command::MarkFault { .. } => Some(DeniedPermission::Mark),
+        | Command::MarkFault { .. }
+        // Starting a mic-check session (reset all/group, spec/04 §4.2,
+        // TODO M5.10) is part of the same mic-check workflow spec/03
+        // §3.6's `mark` tier gates ("mic check, notes, ack alerts") --
+        // `Command::ResetMicCheck`'s own doc comment.
+        | Command::ResetMicCheck { .. } => Some(DeniedPermission::Mark),
         Command::EditChannel { .. }
         | Command::RecallSnapshot { .. }
         // Telemetry source/binding config (spec/04 §4.5/§4.6, TODO M5.4) is
@@ -191,6 +196,12 @@ mod tests {
                 range: TimeRange::new(0, 1),
                 class: None,
                 note: None,
+            },
+            Command::ResetMicCheck {
+                scope: mictrace_proto::MicCheckResetScope::All,
+            },
+            Command::ResetMicCheck {
+                scope: mictrace_proto::MicCheckResetScope::Group(1),
             },
         ] {
             assert_eq!(

@@ -72,6 +72,47 @@ pub struct ChannelCardVm {
     /// ungrouped — the card paints no color edge at all, never a fake
     /// default swatch.
     pub group_color: Option<GroupColor>,
+    /// spec/04 §4.2's tri-state mic-check mark (TODO M5.10), rendered as a
+    /// small corner badge on the card in **both** modes (green = checked,
+    /// amber = attention, nothing when unchecked) — the at-a-glance
+    /// mic-check state outside the full §5.6 overlay. Collapsed to a plain
+    /// three-way enum: the card badge has no use for `Checked`'s `by`/`at`.
+    pub mic_check: CardMicCheck,
+}
+
+/// [`ChannelCardVm::mic_check`]'s three-way badge state — spec/04 §4.2's
+/// tri-state with `Checked`'s payload dropped (the badge only colors).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CardMicCheck {
+    #[default]
+    Unchecked,
+    Checked,
+    Attention,
+}
+
+impl CardMicCheck {
+    /// From the core state ([`build_channel_cards`]'s server-mode input).
+    pub fn from_core(state: &mictrace_core::mic_check::CheckState) -> Self {
+        match state {
+            mictrace_core::mic_check::CheckState::Unchecked => Self::Unchecked,
+            mictrace_core::mic_check::CheckState::Checked { .. } => Self::Checked,
+            mictrace_core::mic_check::CheckState::Attention => Self::Attention,
+        }
+    }
+
+    /// From the wire state ([`build_network_channel_cards`]'s client-mode
+    /// input). `proto::CheckState` is `#[non_exhaustive]`; a future variant
+    /// this build predates reads as `Unchecked` — the badge never claims a
+    /// state it can't interpret (same fallback as `mictrace_core::wire::
+    /// mic_check_state_from_proto`).
+    pub fn from_proto(state: &mictrace_proto::CheckState) -> Self {
+        match state {
+            mictrace_proto::CheckState::Unchecked => Self::Unchecked,
+            mictrace_proto::CheckState::Checked { .. } => Self::Checked,
+            mictrace_proto::CheckState::Attention => Self::Attention,
+            _ => Self::Unchecked,
+        }
+    }
 }
 
 /// One channel's telemetry fields (spec/05 §5.2/§5.3, TODO M5.4), joined
@@ -153,6 +194,7 @@ pub fn build_channel_cards(
                 group_color,
                 battery: tele.battery,
                 carrier: tele.carrier,
+                mic_check: CardMicCheck::from_core(&ch.mic_check),
             }
         })
         .collect()
@@ -248,6 +290,7 @@ pub fn build_network_channel_cards(
                 group_color,
                 battery: tele.battery,
                 carrier: tele.carrier,
+                mic_check: CardMicCheck::from_proto(&ch.mic_check),
             }
         })
         .collect()
@@ -805,17 +848,64 @@ mod tests {
                 id: 1,
                 name: "Anna".into(),
                 mic_link: None,
+                mic_check: Default::default(),
             },
             ChannelEntry {
                 id: 2,
                 name: "Ben".into(),
                 mic_link: None,
+                mic_check: Default::default(),
             },
         ]
     }
 
     fn no_tints() -> HashMap<u32, AlertTint> {
         HashMap::new()
+    }
+
+    /// spec/04 §4.2's tri-state on the card badge (TODO M5.10), both
+    /// builders: server mode from the core state, client mode from the
+    /// wire snapshot — the badge must read identically on every screen in
+    /// the booth (spec/05 §5.2's client-mode card parity rule).
+    #[test]
+    fn card_mic_check_badge_reflects_the_tri_state_in_both_modes() {
+        let mut chans = channels();
+        chans[0].mic_check = mictrace_core::mic_check::CheckState::Checked {
+            by: "Cole".into(),
+            at: 1,
+        };
+        chans[1].mic_check = mictrace_core::mic_check::CheckState::Attention;
+        let cards = build_channel_cards(&chans, &[], &ListenSelection::None, &no_tints(), &[], &[]);
+        assert_eq!(cards[0].mic_check, CardMicCheck::Checked);
+        assert_eq!(cards[1].mic_check, CardMicCheck::Attention);
+
+        let snapshots = vec![
+            mictrace_proto::ChannelSnapshot::new(
+                1,
+                "Anna".into(),
+                mictrace_proto::CheckState::Checked {
+                    by: "Cole".into(),
+                    at: 1,
+                },
+            ),
+            mictrace_proto::ChannelSnapshot::new(
+                2,
+                "Ben".into(),
+                mictrace_proto::CheckState::Attention,
+            ),
+        ];
+        let network_cards = build_network_channel_cards(
+            &snapshots,
+            None,
+            None,
+            48_000,
+            &ListenSelection::None,
+            &no_tints(),
+            &[],
+            &[],
+        );
+        assert_eq!(network_cards[0].mic_check, CardMicCheck::Checked);
+        assert_eq!(network_cards[1].mic_check, CardMicCheck::Attention);
     }
 
     #[test]

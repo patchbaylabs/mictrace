@@ -371,9 +371,7 @@ impl ClientMirror {
     /// canonically (id-)sorted exactly like the server-side snapshot
     /// builder — see this struct's doc comment for why that matters for
     /// `DeltaPayload::StateHash` comparisons. `DeltaPayload::Unknown` (a
-    /// delta kind this build doesn't recognize) and
-    /// `DeltaPayload::MicCheckReset` (mic-check tracking isn't wired into
-    /// `ChannelSnapshot` yet, M5.10) are no-ops.
+    /// delta kind this build doesn't recognize) is a no-op.
     fn apply_delta(&mut self, payload: DeltaPayload) {
         match payload {
             DeltaPayload::ChannelUpdated(channel) => {
@@ -408,7 +406,23 @@ impl ClientMirror {
                     self.snapshot.marked_events.sort_by_key(|e| e.id);
                 }
             }
-            DeltaPayload::MicCheckReset(_) => {}
+            // spec/04 §4.2's "Start mic check" reset (TODO M5.10): the same
+            // bulk mutation the server applied, replayed against this
+            // mirror's channels/groups via the shared scope-membership
+            // helper (`net::mic_check_commands::reset_channel_snapshots`'s
+            // doc comment on why both sides must run the identical
+            // decision). Handling this is required, not optional --
+            // `state_hash` covers every channel's `mic_check`, so a no-op
+            // here would desync every connected mirror the moment anyone
+            // hit "Reset all"/"Reset group". Order untouched (in-place
+            // field rewrite), so no re-sort is needed.
+            DeltaPayload::MicCheckReset(scope) => {
+                crate::net::mic_check_commands::reset_channel_snapshots(
+                    &mut self.snapshot.channels,
+                    &self.snapshot.groups,
+                    scope,
+                );
+            }
             // spec/04 §4.5/§4.6, TODO M5.4: a full-list replace of both
             // (`delta_kind::TELEMETRY_CONFIG`'s doc comment), same "whole
             // table, not per-entry" handling `DeltaPayload::PatchChanged`
@@ -1887,6 +1901,97 @@ mod tests {
         });
         let after = mictrace_core::wire::state_hash(&mirror.snapshot);
         assert_ne!(before, after);
+    }
+
+    /// spec/04 §4.2's "Start mic check" reset (TODO M5.10): the mirror's
+    /// `DeltaPayload::MicCheckReset` arm must apply the same bulk mutation
+    /// the server did — all-scope resets everything, group-scope resets
+    /// only that group's members — and the resulting mirror hash must match
+    /// a server-side snapshot of the identically-reset state (the
+    /// `StateHash` agreement the whole arm exists for).
+    #[test]
+    fn apply_delta_mic_check_reset_applies_both_scopes_to_the_mirror() {
+        use mictrace_proto::{ChannelSnapshot, CheckState, GroupColor, GroupEntry};
+
+        let checked = |by: &str| CheckState::Checked {
+            by: by.into(),
+            at: 1,
+        };
+        let seed = mictrace_proto::StateSnapshot::new(
+            vec![
+                ChannelSnapshot::new(0, "A".into(), checked("x")),
+                ChannelSnapshot::new(1, "B".into(), CheckState::Attention),
+                ChannelSnapshot::new(2, "C".into(), checked("y")),
+            ],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![GroupEntry::new(
+                0,
+                "Stage L".into(),
+                GroupColor::new(1, 2, 3, 255),
+                vec![1, 2],
+            )],
+        );
+
+        // Group scope: members 1/2 reset, non-member 0 untouched.
+        let mut mirror = ClientMirror::seed(seed.clone());
+        mirror.apply_delta(DeltaPayload::MicCheckReset(
+            mictrace_proto::MicCheckResetScope::Group(0),
+        ));
+        assert_eq!(mirror.snapshot.channels[0].mic_check, checked("x"));
+        assert_eq!(mirror.snapshot.channels[1].mic_check, CheckState::Unchecked);
+        assert_eq!(mirror.snapshot.channels[2].mic_check, CheckState::Unchecked);
+
+        // All scope: everything resets.
+        let mut mirror = ClientMirror::seed(seed);
+        mirror.apply_delta(DeltaPayload::MicCheckReset(
+            mictrace_proto::MicCheckResetScope::All,
+        ));
+        assert!(mirror
+            .snapshot
+            .channels
+            .iter()
+            .all(|c| c.mic_check == CheckState::Unchecked));
+    }
+
+    /// A `ChannelUpdated` delta carrying a mic-check change (the tap path,
+    /// TODO M5.10) must move the mirror's computed hash — mic-check state
+    /// is inside `state_hash`'s coverage, so a dropped/ignored change here
+    /// would false-desync (or worse, silently diverge without detection).
+    #[test]
+    fn apply_delta_channel_updated_mic_check_is_reflected_in_the_mirrors_state_hash() {
+        use mictrace_proto::{ChannelSnapshot, CheckState};
+
+        let mut mirror = ClientMirror::seed(mictrace_proto::StateSnapshot::new(
+            vec![ChannelSnapshot::new(0, "A".into(), CheckState::Unchecked)],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        ));
+        let before = mictrace_core::wire::state_hash(&mirror.snapshot);
+        mirror.apply_delta(DeltaPayload::ChannelUpdated(ChannelSnapshot::new(
+            0,
+            "A".into(),
+            CheckState::Checked {
+                by: "Cole".into(),
+                at: 480_000,
+            },
+        )));
+        let after = mictrace_core::wire::state_hash(&mirror.snapshot);
+        assert_ne!(before, after);
+        assert_eq!(
+            mirror.snapshot.channels[0].mic_check,
+            CheckState::Checked {
+                by: "Cole".into(),
+                at: 480_000
+            }
+        );
     }
 
     #[test]

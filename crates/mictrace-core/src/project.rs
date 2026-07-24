@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::groups::{Group, Snapshot};
 use crate::marked_events::MarkedEvent;
+use crate::mic_check::CheckState;
 use crate::mic_inventory::{MicAssetId, MicInventory};
 use crate::patch::Patch;
 use crate::telemetry_cfg::{BindingTable, TelemetrySourceConfig};
@@ -32,6 +33,14 @@ pub struct ChannelEntry {
     /// a real Notebook) auto-note hook.
     #[serde(default)]
     pub mic_link: Option<MicAssetId>,
+    /// spec/04 §4.1/§4.2's tri-state mic-check mark (spec/05 §5.6, TODO
+    /// M5.10) -- `#[serde(default)]` so projects saved before this task (no
+    /// `mic_check` key at all) still load, every channel defaulting to
+    /// `CheckState::Unchecked` (that type's own `#[default]`), same
+    /// "legacy save loads as if the field had always held its default"
+    /// convention `mic_link` above already established at M5.7.
+    #[serde(default)]
+    pub mic_check: CheckState,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -183,6 +192,7 @@ mod tests {
             id: 1,
             name: "Lav 12".into(),
             mic_link: None,
+            mic_check: Default::default(),
         });
         project.save(&path).expect("save");
         let loaded = Project::load(&path).expect("load");
@@ -204,6 +214,7 @@ mod tests {
             id: 1,
             name: "Lav 12".into(),
             mic_link: None,
+            mic_check: Default::default(),
         });
         project.marked_events.push(MarkedEvent::create(
             1,
@@ -279,6 +290,7 @@ mod tests {
             id: 1,
             name: "Lav 12".into(),
             mic_link: None,
+            mic_check: Default::default(),
         });
         project.groups.push(Group {
             id: 0,
@@ -295,6 +307,7 @@ mod tests {
                 channel: 1,
                 name: "Lav 12".into(),
                 alert_overrides: None,
+                mic_check_reset_policy: crate::groups::MicCheckResetPolicy::default(),
             }],
         });
 
@@ -323,6 +336,52 @@ mod tests {
         let _ = fs::remove_file(&path);
     }
 
+    /// A project file saved before this task (M5.10) whose `channels`
+    /// entries predate `mic_check` entirely must still load, with every
+    /// channel defaulting to `Unchecked` -- same legacy-load convention as
+    /// [`channel_entry_without_mic_link_field_loads_as_unlinked`] above.
+    #[test]
+    fn channel_entry_without_mic_check_field_loads_as_unchecked() {
+        let path = temp_path("legacy-no-mic-check.mictrace");
+        fs::write(
+            &path,
+            r#"{"patch":{"entries":[]},"channels":[{"id":1,"name":"Lav 12"}]}"#,
+        )
+        .expect("write legacy json");
+        let loaded = Project::load(&path).expect("load");
+        assert_eq!(loaded.channels[0].mic_check, CheckState::Unchecked);
+        let _ = fs::remove_file(&path);
+    }
+
+    /// Per-channel `mic_check` (spec/04 §4.2, TODO M5.10) round-trips through
+    /// save/load exactly like every other project field.
+    #[test]
+    fn mic_check_persists_in_project_file() {
+        let path = temp_path("mic-check-round-trip.mictrace");
+        let mut project = Project::default();
+        project.channels.push(ChannelEntry {
+            id: 1,
+            name: "Lav 12".into(),
+            mic_link: None,
+            mic_check: CheckState::Checked {
+                by: "Cole".into(),
+                at: 480_000,
+            },
+        });
+        project.save(&path).expect("save");
+        let loaded = Project::load(&path).expect("load");
+        assert_eq!(project, loaded);
+        assert_eq!(
+            loaded.channels[0].mic_check,
+            CheckState::Checked {
+                by: "Cole".into(),
+                at: 480_000
+            }
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(backup_path(&path));
+    }
+
     /// Mic inventory (spec/04 §4.7) and per-channel `mic_link` round-trip
     /// through save/load exactly like every other project field.
     #[test]
@@ -349,6 +408,7 @@ mod tests {
             id: 1,
             name: "Lav 12".into(),
             mic_link: Some(mic_id),
+            mic_check: Default::default(),
         });
 
         project.save(&path).expect("save");
@@ -369,6 +429,7 @@ mod tests {
             id: 1,
             name: "First".into(),
             mic_link: None,
+            mic_check: Default::default(),
         });
         first.save(&path).expect("first save");
 
