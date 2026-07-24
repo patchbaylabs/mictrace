@@ -11,6 +11,7 @@ mod app;
 mod card_photo;
 mod cli;
 mod connect_window;
+mod contribute_dialog;
 mod deny_toast;
 mod fd_capture_store;
 mod groups_panel;

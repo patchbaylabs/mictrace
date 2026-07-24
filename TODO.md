@@ -1716,9 +1716,24 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       Surfaces as a Suggestions section atop the alerts panel, server mode
       only. 12 tests. Noted future extension: spec's "per-venue" aggregate
       granularity.)_
-- [ ] **M5.14** `*.mtfixture` export: consent-gated dialog (Stream B default,
+- [x] (2026-07-24) **M5.14** `*.mtfixture` export: consent-gated dialog (Stream B default,
       listen-through + rights affirmation for audio, PII strip) + [Contribute…] on
       alerts and marks (08 §8.6, 05 §5.8); `cargo xtask fixture import`
+      _(`core::mtfixture` (22 tests): Bundle (manifest/features/telemetry/
+      audio) in a hand-rolled stored-ZIP (`zip_store.rs` — no new dep,
+      matching the repo's hand-rolled RIFF precedent), `ConsentState`
+      machine (Stream B default; Stream A gates on play-exact-clip →
+      rights checkbox → export), PII strip per §8.6 incl. treating the
+      ack/dismiss operator name as PII. [Contribute…] on alert rows + a new
+      Marks section in the alerts panel (Timeline marker click-popups were
+      a pre-existing M3.13 cut); listen-through triggers the real
+      solo+seek transport path, gating on playback having been TRIGGERED
+      for the exact range, not completion-observed (documented cut).
+      `xtask fixture import` un-stubbed with a full export→import→
+      `fixture_gate::load_corpus` round-trip test; Stream B bundles print
+      maintainer-PR guidance (the WAV corpus layout has no audio-less
+      slot). telemetry.json carries a single current reading, not a 1 Hz
+      series — no sample-time-correlated telemetry history exists yet.)_
 
 **Gate:** 07 §M5 acceptance (mock/simulator drives RF end-to-end; parallel mic check
 consistent; snapshot round-trip; fusion + drift tests).
