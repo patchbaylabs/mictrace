@@ -7,5 +7,6 @@ publish.workspace = true
 
 # Receiver integrations: shure_slp.rs, sennheiser_ssc.rs, plugin trait ReceiverSource.
 [dependencies]
+tracing.workspace = true
 
 [dev-dependencies]

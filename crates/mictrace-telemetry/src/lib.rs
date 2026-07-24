@@ -8,8 +8,9 @@
 //!   [`SourceProtocol`], and the [`ReceiverSource`] trait itself.
 //! - [`mock`] — a deterministic, clock-injected scripted source for
 //!   dev/demo mode and for M5.6's RF-correlation fusion tests.
-//! - `shure_slp` / `sennheiser_ssc` (M5.2/M5.3) will add real integrations;
-//!   see `PROVENANCE.md` in this crate's root for the protocol-provenance
+//! - [`shure_slp`] (M5.2) — a real Shure SLP integration (TCP :2202,
+//!   `< GET/REP >` polling). `sennheiser_ssc` (M5.3) will add another; see
+//!   `PROVENANCE.md` in this crate's root for the protocol-provenance
 //!   requirement every non-mock integration must satisfy before it merges.
 //!   The mock source needs no provenance entry — it invents its own values.
 //!
@@ -19,6 +20,7 @@
 //! polling thread.
 
 pub mod mock;
+pub mod shure_slp;
 
 use std::fmt;
 
@@ -106,8 +108,11 @@ pub struct SourceInfo {
     pub id: SourceId,
     pub label: String,
     pub protocol: SourceProtocol,
-    /// Number of receiver channels this source exposes (rx_channel indices
-    /// `0..channels`).
+    /// Number of receiver channels this source exposes. `rx_channel`
+    /// numbering is source-defined — the mock uses `0..channels`, while
+    /// wire protocols keep their native numbering (Shure SLP is 1-based,
+    /// matching the receiver's front panel). Consumers must treat
+    /// [`ReceiverRef`] as opaque rather than assuming a base index.
     pub channels: u16,
 }
 
