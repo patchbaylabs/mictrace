@@ -2026,7 +2026,7 @@ consistent; snapshot round-trip; fusion + drift tests).
 - [ ] **X.11** FD quality track (ongoing, non-gating): fixture precision ≥ 0.9 /
       recall ≥ 0.8 per class on the real corpus — improves in parallel with M4+,
       never blocks a milestone gate.
-- [ ] **X.12** Per-channel level normalization for FD (prerequisite for M3.4+ /
+- [x] (2026-07-23) **X.12** Per-channel level normalization for FD (prerequisite for M3.4+ /
       §X.11 fixture quality; engine-pure, RT-safe). **The problem:** input gain is
       staged so each channel's _loudest_ moment just misses clipping, but talent
       dynamic range is enormous, so "normal" absolute level varies wildly both
@@ -2119,3 +2119,40 @@ consistent; snapshot round-trip; fusion + drift tests).
   fold the per-channel level reference and the loud/quiet-gate relativization into
   02 §2.5 + 08 §8.8's "self-normalizing baselines", and the gain-augmentation
   requirement into 08 §8.9's calibration/consumer-#3 text.
+  _(Shipped the cheap O(1) variant this item's own perf note favors, not the
+  percentile ring: `loud_ref_db` on `FdChannel` is one dB-domain EWMA of block
+  RMS with asymmetric time constants (attack 2 s / release 60 s, plain module
+  consts in §8.8's self-normalizing category — deliberately not `FdConfig`
+  fields, calibration has nothing to say about them), seeded from the first
+  block like `envelope_ewma`, gate-then-update so a block can't open the gate
+  it's judged by. `rattle`'s gate (`FdChannel::block_is_loud`, the one place
+  the classifier's loud side is decided; `click_low`'s quiet side stays its
+  existing `envelope_ewma` threshold, untouched) is now `rms_db ≥ loud_ref −
+  6 dB` **and** `rms_db ≥ noise_floor + 20 dB` — the second clause keeps a
+  silent channel's decayed loud-ref from opening the gate on hiss, and the
+  min-statistics noise-floor update moved ahead of the click scan so both new
+  gates read a current floor (provably no change to `mute_stuck`: the floor is
+  written once per block). `env_ceiling`'s −40 dBFS program floor became
+  `noise_floor + 20 dB`; `RATTLE_GATE_DB` and `ENV_CEILING_MIN_PEAK_DB` are
+  deleted outright (unreleased v1, no shims). Both named acceptance tests are
+  in: (a) impulse-train + gated-dropout fixtures replayed at every offset of
+  the shared `CALIBRATION_GAIN_SWEEP_DB` axis ([−24, −18, −12, −6, 0, +6] dB)
+  must score bit-identically — scored per fixture-class feature, not
+  `FdFusion::alert`, because a single-class synthetic can never push the
+  weighted fusion sum past the alert threshold, which would have made the
+  assertion vacuous (caught in review); (b) the cross-channel belter test
+  (rattle fires at −24 dBFS on the belter's own loud passage, below a moderate
+  channel's −18 dBFS ordinary speech). Calibration side: `evaluate_candidate`
+  now sweeps every candidate across the same gain axis (corpus rescaled via
+  `fixture_gen::scale_samples_by_gain_db`, no clamping — audio past 0 dBFS is
+  exercised, not clipped back); overall `meets_gate` requires every gain to
+  pass and `margin` is the worst-case across gains, so `sweep`'s existing
+  highest-margin ranking means level-robust without touching `sweep` itself;
+  the axis lands in `fd_defaults.rs`'s provenance header. Known costs, per
+  this item's own perf note: real corpus-backed `cargo xtask calibrate` does
+  ~6× the work once `.fixtures/` syncs (63 candidates → 378 corpus passes),
+  and the rejection unit test proves the mechanism via the documented
+  `MIN_CLICK_THRESHOLD` absolute-floor edge (a real, honest non-invariance at
+  microscopic amplitudes) rather than a corpus-representative fixture — worth
+  revisiting when real fixtures land. Bench: 128-ch tick flat at ~61 µs vs.
+  the 1.25 ms ceiling, "no change detected".)_

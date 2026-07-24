@@ -313,6 +313,15 @@ baseline exists or is needed:
   both sweat out the same way relative to themselves.
 - **Noise floor** (feeding `mute_stuck` and silence alerts): minimum-statistics
   tracking during the show — "silence" is relative to this rig's measured floor.
+- **Per-channel adaptive level reference** (X.12): one O(1) asymmetric-EWMA "loud"
+  reference (fast attack, slow release — recognizes a genuinely louder passage
+  within a couple of seconds, but doesn't let a single quiet aside drag it back down)
+  plus the noise-floor min-statistics tracker above form a shared loud/quiet
+  envelope classifier — `rattle` consumes the loud side; `click_low`'s quiet side is
+  the slow per-channel RMS envelope it already thresholds against
+  (§2.5) — so an actor's own loud passages qualify as "loud" even when their gain is
+  trimmed well under another channel's ordinary speech level. Self-seeding within
+  minutes like the rest of Tier 1; no shipped absolute dBFS constant involved.
 - **Sensitivity**: relative to the cast median that show (§8.4).
 
 Consequence worth stating: on a fresh install with zero history, Tier 1 is fully
@@ -356,6 +365,14 @@ the fusion weights must get right, so it is explicitly in the clean set.
   must justify it.
 - CI enforces the gate on every engine change via the fixture test (§8.9); a
   detector "improvement" that regresses precision/recall fails the build.
+- **Level-robust, not just bench-robust** (X.12): the sweep re-scores every
+  candidate against the whole corpus re-scaled across a gain axis spanning
+  real-world staging (≈ −24…+6 dB), and a candidate's chosen operating point must
+  clear the acceptance gate at _every_ offset on that axis, not merely the corpus's
+  own recorded (bench) level — a detector that only meets the gate at bench level
+  is not shipped. The swept axis is recorded in `fd_defaults.rs`'s provenance
+  header alongside the corpus hash, so it's visible what range a shipped default
+  was actually proven robust across.
 - Post-ship, the dismissal-driven threshold suggestions (§8.5) adapt the shipped
   defaults per venue — locally, without touching the generated file.
 
@@ -467,7 +484,13 @@ negative context _inside_ a positive file is part of the test.
    fixtures (impulse trains, gate-shaped dropouts, HF-rolloff ramps, envelope
    pumping) _at test time_ with exact ground truth; nothing synthetic is stored in
    the repo, and per §8.5 nothing synthetic counts toward acceptance — the gate and
-   calibration always run against real recordings.
+   calibration always run against real recordings. It also provides a **gain
+   augmentation axis** (X.12): any generated fixture can be rescaled by a linear
+   gain factor with no clamping, spanning the same real-world staging range (≈
+   −24…+6 dB) as §8.8's calibration sweep. Two consumers feed off it — the
+   engine's own level-invariance fixture tests replay a synthetic fixture at each
+   offset and assert identical detections, and §8.8's calibration sweep re-scores
+   every candidate config across the same axis before choosing an operating point.
 
 The criterion benches reuse the same WAVs for realistic-load numbers, so one synced
 corpus feeds testing, calibration, and benchmarking.

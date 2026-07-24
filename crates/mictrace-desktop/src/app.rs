@@ -2729,7 +2729,7 @@ impl MictraceApp {
             .and_then(|name| device::device_by_name(DeviceKind::Input, name))
             .or_else(device::default_input_device)
         else {
-            self.audio_error = Some("No input device available".into());
+            self.audio_error = Some("No audio input devices found — connect an interface.".into());
             return;
         };
         let Some(output) = settings
