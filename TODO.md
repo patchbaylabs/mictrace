@@ -1543,8 +1543,22 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       attempt found the lab network unreachable. Key open question flagged in
       PROVENANCE.md: ULX/QLX RF offset is raw−128 per the reference's code
       but raw−120 per its comments; we follow the code pending measurement.)_
-- [ ] **M5.3** Sennheiser SSC source (JSON/UDP :45)
+- [x] (2026-07-23) **M5.3** Sennheiser SSC source (JSON/UDP :45)
       ⛔ HUMAN validation against real hardware
+      _(`sennheiser_ssc.rs`, same architecture as M5.2's `shure_slp.rs`: pure
+      offline-tested protocol layer (hand-rolled depth-bounded JSON parser —
+      no `serde_json`, keeping the crate dependency-light — query builder,
+      reply parsing, state fold) under a UDP polling thread with a 5 s
+      dead-man "connected" flag. Implemented from Sennheiser's two official
+      public SSC developer guides (EW-DX 03/2023; Digital 6000 TI 1109 v2.2 —
+      exact titles/URLs in PROVENANCE.md). The two families' address trees
+      differ enough that `SscConfig` gained an explicit `SscFamily` field:
+      EW-DX has numeric RSSI/RSQI + TX battery percent; Digital 6000 exposes
+      no numeric RF metering at all, so its `rf_*`/`quality` are always None
+      and battery comes from the 4-bucket `skx/battery` string. **⛔ HUMAN
+      validation still outstanding** (no Sennheiser hardware available);
+      five documented interpretation choices flagged in PROVENANCE.md, probe
+      via `cargo run -p mictrace-telemetry --example ssc_probe -- <rx-ip>`.)_
 - [ ] **M5.4** Binding UI: `ReceiverRef → ChannelId` table + live probe (05 §5.9);
       RF A/B + quality + battery on cards and as Timeline RF lanes (05 §5.2–5.3)
 - [ ] **M5.5** Battery/LowRf alerts with thresholds (04 §4.3)
