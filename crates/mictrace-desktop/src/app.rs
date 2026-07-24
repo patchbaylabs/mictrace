@@ -12,6 +12,10 @@ use mictrace_core::alerts::{
 };
 use mictrace_core::diagnostics::LogRing;
 use mictrace_core::marked_events::{FeatureSlice, MarkedEvent};
+use mictrace_core::mic_inventory::{
+    evaluate_maintenance_advisories, finalize_show_fingerprints, Date, FingerprintAccumulator,
+    FingerprintTick, IncidentRule, MicAssetId, MicInventory, RawFingerprint,
+};
 use mictrace_core::patch::Patch;
 use mictrace_core::project::{ChannelEntry, Project};
 use mictrace_core::telemetry_cfg::{BindingTable, TelemetrySourceConfig};
@@ -218,6 +222,20 @@ struct AudioSession {
     /// (`mictrace_core::project::Project` exists, but nothing here loads or
     /// saves one).
     marked_events: Vec<mictrace_core::marked_events::MarkedEvent>,
+    /// Per-channel qualified-audio fingerprint accumulation (spec/04 §4.7,
+    /// spec/08 §8.4, TODO M5.7) — fed one `FingerprintTick` per channel per
+    /// UI frame from the same latest-meters/telemetry/alert-engine snapshot
+    /// `evaluate_alerts` already assembles for Peak/Fd/Silence/Battery/LowRf
+    /// (see that method's own fingerprint-feeding block). Session-scoped
+    /// like `alert_engine`/`marked_events`: only channels with a `mic_link`
+    /// get an entry, and it starts fresh each session — see `write_show_to`'s
+    /// doc comment for why every explicit Save (not just session stop) is
+    /// treated as a "show end" finalize point in this v1 wiring, and for the
+    /// `hf_ratio`/`click_rate` availability gap this accumulator's inputs
+    /// carry (`mictrace_core::mic_inventory::FingerprintTick`'s own doc
+    /// comment).
+    fingerprint_accs:
+        HashMap<(mictrace_core::patch::ChannelId, MicAssetId), FingerprintAccumulator>,
     /// Next id to assign a newly created `MarkedEvent` (mirrors
     /// `AlertEvent::id`'s plain incrementing `u64` — see
     /// `mictrace_core::alerts::AlertEngine`'s identical counter). Starts at 1
@@ -1033,6 +1051,19 @@ pub struct MictraceApp {
     /// `TelemetryPollerHandle::set_sources` round trip needed (`net::
     /// telemetry_poller`'s own doc comment).
     bindings: Arc<Mutex<BindingTable>>,
+    /// Physical mic assets + health fingerprints (spec/04 §4.1/§4.7, TODO
+    /// M5.7) — project-persisted, same `Arc<Mutex<>>`-shared-with-a-future-
+    /// viewport shape as `channels`/`patch`/`bindings`. `write_show_to`
+    /// finalizes each mic-linked channel's live `FingerprintAccumulator`
+    /// (`AudioSession::fingerprint_accs`) into this inventory before saving
+    /// (spec/04 §4.7: "show end / project save") — see that method's doc
+    /// comment. There is no UI to create/edit assets or set a channel's
+    /// `mic_link` yet — M5.8 builds the chip/history view that is the
+    /// natural home for it; this task only needs the data model, the
+    /// accumulation/finalize pipeline, and enough of a host hook to prove it
+    /// actually runs, all covered by this module's own unit tests plus
+    /// `mictrace_core::mic_inventory`'s.
+    mic_inventory: Arc<Mutex<MicInventory>>,
     /// Settings→Telemetry's add/edit-source form draft state (spec/05 §5.9),
     /// same `Arc<Mutex<>>`-for-the-deferred-viewport-closure reasoning as
     /// `audio_settings`/`network_listen`.
@@ -1473,6 +1504,7 @@ fn build_channel_entries(count: u16) -> Vec<ChannelEntry> {
         .map(|i| ChannelEntry {
             id: i,
             name: format!("Ch {}", i + 1),
+            mic_link: None,
         })
         .collect()
 }
@@ -1871,6 +1903,7 @@ impl MictraceApp {
         let mut network_listen = ListenSettings::default();
         let mut telemetry_sources = Vec::new();
         let mut bindings = BindingTable::default();
+        let mut mic_inventory = MicInventory::default();
         // "open the previously opened show file when opening, if it doesn't
         // exist then start new" — the remembered path is only ever written
         // by a successful Save/Save As/Open (see `show_file::remember_last_show_path`),
@@ -1889,6 +1922,7 @@ impl MictraceApp {
                         network_listen = show.network_listen;
                         telemetry_sources = show.project.telemetry_sources;
                         bindings = show.project.bindings;
+                        mic_inventory = show.project.mic_inventory;
                         current_show_path = Some(last_path);
                     }
                     Err(e) => {
@@ -1987,6 +2021,7 @@ impl MictraceApp {
             patch: Arc::new(Mutex::new(patch)),
             telemetry_sources: Arc::new(Mutex::new(telemetry_sources)),
             bindings: Arc::new(Mutex::new(bindings)),
+            mic_inventory: Arc::new(Mutex::new(mic_inventory)),
             telemetry_source_form: Arc::new(Mutex::new(TelemetrySourceForm::default())),
             pending_telemetry_actions: Arc::new(Mutex::new(Vec::new())),
             telemetry_history: HashMap::new(),
@@ -2063,6 +2098,11 @@ impl MictraceApp {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .clone(),
+                mic_inventory: self
+                    .mic_inventory
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone(),
             },
             audio_settings: self
                 .audio_settings
@@ -2120,6 +2160,7 @@ impl MictraceApp {
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = show.project.telemetry_sources;
         *self.bindings.lock().unwrap_or_else(|p| p.into_inner()) = show.project.bindings;
+        *self.mic_inventory.lock().unwrap_or_else(|p| p.into_inner()) = show.project.mic_inventory;
         // A running session's poller must rebuild its `ReceiverSource`s
         // against the just-loaded show's sources, not whatever the previous
         // one had configured (finding: File→Open didn't re-sync a running
@@ -2178,6 +2219,7 @@ impl MictraceApp {
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = Vec::new();
         *self.bindings.lock().unwrap_or_else(|p| p.into_inner()) = BindingTable::default();
+        *self.mic_inventory.lock().unwrap_or_else(|p| p.into_inner()) = MicInventory::default();
         // Same re-sync as `apply_show_file` (this method's sibling on the
         // File menu) — a running session's poller must drop back to no
         // configured sources rather than keep polling the discarded show's
@@ -2217,6 +2259,7 @@ impl MictraceApp {
     }
 
     fn write_show_to(&mut self, path: &Path) {
+        self.finalize_mic_fingerprints();
         let show = self.build_show_file();
         match show.save(path) {
             Ok(()) => {
@@ -2225,6 +2268,76 @@ impl MictraceApp {
                 self.show_file_error = None;
             }
             Err(e) => self.show_file_error = Some(format!("Failed to save show: {e}")),
+        }
+    }
+
+    /// spec/04 §4.7: "Drift detection ... runs on the server at show end /
+    /// project save". This desktop build has no autosave wired up yet
+    /// (TODO M5.4's own note on the app-wide gap) and no separate "show
+    /// ended" signal either, so — in this v1 wiring — every explicit
+    /// Save/Save As is treated as that trigger: a technician saving several
+    /// times during one long show fragments it into several smaller
+    /// `ShowFingerprint` entries rather than one. That's a known
+    /// simplification (real per-show boundaries are an M5.8-or-later UI/
+    /// host concern), not a data-model issue — `mictrace_core::mic_inventory`
+    /// itself doesn't care how often `finalize` is called.
+    ///
+    /// No-op when no session is running (nothing has been accumulating) or
+    /// no channel has accrued any qualified audio since the last finalize.
+    /// `fingerprint_accs` is keyed by `(ChannelId, MicAssetId)` rather than
+    /// just channel so a mid-show mic swap (`ChannelEntry::mic_link` edit)
+    /// finalizes the *outgoing* mic's own partial accumulation on its own,
+    /// instead of conflating two different physical mics' audio into one
+    /// entry — every entry in the map (not just ones matching a channel's
+    /// *current* `mic_link`) gets finalized and drained here.
+    fn finalize_mic_fingerprints(&mut self) {
+        let Some(session) = self.audio.as_mut() else {
+            return;
+        };
+        if session.fingerprint_accs.is_empty() {
+            return;
+        }
+        // Days since the Unix epoch -- `Date`'s own representation
+        // (`mic_inventory`'s doc comment); no calendar library needed for
+        // just "what day is it".
+        let today = Date(
+            (std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+                / 86_400) as i32,
+        );
+        let raws: Vec<(MicAssetId, RawFingerprint)> = session
+            .fingerprint_accs
+            .drain()
+            .filter_map(|((_channel, mic), acc)| acc.finalize(today).map(|raw| (mic, raw)))
+            .collect();
+        if raws.is_empty() {
+            return;
+        }
+        let finalized = finalize_show_fingerprints(&raws);
+        let mut inventory = self.mic_inventory.lock().unwrap_or_else(|p| p.into_inner());
+        let mut touched = Vec::new();
+        for (mic, fp) in finalized {
+            if let Some(asset) = inventory.get_mut(mic) {
+                asset.push_fingerprint(fp);
+                touched.push(mic);
+            }
+        }
+        for mic in touched {
+            let Some(asset) = inventory.get(mic) else {
+                continue;
+            };
+            // Marked-incident dates aren't resolved here: `MarkedEvent`
+            // only carries a session-relative sample time, not a calendar
+            // date (`mic_inventory`'s own doc comment on why that
+            // resolution is a host concern) -- this v1 wiring only
+            // evaluates fingerprint drift at save time, not the
+            // marked-incident count rule.
+            let advisories = evaluate_maintenance_advisories(asset, &[], IncidentRule::default());
+            for advisory in advisories {
+                tracing::warn!(mic = advisory.mic, "{}", advisory.message);
+            }
         }
     }
 
@@ -2613,6 +2726,7 @@ impl MictraceApp {
             fd_captures: crate::fd_capture_store::FdCaptureStore::default(),
             alert_last_eval: Instant::now(),
             marked_events: Vec::new(),
+            fingerprint_accs: HashMap::new(),
             next_marked_event_id: 1,
             network,
             last_hash_broadcast: Instant::now(),
@@ -3901,6 +4015,42 @@ impl MictraceApp {
                 telemetry,
             };
             fired.extend(session.alert_engine.evaluate(&reading));
+
+            // Mic-asset fingerprint accumulation (spec/04 §4.7, spec/08
+            // §8.4, TODO M5.7): only mic-linked channels accrue anything,
+            // gated to qualified audio inside `FingerprintAccumulator`
+            // itself. Reuses this same per-frame meter/telemetry snapshot
+            // and the alert engine's own just-updated `Fd` state -- no
+            // second evaluation pass. `hf_ratio`/`click_rate` are `None`:
+            // raw per-tick `FdFeatures` aren't surfaced to this host loop
+            // yet (`FingerprintTick`'s own doc comment), so this wiring
+            // exercises the noise-floor/qualified-secs/cast-median half of
+            // the pipeline live, while hf/click accumulation is proven by
+            // `mictrace_core::mic_inventory`'s own unit tests instead.
+            if let (Some(mic), Some(meter)) = (ch.mic_link, meter) {
+                let noise_floor_gate_dbfs = session
+                    .alert_engine
+                    .config()
+                    .thresholds_for(ch.id, None)
+                    .silence_dbfs;
+                let carrier = telemetry.map(|t| t.carrier).unwrap_or(false);
+                let active_fd_event = session
+                    .alert_engine
+                    .open_events()
+                    .any(|e| e.channel == ch.id && e.kind == AlertKind::Fd);
+                session
+                    .fingerprint_accs
+                    .entry((ch.id, mic))
+                    .or_insert_with(|| FingerprintAccumulator::new(noise_floor_gate_dbfs))
+                    .push(&FingerprintTick {
+                        rms_dbfs: meter.rms_db,
+                        carrier,
+                        active_fd_event,
+                        hf_ratio: None,
+                        click_rate: None,
+                        dt_s,
+                    });
+            }
         }
         drop(channels_guard);
 
@@ -9390,10 +9540,12 @@ mod tests {
             ChannelEntry {
                 id: 1,
                 name: "Ch 1".into(),
+                mic_link: None,
             },
             ChannelEntry {
                 id: 2,
                 name: "Ch 2".into(),
+                mic_link: None,
             },
         ];
         let snapshot = apply_edit_channel(
@@ -9413,6 +9565,7 @@ mod tests {
         let mut channels = vec![ChannelEntry {
             id: 1,
             name: "Ch 1".into(),
+            mic_link: None,
         }];
         assert!(apply_edit_channel(
             &mut channels,
@@ -9427,6 +9580,7 @@ mod tests {
         let mut channels = vec![ChannelEntry {
             id: 1,
             name: "Ch 1".into(),
+            mic_link: None,
         }];
         assert!(
             apply_edit_channel(&mut channels, 1, mictrace_proto::ChannelPatch::new(None)).is_none()

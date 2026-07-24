@@ -1607,10 +1607,22 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       mock via TestClock → RfLink; same event with solid RF → Hardware; plus
       no-telemetry→Unknown and outside-window→not-RfLink. `proto` already
       carried `LikelyCause` — no wire change.)_
-- [ ] **M5.7** Mic inventory: `MicAsset`, `mic_link`, qualified-audio gating,
+- [x] (2026-07-24) **M5.7** Mic inventory: `MicAsset`, `mic_link`, qualified-audio gating,
       `ShowFingerprint` accumulation, EWMA+CUSUM drift → maintenance advisories;
       marked-incident count rule (3-in-14-days) (04 §4.7, 08 §8.4). Test: synthetic
       multi-show drift fixture triggers; cast-median normalization does not.
+      _(`core::mic_inventory` (30 tests): qualified-audio-gated
+      `FingerprintAccumulator` keyed per (channel, mic) so mid-show swaps
+      don't conflate physical mics; cast-median `rel_sensitivity_db` at
+      finalize; EWMA+CUSUM per stat; 3-in-14-days sliding window. Fed from
+      `evaluate_alerts`' existing loop, finalized on every explicit Save
+      (documented v1 simplification — no show-boundary signal exists yet).
+      Documented scope holds: advisories are a core value type logged via
+      tracing until M5.8's panel (an AlertKind variant would touch the wire);
+      raw `hf_ratio`/`click_rate` FdFeatures aren't host-surfaced yet so
+      those tick fields wire as None (accumulator paths unit-tested);
+      marked-incident calendar dates await a date-carrying integration;
+      `mic_link` not yet wire-synced (M5.8 UI territory).)_
 - [ ] **M5.8** Mic-asset chip + history view (trends, incidents, advisories) in the
       Timeline header (05 §5.3)
 - [ ] **M5.9** Groups + colors + drag reorder; snapshots (per-group member state,

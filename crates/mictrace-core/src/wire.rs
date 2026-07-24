@@ -259,6 +259,13 @@ pub fn channel_entry_from_proto(snapshot: &proto::ChannelSnapshot) -> project::C
     project::ChannelEntry {
         id: snapshot.id,
         name: snapshot.name.clone(),
+        // `mic_link` (spec/04 §4.7, TODO M5.7) isn't part of
+        // `proto::ChannelSnapshot` yet -- syncing it to clients over the
+        // network is out of scope for M5.7's data-model-plus-drift-detection
+        // task (same scope cut as `mic_check` above); a client-side
+        // `ChannelEntry` built from a snapshot is always unlinked until that
+        // wire work lands.
+        mic_link: None,
     }
 }
 
@@ -525,6 +532,7 @@ mod tests {
         project::ChannelEntry {
             id,
             name: name.to_string(),
+            mic_link: None,
         }
     }
 

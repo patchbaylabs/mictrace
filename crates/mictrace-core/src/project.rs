@@ -11,15 +11,26 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::marked_events::MarkedEvent;
+use crate::mic_inventory::{MicAssetId, MicInventory};
 use crate::patch::Patch;
 use crate::telemetry_cfg::{BindingTable, TelemetrySourceConfig};
 
 /// Full `Channel` entity (actor, receiver/mic links, alert overrides, ...)
 /// lands with M3-M5; M1 only needs enough to patch and label a channel.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ChannelEntry {
     pub id: u16,
     pub name: String,
+    /// The physical mic asset patched to this channel tonight (spec/04
+    /// §4.1/§4.7), or `None` if unlinked — an unlinked channel simply
+    /// accrues no fingerprint (spec/04 §4.7). `#[serde(default)]` so
+    /// projects saved before M5.7 (no `mic_link` key at all) still load.
+    /// A mid-show mic swap (spec/04 §4.7: "one-field edit") is exactly a
+    /// plain assignment to this field — see
+    /// `crate::mic_inventory::mic_swap_note_text` for the (not yet wired to
+    /// a real Notebook) auto-note hook.
+    #[serde(default)]
+    pub mic_link: Option<MicAssetId>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -38,6 +49,10 @@ pub struct Project {
     /// M5.4).
     #[serde(default)]
     pub bindings: BindingTable,
+    /// Physical mic assets + health fingerprints (spec/04 §4.1/§4.7, TODO
+    /// M5.7) — persisted like everything else in the project file.
+    #[serde(default)]
+    pub mic_inventory: MicInventory,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -151,6 +166,7 @@ mod tests {
         project.channels.push(ChannelEntry {
             id: 1,
             name: "Lav 12".into(),
+            mic_link: None,
         });
         project.save(&path).expect("save");
         let loaded = Project::load(&path).expect("load");
@@ -171,6 +187,7 @@ mod tests {
         project.channels.push(ChannelEntry {
             id: 1,
             name: "Lav 12".into(),
+            mic_link: None,
         });
         project.marked_events.push(MarkedEvent::create(
             1,
@@ -208,8 +225,9 @@ mod tests {
     }
 
     /// A project file saved before M3.10 (no `marked_events` key) — and, as
-    /// of M5.4, before `telemetry_sources`/`bindings` existed either — must
-    /// still load: every field added since v1's original JSON shape is
+    /// of M5.4, before `telemetry_sources`/`bindings` existed either, and as
+    /// of M5.7, before `mic_inventory` existed either — must still load:
+    /// every field added since v1's original JSON shape is
     /// `#[serde(default)]`, so an old save with none of them present still
     /// loads with empty/default values rather than failing to parse.
     #[test]
@@ -223,7 +241,65 @@ mod tests {
             loaded.bindings,
             crate::telemetry_cfg::BindingTable::default()
         );
+        assert_eq!(
+            loaded.mic_inventory,
+            crate::mic_inventory::MicInventory::default()
+        );
         let _ = fs::remove_file(&path);
+    }
+
+    /// A project file saved before M5.7 whose `channels` entries predate
+    /// `mic_link` entirely (just `id`/`name`, spec/04 §4.1's M1-era shape)
+    /// must still load, with every channel defaulting to unlinked.
+    #[test]
+    fn channel_entry_without_mic_link_field_loads_as_unlinked() {
+        let path = temp_path("legacy-no-mic-link.mictrace");
+        fs::write(
+            &path,
+            r#"{"patch":{"entries":[]},"channels":[{"id":1,"name":"Lav 12"}]}"#,
+        )
+        .expect("write legacy json");
+        let loaded = Project::load(&path).expect("load");
+        assert_eq!(loaded.channels[0].mic_link, None);
+        let _ = fs::remove_file(&path);
+    }
+
+    /// Mic inventory (spec/04 §4.7) and per-channel `mic_link` round-trip
+    /// through save/load exactly like every other project field.
+    #[test]
+    fn mic_inventory_and_mic_link_persist_in_project_file() {
+        use crate::mic_inventory::{Date, ShowFingerprint};
+
+        let path = temp_path("mic-inventory-round-trip.mictrace");
+        let mut project = Project::default();
+        let mic_id = project.mic_inventory.add("H-14", "DPA 4061");
+        project
+            .mic_inventory
+            .get_mut(mic_id)
+            .unwrap()
+            .push_fingerprint(ShowFingerprint {
+                date: Date::from_ymd(2026, 1, 1),
+                spectral_tilt: 0.3,
+                hf_ratio: 0.3,
+                noise_floor_dbfs: -65.0,
+                rel_sensitivity_db: 0.0,
+                clicks_per_hour: 1.0,
+                qualified_secs: 3600,
+            });
+        project.channels.push(ChannelEntry {
+            id: 1,
+            name: "Lav 12".into(),
+            mic_link: Some(mic_id),
+        });
+
+        project.save(&path).expect("save");
+        let loaded = Project::load(&path).expect("load");
+        assert_eq!(project, loaded);
+        assert_eq!(loaded.channels[0].mic_link, Some(mic_id));
+        assert_eq!(loaded.mic_inventory.assets.len(), 1);
+        assert_eq!(loaded.mic_inventory.assets[0].fingerprint.len(), 1);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(backup_path(&path));
     }
 
     #[test]
@@ -233,6 +309,7 @@ mod tests {
         first.channels.push(ChannelEntry {
             id: 1,
             name: "First".into(),
+            mic_link: None,
         });
         first.save(&path).expect("first save");
 
