@@ -1637,8 +1637,23 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       would have kept incident lists permanently empty; marked-incident
       dates now stamp `Date::today()` at finalize (documented v1 anchor).
       Swap auto-notes remain a tracing hook until M5.11's Notebook.)_
-- [ ] **M5.9** Groups + colors + drag reorder; snapshots (per-group member state,
+- [x] (2026-07-24) **M5.9** Groups + colors + drag reorder; snapshots (per-group member state,
       atomic recall + auto note) (04 §4.4)
+      _(`core::groups` (43 tests incl. the 07 §M5 gate's recall round-trip
+      and atomicity): Group/GroupColor with at-most-one-group membership,
+      Snapshot/MemberState, atomic `apply_snapshot`, auto-note hook (tracing
+      until M5.11). Group id/name/color/membership wire-sync via additive
+      `GROUPS_CHANGED=8` + 6 Commands following the M5.4 template (canonical
+      id-sort at emission AND mirror re-sort on apply — the M5.4 lessons,
+      verified); `state_hash` golden recomputed. Snapshots stay project-only;
+      recall's effects broadcast as ordinary ChannelUpdated deltas. UI:
+      groups panel (palette, rename, dnd reorder, snapshot save/recall,
+      server-mode-only per M5.8 precedent) + group-color card edge stripe in
+      both modes. Deferred per landing milestone: actor binding (M5.11),
+      mic-check reset policy (M5.10); listen trim omitted per spec's own
+      "Audio/DSP has no state to snapshot in v1". `AlertConfig`'s
+      placeholder GroupId is now the real one, and `evaluate_alerts`
+      resolves real group membership for overrides.)_
 - [ ] **M5.10** Mic check mode: tri-state cards, progress, group reset, keyboard,
       multi-client sync, auto notebook entry (04 §4.2, 05 §5.6)
 - [ ] **M5.11** Notebook: entries/tags/filters/search, auto-entries muted style

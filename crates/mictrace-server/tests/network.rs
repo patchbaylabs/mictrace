@@ -1539,6 +1539,7 @@ fn sample_snapshot(channel_name: &str) -> StateSnapshot {
         vec![],
         vec![],
         vec![],
+        vec![],
     )
 }
 

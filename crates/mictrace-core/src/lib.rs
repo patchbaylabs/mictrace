@@ -4,6 +4,7 @@
 pub mod alerts;
 pub mod diagnosis;
 pub mod diagnostics;
+pub mod groups;
 pub mod marked_events;
 pub mod mic_inventory;
 pub mod patch;

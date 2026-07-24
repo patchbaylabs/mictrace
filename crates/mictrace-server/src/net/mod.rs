@@ -95,6 +95,7 @@ pub mod client_session;
 pub mod clock_sync;
 pub mod connection;
 pub mod error;
+pub mod group_commands;
 pub(crate) mod history;
 pub mod identity;
 pub mod inbox;

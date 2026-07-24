@@ -9,13 +9,15 @@
 //! the real types (`From`/`TryFrom` conversions) is M4.5's job, not this
 //! one's.
 //!
-//! A few of the entities spec/04 describes (`Group`, `Notebook`,
-//! `MicAsset`, the full `Channel`) don't exist in `mictrace-core` yet —
-//! `mictrace_core::alerts`/`marked_events` already established the
-//! convention of a plain integer-id placeholder type for these (`GroupId`,
-//! `MicAssetId`, `NotebookEntryId`); the same placeholders are repeated
-//! here so the wire shapes those modules already commit to don't have to
-//! change twice.
+//! A few of the entities spec/04 describes (`Notebook`, the full `Channel`)
+//! don't exist in `mictrace-core` yet — `mictrace_core::marked_events`
+//! already established the convention of a plain integer-id placeholder
+//! type for these (`NotebookEntryId`); the same placeholder is repeated
+//! here so the wire shape doesn't have to change twice once it lands.
+//! `Group`/`MicAsset` used to be in this same boat (`GroupId`/`MicAssetId`
+//! placeholders) but both now have real `mictrace-core` entities
+//! (`mictrace_core::groups`/`mictrace_core::mic_inventory`) — their wire id
+//! aliases below just mirror those real types now.
 //!
 //! ## `#[non_exhaustive]`
 //! Every public enum here is `#[non_exhaustive]` (spec/03 §3.3's own
@@ -63,11 +65,12 @@ pub type NotebookEntryId = u64;
 /// `mictrace_core::marked_events::MarkedEventId`.
 pub type MarkedEventId = u64;
 
-/// Placeholder for spec/04 §4.4's group-scoped `Snapshot` id — `Group`
-/// (spec/04 §4.1) doesn't exist in `mictrace-core` yet (lands M5.9,
-/// matching `mictrace_core::alerts::GroupId`'s identical placeholder
-/// deviation).
+/// `mictrace_core::groups::SnapshotId` — spec/04 §4.4's group-scoped
+/// `Snapshot` id.
 pub type SnapshotId = u32;
+
+/// `mictrace_core::groups::GroupId` — spec/04 §4.1's `Group` id.
+pub type GroupId = u32;
 
 /// Placeholder id for spec/04 §4.1's `ActorProfile`, referenced by
 /// [`NoteTarget::Actor`]. `ActorProfile` doesn't exist as a `mictrace-core`
@@ -855,13 +858,59 @@ impl TelemetrySourceEntry {
     }
 }
 
+/// `mictrace_core::groups::GroupColor` — spec/04 §4.1's group `color
+/// (RGBA)`, field-for-field. Not `#[non_exhaustive]`: a plain, already-
+/// stable RGBA quad, same "small coordinate-like record" precedent as
+/// [`TimeRange`]/[`MeterFrame`] (this module's own top-of-file doc comment).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupColor {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+impl GroupColor {
+    pub const fn new(r: u8, g: u8, b: u8, a: u8) -> Self {
+        Self { r, g, b, a }
+    }
+}
+
+/// One group inside a [`StateSnapshot`]/
+/// [`crate::delta::DeltaPayload::GroupsChanged`] — the wire mirror of
+/// `mictrace_core::groups::Group` (spec/04 §4.1, TODO M5.9): name, color,
+/// and its ordered member channel ids (spec/05 §5.2's "Drag to reorder
+/// within a group" reorders exactly this `members` sequence).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct GroupEntry {
+    pub id: GroupId,
+    pub name: String,
+    pub color: GroupColor,
+    pub members: Vec<ChannelId>,
+}
+
+impl GroupEntry {
+    pub fn new(id: GroupId, name: String, color: GroupColor, members: Vec<ChannelId>) -> Self {
+        Self {
+            id,
+            name,
+            color,
+            members,
+        }
+    }
+}
+
 /// `Event::Welcome`'s payload — the v1 slice of spec/04's `Project` a
 /// client can actually render today. Scoped to what exists in
 /// `mictrace-core` right now (channels/patch entries, alerts, marked
-/// events); `Group`, `Snapshot`, `MicInventory`, and `Notebook` (spec/04
-/// §4.1) aren't in this snapshot because none of them are `mictrace-core`
-/// entities yet — each lands with its own later M5.x task and joins this
-/// struct non-breaking (it's `#[non_exhaustive]`) when it does.
+/// events, telemetry config, groups); `Snapshot`, `MicInventory`, and
+/// `Notebook` (spec/04 §4.1) aren't in this snapshot — `Snapshot` is a
+/// deliberate scope cut (spec/04 §4.4's saved presets stay server-side/
+/// project-only, `mictrace_core::project::Project::snapshots`'s own doc
+/// comment covers why), and the other two aren't `mictrace-core` entities
+/// yet — each lands with its own later M5.x task and joins this struct
+/// non-breaking (it's `#[non_exhaustive]`) when it does.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct StateSnapshot {
@@ -879,6 +928,10 @@ pub struct StateSnapshot {
     /// The whole receiver-binding table (spec/04 §4.5, TODO M5.4), same
     /// "ships in the snapshot too" reasoning as `telemetry_sources`.
     pub bindings: Vec<ReceiverBindingEntry>,
+    /// Every group (spec/04 §4.1, TODO M5.9) — so a late-joining client's
+    /// card grid renders group colors/membership immediately, same "ships
+    /// in the snapshot too" reasoning as `telemetry_sources`/`bindings`.
+    pub groups: Vec<GroupEntry>,
 }
 
 impl StateSnapshot {
@@ -890,6 +943,7 @@ impl StateSnapshot {
         marked_events: Vec<MarkedEvent>,
         telemetry_sources: Vec<TelemetrySourceEntry>,
         bindings: Vec<ReceiverBindingEntry>,
+        groups: Vec<GroupEntry>,
     ) -> Self {
         Self {
             channels,
@@ -898,6 +952,7 @@ impl StateSnapshot {
             marked_events,
             telemetry_sources,
             bindings,
+            groups,
         }
     }
 }
@@ -1132,8 +1187,25 @@ mod tests {
                 source_id: "mock:demo".into(),
                 rx_channel: 0,
             }],
+            groups: vec![GroupEntry::new(
+                0,
+                "Act 1".into(),
+                GroupColor::new(200, 0, 0, 255),
+                vec![3],
+            )],
         };
         assert_eq!(round_trip(&snapshot), snapshot);
+    }
+
+    #[test]
+    fn group_entry_round_trips() {
+        let entry = GroupEntry::new(
+            2,
+            "Ensemble".into(),
+            GroupColor::new(10, 20, 30, 255),
+            vec![1, 2, 3],
+        );
+        assert_eq!(round_trip(&entry), entry);
     }
 
     #[test]

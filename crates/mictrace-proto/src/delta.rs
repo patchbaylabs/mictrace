@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::ProtoError;
 use crate::types::{
-    AlertEvent, ChannelSnapshot, MarkedEvent, PatchEntry, ReceiverBindingEntry,
+    AlertEvent, ChannelSnapshot, GroupEntry, MarkedEvent, PatchEntry, ReceiverBindingEntry,
     TelemetrySourceEntry,
 };
 
@@ -62,14 +62,20 @@ pub mod delta_kind {
     /// reasoning [`STATE_HASH`]'s own doc comment gives — no `PROTO_VER`
     /// bump needed.
     pub const TELEMETRY_CONFIG: u16 = 7;
+    /// spec/04 §4.1's `Group` list (TODO M5.9): a full-list replace, same
+    /// "not worth per-entry diffing" precedent as [`TELEMETRY_CONFIG`] —
+    /// groups are expected to number in the tens at most, not per-channel.
+    /// Purely additive, same reasoning as every constant above — no
+    /// `PROTO_VER` bump needed.
+    pub const GROUPS_CHANGED: u16 = 8;
 }
 
 /// spec/04 §4.2: "Start mic check" resets channels to `Unchecked`, scoped
-/// to everything or one group. `Group` (spec/04 §4.1) doesn't exist in
-/// `mictrace-core` yet (lands M5.9, matching `mictrace_core::alerts`'s
-/// identical `GroupId`-placeholder deviation note) — v1 only ever sends
-/// `All`; `Group(GroupId)` is a natural non-breaking addition once groups
-/// exist.
+/// to everything or one group. `Group` (spec/04 §4.1) now exists
+/// (`mictrace_core::groups::Group`, M5.9) but per-channel mic-check tracking
+/// itself doesn't land until M5.10 — v1 only ever sends `All` until then;
+/// `Group(GroupId)` is a natural non-breaking addition once mic-check
+/// tracking exists to actually reset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum MicCheckResetScope {
@@ -110,6 +116,12 @@ pub enum DeltaPayload {
         sources: Vec<TelemetrySourceEntry>,
         bindings: Vec<ReceiverBindingEntry>,
     },
+    /// The group list changed — created, renamed, recolored, removed,
+    /// membership edited, or member order reordered (spec/04 §4.1, spec/05
+    /// §5.2's drag reorder, TODO M5.9). A full-list replace, same
+    /// [`delta_kind::GROUPS_CHANGED`] "not worth per-entry diffing"
+    /// reasoning [`TelemetryConfigChanged`] already established.
+    GroupsChanged(Vec<GroupEntry>),
     /// A delta kind this build doesn't recognize — skippable, see this
     /// module's doc comment.
     Unknown { kind: u16, payload: Vec<u8> },
@@ -145,6 +157,9 @@ impl StateDelta {
                 delta_kind::TELEMETRY_CONFIG,
                 postcard::to_allocvec(&(sources, bindings))?,
             ),
+            DeltaPayload::GroupsChanged(groups) => {
+                (delta_kind::GROUPS_CHANGED, postcard::to_allocvec(groups)?)
+            }
             DeltaPayload::Unknown { kind, payload } => (*kind, payload.clone()),
         };
         Ok(Self {
@@ -179,6 +194,9 @@ impl StateDelta {
                 let (sources, bindings): (Vec<TelemetrySourceEntry>, Vec<ReceiverBindingEntry>) =
                     postcard::from_bytes(&self.payload)?;
                 DeltaPayload::TelemetryConfigChanged { sources, bindings }
+            }
+            delta_kind::GROUPS_CHANGED => {
+                DeltaPayload::GroupsChanged(postcard::from_bytes(&self.payload)?)
             }
             kind => DeltaPayload::Unknown {
                 kind,
@@ -277,6 +295,27 @@ mod tests {
         };
         let envelope = StateDelta::encode(&payload).expect("encode");
         assert_eq!(envelope.kind, delta_kind::TELEMETRY_CONFIG);
+        assert_eq!(envelope.decode().expect("decode"), payload);
+    }
+
+    #[test]
+    fn groups_changed_round_trips() {
+        use crate::types::GroupColor;
+        let payload = DeltaPayload::GroupsChanged(vec![GroupEntry::new(
+            0,
+            "Act 1".into(),
+            GroupColor::new(200, 0, 0, 255),
+            vec![1, 2],
+        )]);
+        let envelope = StateDelta::encode(&payload).expect("encode");
+        assert_eq!(envelope.kind, delta_kind::GROUPS_CHANGED);
+        assert_eq!(envelope.decode().expect("decode"), payload);
+    }
+
+    #[test]
+    fn groups_changed_round_trips_when_empty() {
+        let payload = DeltaPayload::GroupsChanged(Vec::new());
+        let envelope = StateDelta::encode(&payload).expect("encode");
         assert_eq!(envelope.decode().expect("decode"), payload);
     }
 
