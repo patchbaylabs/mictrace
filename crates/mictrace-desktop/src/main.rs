@@ -8,6 +8,7 @@ mod about_window;
 mod actor_photo;
 mod alerts_panel;
 mod app;
+mod card_photo;
 mod cli;
 mod connect_window;
 mod deny_toast;

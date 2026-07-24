@@ -78,6 +78,29 @@ pub struct ChannelCardVm {
     /// mic-check state outside the full §5.6 overlay. Collapsed to a plain
     /// three-way enum: the card badge has no use for `Checked`'s `by`/`at`.
     pub mic_check: CardMicCheck,
+    /// The channel's actor display name (spec/05 §5.2), used to compute
+    /// the initials placeholder shown whenever no headshot renders
+    /// (`crate::card_photo::initials_for`) — `None` when the channel has
+    /// no actor bound at all; `Some("")` when it has one but every field
+    /// (including name) is still blank. Both reach `initials_for` the same
+    /// way, which falls back to the channel `name` above rather than
+    /// showing a blank card (mirrors `mictrace_core::actor::ActorProfile::
+    /// is_empty`'s doc comment: "the card grid uses this to decide 'show
+    /// the initials placeholder' vs. 'this channel has a real actor
+    /// bound'").
+    pub actor_name: Option<String>,
+    /// The actor's headshot, relative to the project directory (spec/04
+    /// §4.6's `ActorProfile::photo`) — resolved to an absolute,
+    /// texture-cache-ready path by `app.rs` at paint time (it, not this
+    /// pure view-model layer, owns `current_show_path`/the project
+    /// directory). **Always `None` in client mode**
+    /// (`build_network_channel_cards`): headshot bytes never ride the wire
+    /// (`mictrace_proto::types::ChannelSnapshot::actor`'s own doc
+    /// comment), so a client card always falls through to the initials
+    /// placeholder regardless of whether the server-side actor has a
+    /// photo — spec/05 §5.2's client-mode card parity, extended to the
+    /// photo overlay.
+    pub photo_relative: Option<String>,
 }
 
 /// [`ChannelCardVm::mic_check`]'s three-way badge state — spec/04 §4.2's
@@ -195,6 +218,8 @@ pub fn build_channel_cards(
                 battery: tele.battery,
                 carrier: tele.carrier,
                 mic_check: CardMicCheck::from_core(&ch.mic_check),
+                actor_name: ch.actor.as_ref().map(|a| a.name.clone()),
+                photo_relative: ch.actor.as_ref().and_then(|a| a.photo.clone()),
             }
         })
         .collect()
@@ -291,6 +316,10 @@ pub fn build_network_channel_cards(
                 battery: tele.battery,
                 carrier: tele.carrier,
                 mic_check: CardMicCheck::from_proto(&ch.mic_check),
+                actor_name: ch.actor.as_ref().map(|a| a.name.clone()),
+                // Never resolvable client-side -- see `ChannelCardVm::
+                // photo_relative`'s doc comment.
+                photo_relative: None,
             }
         })
         .collect()
@@ -975,6 +1004,76 @@ mod tests {
         let cards = build_channel_cards(&channels(), &[], &ListenSelection::None, &tints, &[], &[]);
         assert_eq!(cards[0].alert_tint, None);
         assert_eq!(cards[1].alert_tint, Some(AlertTint::Fd));
+    }
+
+    /// spec/05 §5.2's headshot overlay (TODO M5.12): server mode carries
+    /// both the actor's name (for the initials placeholder fallback) and
+    /// its project-relative photo path through to the card unchanged, and
+    /// a channel with no actor bound at all reads as `None`/`None` rather
+    /// than panicking or defaulting to some fake value.
+    #[test]
+    fn card_carries_its_channels_actor_name_and_relative_photo_path() {
+        let mut chans = channels();
+        chans[1].actor = Some(mictrace_core::actor::ActorProfile {
+            name: "Anna".into(),
+            role: "Lead".into(),
+            photo: Some("actors/anna.jpg".into()),
+            pronouns: None,
+            notes: Vec::new(),
+        });
+        let cards = build_channel_cards(&chans, &[], &ListenSelection::None, &no_tints(), &[], &[]);
+        assert_eq!(cards[0].actor_name, None);
+        assert_eq!(cards[0].photo_relative, None);
+        assert_eq!(cards[1].actor_name, Some("Anna".to_string()));
+        assert_eq!(cards[1].photo_relative, Some("actors/anna.jpg".to_string()));
+    }
+
+    /// Client mode carries the actor *name* the same way (it's part of
+    /// `mictrace_proto::ChannelSnapshot`, wire-synced), but never a
+    /// resolvable photo path -- `mictrace_proto::types::ChannelSnapshot::
+    /// actor`'s own doc comment: headshot bytes never ride the wire, so a
+    /// client-mode card must always fall through to the initials
+    /// placeholder regardless of whether the server-side actor has a
+    /// photo (spec/05 §5.2's client-mode card parity, extended to the
+    /// photo overlay).
+    #[test]
+    fn network_card_carries_actor_name_but_never_a_photo_path() {
+        let snapshots = vec![
+            mictrace_proto::ChannelSnapshot::new(
+                1,
+                "Anna".into(),
+                mictrace_proto::CheckState::Unchecked,
+            )
+            .with_actor(Some(mictrace_proto::ActorProfileEntry::new(
+                "Anna".into(),
+                "Lead".into(),
+                None,
+                Some("actors/anna.jpg".into()),
+            ))),
+            mictrace_proto::ChannelSnapshot::new(
+                2,
+                "Ben".into(),
+                mictrace_proto::CheckState::Unchecked,
+            ),
+        ];
+        let cards = build_network_channel_cards(
+            &snapshots,
+            None,
+            None,
+            48_000,
+            &ListenSelection::None,
+            &no_tints(),
+            &[],
+            &[],
+        );
+        assert_eq!(cards[0].actor_name, Some("Anna".to_string()));
+        assert_eq!(
+            cards[0].photo_relative, None,
+            "headshot bytes never ride the wire -- a client card must never carry a resolvable \
+             photo path even when the server-side actor has one"
+        );
+        assert_eq!(cards[1].actor_name, None);
+        assert_eq!(cards[1].photo_relative, None);
     }
 
     #[test]

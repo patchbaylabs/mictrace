@@ -39,6 +39,7 @@ use mictrace_server::net::telemetry_poller::{LatestTelemetry, TelemetryPollerHan
 
 use crate::actor_photo;
 use crate::alerts_panel::{self, AlertSoundSettings};
+use crate::card_photo::{self, AppearanceSettings, PhotoTextureCache};
 use crate::cli::CliOptions;
 use crate::connect_window;
 use crate::deny_toast::DenyToast;
@@ -1118,6 +1119,19 @@ pub struct MictraceApp {
     /// `Arc<Mutex<>>`-for-the-deferred-viewport-closure reasoning as
     /// `audio_settings`.
     network_listen: Arc<Mutex<ListenSettings>>,
+    /// Settings→Appearance's card photo style + global opacity (spec/05
+    /// §5.2/§5.9, TODO M5.12). Same `Arc<Mutex<>>`-for-the-deferred-
+    /// viewport-closure reasoning as `audio_settings`; read directly (no
+    /// lock dance) by `show_card`/`show_network_card` via
+    /// [`Self::paint_card_photo`] since those run in ordinary `&mut self`
+    /// context, not a deferred viewport.
+    appearance_settings: Arc<Mutex<AppearanceSettings>>,
+    /// Per-path `egui::TextureHandle` cache backing the card photo overlay
+    /// (`card_photo::paint`) — plain field, not `Arc<Mutex<>>`, since only
+    /// `show_card`/`show_network_card` ever touch it, both ordinary
+    /// `&mut self` methods on the main-window pass, never a deferred
+    /// viewport closure.
+    photo_textures: PhotoTextureCache,
     diagnostics_stats: Option<DiagnosticsStats>,
     diagnostics_last_refresh: Instant,
     /// See [`OccupancyHistory`]. Sampled on the same cadence as
@@ -2128,6 +2142,7 @@ impl MictraceApp {
         let mut alert_thresholds = AlertThresholds::default();
         let mut alert_sound_settings = AlertSoundSettings::default();
         let mut network_listen = ListenSettings::default();
+        let mut appearance_settings = AppearanceSettings::default();
         let mut telemetry_sources = Vec::new();
         let mut bindings = BindingTable::default();
         let mut mic_inventory = MicInventory::default();
@@ -2150,6 +2165,7 @@ impl MictraceApp {
                         alert_thresholds = show.alert_thresholds;
                         alert_sound_settings = show.alert_sound_settings;
                         network_listen = show.network_listen;
+                        appearance_settings = show.appearance_settings;
                         telemetry_sources = show.project.telemetry_sources;
                         bindings = show.project.bindings;
                         mic_inventory = show.project.mic_inventory;
@@ -2244,6 +2260,8 @@ impl MictraceApp {
             show_settings: false,
             audio_settings: Arc::new(Mutex::new(audio_settings)),
             network_listen: Arc::new(Mutex::new(network_listen)),
+            appearance_settings: Arc::new(Mutex::new(appearance_settings)),
+            photo_textures: PhotoTextureCache::default(),
             diagnostics_stats: None,
             diagnostics_last_refresh: Instant::now(),
             occupancy_history: OccupancyHistory::default(),
@@ -2382,6 +2400,10 @@ impl MictraceApp {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .clone(),
+            appearance_settings: *self
+                .appearance_settings
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()),
         }
     }
 
@@ -2415,6 +2437,17 @@ impl MictraceApp {
             .network_listen
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = show.network_listen;
+        *self
+            .appearance_settings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = show.appearance_settings;
+        // A freshly loaded show's actor headshots live at different
+        // absolute paths than whatever the previous show had cached here
+        // (even a same-named `actors/anna.jpg` is a different file), so
+        // stale pixels must never survive a File→Open the way
+        // `telemetry_history.clear()` below already guards against for RF
+        // history.
+        self.photo_textures = PhotoTextureCache::default();
         *self
             .telemetry_sources
             .lock()
@@ -2477,6 +2510,11 @@ impl MictraceApp {
             .network_listen
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = ListenSettings::default();
+        *self
+            .appearance_settings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = AppearanceSettings::default();
+        self.photo_textures = PhotoTextureCache::default();
         *self
             .telemetry_sources
             .lock()
@@ -6362,6 +6400,43 @@ impl MictraceApp {
         }
     }
 
+    /// Resolves + paints the card photo overlay (spec/05 §5.2, TODO
+    /// M5.12) into `rect` — shared by [`Self::show_card`]/
+    /// [`Self::show_network_card`], both of which call this at the very
+    /// top of their `allocate_ui` closure, before the card's
+    /// `egui::Frame` is built (`card_photo`'s own "Paint order" doc
+    /// comment covers why that single ordering rule is what puts the
+    /// existing alert tint — and, in full-bleed, the scrim — above the
+    /// photo for free). `card.photo_relative` (server mode only — see
+    /// `ChannelCardVm::photo_relative`'s doc comment for why it's always
+    /// `None` in client mode) is resolved to an absolute path against the
+    /// current show's directory here, the same `current_show_path.
+    /// parent()` this app already uses the other direction in
+    /// `save_actor_edit` (spec/04 §4.6: photos live beside the project
+    /// file).
+    fn paint_card_photo(&mut self, ui: &egui::Ui, rect: egui::Rect, card: &ChannelCardVm) {
+        let photo_path = card.photo_relative.as_deref().and_then(|relative| {
+            self.current_show_path
+                .as_ref()
+                .and_then(|p| p.parent())
+                .map(|dir| dir.join(relative))
+        });
+        let settings = *self
+            .appearance_settings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        card_photo::paint(
+            &mut self.photo_textures,
+            ui.ctx(),
+            ui.painter(),
+            rect,
+            &settings,
+            card.actor_name.as_deref(),
+            &card.name,
+            photo_path.as_deref(),
+        );
+    }
+
     fn show_card(&mut self, ui: &mut egui::Ui, card: &ChannelCardVm) {
         let audio_running = self.audio.is_some();
         // `egui::Frame::show` positions itself via `available_rect_before_wrap`
@@ -6373,6 +6448,13 @@ impl MictraceApp {
         // *does* check "does this fit in what's left of the row" — that's
         // what makes wrapping actually happen.
         let outer = ui.allocate_ui(egui::vec2(CARD_SIZE, CARD_SIZE), |ui| {
+            // Card photo overlay (spec/05 §5.2, TODO M5.12) — painted
+            // directly onto this `Ui`'s `Painter` *before* the `Frame`
+            // below is built, so it lands behind the frame's own alert-
+            // tint fill/stroke and the metric content painted inside it
+            // (`Self::paint_card_photo`'s own doc comment covers why that
+            // ordering is what the spec calls for).
+            self.paint_card_photo(ui, ui.max_rect(), card);
             let mut frame = egui::Frame::group(ui.style()).inner_margin(CARD_MARGIN);
             // Card alert tinting (spec/05 §5.2: "alert states tint the
             // whole card — peak = red flash, FD = amber, silence =
@@ -6656,6 +6738,15 @@ impl MictraceApp {
     ///   `SharedSelection`.
     fn show_network_card(&mut self, ui: &mut egui::Ui, card: &ChannelCardVm) {
         let outer = ui.allocate_ui(egui::vec2(CARD_SIZE, CARD_SIZE), |ui| {
+            // Card photo overlay (spec/05 §5.2, TODO M5.12) — same
+            // painted-before-the-`Frame` ordering as `show_card`'s own
+            // (`Self::paint_card_photo`'s doc comment). `card.
+            // photo_relative` is always `None` here (client mode never
+            // resolves a headshot path — `ChannelCardVm::photo_relative`'s
+            // doc comment), so this always falls through to the initials
+            // placeholder, which is exactly spec/05 §5.2's client-mode
+            // card parity rule for the photo overlay.
+            self.paint_card_photo(ui, ui.max_rect(), card);
             let mut frame = egui::Frame::group(ui.style()).inner_margin(CARD_MARGIN);
             if let Some(tint) = card.alert_tint {
                 let (r, g, b) = tint.rgb();
@@ -9474,6 +9565,7 @@ impl eframe::App for MictraceApp {
             let audio_settings = self.audio_settings.clone();
             let alert_sound_settings = self.alert_sound_settings.clone();
             let alert_thresholds = self.alert_thresholds.clone();
+            let appearance_settings = self.appearance_settings.clone();
             let audio_running = self.audio.is_some();
             let pending = self.pending_ui_commands.clone();
             // Settings→Network's three data sources (spec/05 §5.9,
@@ -9570,6 +9662,12 @@ impl eframe::App for MictraceApp {
                             .id_salt("settings-scroll")
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
+                                let mut appearance_guard = appearance_settings
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner());
+                                settings::show_appearance(ui, &mut appearance_guard);
+                                drop(appearance_guard);
+                                ui.separator();
                                 let mut guard =
                                     audio_settings.lock().unwrap_or_else(|p| p.into_inner());
                                 settings::show(ui, &devices, &mut guard, audio_running);
