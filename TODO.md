@@ -1527,8 +1527,22 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       RF-dip windows cross-crate; `MockSource::demo()` gives dev/demo mode a
       one-call scenario. `SourceProtocol` pre-seeds `ShureSlp`/`SennheiserSsc`
       variants so M5.2/M5.3 don't churn the enum.)_
-- [ ] **M5.2** Shure SLP source (TCP :2202, `< GET/REP >` polling)
+- [x] (2026-07-23) **M5.2** Shure SLP source (TCP :2202, `< GET/REP >` polling)
       ⛔ HUMAN validation against real hardware
+      _(`shure_slp.rs`: pure, offline-unit-tested protocol layer (incremental
+      framer, `REP`/`SAMPLE` parsing for ULX-D/QLX-D, AD, and SLX-D families,
+      state fold, `TelemetrySample` conversion) under a thin I/O shell — one
+      background thread per source runs connect → `GET 0 ALL` →
+      `SET METER_RATE` → read/heartbeat → dead-man reconnect-with-backoff;
+      `poll()` only snapshots shared state and returns empty while
+      disconnected. Protocol facts from the MIT OSS reference
+      `bitfocus/companion-module-shure-wireless` — PROVENANCE.md entry filled
+      in; no code copied. **⛔ HUMAN validation still outstanding**: run
+      `cargo run -p mictrace-telemetry --example slp_probe -- <rx-ip>`
+      (read-only) against the live ULXD rig when its network is up — a first
+      attempt found the lab network unreachable. Key open question flagged in
+      PROVENANCE.md: ULX/QLX RF offset is raw−128 per the reference's code
+      but raw−120 per its comments; we follow the code pending measurement.)_
 - [ ] **M5.3** Sennheiser SSC source (JSON/UDP :45)
       ⛔ HUMAN validation against real hardware
 - [ ] **M5.4** Binding UI: `ReceiverRef → ChannelId` table + live probe (05 §5.9);

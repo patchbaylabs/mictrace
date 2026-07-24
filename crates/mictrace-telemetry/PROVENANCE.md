@@ -49,14 +49,30 @@ Use the template at the bottom.
 - **NDA / TPM:** none used.
 - **Copied code:** none — reimplemented from the public spec.
 
-### Shure SLP — _planned (M5.1)_
+### Shure SLP — Shure (implemented M5.2, pending hardware validation)
 
-- **Protocol:** Shure receiver telemetry protocol.
-- **Source:** _(Fill in: public open-source reference project(s) — name, URL, license —
-  and/or black-box packet capture on our own hardware.)_
-- **NDA / TPM:** none used — no confidential docs, no firmware decryption/circumvention.
-- **Copied code:** _(Fill in: "none — reimplemented from facts", or source project +
-  license + where notices are preserved.)_
+- **Module:** src/shure_slp.rs
+- **Protocol:** Shure receiver telemetry protocol ("SLP"), plain-ASCII `< GET/SET/REP >`
+  polling and `< SAMPLE >` push metering over TCP port 2202. Covers the ULX-D/QLX-D,
+  Axient Digital (AD), and SLX-D receiver families.
+- **Source:** OSS reference: `bitfocus/companion-module-shure-wireless`
+  <https://github.com/bitfocus/companion-module-shure-wireless> (MIT). Protocol facts
+  only (message framing, `REP`/`SAMPLE` field layouts, byte offsets, RF-level/quality
+  encodings) were read from that project's source to document the wire format; its code
+  was not copied or translated line-by-line. Black-box validation against our own
+  ULXD4Q hardware is the outstanding ⛔ HUMAN half of M5.2 — until that lands, treat the
+  field offsets/sentinels here as "believed correct per the reference implementation,
+  not yet independently confirmed," most notably the ULX/QLX RF dBm offset (the
+  reference computes `dBm = raw - 128` but its own comment claims `-120`; we followed
+  the code, not the comment, and flagged the discrepancy for hardware validation).
+- **NDA / TPM:** none used — no confidential/NDA material, no circumvention of any
+  technical protection measure. The reference project is itself a clean-room/public
+  community integration, not derived from Shure NDA material as far as we could
+  determine.
+- **Copied code:** none — reimplemented from facts in `src/shure_slp.rs`. No code from
+  `companion-module-shure-wireless` was copied, adapted, or translated; only the
+  protocol facts enumerated above were used, per this file's "Copying protocol facts is
+  fine; copying code pulls in its license" policy.
 
 ---
 
