@@ -7,12 +7,20 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use mictrace_core::alerts::{
-    AlertConfig, AlertEngine, AlertEvent, AlertKind, AlertThresholds, ChannelReading,
+    AlertConfig, AlertEngine, AlertEvent, AlertKind, AlertThresholds, ChannelId, ChannelReading,
+    TelemetryReading,
 };
 use mictrace_core::diagnostics::LogRing;
+use mictrace_core::groups::{self, Group, GroupColor, GroupId, Snapshot, SnapshotId};
 use mictrace_core::marked_events::{FeatureSlice, MarkedEvent};
+use mictrace_core::mic_inventory::{
+    evaluate_maintenance_advisories, finalize_show_fingerprints, mic_swap_note_text, Date,
+    FingerprintAccumulator, FingerprintTick, IncidentRule, MicAsset, MicAssetId, MicInventory,
+    RawFingerprint,
+};
 use mictrace_core::patch::Patch;
 use mictrace_core::project::{ChannelEntry, Project};
+use mictrace_core::telemetry_cfg::{BindingTable, TelemetrySourceConfig};
 use mictrace_engine::decimate::{TimelinePoint, WaveformColumn};
 use mictrace_engine::ltc::LtcFrame;
 use mictrace_engine::mixbus::ListenSelection;
@@ -27,17 +35,27 @@ use mictrace_server::engine_thread::{
     TransportSnapshot, CARD_WAVEFORM_COLUMNS,
 };
 use mictrace_server::latency::{self, LatencyResult};
+use mictrace_server::net::telemetry_poller::{LatestTelemetry, TelemetryPollerHandle};
 
+use crate::actor_photo;
 use crate::alerts_panel::{self, AlertSoundSettings};
+use crate::card_photo::{self, AppearanceSettings, PhotoTextureCache};
 use crate::cli::CliOptions;
 use crate::connect_window;
+use crate::contribute_dialog;
 use crate::deny_toast::DenyToast;
+use crate::groups_panel::{self, GroupAction, GroupsPanelState};
 use crate::keymap::{command_for_key, UiCommand};
 use crate::ltc_window::{build_ltc_readout, digit_segments, LtcReadoutState, SEGMENT_ENDPOINTS};
+use crate::mic_asset_view::{self, MicLinkAction};
+use crate::mic_check_view::{self, MicCheckAction};
 use crate::network_settings::{self, ListenSettings};
+use crate::notebook_panel::{self, NotebookAction, NotebookPanelState};
 use crate::patch_editor;
 use crate::settings::{self, AudioSettings};
 use crate::show_file::{self, ShowFile};
+use crate::telemetry_history::{self, TelemetryHistory, TelemetrySample};
+use crate::telemetry_settings::{self, TelemetryAction, TelemetrySourceForm};
 use crate::timeline_window::{
     fault_class_label, fault_class_options, feature_samples_from_pcm, TimelineDragState,
 };
@@ -213,6 +231,20 @@ struct AudioSession {
     /// (`mictrace_core::project::Project` exists, but nothing here loads or
     /// saves one).
     marked_events: Vec<mictrace_core::marked_events::MarkedEvent>,
+    /// Per-channel qualified-audio fingerprint accumulation (spec/04 §4.7,
+    /// spec/08 §8.4, TODO M5.7) — fed one `FingerprintTick` per channel per
+    /// UI frame from the same latest-meters/telemetry/alert-engine snapshot
+    /// `evaluate_alerts` already assembles for Peak/Fd/Silence/Battery/LowRf
+    /// (see that method's own fingerprint-feeding block). Session-scoped
+    /// like `alert_engine`/`marked_events`: only channels with a `mic_link`
+    /// get an entry, and it starts fresh each session — see `write_show_to`'s
+    /// doc comment for why every explicit Save (not just session stop) is
+    /// treated as a "show end" finalize point in this v1 wiring, and for the
+    /// `hf_ratio`/`click_rate` availability gap this accumulator's inputs
+    /// carry (`mictrace_core::mic_inventory::FingerprintTick`'s own doc
+    /// comment).
+    fingerprint_accs:
+        HashMap<(mictrace_core::patch::ChannelId, MicAssetId), FingerprintAccumulator>,
     /// Next id to assign a newly created `MarkedEvent` (mirrors
     /// `AlertEvent::id`'s plain incrementing `u64` — see
     /// `mictrace_core::alerts::AlertEngine`'s identical counter). Starts at 1
@@ -231,6 +263,22 @@ struct AudioSession {
     /// `HASH_BROADCAST_INTERVAL` every frame; the snapshot publish itself
     /// (feeding a freshly-`Welcome`d client) runs every frame regardless.
     last_hash_broadcast: Instant,
+    /// The T3 telemetry-polling task's config handle (spec/04 §4.5, TODO
+    /// M5.4) — `None` when `network` itself is `None` (the poller rides the
+    /// QUIC server's own tokio runtime, `NetworkServer::spawn_telemetry_
+    /// poller`'s own doc comment; no networking means no runtime to run it
+    /// on). `dispatch_command`'s `UpsertTelemetrySource`/
+    /// `RemoveTelemetrySource` handlers push a fresh source list here —
+    /// never for `SetReceiverBinding`, which the poller resolves live
+    /// through the shared `bindings` table instead (design note in
+    /// `MictraceApp::dispatch_set_receiver_binding`'s doc comment).
+    telemetry_poller: Option<TelemetryPollerHandle>,
+    /// Latest-wins resolved telemetry (spec/04 §4.5, TODO M5.4) — the
+    /// server-mode desktop UI's own source for card RF/battery rows, the
+    /// Timeline RF lane's history ring, and Settings→Telemetry's live probe.
+    /// Reads empty (never a fake reading) whenever `telemetry_poller` is
+    /// `None` or hasn't published a tick yet.
+    latest_telemetry: LatestTelemetry,
 }
 
 /// This session's per-channel replay ring handles (spec/01 §memory budget:
@@ -591,29 +639,77 @@ fn apply_ack_alert(
     engine.event(alert).cloned()
 }
 
-/// `Command::EditChannel`'s name change (spec/03 §3.3) applied to
+/// `Command::EditChannel`'s name and/or actor change (spec/03 §3.3, spec/05
+/// §5.2's card context menu "Edit actor…", TODO M5.11) applied to
 /// `channels`, returning the updated channel's wire snapshot for
-/// broadcasting. `None` for a `None` name (`mictrace_proto::ChannelPatch`'s
-/// own doc comment: nothing else is edit-able yet) or an unknown channel id.
+/// broadcasting. `None` when neither `name` nor `actor` is set (nothing to
+/// apply) or the channel id is unknown.
 fn apply_edit_channel(
     channels: &mut [ChannelEntry],
     channel: mictrace_proto::ChannelId,
     patch: mictrace_proto::ChannelPatch,
 ) -> Option<mictrace_proto::ChannelSnapshot> {
-    let name = patch.name?;
+    if patch.name.is_none() && patch.actor.is_none() {
+        return None;
+    }
     let entry = channels.iter_mut().find(|c| c.id == channel)?;
-    entry.name = name;
+    if let Some(name) = patch.name {
+        entry.name = name;
+    }
+    if let Some(actor) = patch.actor {
+        entry.actor = actor
+            .as_ref()
+            .map(mictrace_core::wire::actor_profile_from_proto);
+    }
     Some(mictrace_core::wire::channel_snapshot(entry))
+}
+
+/// Wall-clock `HH:MM:SS` for spec/04 §4.2's "Mic check complete 18/18 —
+/// 19:42:05" auto note (TODO M5.10). UTC, not local time: this workspace
+/// deliberately has no timezone-database dependency (`std` alone cannot
+/// resolve the local offset), and the note is a tracing hook until M5.11's
+/// Notebook lands a real destination — revisit the formatting there if
+/// local time matters then.
+fn wall_clock_hms() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (h, m, s) = ((secs / 3600) % 24, (secs / 60) % 60, secs % 60);
+    format!("{h:02}:{m:02}:{s:02}")
+}
+
+/// The Timeline header's mic-check readout (spec/05 §5.3's "actor photo,
+/// name, role, mic-check state, ...", TODO M5.10) — one formatter for both
+/// modes (client mode converts its wire state first), so the header reads
+/// identically on every screen.
+fn mic_check_status_label(state: &mictrace_core::mic_check::CheckState) -> String {
+    match state {
+        mictrace_core::mic_check::CheckState::Unchecked => "Mic check: unchecked".to_string(),
+        mictrace_core::mic_check::CheckState::Checked { by, .. } if by.is_empty() => {
+            "Mic check: checked".to_string()
+        }
+        mictrace_core::mic_check::CheckState::Checked { by, .. } => {
+            format!("Mic check: checked by {by}")
+        }
+        mictrace_core::mic_check::CheckState::Attention => "Mic check: ATTENTION".to_string(),
+    }
 }
 
 /// `Command::MarkFault` (spec/03 §3.3, spec/04 §4.8): samples the embedded
 /// `FeatureSlice` from `replay` over `range` and creates a real
-/// `MarkedEvent` via the existing creation path (mic resolution against an
-/// empty map — spec/04 §4.7's `MicAsset` inventory doesn't exist yet, M5.7),
-/// appending it to `marked_events` and advancing `next_id`. `Err` (nothing
-/// appended, `next_id` untouched) when the selection has aged out of the
-/// replay window — the caller decides how to surface that
-/// (`dispatch_mark_fault`'s doc comment).
+/// `MarkedEvent` via the existing creation path, resolving `mic` from
+/// `mic_links` (the channel -> `MicAssetId` snapshot `dispatch_mark_fault`
+/// builds fresh off `MictraceApp::channels` each call, spec/04 §4.8: "mic:
+/// resolved from the channel's `mic_link` AT MARK TIME"). Prior to M5.8 this
+/// always passed an empty map (`mictrace_core::mic_inventory::MicAsset`
+/// hadn't landed yet, M5.7) — every mark's `mic` was silently `None`, which
+/// would have made the mic-asset history view's incident list (spec/05
+/// §5.3, M5.8) permanently empty; wiring the real snapshot through here is
+/// what that list actually needs. Appends the result to `marked_events` and
+/// advances `next_id`. `Err` (nothing appended, `next_id` untouched) when
+/// the selection has aged out of the replay window — the caller decides how
+/// to surface that (`dispatch_mark_fault`'s doc comment).
 #[allow(clippy::too_many_arguments)]
 fn apply_mark_fault(
     replay: &ReplayStore,
@@ -624,21 +720,46 @@ fn apply_mark_fault(
     range: Range<u64>,
     class: Option<mictrace_core::marked_events::FaultClass>,
     actor: String,
+    mic_links: &HashMap<mictrace_proto::ChannelId, MicAssetId>,
 ) -> Result<MarkedEvent, String> {
     let features = sample_feature_slice(replay, u32::from(channel), &range)?;
     let event = MarkedEvent::create(
-        *next_id,
-        channel,
-        range,
-        class,
-        features,
-        actor,
-        at,
-        &HashMap::new(),
+        *next_id, channel, range, class, features, actor, at, mic_links,
     );
     *next_id += 1;
     marked_events.push(event.clone());
     Ok(event)
+}
+
+/// Applies the Timeline header chip/menu's link/create/unlink edit (spec/04
+/// §4.7: "swapping a mic mid-show is a one-field edit") directly to
+/// `channels`/`inventory` — no `Command` round trip, since `ChannelEntry::
+/// mic_link`/`MicInventory` aren't wire-synced yet
+/// (`crate::mic_asset_view`'s own doc comment) — the same direct-local-
+/// mutation path `patch_editor::show`'s device-input `ComboBox` already uses
+/// for a different not-wire-synced field. Returns the swap's auto-note text
+/// (spec/04 §4.7: "auto-notes it") for the caller to log — there's no real
+/// `Notebook` entity to write it to yet (M5.11), the identical "log it via
+/// tracing and leave a documented hook" precedent
+/// `mictrace_core::mic_inventory::mic_swap_note_text`'s own doc comment
+/// sets. `None` for an unknown channel id (nothing to mutate).
+fn apply_mic_link_action(
+    channels: &mut [ChannelEntry],
+    inventory: &mut MicInventory,
+    channel: mictrace_core::patch::ChannelId,
+    action: MicLinkAction,
+) -> Option<String> {
+    let new_id = match action {
+        MicLinkAction::Link(id) => Some(id),
+        MicLinkAction::Unlink => None,
+        MicLinkAction::CreateAndLink { label, kind } => Some(inventory.add(label, kind)),
+    };
+    let entry = channels.iter_mut().find(|c| c.id == channel)?;
+    let old_asset: Option<MicAsset> = entry.mic_link.and_then(|id| inventory.get(id)).cloned();
+    let new_asset: Option<MicAsset> = new_id.and_then(|id| inventory.get(id)).cloned();
+    let note = mic_swap_note_text(&entry.name, old_asset.as_ref(), new_asset.as_ref());
+    entry.mic_link = new_id;
+    Some(note)
 }
 
 /// The latency loopback test blocks its thread for ~300ms and must not race
@@ -918,6 +1039,8 @@ struct WindowSizes {
     big_ltc: egui::Vec2,
     /// Connect window (spec/05 §5.1, TODO M4.4).
     connect: egui::Vec2,
+    /// Mic-asset history view (spec/05 §5.3, M5.8).
+    mic_history: egui::Vec2,
 }
 
 impl Default for WindowSizes {
@@ -933,8 +1056,32 @@ impl Default for WindowSizes {
             diagnostics: egui::vec2(520.0, 460.0),
             big_ltc: egui::vec2(560.0, 220.0),
             connect: egui::vec2(520.0, 480.0),
+            mic_history: egui::vec2(480.0, 460.0),
         }
     }
+}
+
+/// The card context menu's "Edit actor…" modal draft (spec/05 §5.2, TODO
+/// M5.11) — name/role/pronouns text fields plus whatever headshot the
+/// operator has picked (copied into the project directory, spec/04 §4.6,
+/// only on Save, not eagerly on pick — a Cancel must never leave an unused
+/// file behind in the project folder).
+#[derive(Debug, Clone, Default)]
+struct ActorEditForm {
+    name: String,
+    role: String,
+    pronouns: String,
+    /// The channel's *existing* headshot path (relative to the project
+    /// dir), carried through unedited unless `picked_photo` replaces it.
+    existing_photo: Option<String>,
+    /// An operator-picked source file this Save should copy into the
+    /// project directory (`crate::actor_photo::copy_into_project_dir`) —
+    /// `None` until "Choose photo…" is clicked.
+    picked_photo: Option<PathBuf>,
+    /// "Remove photo" was clicked — Save clears `existing_photo` instead of
+    /// copying `picked_photo` (mutually exclusive with it by construction:
+    /// picking a new photo clears this flag and vice versa).
+    remove_photo: bool,
 }
 
 /// The pre-toggle state an armed plain card click saves, so a following
@@ -973,6 +1120,19 @@ pub struct MictraceApp {
     /// `Arc<Mutex<>>`-for-the-deferred-viewport-closure reasoning as
     /// `audio_settings`.
     network_listen: Arc<Mutex<ListenSettings>>,
+    /// Settings→Appearance's card photo style + global opacity (spec/05
+    /// §5.2/§5.9, TODO M5.12). Same `Arc<Mutex<>>`-for-the-deferred-
+    /// viewport-closure reasoning as `audio_settings`; read directly (no
+    /// lock dance) by `show_card`/`show_network_card` via
+    /// [`Self::paint_card_photo`] since those run in ordinary `&mut self`
+    /// context, not a deferred viewport.
+    appearance_settings: Arc<Mutex<AppearanceSettings>>,
+    /// Per-path `egui::TextureHandle` cache backing the card photo overlay
+    /// (`card_photo::paint`) — plain field, not `Arc<Mutex<>>`, since only
+    /// `show_card`/`show_network_card` ever touch it, both ordinary
+    /// `&mut self` methods on the main-window pass, never a deferred
+    /// viewport closure.
+    photo_textures: PhotoTextureCache,
     diagnostics_stats: Option<DiagnosticsStats>,
     diagnostics_last_refresh: Instant,
     /// See [`OccupancyHistory`]. Sampled on the same cadence as
@@ -995,6 +1155,125 @@ pub struct MictraceApp {
     /// here the next frame without a `UiCommand` round trip.
     channels: Arc<Mutex<Vec<ChannelEntry>>>,
     patch: Arc<Mutex<Patch>>,
+    /// Configured wireless-receiver telemetry sources (spec/04 §4.5/§4.6,
+    /// TODO M5.4) — project-persisted, same `Arc<Mutex<>>`-shared-with-
+    /// deferred-viewport shape as `channels`/`patch`. Mutated only through
+    /// `dispatch_command`'s `UpsertTelemetrySource`/`RemoveTelemetrySource`
+    /// handlers (spec/04 §4.6's single command chokepoint) — unlike
+    /// `channels`/`patch`, Settings→Telemetry never writes here directly
+    /// (`telemetry_settings::show`'s own doc comment on why it returns
+    /// actions instead).
+    telemetry_sources: Arc<Mutex<Vec<TelemetrySourceConfig>>>,
+    /// The channel <-> receiver-channel binding table (spec/04 §4.5, TODO
+    /// M5.4) — the exact `SharedBindingTable` handle both `dispatch_
+    /// set_receiver_binding` and (once a session is running)
+    /// `NetworkServer::spawn_telemetry_poller`'s T3 task read/write live, so
+    /// a binding edit takes effect on the very next poll tick with no
+    /// `TelemetryPollerHandle::set_sources` round trip needed (`net::
+    /// telemetry_poller`'s own doc comment).
+    bindings: Arc<Mutex<BindingTable>>,
+    /// Physical mic assets + health fingerprints (spec/04 §4.1/§4.7, TODO
+    /// M5.7) — project-persisted, same `Arc<Mutex<>>`-shared-with-a-future-
+    /// viewport shape as `channels`/`patch`/`bindings`. `write_show_to`
+    /// finalizes each mic-linked channel's live `FingerprintAccumulator`
+    /// (`AudioSession::fingerprint_accs`) into this inventory before saving
+    /// (spec/04 §4.7: "show end / project save") — see that method's doc
+    /// comment. There is no UI to create/edit assets or set a channel's
+    /// `mic_link` yet — M5.8 builds the chip/history view that is the
+    /// natural home for it; this task only needs the data model, the
+    /// accumulation/finalize pipeline, and enough of a host hook to prove it
+    /// actually runs, all covered by this module's own unit tests plus
+    /// `mictrace_core::mic_inventory`'s.
+    mic_inventory: Arc<Mutex<MicInventory>>,
+    /// Notebook entries (spec/04 §4.1, spec/05 §5.7, TODO M5.11) —
+    /// project-persisted, same `Arc<Mutex<>>`-shared-with-a-future-viewport
+    /// shape as `mic_inventory`/`groups`. Mutated through `dispatch_command`'s
+    /// `AddNote` handler (manual entries) and the four auto-note call sites
+    /// this task converted (`mictrace_core::notebook`'s own doc comment
+    /// lists them) — same "never written to directly" rule `telemetry_
+    /// sources` follows, except the one `mic_asset_view` chip closure that
+    /// (like its `mic_link`/`MicInventory` writes right next to it) mutates
+    /// directly rather than through `dispatch_command`, a documented scope
+    /// cut shared with that call site's own doc comment.
+    notebook: Arc<Mutex<mictrace_core::notebook::Notebook>>,
+    /// Groups (spec/04 §4.1, TODO M5.9) — project-persisted, same
+    /// `Arc<Mutex<>>`-shared-with-a-future-viewport shape as `channels`/
+    /// `bindings`/`mic_inventory`, mutated only through `dispatch_command`'s
+    /// group-command handlers (spec/04 §4.6's single chokepoint) — same
+    /// "never written to directly" rule `telemetry_sources` follows.
+    groups: Arc<Mutex<Vec<Group>>>,
+    /// Per-group saved member state (spec/04 §4.4, TODO M5.9) — project-
+    /// persisted but server-side/project-only, not wire-synced (`Project::
+    /// snapshots`'s own doc comment), so this stays local state exactly like
+    /// `mic_inventory` before M5.8's chip UI existed.
+    snapshots: Arc<Mutex<Vec<Snapshot>>>,
+    /// Groups sidebar panel toggle (spec/05 §5.1) — same "docked panel,
+    /// toggled from the toolbar" shape as `show_alerts_panel`.
+    show_groups_panel: bool,
+    /// The Groups panel's own text-field drafts (new group name, rename,
+    /// snapshot name) — a plain field, not `Arc<Mutex<>>`, since this panel
+    /// renders inline in `ui()` (never a deferred viewport), same reasoning
+    /// as `alert_ack_all_confirm`.
+    groups_panel_state: GroupsPanelState,
+    /// Notebook sidebar panel toggle (spec/05 §5.1/§5.7, TODO M5.11) — same
+    /// "docked panel, toggled from the toolbar" shape as `show_groups_panel`.
+    /// Available in both modes (spec/07's M6 note that iOS notebook rides
+    /// the same command path — client mode isn't a special case here).
+    show_notebook_panel: bool,
+    /// The Notebook panel's own filter/search/composer draft state — same
+    /// "plain field, not `Arc<Mutex<>>`, since this panel renders inline"
+    /// reasoning as `groups_panel_state`.
+    notebook_panel_state: NotebookPanelState,
+    /// spec/05 §5.2's card context menu "Edit actor…" (TODO M5.11): `Some`
+    /// while the modal is open, carrying which channel it's editing. A
+    /// plain field, not `Arc<Mutex<>>`, same reasoning as
+    /// `notebook_panel_state` — the modal renders inline in `ui()`, not a
+    /// deferred viewport.
+    actor_edit_target: Option<mictrace_proto::ChannelId>,
+    /// The actor-edit modal's own draft fields, valid only while
+    /// `actor_edit_target` is `Some` — reset by
+    /// [`open_actor_edit`](Self::open_actor_edit) every time the modal opens
+    /// on a (possibly different) channel.
+    actor_edit_form: ActorEditForm,
+    /// Settings→Telemetry's add/edit-source form draft state (spec/05 §5.9),
+    /// same `Arc<Mutex<>>`-for-the-deferred-viewport-closure reasoning as
+    /// `audio_settings`/`network_listen`.
+    telemetry_source_form: Arc<Mutex<TelemetrySourceForm>>,
+    /// Settings→Telemetry's queued add/remove-source/set-binding clicks
+    /// (`telemetry_settings::TelemetryAction`) — same "deferred viewport
+    /// can't call `&mut self`, so queue and apply next frame" shape as
+    /// `pending_network_actions`, but translated into the identical
+    /// `Command` chokepoint (`apply_pending_telemetry_actions`) rather than
+    /// applied directly, since telemetry config mutation must only ever
+    /// happen through `dispatch_command` (spec/04 §4.6).
+    pending_telemetry_actions: Arc<Mutex<Vec<TelemetryAction>>>,
+    /// In-app per-channel RF/quality history (spec/05 §5.3's Timeline RF
+    /// lane, TODO M5.4) — see `crate::telemetry_history`'s module doc
+    /// comment for why this has to be built UI-side rather than replayed
+    /// from a server-authoritative ring the way the level/FD lanes are. Fed
+    /// once per frame from whichever telemetry holder is active (server
+    /// mode's `AudioSession::latest_telemetry`, client mode's
+    /// `ClientSession::network_telemetry`) by `show_waveform_windows`/
+    /// `show_network_waveform_window`, regardless of which channel's
+    /// Timeline window (if any) is currently open — a plain field, not
+    /// `Arc<Mutex<>>`, since only `&mut self` code (never a deferred
+    /// viewport closure) ever writes it; the per-channel slice a Timeline
+    /// window's own closure paints is cloned out before entering it, same
+    /// as `waveforms`/`timeline`'s per-channel snapshots.
+    telemetry_history: HashMap<u32, TelemetryHistory>,
+    /// This frame's snapshot of whichever telemetry holder is currently
+    /// active (server mode's `AudioSession::latest_telemetry`, client mode's
+    /// `ClientSession::network_telemetry`) — taken exactly once per frame in
+    /// `ui()` right after `client_mode_active()` is known, and read by every
+    /// consumer that needs it that frame (the channel-grid cards, the
+    /// Timeline RF lane's history feed, Settings→Telemetry's live probe)
+    /// instead of each doing its own separate lock+clone (spec/05 §5.10's
+    /// snapshot-once discipline — `waveforms`/`timeline`'s per-frame
+    /// snapshots follow the identical rule). A plain field, not
+    /// `Arc<Mutex<>>`, same reasoning as `telemetry_history` just above:
+    /// only `&mut self` code ever writes it, and a deferred viewport that
+    /// needs a copy clones it out before entering the closure.
+    telemetry_now: Vec<mictrace_proto::TelemetryUpdate>,
     /// Show-file save/load (`show_file::ShowFile`, pulled forward from its
     /// later-milestone home — see `TODO.md`'s cross-cutting entry). `None`
     /// until the first Save/Save As/Open — plain "Save Show" then reuses
@@ -1055,6 +1334,22 @@ pub struct MictraceApp {
     /// clear this field outright whenever it can no longer be the pending
     /// half of anything, as defense in depth on top of the timestamp check.
     pending_solo_click: Option<PendingSoloClick>,
+    /// Mic Check mode (spec/05 §5.6, spec/04 §4.2, TODO M5.10): the modal
+    /// overlay over the grid (spec/05 §5.1's "Mic Check Overlay"). While
+    /// active, the central panel renders `mic_check_view::show` instead of
+    /// the channel grid, and `keymap::command_for_key` remaps Space/`a`/
+    /// Escape to the check/attention/[Done] actions. Available in **both**
+    /// modes — a client tapping cards is exactly the "two people can split
+    /// the stage" story — with every mutation routed through
+    /// [`send_mic_check_command`](Self::send_mic_check_command)'s
+    /// mode-aware chokepoint.
+    mic_check_mode: bool,
+    /// Whether the *global* mic-check progress read complete on the last
+    /// `dispatch_set_mic_check` apply — the edge detector behind spec/04
+    /// §4.2's "Mic check complete 18/18 — 19:42:05" auto note, so crossing
+    /// into complete fires the note exactly once rather than on every
+    /// subsequent tap of an already-complete board.
+    mic_check_was_complete: bool,
 
     audio: Option<AudioSession>,
     audio_error: Option<String>,
@@ -1107,6 +1402,13 @@ pub struct MictraceApp {
     /// done with the last one). Set by a card click; cleared either by that
     /// replacement or by `CloseWaveformWindow` (OS chrome close button).
     open_waveform_window: Option<u32>,
+    /// The asset with an open mic-asset history view (spec/05 §5.3, M5.8) —
+    /// opened by clicking the Timeline header's chip
+    /// (`crate::mic_asset_view::show_chip`), closed by `CloseMicHistory`
+    /// (OS chrome close button). Server-mode only, same reasoning as
+    /// `mic_inventory` itself: `mic_link` isn't wire-synced, so nothing in
+    /// client mode ever sets this.
+    mic_history_open: Option<MicAssetId>,
     /// The one-line export result ("Exporting…", "Exported to …", or an
     /// error), written by the export worker thread (see
     /// `export_channel_to`) and displayed in every open waveform window
@@ -1190,6 +1492,12 @@ pub struct MictraceApp {
     /// (plain `&mut self` access, no `Arc<Mutex<>>` cross-closure relay
     /// needed) and toggled the same way those are.
     show_alerts_panel: bool,
+    /// The consent-gated `*.mtfixture` export dialog (spec/08 §8.6, spec/05
+    /// §5.8/§5.3, TODO M5.14), opened by `[Contribute…]` on an alert or
+    /// mark row. Same "rendered inline, plain `&mut self`, no `Arc<Mutex<>>`
+    /// cross-closure relay" shape as `show_alerts_panel` just above — a
+    /// small modal `egui::Window`, not a deferred OS viewport.
+    contribute_dialog: contribute_dialog::ContributeDialogState,
     /// Per-kind sound preference (spec/05 §5.8), edited from Settings→Alerts
     /// (`settings::show_alerts`). `Arc<Mutex<>>` for the same reason
     /// `audio_settings` is: the Settings deferred viewport's closure can't
@@ -1396,6 +1704,9 @@ fn build_channel_entries(count: u16) -> Vec<ChannelEntry> {
         .map(|i| ChannelEntry {
             id: i,
             name: format!("Ch {}", i + 1),
+            mic_link: None,
+            mic_check: Default::default(),
+            actor: None,
         })
         .collect()
 }
@@ -1471,6 +1782,366 @@ fn default_channels_and_patch(devices: &[DeviceInfo]) -> (Vec<ChannelEntry>, Pat
     (channels, patch)
 }
 
+/// spec/05 §5.2's card mock "RF A ▂▄▆  B ▂▃▁   Q ●●●●○" (TODO M5.4) — two
+/// mini bar meters scaled -120..-20 dBm (matching the Timeline RF lane's own
+/// scale, `paint_rf_lane`) plus a 5-dot quality readout, shared between
+/// `show_card` (server mode) and `show_network_card` (client mode) so the
+/// row grows both card paths by the same amount (design note: "keep card
+/// height changes minimal and consistent between server/client card
+/// paths"). Dot/bar shapes are `Painter`-drawn rather than text glyphs —
+/// this codebase's own established convention (see `show_card`'s "pk"
+/// comment): egui's bundled font subset doesn't cover geometric dingbats
+/// like ▲/● the spec mock itself uses, even though it covers common emoji.
+/// Absent telemetry (every field `None` — an unbound channel or no
+/// telemetry source configured, spec/05 §5.2 "unbound... reads as silence")
+/// paints a single dim placeholder rather than fake zero bars.
+/// spec/04 §4.1's "color-inherit-from-group", spec/05 §5.2's "group color on
+/// the edge + name chip" (TODO M5.9): a thin colored stripe along the card's
+/// left edge — `None` (an ungrouped channel) paints nothing at all, never a
+/// fake default color. Shared by `show_card`/`show_network_card` so both
+/// paths render it identically (same "one painting fn, two callers" shape
+/// `paint_card_rf_row`/`paint_card_battery_row` already use).
+fn paint_card_group_edge(ui: &mut egui::Ui, rect: egui::Rect, color: Option<GroupColor>) {
+    let Some(color) = color else {
+        return;
+    };
+    const EDGE_WIDTH: f32 = 4.0;
+    let stripe =
+        egui::Rect::from_min_max(rect.min, egui::pos2(rect.min.x + EDGE_WIDTH, rect.max.y));
+    ui.painter().rect_filled(
+        stripe,
+        0.0,
+        egui::Color32::from_rgba_unmultiplied(color.r, color.g, color.b, color.a),
+    );
+}
+
+/// spec/04 §4.2's tri-state mic-check mark as a small top-right corner
+/// badge on the channel card (TODO M5.10), painted identically in both
+/// modes (spec/05 §5.2's client-mode card parity): green square = checked,
+/// amber square = attention, nothing when unchecked — never a fake
+/// "unchecked" chip crowding every card that hasn't been part of a check
+/// session at all. Colors match `mic_check_view::state_visual`'s overlay
+/// buttons so the vocabulary is one system.
+fn paint_card_mic_check_badge(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    state: crate::viewmodel::CardMicCheck,
+) {
+    let color = match state {
+        crate::viewmodel::CardMicCheck::Unchecked => return,
+        crate::viewmodel::CardMicCheck::Checked => egui::Color32::from_rgb(46, 139, 60),
+        crate::viewmodel::CardMicCheck::Attention => egui::Color32::from_rgb(255, 179, 0),
+    };
+    const BADGE: f32 = 8.0;
+    const INSET: f32 = 3.0;
+    let badge = egui::Rect::from_min_size(
+        egui::pos2(rect.max.x - BADGE - INSET, rect.min.y + INSET),
+        egui::vec2(BADGE, BADGE),
+    );
+    ui.painter().rect_filled(badge, 2.0, color);
+}
+
+fn paint_card_rf_row(ui: &mut egui::Ui, card: &ChannelCardVm, row_height: f32) {
+    ui.horizontal(|ui| {
+        ui.small("RF");
+        if card.rf_a_dbm.is_none() && card.rf_b_dbm.is_none() && card.quality.is_none() {
+            ui.weak("—");
+            return;
+        }
+        // Carrier absent (the bound receiver channel currently reports no
+        // RF carrier — e.g. transmitter powered off) dims the bars rather
+        // than hiding them: the last-known reading is still informative,
+        // just stale in a specific, nameable way.
+        let bar_color = if card.carrier == Some(false) {
+            egui::Color32::from_rgb(80, 110, 130)
+        } else {
+            egui::Color32::from_rgb(120, 200, 255)
+        };
+        let paint_bar = |ui: &mut egui::Ui, dbm: Option<i16>| {
+            let (rect, _resp) =
+                ui.allocate_exact_size(egui::vec2(18.0, row_height), egui::Sense::hover());
+            ui.painter()
+                .rect_filled(rect, 1.0, egui::Color32::from_gray(28));
+            if let Some(dbm) = dbm {
+                let frac = ((f32::from(dbm) + 120.0) / 100.0).clamp(0.0, 1.0);
+                let filled_height = rect.height() * frac;
+                let filled = egui::Rect::from_min_max(
+                    egui::pos2(rect.left(), rect.bottom() - filled_height),
+                    rect.right_bottom(),
+                );
+                ui.painter().rect_filled(filled, 1.0, bar_color);
+            }
+        };
+        paint_bar(ui, card.rf_a_dbm);
+        // B omitted when None (a single-antenna/non-diversity receiver
+        // channel, spec's own design note) rather than an empty bar.
+        if card.rf_b_dbm.is_some() {
+            ui.add_space(2.0);
+            paint_bar(ui, card.rf_b_dbm);
+        }
+        if let Some(quality) = card.quality {
+            ui.add_space(6.0);
+            let dot_r = 2.5_f32;
+            let step = dot_r * 2.0 + 2.0;
+            let (rect, _resp) =
+                ui.allocate_exact_size(egui::vec2(step * 5.0, row_height), egui::Sense::hover());
+            let filled_dots = quality.min(5);
+            for i in 0..5u8 {
+                let center = egui::pos2(rect.left() + dot_r + step * f32::from(i), rect.center().y);
+                if i < filled_dots {
+                    ui.painter().circle_filled(
+                        center,
+                        dot_r,
+                        egui::Color32::from_rgb(120, 220, 140),
+                    );
+                } else {
+                    ui.painter().circle_stroke(
+                        center,
+                        dot_r,
+                        egui::Stroke::new(1.0, egui::Color32::from_gray(90)),
+                    );
+                }
+            }
+        }
+    });
+}
+
+/// spec/05 §5.2's card mock "🔋 74%" (TODO M5.4) — percent text + a small
+/// color-stepped gauge (>=50 normal, 20-49 amber, <20 red). Same "shared
+/// between server/client card paths" and "`None` reads as an absent
+/// placeholder, never a fake `0%`" rules as [`paint_card_rf_row`].
+fn paint_card_battery_row(ui: &mut egui::Ui, card: &ChannelCardVm, row_height: f32) {
+    ui.horizontal(|ui| {
+        ui.small("BATT");
+        match card.battery {
+            Some(pct) => {
+                let color = if pct >= 50 {
+                    egui::Color32::from_rgb(120, 220, 140)
+                } else if pct >= 20 {
+                    egui::Color32::from_rgb(255, 179, 0)
+                } else {
+                    egui::Color32::from_rgb(220, 80, 80)
+                };
+                let (rect, _resp) =
+                    ui.allocate_exact_size(egui::vec2(40.0, row_height), egui::Sense::hover());
+                ui.painter()
+                    .rect_filled(rect, 1.0, egui::Color32::from_gray(28));
+                let mut filled = rect;
+                filled.set_width(rect.width() * (f32::from(pct.min(100)) / 100.0));
+                ui.painter().rect_filled(filled, 1.0, color);
+                ui.colored_label(color, format!("{pct}%"));
+            }
+            None => {
+                ui.weak("—");
+            }
+        }
+    });
+}
+
+/// The subslice of `rf_history` still inside `window` behind `now` — the
+/// pure "which samples are still on-screen" half of [`paint_rf_lane`], split
+/// out so it's unit-testable without an `egui::Painter`/`Context`.
+/// `rf_history` is oldest-first (`TelemetryHistory::samples`'s doc comment),
+/// and "behind now" only ever grows older going backward through it, so
+/// there's a single crossover point — a `partition_point` binary search
+/// rather than a linear filter. [`paint_rf_lane`]'s own doc comment covers
+/// why this has to be a hard cull (drop entirely) rather than the clamp its
+/// `x_for` used to do: the ring holds ~5 min but `window` can be much
+/// smaller, and clamping left every sample older than the window piled up
+/// at the left edge instead of just not being there.
+fn rf_samples_in_window(
+    rf_history: &[TelemetrySample],
+    now: Instant,
+    window: Duration,
+) -> &[TelemetrySample] {
+    let first_visible =
+        rf_history.partition_point(|s| now.saturating_duration_since(s.at) > window);
+    &rf_history[first_visible..]
+}
+
+/// The pure "find this channel's resolved telemetry, if any" half of
+/// [`MictraceApp::evaluate_alerts`]'s per-channel join, split out so it's
+/// unit-testable without a live `AudioSession` (same reasoning as
+/// [`rf_samples_in_window`] just above) — `evaluate_alerts` calls this once
+/// per channel per frame, exactly like its `meters`/`fd_scores` sibling
+/// joins. Returns `None` for a channel with no matching, bound
+/// `TelemetryUpdate` (spec/04 §4.5: `channel` is `None` for an unbound
+/// receiver reading, and there may be no reading — bound or not — at all)
+/// so [`AlertKind::Battery`]/[`AlertKind::LowRf`] never evaluate for it.
+fn telemetry_reading_for_channel(
+    telemetry_now: &[mictrace_proto::TelemetryUpdate],
+    channel: mictrace_core::patch::ChannelId,
+) -> Option<TelemetryReading> {
+    telemetry_now
+        .iter()
+        .find(|t| t.channel == Some(channel))
+        .map(|t| TelemetryReading {
+            battery: t.battery,
+            rf_a_dbm: t.rf_a_dbm,
+            rf_b_dbm: t.rf_b_dbm,
+            carrier: t.carrier,
+            quality: t.quality,
+        })
+}
+
+/// One RF antenna's (A or B) polyline point-runs from `visible` (already
+/// [`rf_samples_in_window`]-culled) — `dbm_of` selects which field. Split
+/// into a new segment (a separate `Vec`, drawn as a separate `egui::Shape::
+/// line`) wherever a sample lacks that field, so a real telemetry gap (the
+/// receiver stopped reporting for a while) or a single-antenna receiver's
+/// permanently-absent B reading never bridges into a straight line that
+/// would read as continuous data — same "never a fake reading" rule
+/// [`paint_rf_lane`]'s own doc comment already applies to an unbound
+/// channel's whole lane, just at the per-sample level. A segment shorter
+/// than 2 points is dropped (nothing to draw a line between).
+fn rf_line_segments(
+    visible: &[TelemetrySample],
+    dbm_of: impl Fn(&TelemetrySample) -> Option<i16>,
+    x_for: impl Fn(Instant) -> f32,
+    dbm_to_y: impl Fn(i16) -> f32,
+) -> Vec<Vec<egui::Pos2>> {
+    let mut segments = Vec::new();
+    let mut current: Vec<egui::Pos2> = Vec::new();
+    for sample in visible {
+        match dbm_of(sample) {
+            Some(dbm) => current.push(egui::pos2(x_for(sample.at), dbm_to_y(dbm))),
+            None if current.len() >= 2 => segments.push(std::mem::take(&mut current)),
+            None => current.clear(),
+        }
+    }
+    if current.len() >= 2 {
+        segments.push(current);
+    }
+    segments
+}
+
+/// Alert timeline markers (spec/05 §5.3), extended for TODO M5.6: colored
+/// by the event's fused `likely_cause` and hoverable for a text tooltip —
+/// spec/08 §8.3: "UIs render it as a badge on the alert row and in the
+/// timeline marker tooltip". `alerts_panel::likely_cause_color`/
+/// `likely_cause_label` are the same mapping the alerts panel row badge
+/// uses, so a tech sees one consistent color vocabulary across both views.
+/// `LikelyCause::Unknown` (the common case: only `AlertKind::Fd` with bound
+/// telemetry is ever classified) keeps the original plain-red tick, so every
+/// other kind's marker looks exactly as it did before this task. Shared
+/// between server- and client-mode Timeline windows
+/// (`show_waveform_windows`/`show_network_waveform_window`) so both render
+/// identically, same precedent `paint_rf_lane` (just below) already follows
+/// for the RF lane (spec/05 §5.2's client-mode parity rule).
+#[allow(clippy::too_many_arguments)]
+fn paint_alert_markers(
+    ui: &egui::Ui,
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    marks: &[(u64, mictrace_core::alerts::LikelyCause)],
+    live_edge: u64,
+    sample_rate: u32,
+    window_secs: u64,
+    marker_len: f32,
+    id_salt: &str,
+) {
+    for (idx, &(at, cause)) in marks.iter().enumerate() {
+        let x =
+            rect.left() + marker_fraction(at, live_edge, sample_rate, window_secs) * rect.width();
+        let stroke = egui::Stroke::new(2.0_f32, alerts_panel::likely_cause_color(cause));
+        painter.line_segment(
+            [
+                egui::pos2(x, rect.top()),
+                egui::pos2(x, rect.top() + marker_len),
+            ],
+            stroke,
+        );
+        // A narrow interact-only hit region right at the tick, purely for
+        // the hover tooltip -- the level lane underneath stays
+        // click-to-seek-anywhere (this fn's own callers' existing comment on
+        // why a dedicated marker hit-test is otherwise out of scope).
+        let hit_rect = egui::Rect::from_min_max(
+            egui::pos2(x - 3.0, rect.top()),
+            egui::pos2(x + 3.0, rect.top() + marker_len),
+        );
+        ui.interact(
+            hit_rect,
+            ui.id().with(id_salt).with(idx),
+            egui::Sense::hover(),
+        )
+        .on_hover_text(format!(
+            "cause: {}",
+            alerts_panel::likely_cause_label(cause)
+        ));
+    }
+}
+
+/// The Timeline window's RF lane (spec/05 §5.3 item 3: "RF A / RF B — two
+/// overlaid lines (dBm) + quality as a background heat strip", TODO M5.4),
+/// shared between `show_waveform_windows` (server mode) and
+/// `show_network_waveform_window` (client mode) so both render it
+/// identically (spec/05 §5.2's client-mode parity rule, extended to
+/// telemetry — `crate::telemetry_history`'s own doc comment). Empty
+/// `rf_history` (a channel with no bound telemetry) paints an empty lane,
+/// never a flatlined fake reading (spec/05 §5.2 "unbound... reads as
+/// silence").
+fn paint_rf_lane(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    rf_history: &[TelemetrySample],
+    window_secs: u64,
+) {
+    painter.rect_filled(rect, 2.0, egui::Color32::from_gray(18));
+    let now = Instant::now();
+    let window = Duration::from_secs(window_secs.max(1));
+    let visible = rf_samples_in_window(rf_history, now, window);
+    if !visible.is_empty() {
+        let x_for = |at: Instant| -> f32 {
+            let behind = now.saturating_duration_since(at);
+            let frac = 1.0 - (behind.as_secs_f32() / window.as_secs_f32()).clamp(0.0, 1.0);
+            rect.left() + frac * rect.width()
+        };
+        // Quality heat strip background (0..5 mapped dark->bright green),
+        // painted first so the A/B lines draw on top of it.
+        for sample in visible {
+            if let Some(quality) = sample.quality {
+                let x = x_for(sample.at);
+                let t = (f32::from(quality) / 5.0).clamp(0.0, 1.0);
+                let color = egui::Color32::from_rgba_unmultiplied(
+                    (30.0 + t * 40.0) as u8,
+                    (30.0 + t * 150.0) as u8,
+                    (30.0 + t * 40.0) as u8,
+                    150,
+                );
+                painter.line_segment(
+                    [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
+                    egui::Stroke::new(2.0, color),
+                );
+            }
+        }
+        // -120..-20 dBm scale, matching the card RF row's own bar scaling.
+        let dbm_to_y = |dbm: i16| -> f32 {
+            let frac = ((f32::from(dbm) + 120.0) / 100.0).clamp(0.0, 1.0);
+            rect.bottom() - frac * rect.height()
+        };
+        for segment in rf_line_segments(visible, |s| s.rf_a_dbm, x_for, dbm_to_y) {
+            painter.add(egui::Shape::line(
+                segment,
+                egui::Stroke::new(1.5, egui::Color32::from_rgb(120, 200, 255)),
+            ));
+        }
+        // B drawn dimmer, same hue as A (design note: "B same hue dimmer").
+        for segment in rf_line_segments(visible, |s| s.rf_b_dbm, x_for, dbm_to_y) {
+            painter.add(egui::Shape::line(
+                segment,
+                egui::Stroke::new(1.5, egui::Color32::from_rgb(70, 110, 150)),
+            ));
+        }
+    }
+    painter.text(
+        egui::pos2(rect.left() + 3.0, rect.top() + 2.0),
+        egui::Align2::LEFT_TOP,
+        "RF A/B (dBm) -120..-20",
+        egui::FontId::monospace(9.0),
+        egui::Color32::from_gray(150),
+    );
+}
+
 impl MictraceApp {
     pub fn new(devices: Vec<DeviceInfo>, log_ring: LogRing, options: CliOptions) -> Self {
         let (mut channels, mut patch) = default_channels_and_patch(&devices);
@@ -1478,6 +2149,13 @@ impl MictraceApp {
         let mut alert_thresholds = AlertThresholds::default();
         let mut alert_sound_settings = AlertSoundSettings::default();
         let mut network_listen = ListenSettings::default();
+        let mut appearance_settings = AppearanceSettings::default();
+        let mut telemetry_sources = Vec::new();
+        let mut bindings = BindingTable::default();
+        let mut mic_inventory = MicInventory::default();
+        let mut notebook = mictrace_core::notebook::Notebook::default();
+        let mut groups: Vec<Group> = Vec::new();
+        let mut snapshots: Vec<Snapshot> = Vec::new();
         // "open the previously opened show file when opening, if it doesn't
         // exist then start new" — the remembered path is only ever written
         // by a successful Save/Save As/Open (see `show_file::remember_last_show_path`),
@@ -1494,6 +2172,13 @@ impl MictraceApp {
                         alert_thresholds = show.alert_thresholds;
                         alert_sound_settings = show.alert_sound_settings;
                         network_listen = show.network_listen;
+                        appearance_settings = show.appearance_settings;
+                        telemetry_sources = show.project.telemetry_sources;
+                        bindings = show.project.bindings;
+                        mic_inventory = show.project.mic_inventory;
+                        notebook = show.project.notebook;
+                        groups = show.project.groups;
+                        snapshots = show.project.snapshots;
                         current_show_path = Some(last_path);
                     }
                     Err(e) => {
@@ -1582,6 +2267,8 @@ impl MictraceApp {
             show_settings: false,
             audio_settings: Arc::new(Mutex::new(audio_settings)),
             network_listen: Arc::new(Mutex::new(network_listen)),
+            appearance_settings: Arc::new(Mutex::new(appearance_settings)),
+            photo_textures: PhotoTextureCache::default(),
             diagnostics_stats: None,
             diagnostics_last_refresh: Instant::now(),
             occupancy_history: OccupancyHistory::default(),
@@ -1590,6 +2277,22 @@ impl MictraceApp {
             process_ram_last_refresh: Instant::now(),
             channels: Arc::new(Mutex::new(channels)),
             patch: Arc::new(Mutex::new(patch)),
+            telemetry_sources: Arc::new(Mutex::new(telemetry_sources)),
+            bindings: Arc::new(Mutex::new(bindings)),
+            mic_inventory: Arc::new(Mutex::new(mic_inventory)),
+            notebook: Arc::new(Mutex::new(notebook)),
+            groups: Arc::new(Mutex::new(groups)),
+            snapshots: Arc::new(Mutex::new(snapshots)),
+            show_groups_panel: false,
+            groups_panel_state: GroupsPanelState::default(),
+            show_notebook_panel: false,
+            notebook_panel_state: NotebookPanelState::default(),
+            actor_edit_target: None,
+            actor_edit_form: ActorEditForm::default(),
+            telemetry_source_form: Arc::new(Mutex::new(TelemetrySourceForm::default())),
+            pending_telemetry_actions: Arc::new(Mutex::new(Vec::new())),
+            telemetry_history: HashMap::new(),
+            telemetry_now: Vec::new(),
             current_show_path,
             show_file_error,
             #[cfg(target_os = "macos")]
@@ -1600,6 +2303,8 @@ impl MictraceApp {
             solo_mode_armed: false,
             solo_awaiting_first_click: false,
             pending_solo_click: None,
+            mic_check_mode: false,
+            mic_check_was_complete: false,
             audio: None,
             audio_error: None,
             audio_start: Arc::new(Mutex::new(AudioStartState::Idle)),
@@ -1615,6 +2320,7 @@ impl MictraceApp {
             timeline_points: Vec::new(),
             fd_amps: Vec::new(),
             open_waveform_window: None,
+            mic_history_open: None,
             export_status: Arc::new(Mutex::new(None)),
             pending_channel_export: Arc::new(Mutex::new(None)),
             timeline_drag: Arc::new(Mutex::new(HashMap::new())),
@@ -1625,6 +2331,7 @@ impl MictraceApp {
             pending_patch_broadcast: Arc::new(Mutex::new(false)),
             window_sizes: Arc::new(Mutex::new(WindowSizes::default())),
             show_alerts_panel: false,
+            contribute_dialog: contribute_dialog::ContributeDialogState::default(),
             alert_sound_settings: Arc::new(Mutex::new(alert_sound_settings)),
             alert_thresholds: Arc::new(Mutex::new(alert_thresholds)),
             alert_ack_all_confirm: false,
@@ -1638,7 +2345,10 @@ impl MictraceApp {
     /// desktop-only settings an operator would otherwise re-enter every
     /// session. `marked_events` is left empty — it's session/replay-clock
     /// scoped (see `AudioSession::marked_events`'s doc comment) and has no
-    /// stable meaning outside a running session yet.
+    /// stable meaning outside a running session yet. `telemetry_sources`/
+    /// `bindings` (spec/04 §4.5/§4.6, TODO M5.4) persist like `channels`/
+    /// `patch` — configured sources and the binding table are project-level
+    /// config, not session-scoped state.
     fn build_show_file(&self) -> ShowFile {
         ShowFile {
             project: Project {
@@ -1649,6 +2359,36 @@ impl MictraceApp {
                     .unwrap_or_else(|p| p.into_inner())
                     .clone(),
                 marked_events: Vec::new(),
+                telemetry_sources: self
+                    .telemetry_sources
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone(),
+                bindings: self
+                    .bindings
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone(),
+                mic_inventory: self
+                    .mic_inventory
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone(),
+                notebook: self
+                    .notebook
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone(),
+                groups: self
+                    .groups
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone(),
+                snapshots: self
+                    .snapshots
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone(),
             },
             audio_settings: self
                 .audio_settings
@@ -1668,6 +2408,10 @@ impl MictraceApp {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .clone(),
+            appearance_settings: *self
+                .appearance_settings
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()),
         }
     }
 
@@ -1701,6 +2445,50 @@ impl MictraceApp {
             .network_listen
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = show.network_listen;
+        *self
+            .appearance_settings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = show.appearance_settings;
+        // A freshly loaded show's actor headshots live at different
+        // absolute paths than whatever the previous show had cached here
+        // (even a same-named `actors/anna.jpg` is a different file), so
+        // stale pixels must never survive a File→Open the way
+        // `telemetry_history.clear()` below already guards against for RF
+        // history.
+        self.photo_textures = PhotoTextureCache::default();
+        *self
+            .telemetry_sources
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = show.project.telemetry_sources;
+        *self.bindings.lock().unwrap_or_else(|p| p.into_inner()) = show.project.bindings;
+        *self.mic_inventory.lock().unwrap_or_else(|p| p.into_inner()) = show.project.mic_inventory;
+        *self.notebook.lock().unwrap_or_else(|p| p.into_inner()) = show.project.notebook;
+        *self.groups.lock().unwrap_or_else(|p| p.into_inner()) = show.project.groups;
+        *self.snapshots.lock().unwrap_or_else(|p| p.into_inner()) = show.project.snapshots;
+        // A running session's poller must rebuild its `ReceiverSource`s
+        // against the just-loaded show's sources, not whatever the previous
+        // one had configured (finding: File→Open didn't re-sync a running
+        // poller) — a no-op when no session (and therefore no poller) is
+        // running yet, same "only if a session/poller handle exists" guard
+        // `dispatch_upsert_telemetry_source`'s own poller push uses.
+        if let Some(poller) = self
+            .audio
+            .as_ref()
+            .and_then(|s| s.telemetry_poller.as_ref())
+        {
+            let updated_sources = self
+                .telemetry_sources
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            poller.set_sources(updated_sources);
+        }
+        // The in-app RF/quality history ring is keyed by channel id and
+        // accumulates whatever the *previous* show's telemetry looked like —
+        // a fresh show's channels/bindings mean entirely different receivers
+        // (or none at all), so stale RF from the old show must never survive
+        // into this one (spec/05 §5.2 "unbound... reads as silence").
+        self.telemetry_history.clear();
     }
 
     /// File menu "New": discards the current show in memory (back to a
@@ -1730,6 +2518,34 @@ impl MictraceApp {
             .network_listen
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = ListenSettings::default();
+        *self
+            .appearance_settings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = AppearanceSettings::default();
+        self.photo_textures = PhotoTextureCache::default();
+        *self
+            .telemetry_sources
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Vec::new();
+        *self.bindings.lock().unwrap_or_else(|p| p.into_inner()) = BindingTable::default();
+        *self.mic_inventory.lock().unwrap_or_else(|p| p.into_inner()) = MicInventory::default();
+        *self.notebook.lock().unwrap_or_else(|p| p.into_inner()) =
+            mictrace_core::notebook::Notebook::default();
+        *self.groups.lock().unwrap_or_else(|p| p.into_inner()) = Vec::new();
+        *self.snapshots.lock().unwrap_or_else(|p| p.into_inner()) = Vec::new();
+        // Same re-sync as `apply_show_file` (this method's sibling on the
+        // File menu) — a running session's poller must drop back to no
+        // configured sources rather than keep polling the discarded show's
+        // receivers.
+        if let Some(poller) = self
+            .audio
+            .as_ref()
+            .and_then(|s| s.telemetry_poller.as_ref())
+        {
+            poller.set_sources(Vec::new());
+        }
+        // Same stale-RF-history guard as `apply_show_file`'s own doc comment.
+        self.telemetry_history.clear();
         self.current_show_path = None;
         self.show_file_error = None;
     }
@@ -1756,6 +2572,7 @@ impl MictraceApp {
     }
 
     fn write_show_to(&mut self, path: &Path) {
+        self.finalize_mic_fingerprints();
         let show = self.build_show_file();
         match show.save(path) {
             Ok(()) => {
@@ -1764,6 +2581,91 @@ impl MictraceApp {
                 self.show_file_error = None;
             }
             Err(e) => self.show_file_error = Some(format!("Failed to save show: {e}")),
+        }
+    }
+
+    /// spec/04 §4.7: "Drift detection ... runs on the server at show end /
+    /// project save". This desktop build has no autosave wired up yet
+    /// (TODO M5.4's own note on the app-wide gap) and no separate "show
+    /// ended" signal either, so — in this v1 wiring — every explicit
+    /// Save/Save As is treated as that trigger: a technician saving several
+    /// times during one long show fragments it into several smaller
+    /// `ShowFingerprint` entries rather than one. That's a known
+    /// simplification (real per-show boundaries are an M5.8-or-later UI/
+    /// host concern), not a data-model issue — `mictrace_core::mic_inventory`
+    /// itself doesn't care how often `finalize` is called.
+    ///
+    /// No-op when no session is running (nothing has been accumulating) or
+    /// no channel has accrued any qualified audio since the last finalize.
+    /// `fingerprint_accs` is keyed by `(ChannelId, MicAssetId)` rather than
+    /// just channel so a mid-show mic swap (`ChannelEntry::mic_link` edit)
+    /// finalizes the *outgoing* mic's own partial accumulation on its own,
+    /// instead of conflating two different physical mics' audio into one
+    /// entry — every entry in the map (not just ones matching a channel's
+    /// *current* `mic_link`) gets finalized and drained here.
+    fn finalize_mic_fingerprints(&mut self) {
+        let Some(session) = self.audio.as_mut() else {
+            return;
+        };
+        if session.fingerprint_accs.is_empty() {
+            return;
+        }
+        let today = Date::today();
+        let raws: Vec<(MicAssetId, RawFingerprint)> = session
+            .fingerprint_accs
+            .drain()
+            .filter_map(|((_channel, mic), acc)| acc.finalize(today).map(|raw| (mic, raw)))
+            .collect();
+        if raws.is_empty() {
+            return;
+        }
+        let finalized = finalize_show_fingerprints(&raws);
+        let mut inventory = self.mic_inventory.lock().unwrap_or_else(|p| p.into_inner());
+        let mut touched = Vec::new();
+        for (mic, fp) in finalized {
+            if let Some(asset) = inventory.get_mut(mic) {
+                asset.push_fingerprint(fp);
+                touched.push(mic);
+            }
+        }
+        // Collected rather than turned into Notebook entries inline: `self.
+        // add_auto_note` needs `&mut self`, but `session` (borrowed from
+        // `self.audio` above, still read from inside this loop) and
+        // `inventory` (a live `MutexGuard`) are both still in scope here —
+        // see `add_auto_note`'s own doc comment on why a caller can't hold
+        // either across that call.
+        let mut pending_advisories: Vec<(String, MicAssetId)> = Vec::new();
+        for mic in touched {
+            let Some(asset) = inventory.get(mic) else {
+                continue;
+            };
+            // This session's own marked incidents, date-stamped `today` --
+            // the only calendar anchor a session-relative `MarkedEvent::at`
+            // can get in this v1 wiring, and (since marks aren't persisted
+            // across shows yet either, `build_show_file`'s own doc comment)
+            // the only incident data available at all. See
+            // `mic_asset_view::resolve_incident_dates`'s doc comment.
+            let marked_dates =
+                mic_asset_view::resolve_incident_dates(&session.marked_events, mic, today);
+            let advisories =
+                evaluate_maintenance_advisories(asset, &marked_dates, IncidentRule::default());
+            for advisory in advisories {
+                tracing::warn!(mic = advisory.mic, "{}", advisory.message);
+                pending_advisories.push((advisory.message, mic));
+            }
+        }
+        drop(inventory);
+        // Real auto Notebook entries (spec/04 §4.3/§4.7, spec/08 §8.4:
+        // "lands in the alerts panel and as an auto Notebook entry only",
+        // TODO M5.11) — `NoteTarget::Show` since an advisory is mic-asset-
+        // scoped, not channel-scoped; `mic_asset` carries the actual asset
+        // link (`MicAsset::notes`'s own back-reference).
+        for (message, mic) in pending_advisories {
+            self.add_auto_note(
+                message,
+                mictrace_core::notebook::NoteTarget::Show,
+                Some(mic),
+            );
         }
     }
 
@@ -2028,7 +2930,7 @@ impl MictraceApp {
         }
 
         self.network_error = None;
-        let network = if self.network_enabled {
+        let (network, telemetry_poller, latest_telemetry) = if self.network_enabled {
             match &self.network_identity {
                 Some(identity) => {
                     // Settings→Network's "Listen on" picker
@@ -2103,19 +3005,35 @@ impl MictraceApp {
                                 timeline.clone(),
                                 waveforms.clone(),
                             );
-                            Some(server)
+                            // Telemetry poller (spec/04 §4.5, TODO M5.4):
+                            // same "separate call, own runtime" shape as
+                            // the broadcast above — `spawn_telemetry_poller`'s
+                            // own doc comment. Fed the project's *current*
+                            // configured sources; bindings are the same
+                            // shared `self.bindings` handle `dispatch_
+                            // set_receiver_binding` edits live, so a
+                            // binding change never needs to reach the
+                            // poller through this handle at all.
+                            let initial_sources = self
+                                .telemetry_sources
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .clone();
+                            let (poller_handle, latest) = server
+                                .spawn_telemetry_poller(initial_sources, self.bindings.clone());
+                            (Some(server), Some(poller_handle), latest)
                         }
                         Err(err) => {
                             tracing::warn!(error = %err, "QUIC server failed to start; session continues without networking");
                             self.network_error = Some(err.to_string());
-                            None
+                            (None, None, LatestTelemetry::default())
                         }
                     }
                 }
-                None => None,
+                None => (None, None, LatestTelemetry::default()),
             }
         } else {
-            None
+            (None, None, LatestTelemetry::default())
         };
 
         self.audio = Some(AudioSession {
@@ -2136,9 +3054,12 @@ impl MictraceApp {
             fd_captures: crate::fd_capture_store::FdCaptureStore::default(),
             alert_last_eval: Instant::now(),
             marked_events: Vec::new(),
+            fingerprint_accs: HashMap::new(),
             next_marked_event_id: 1,
             network,
             last_hash_broadcast: Instant::now(),
+            telemetry_poller,
+            latest_telemetry,
         });
     }
 
@@ -2189,6 +3110,12 @@ impl MictraceApp {
         // stale "Ack all open alerts?" confirm doesn't survive into the next
         // session.
         self.alert_ack_all_confirm = false;
+        // The in-app RF/quality history ring is session-scoped like
+        // `alert_engine`/`marked_events` above (this method's own doc
+        // comments on those) — a fresh session's channels/bindings may
+        // resolve against entirely different receivers, so the old
+        // session's RF readings must never bleed into the next one's lanes.
+        self.telemetry_history.clear();
     }
 
     /// Recomputes Diagnostics' counters/tick-load at most once every
@@ -2350,6 +3277,29 @@ impl MictraceApp {
     /// still succeed, not only once it has.
     fn client_mode_active(&self) -> bool {
         self.client_session.is_some()
+    }
+
+    /// Snapshots whichever telemetry holder is currently active — server
+    /// mode's `AudioSession::latest_telemetry`, client mode's
+    /// `ClientSession::network_telemetry` — matching the same mode branch
+    /// every other per-frame telemetry consumer already switches on
+    /// (`client_mode_active`'s own doc comment: the two modes never run at
+    /// once, so this is never ambiguous). Called exactly once per frame,
+    /// into `self.telemetry_now` (that field's own doc comment on why:
+    /// spec/05 §5.10's snapshot-once discipline) rather than by each of the
+    /// cards/history-feed/live-probe consumers separately.
+    fn snapshot_active_telemetry(&self) -> Vec<mictrace_proto::TelemetryUpdate> {
+        if self.client_mode_active() {
+            self.client_session
+                .as_ref()
+                .map(|s| s.network_telemetry().snapshot())
+                .unwrap_or_default()
+        } else {
+            self.audio
+                .as_ref()
+                .map(|a| a.latest_telemetry.snapshot())
+                .unwrap_or_default()
+        }
     }
 
     /// Client mode's grid-card listen click handler (TODO M4.8, spec/05
@@ -2702,28 +3652,37 @@ impl MictraceApp {
             }
             Command::Listen(selection) => self.dispatch_listen(origin, selection),
             Command::Transport(cmd) => self.dispatch_transport(origin, cmd),
-            // Decode fine, applied nowhere yet -- each landing milestone
-            // named per the M4.5 design note (TODO.md M4.5).
-            Command::SetMicCheck { .. } => {
-                tracing::debug!(
-                    ?origin,
-                    "SetMicCheck decoded but not applied (mic-check tracking lands M5.10)"
-                );
+            Command::SetMicCheck { channel, state } => {
+                self.dispatch_set_mic_check(origin, channel, state)
             }
-            Command::AddNote { .. } => {
-                tracing::debug!(
-                    ?origin,
-                    "AddNote decoded but not applied (Notebook lands M5.11)"
-                );
-            }
-            Command::RecallSnapshot { .. } => {
-                tracing::debug!(
-                    ?origin,
-                    "RecallSnapshot decoded but not applied (group Snapshots land M5.9)"
-                );
-            }
+            Command::ResetMicCheck { scope } => self.dispatch_reset_mic_check(origin, scope),
+            Command::AddNote { target, text } => self.dispatch_add_note(origin, target, text),
+            Command::RecallSnapshot { snapshot } => self.dispatch_recall_snapshot(origin, snapshot),
             Command::RequestReplay { channel, range } => {
                 self.dispatch_request_replay(origin, channel, range)
+            }
+            Command::SetReceiverBinding { channel, binding } => {
+                self.dispatch_set_receiver_binding(origin, channel, binding)
+            }
+            Command::UpsertTelemetrySource(entry) => {
+                self.dispatch_upsert_telemetry_source(origin, entry)
+            }
+            Command::RemoveTelemetrySource { source_id } => {
+                self.dispatch_remove_telemetry_source(origin, source_id)
+            }
+            Command::CreateGroup { name, color } => self.dispatch_create_group(origin, name, color),
+            Command::UpdateGroup { group, name, color } => {
+                self.dispatch_update_group(origin, group, name, color)
+            }
+            Command::RemoveGroup { group } => self.dispatch_remove_group(origin, group),
+            Command::SetChannelGroup { channel, group } => {
+                self.dispatch_set_channel_group(origin, channel, group)
+            }
+            Command::ReorderGroupMembers { group, members } => {
+                self.dispatch_reorder_group_members(origin, group, members)
+            }
+            Command::SaveSnapshot { group, name } => {
+                self.dispatch_save_snapshot(origin, group, name)
             }
             // `Hello`/`Ping`/`Pair` are handled earlier in the connection
             // lifecycle (handshake, pairing gate, clock ping) and should
@@ -2787,16 +3746,18 @@ impl MictraceApp {
 
     /// `Command::MarkFault` (spec/03 §3.3, spec/04 §4.8): creates a real
     /// `MarkedEvent` via the existing creation path (replay-ring feature
-    /// sampling + mic resolution at mark time), broadcasting
-    /// `MarkedEventAdded`. `note`'s operator-typed text has nowhere to
-    /// persist yet (spec/04 §4.8's `note: Option<NotebookEntryId>` — the
-    /// `Notebook` entity itself lands M5.11) so it's dropped here, matching
-    /// this command's own field being "there for M5" per the design note.
-    /// A sampling failure (selection aged out of the replay window) drops
-    /// the mark with a warning rather than creating an empty one; a
-    /// `Server`-origin failure also surfaces in `export_status` so the
-    /// operator sees why nothing appeared, mirroring this codebase's
-    /// pre-M4.5 local-only error feedback.
+    /// sampling + mic resolution at mark time — against a fresh channel ->
+    /// `MicAssetId` snapshot read off `self.channels` right here, M5.8;
+    /// `apply_mark_fault`'s own doc comment on why this used to be an empty
+    /// map), broadcasting `MarkedEventAdded`. `note`'s operator-typed text
+    /// has nowhere to persist yet (spec/04 §4.8's `note:
+    /// Option<NotebookEntryId>` — the `Notebook` entity itself lands M5.11)
+    /// so it's dropped here, matching this command's own field being "there
+    /// for M5" per the design note. A sampling failure (selection aged out
+    /// of the replay window) drops the mark with a warning rather than
+    /// creating an empty one; a `Server`-origin failure also surfaces in
+    /// `export_status` so the operator sees why nothing appeared, mirroring
+    /// this codebase's pre-M4.5 local-only error feedback.
     fn dispatch_mark_fault(
         &mut self,
         origin: CommandOrigin,
@@ -2808,6 +3769,13 @@ impl MictraceApp {
         let actor = self.command_actor_name(origin);
         let core_class = class.and_then(mictrace_core::wire::fault_class_from_proto);
         let sample_range: Range<u64> = range.into();
+        let mic_links: HashMap<mictrace_proto::ChannelId, MicAssetId> = self
+            .channels
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter_map(|c| c.mic_link.map(|mic| (c.id, mic)))
+            .collect();
         let Some(session) = &mut self.audio else {
             return;
         };
@@ -2821,6 +3789,7 @@ impl MictraceApp {
             sample_range,
             core_class,
             actor,
+            &mic_links,
         ) {
             Ok(event) => {
                 broadcast_delta_via_network(
@@ -2869,6 +3838,588 @@ impl MictraceApp {
                 "EditChannel: unknown channel id or no name given; ignoring"
             ),
         }
+    }
+
+    /// `Command::SetMicCheck` (spec/03 §3.3, spec/04 §4.2, TODO M5.10):
+    /// sets one channel's tri-state mic-check mark and broadcasts the
+    /// resulting `ChannelUpdated` delta. The server re-stamps `Checked`'s
+    /// `by`/`at` with the authenticated origin name and its own live sample
+    /// clock (`net::mic_check_commands`'s own doc comment on why a
+    /// client-claimed pair is never trusted). Works whether or not a
+    /// session is running — project-level state, same shape as
+    /// `dispatch_edit_channel` (`at` reads 0 without a session's clock;
+    /// good enough for a state whose UI only shows `by`). Crossing into
+    /// "every channel checked" fires spec/04 §4.2's auto Notebook entry
+    /// ("Mic check complete 18/18 — 19:42:05") exactly once, via the
+    /// tracing-hook-until-M5.11 precedent every other auto note here uses.
+    fn dispatch_set_mic_check(
+        &mut self,
+        origin: CommandOrigin,
+        channel: mictrace_proto::ChannelId,
+        state: mictrace_proto::CheckState,
+    ) {
+        let actor = self.command_actor_name(origin);
+        let at = self
+            .audio
+            .as_ref()
+            .map(|s| s.transport_view.snapshot().live_edge)
+            .unwrap_or(0);
+        let (delta, complete_note) = {
+            let mut channels = self.channels.lock().unwrap_or_else(|p| p.into_inner());
+            let delta = mictrace_server::net::mic_check_commands::apply_set_mic_check(
+                &mut channels,
+                channel,
+                &state,
+                &actor,
+                at,
+            );
+            let progress =
+                mictrace_core::mic_check::progress(channels.iter().map(|c| &c.mic_check));
+            let complete_note = if progress.is_complete() && !self.mic_check_was_complete {
+                Some(mictrace_core::mic_check::mic_check_complete_note_text(
+                    progress.done,
+                    progress.total,
+                    &wall_clock_hms(),
+                ))
+            } else {
+                None
+            };
+            self.mic_check_was_complete = progress.is_complete();
+            (delta, complete_note)
+        };
+        match delta {
+            Some(delta) => {
+                let network = self.audio.as_ref().and_then(|s| s.network.as_ref());
+                broadcast_delta_via_network(network, delta);
+            }
+            None => tracing::debug!(
+                ?origin,
+                channel,
+                "SetMicCheck: unknown channel id or unrecognized state; ignoring"
+            ),
+        }
+        if let Some(note) = complete_note {
+            // Real auto Notebook entry (spec/04 §4.2, TODO M5.11).
+            tracing::info!(?origin, "{note}");
+            self.add_auto_note(note, mictrace_core::notebook::NoteTarget::Show, None);
+        }
+    }
+
+    /// `Command::ResetMicCheck` (spec/03 §3.3, spec/04 §4.2's "Start mic
+    /// check", spec/05 §5.6's [Reset all]/[Reset group ▾], TODO M5.10):
+    /// resets the scope's channels to `Unchecked` and broadcasts one
+    /// `MicCheckReset` delta carrying the same scope — every mirror applies
+    /// the identical bulk mutation via the shared scope-membership helper
+    /// (`net::mic_check_commands::reset_channel_snapshots`). Also writes the
+    /// session-start auto note (tracing hook until M5.11) and re-arms the
+    /// completion-note edge detector.
+    fn dispatch_reset_mic_check(
+        &mut self,
+        origin: CommandOrigin,
+        scope: mictrace_proto::MicCheckResetScope,
+    ) {
+        let (delta, changed) = {
+            let mut channels = self.channels.lock().unwrap_or_else(|p| p.into_inner());
+            let groups = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+            mictrace_server::net::mic_check_commands::apply_mic_check_reset(
+                &mut channels,
+                &groups,
+                scope,
+            )
+        };
+        self.mic_check_was_complete = false;
+        tracing::info!(?origin, ?scope, changed, "Mic check started (reset)");
+        let network = self.audio.as_ref().and_then(|s| s.network.as_ref());
+        broadcast_delta_via_network(network, delta);
+    }
+
+    /// `Command::AddNote` (spec/03 §3.3, spec/04 §4.1, spec/05 §5.7's entry
+    /// composer / §5.3's Timeline `[Add note]`, TODO M5.11): appends a
+    /// manual (`auto: false`) entry to the live `Notebook` and broadcasts
+    /// `NotebookEntryAdded`. `author` is the server-resolved origin name
+    /// (`command_actor_name`), never a client-claimed field — same
+    /// server-authoritative-`by` precedent `net::mic_check_commands::
+    /// apply_set_mic_check`'s doc comment establishes for `SetMicCheck`.
+    /// `at` reads 0 without a running session, same convention
+    /// `dispatch_set_mic_check` already documents.
+    fn dispatch_add_note(
+        &mut self,
+        origin: CommandOrigin,
+        target: mictrace_proto::NoteTarget,
+        text: String,
+    ) {
+        let Some(core_target) = mictrace_core::wire::note_target_from_proto(target) else {
+            tracing::debug!(?origin, "AddNote: unrecognized target variant; ignoring");
+            return;
+        };
+        let actor = self.command_actor_name(origin);
+        let at = self
+            .audio
+            .as_ref()
+            .map(|s| s.transport_view.snapshot().live_edge)
+            .unwrap_or(0);
+        let entry = {
+            let mut notebook = self.notebook.lock().unwrap_or_else(|p| p.into_inner());
+            let id = notebook.add_manual(at, actor, text, core_target, Vec::new());
+            notebook
+                .entries()
+                .iter()
+                .find(|e| e.id == id)
+                .cloned()
+                .expect("just-inserted entry is present")
+        };
+        let network = self.audio.as_ref().and_then(|s| s.network.as_ref());
+        broadcast_delta_via_network(
+            network,
+            mictrace_proto::DeltaPayload::NotebookEntryAdded(
+                mictrace_core::wire::notebook_entry_to_proto(&entry),
+            ),
+        );
+    }
+
+    /// Creates a real, `auto: true` Notebook entry and broadcasts it —
+    /// [`dispatch_add_note`](Self::dispatch_add_note)'s auto-entry twin, the
+    /// single place every auto-note call site (spec/04 §4.2's mic-check
+    /// completion, §4.4's snapshot recall, §4.7's maintenance advisories —
+    /// `mictrace_core::notebook`'s own doc comment lists the fourth,
+    /// mic-swap, which mutates `self.notebook` directly instead from inside
+    /// a deferred-viewport closure, see `notebook_for_chip`'s doc comment)
+    /// funnels through. Callers must not hold a `self.audio` borrow (e.g. an
+    /// `AudioSession` reference named `session`) or a `self.mic_inventory`
+    /// lock across this call — it reads `self.audio` for the sample clock
+    /// and the network broadcast, and (when `mic_asset` is `Some`) locks
+    /// `self.mic_inventory` to append the new entry's id to that asset's
+    /// `notes` (spec/04 §4.7's `MicAsset::notes: Vec<NotebookEntryId>`
+    /// back-reference).
+    fn add_auto_note(
+        &mut self,
+        text: impl Into<String>,
+        target: mictrace_core::notebook::NoteTarget,
+        mic_asset: Option<MicAssetId>,
+    ) {
+        let at = self
+            .audio
+            .as_ref()
+            .map(|s| s.transport_view.snapshot().live_edge)
+            .unwrap_or(0);
+        let entry = {
+            let mut notebook = self.notebook.lock().unwrap_or_else(|p| p.into_inner());
+            let id = notebook.add_auto(at, text, target, mic_asset);
+            notebook
+                .entries()
+                .iter()
+                .find(|e| e.id == id)
+                .cloned()
+                .expect("just-inserted entry is present")
+        };
+        if let Some(mic) = mic_asset {
+            let mut inventory = self.mic_inventory.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(asset) = inventory.get_mut(mic) {
+                asset.notes.push(entry.id);
+            }
+        }
+        let network = self.audio.as_ref().and_then(|s| s.network.as_ref());
+        broadcast_delta_via_network(
+            network,
+            mictrace_proto::DeltaPayload::NotebookEntryAdded(
+                mictrace_core::wire::notebook_entry_to_proto(&entry),
+            ),
+        );
+    }
+
+    /// The generic mode-aware chokepoint every non-mic-check-specific
+    /// project-level `Command` that also needs client-mode wire-send flows
+    /// through (spec/04 §4.6) — identical body to
+    /// [`send_mic_check_command`](Self::send_mic_check_command) (that
+    /// method's own doc comment covers the rationale in full); kept as its
+    /// own method rather than reused under that name so call sites read
+    /// correctly regardless of which command they're actually sending.
+    fn send_note_command(&mut self, command: mictrace_proto::Command) {
+        if self.client_mode_active() {
+            if let Some(session) = &self.client_session {
+                session.send_command(command);
+            }
+        } else {
+            self.dispatch_command(CommandOrigin::Server, command);
+        }
+    }
+
+    /// `Command::SetReceiverBinding` (spec/03 §3.3, spec/04 §4.5's binding
+    /// UI, TODO M5.4): applies to the project's live `BindingTable` and
+    /// broadcasts the whole (small) telemetry config — see
+    /// `net::telemetry_commands::apply_set_receiver_binding`'s "full-list-
+    /// replace, not worth per-entry diffing" doc comment. Deliberately never
+    /// touches `AudioSession::telemetry_poller` at all: the poller resolves
+    /// every sample against the exact same `self.bindings` handle live, on
+    /// its own poll tick (`net::telemetry_poller`'s own doc comment on
+    /// `SharedBindingTable`) — only a *source-set* change
+    /// (`dispatch_upsert_telemetry_source`/`dispatch_remove_telemetry_source`)
+    /// needs a `TelemetryPollerHandle::set_sources` push, since the running
+    /// `ReceiverSource` instances themselves have to be rebuilt for that.
+    /// Works whether or not a session is running — same "project-level
+    /// config edit, not session state" shape as `dispatch_edit_channel`.
+    fn dispatch_set_receiver_binding(
+        &mut self,
+        origin: CommandOrigin,
+        channel: mictrace_proto::ChannelId,
+        binding: Option<(String, u16)>,
+    ) {
+        tracing::debug!(?origin, channel, ?binding, "SetReceiverBinding applied");
+        let sources = self
+            .telemetry_sources
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let delta = {
+            let mut bindings = self.bindings.lock().unwrap_or_else(|p| p.into_inner());
+            mictrace_server::net::telemetry_commands::apply_set_receiver_binding(
+                &mut bindings,
+                &sources,
+                channel,
+                binding,
+            )
+        };
+        let network = self.audio.as_ref().and_then(|s| s.network.as_ref());
+        broadcast_delta_via_network(network, delta);
+    }
+
+    /// `Command::UpsertTelemetrySource` (spec/03 §3.3, spec/05 §5.9's
+    /// "add/edit receiver sources"): adds a new source, or replaces the
+    /// existing one with the same `source_id` in place
+    /// (`net::telemetry_commands::apply_upsert_telemetry_source`'s doc
+    /// comment). A source-*set* change, unlike a binding edit — pushes the
+    /// updated list into a running session's `TelemetryPollerHandle` (if
+    /// any) so the poller rebuilds its live `ReceiverSource` instances on
+    /// the next config tick, instead of talking to a receiver this project
+    /// no longer configures (or missing a newly-added one). `entry.kind` not
+    /// decoding (a future proto variant this build predates) is a logged
+    /// no-op — `apply_upsert_telemetry_source`'s own "skip rather than
+    /// guess" doc comment.
+    fn dispatch_upsert_telemetry_source(
+        &mut self,
+        origin: CommandOrigin,
+        entry: mictrace_proto::TelemetrySourceEntry,
+    ) {
+        let bindings = self
+            .bindings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let (delta, updated_sources) = {
+            let mut sources = self
+                .telemetry_sources
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let Some(delta) =
+                mictrace_server::net::telemetry_commands::apply_upsert_telemetry_source(
+                    &mut sources,
+                    &bindings,
+                    entry,
+                )
+            else {
+                tracing::debug!(
+                    ?origin,
+                    "UpsertTelemetrySource: entry kind didn't decode; ignoring"
+                );
+                return;
+            };
+            (delta, sources.clone())
+        };
+        if let Some(poller) = self
+            .audio
+            .as_ref()
+            .and_then(|s| s.telemetry_poller.as_ref())
+        {
+            poller.set_sources(updated_sources);
+        }
+        let network = self.audio.as_ref().and_then(|s| s.network.as_ref());
+        broadcast_delta_via_network(network, delta);
+    }
+
+    /// `Command::RemoveTelemetrySource` (spec/03 §3.3): removes the source
+    /// and every binding-table entry referencing it
+    /// (`net::telemetry_commands::apply_remove_telemetry_source`'s doc
+    /// comment). Same source-set-change poller push as
+    /// `dispatch_upsert_telemetry_source`; an unknown `source_id` is a
+    /// harmless no-op (that function's own doc comment), still broadcast
+    /// (the delta is the *current* full list either way, so a stray
+    /// duplicate broadcast is indistinguishable from a real one downstream).
+    fn dispatch_remove_telemetry_source(&mut self, origin: CommandOrigin, source_id: String) {
+        let (delta, updated_sources) = {
+            let mut sources = self
+                .telemetry_sources
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let mut bindings = self.bindings.lock().unwrap_or_else(|p| p.into_inner());
+            let delta = mictrace_server::net::telemetry_commands::apply_remove_telemetry_source(
+                &mut sources,
+                &mut bindings,
+                &source_id,
+            );
+            (delta, sources.clone())
+        };
+        tracing::debug!(?origin, source_id, "RemoveTelemetrySource applied");
+        if let Some(poller) = self
+            .audio
+            .as_ref()
+            .and_then(|s| s.telemetry_poller.as_ref())
+        {
+            poller.set_sources(updated_sources);
+        }
+        let network = self.audio.as_ref().and_then(|s| s.network.as_ref());
+        broadcast_delta_via_network(network, delta);
+    }
+
+    /// `Command::CreateGroup` (spec/03 §3.3, spec/04 §4.1, TODO M5.9):
+    /// creates a new, empty group and broadcasts the full canonical group
+    /// list (`net::group_commands::apply_create_group`'s own "not worth
+    /// per-entry diffing" doc comment). Works whether or not a session is
+    /// running -- project-level config, same shape as
+    /// `dispatch_set_receiver_binding`.
+    fn dispatch_create_group(
+        &mut self,
+        origin: CommandOrigin,
+        name: String,
+        color: mictrace_proto::GroupColor,
+    ) {
+        let core_color = mictrace_core::wire::group_color_from_proto(color);
+        let delta = {
+            let mut groups = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+            mictrace_server::net::group_commands::apply_create_group(&mut groups, name, core_color)
+        };
+        tracing::debug!(?origin, "CreateGroup applied");
+        let network = self.audio.as_ref().and_then(|s| s.network.as_ref());
+        broadcast_delta_via_network(network, delta);
+    }
+
+    /// `Command::UpdateGroup` (spec/03 §3.3, spec/04 §4.1): renames/recolors
+    /// an existing group in place. An unknown `group` id is a harmless no-op
+    /// (nothing changed, nothing to broadcast), same convention
+    /// `dispatch_edit_channel` follows for an unknown channel id.
+    fn dispatch_update_group(
+        &mut self,
+        origin: CommandOrigin,
+        group: GroupId,
+        name: Option<String>,
+        color: Option<mictrace_proto::GroupColor>,
+    ) {
+        let core_color = color.map(mictrace_core::wire::group_color_from_proto);
+        let delta = {
+            let mut groups = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+            mictrace_server::net::group_commands::apply_update_group(
+                &mut groups,
+                group,
+                name,
+                core_color,
+            )
+        };
+        match delta {
+            Some(delta) => {
+                let network = self.audio.as_ref().and_then(|s| s.network.as_ref());
+                broadcast_delta_via_network(network, delta);
+            }
+            None => tracing::debug!(?origin, group, "UpdateGroup: unknown group id; ignoring"),
+        }
+    }
+
+    /// `Command::RemoveGroup` (spec/03 §3.3, spec/04 §4.1): deletes the group
+    /// and every snapshot scoped to it (`mictrace_core::groups::remove_group`'s
+    /// own doc comment).
+    fn dispatch_remove_group(&mut self, origin: CommandOrigin, group: GroupId) {
+        let delta = {
+            let mut groups = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+            let mut snapshots = self.snapshots.lock().unwrap_or_else(|p| p.into_inner());
+            mictrace_server::net::group_commands::apply_remove_group(
+                &mut groups,
+                &mut snapshots,
+                group,
+            )
+        };
+        tracing::debug!(?origin, group, "RemoveGroup applied");
+        let network = self.audio.as_ref().and_then(|s| s.network.as_ref());
+        broadcast_delta_via_network(network, delta);
+    }
+
+    /// `Command::SetChannelGroup` (spec/03 §3.3, spec/04 §4.1): assigns (or
+    /// un-assigns, if `group` is `None`) `channel` to `group` — a channel
+    /// belongs to at most one group at a time
+    /// (`mictrace_core::groups::set_channel_group`'s own doc comment).
+    fn dispatch_set_channel_group(
+        &mut self,
+        origin: CommandOrigin,
+        channel: mictrace_proto::ChannelId,
+        group: Option<GroupId>,
+    ) {
+        let delta = {
+            let mut groups = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+            mictrace_server::net::group_commands::apply_set_channel_group(
+                &mut groups,
+                channel,
+                group,
+            )
+        };
+        tracing::debug!(?origin, channel, ?group, "SetChannelGroup applied");
+        let network = self.audio.as_ref().and_then(|s| s.network.as_ref());
+        broadcast_delta_via_network(network, delta);
+    }
+
+    /// `Command::ReorderGroupMembers` (spec/03 §3.3, spec/05 §5.2's "Drag to
+    /// reorder within a group"): replaces `group`'s member order wholesale.
+    /// Rejected silently (no broadcast) if `members` wasn't a genuine
+    /// permutation of the group's current members
+    /// (`mictrace_core::groups::reorder_group_members`'s own doc comment).
+    fn dispatch_reorder_group_members(
+        &mut self,
+        origin: CommandOrigin,
+        group: GroupId,
+        members: Vec<mictrace_proto::ChannelId>,
+    ) {
+        let delta = {
+            let mut groups = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+            mictrace_server::net::group_commands::apply_reorder_group_members(
+                &mut groups,
+                group,
+                members,
+            )
+        };
+        match delta {
+            Some(delta) => {
+                let network = self.audio.as_ref().and_then(|s| s.network.as_ref());
+                broadcast_delta_via_network(network, delta);
+            }
+            None => tracing::debug!(
+                ?origin,
+                group,
+                "ReorderGroupMembers: rejected (unknown group or not a genuine permutation); ignoring"
+            ),
+        }
+    }
+
+    /// `Command::SaveSnapshot` (spec/03 §3.3, spec/04 §4.4, TODO M5.9):
+    /// captures `group`'s current member state (name + this running
+    /// session's live per-channel `AlertThresholds` overrides —
+    /// `mictrace_core::groups`'s own top-of-file doc comment covers exactly
+    /// what's captured vs. deferred) into a new, named `Snapshot`. Requires
+    /// a running session: alert overrides only exist inside the live
+    /// `AlertEngine` today (never persisted outside one), same "nothing to
+    /// read without a session" shape `dispatch_mark_fault` already follows
+    /// for its own session-scoped read. Snapshots are project-only and never
+    /// broadcast (`net::group_commands`'s own doc comment on why).
+    fn dispatch_save_snapshot(&mut self, origin: CommandOrigin, group: GroupId, name: String) {
+        let groups_guard = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+        let channels_guard = self.channels.lock().unwrap_or_else(|p| p.into_inner());
+        let mut snapshots_guard = self.snapshots.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(session) = &self.audio else {
+            tracing::debug!(?origin, group, "SaveSnapshot: no running session; ignoring");
+            return;
+        };
+        let id = groups::next_snapshot_id(&snapshots_guard);
+        match groups::take_snapshot(
+            id,
+            &groups_guard,
+            &channels_guard,
+            session.alert_engine.config(),
+            group,
+            name,
+            // spec/04 §4.4's per-member mic-check reset policy (TODO
+            // M5.10): captured uniformly at its safe default
+            // (`ResetToUnchecked`, that type's own doc comment on the
+            // cast-swap rationale) — no per-snapshot picker in the panel
+            // yet, `mictrace_core::groups`'s own top-of-file scope note.
+            groups::MicCheckResetPolicy::default(),
+        ) {
+            Some(snapshot) => {
+                tracing::info!(?origin, group, snapshot = id, "snapshot saved");
+                snapshots_guard.push(snapshot);
+            }
+            None => tracing::debug!(?origin, group, "SaveSnapshot: unknown group id; ignoring"),
+        }
+    }
+
+    /// `Command::RecallSnapshot` (spec/03 §3.3, spec/04 §4.4): atomically
+    /// applies `snapshot`'s per-member state
+    /// (`mictrace_core::groups::apply_snapshot`'s own atomicity doc
+    /// comment), broadcasting a `ChannelUpdated` delta for every member
+    /// whose name actually changed — alert-override changes stay local to
+    /// this session's `AlertEngine` (not wire-synced, same scope
+    /// `dispatch_save_snapshot` documents). Writes the auto Notebook note
+    /// via the tracing-hook precedent (`mictrace_core::mic_inventory::
+    /// mic_swap_note_text`'s identical M5.7 shape; `Notebook` itself lands
+    /// M5.11). Requires a running session for the same reason
+    /// `dispatch_save_snapshot` does.
+    fn dispatch_recall_snapshot(&mut self, origin: CommandOrigin, snapshot_id: SnapshotId) {
+        let snapshot = {
+            let snapshots_guard = self.snapshots.lock().unwrap_or_else(|p| p.into_inner());
+            snapshots_guard
+                .iter()
+                .find(|s| s.id == snapshot_id)
+                .cloned()
+        };
+        let Some(snapshot) = snapshot else {
+            tracing::debug!(
+                ?origin,
+                snapshot_id,
+                "RecallSnapshot: unknown snapshot id; ignoring"
+            );
+            return;
+        };
+        let mut groups_guard = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+        let mut channels_guard = self.channels.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(session) = &mut self.audio else {
+            tracing::debug!(
+                ?origin,
+                snapshot_id,
+                "RecallSnapshot: no running session; ignoring"
+            );
+            return;
+        };
+        let Some(changes) = groups::apply_snapshot(
+            &mut groups_guard,
+            &mut channels_guard,
+            session.alert_engine.config_mut(),
+            &snapshot,
+        ) else {
+            tracing::warn!(
+                ?origin,
+                snapshot_id,
+                "RecallSnapshot: a member channel no longer exists; recall aborted atomically"
+            );
+            return;
+        };
+        let group_name = groups_guard
+            .iter()
+            .find(|g| g.id == snapshot.group)
+            .map(|g| g.name.clone())
+            .unwrap_or_default();
+        for change in &changes {
+            // `ChannelUpdated` carries the whole channel snapshot, so one
+            // delta covers a name restore and/or a mic-check reset (spec/04
+            // §4.4's per-member reset policy, TODO M5.10) — either change
+            // alone must reach every mirror, since `state_hash` covers both.
+            if change.name_changed || change.mic_check_reset {
+                if let Some(entry) = channels_guard.iter().find(|c| c.id == change.channel) {
+                    broadcast_delta_via_network(
+                        session.network.as_ref(),
+                        mictrace_proto::DeltaPayload::ChannelUpdated(
+                            mictrace_core::wire::channel_snapshot(entry),
+                        ),
+                    );
+                }
+            }
+        }
+        let note = groups::snapshot_recall_note_text(&snapshot.name, &group_name);
+        tracing::info!(?origin, snapshot_id, changed = changes.len(), "{note}");
+        // `groups_guard`/`channels_guard` must be dropped explicitly before
+        // `add_auto_note` can borrow `self` again (`add_auto_note`'s own doc
+        // comment on why a caller can't hold a live borrow across it) --
+        // `session` (borrowed from `self.audio`) isn't used again after the
+        // loop above, so NLL already lets that one go, but a `MutexGuard`'s
+        // `Drop` impl keeps the borrow checker treating it as live through
+        // the end of scope otherwise.
+        drop(groups_guard);
+        drop(channels_guard);
+        // Real auto Notebook entry (spec/04 §4.4, TODO M5.11).
+        self.add_auto_note(note, mictrace_core::notebook::NoteTarget::Show, None);
     }
 
     /// `Command::Listen` (spec/03 §3.3): stored per-client on that client's
@@ -3135,14 +4686,42 @@ impl MictraceApp {
         };
         let channels_guard = self.channels.lock().unwrap_or_else(|p| p.into_inner());
         let patch_guard = self.patch.lock().unwrap_or_else(|p| p.into_inner());
+        // `telemetry_sources`/`bindings` (TODO M5.4) — real live config, same
+        // `Arc<Mutex<>>` fields `build_show_file`/`dispatch_*_telemetry_*`
+        // read/write, so a fresh client's `Welcome.snapshot` and every
+        // periodic `StateHash` both reflect the actual configured sources
+        // and binding table rather than an always-empty placeholder.
+        let telemetry_sources_guard = self
+            .telemetry_sources
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let bindings_guard = self.bindings.lock().unwrap_or_else(|p| p.into_inner());
+        // Groups (spec/04 §4.1, TODO M5.9) — real live state, same
+        // `Arc<Mutex<>>` field the group-command dispatch handlers above
+        // read/write, so a fresh client's `Welcome.snapshot` and every
+        // periodic `StateHash` both reflect the actual configured groups.
+        let groups_guard = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+        // Notebook (spec/04 §4.1, TODO M5.11) — real live entries, same
+        // `Arc<Mutex<>>` field `dispatch_add_note`/the four auto-note call
+        // sites read/write, so a fresh client's `Welcome.snapshot` and every
+        // periodic `StateHash` both reflect the actual notebook contents.
+        let notebook_guard = self.notebook.lock().unwrap_or_else(|p| p.into_inner());
         let snapshot = mictrace_core::wire::build_state_snapshot(
             &channels_guard,
             &patch_guard,
             session.alert_engine.open_events(),
             &session.marked_events,
+            &telemetry_sources_guard,
+            &bindings_guard,
+            &groups_guard,
+            notebook_guard.entries(),
         );
         drop(channels_guard);
         drop(patch_guard);
+        drop(telemetry_sources_guard);
+        drop(bindings_guard);
+        drop(groups_guard);
+        drop(notebook_guard);
         network.latest_snapshot().publish(snapshot.clone());
 
         let now = Instant::now();
@@ -3168,10 +4747,19 @@ impl MictraceApp {
     /// TODO M3.15 (FD fusion is now wired into the tick pipeline's per-
     /// channel loop, `mictrace_server::engine_thread::spawn`) — closing the
     /// M3.9/M3.12 "fully wired end-to-end ... for the moment something
-    /// feeds it a score" cut; `AlertKind::Fd` can fire live now. `group` is
-    /// always `None` — the real `Group` entity lands in M5.9, matching
-    /// `mictrace_core::alerts`' own documented placeholder. Every alert
-    /// transition (fire or, diffed against the open set before/after this
+    /// feeds it a score" cut; `AlertKind::Fd` can fire live now. `telemetry`
+    /// joins the same way from `session.latest_telemetry`'s snapshot (spec/04
+    /// §4.5, TODO M5.5) — matched by `t.channel == Some(ch.id)`, `None` for
+    /// any channel with no bound receiver — closing `mictrace_core::alerts`'
+    /// own former "Battery/LowRf need `TelemetrySample`, which doesn't land
+    /// until M5.1" scope cut now that telemetry does exist; `AlertKind::
+    /// Battery`/`AlertKind::LowRf` can fire live now too. `group` is resolved
+    /// per channel via `mictrace_core::groups::group_for_channel` against the
+    /// live `self.groups` (TODO M5.9) — closing `mictrace_core::alerts`' own
+    /// former "always `None`, wiring it to actual channel/group membership is
+    /// a later integration task" scope cut; `AlertConfig::group_overrides`
+    /// can resolve live now too. Every alert transition (fire or, diffed
+    /// against the open set before/after this
     /// call, clear) broadcasts `AlertUpdated` (spec/04 §4.6, TODO M4.5) —
     /// Ack/Dismiss transitions broadcast from `dispatch_ack_alert` instead,
     /// since they don't originate here.
@@ -3194,6 +4782,17 @@ impl MictraceApp {
 
         let meters = session.meters.snapshot();
         let fd_scores = session.fd.snapshot();
+        // Battery/LowRf (spec/04 §4.3, TODO M5.5): joined in below by
+        // `ch.id` exactly like `meters`/`fd_scores` above -- same
+        // once-per-frame snapshot-then-join shape, not a separate
+        // evaluation path, so these two kinds flow through the identical
+        // `AlertEngine::evaluate`/broadcast pipeline as Peak/Fd/Silence. A
+        // channel with no bound receiver simply finds no matching entry
+        // (`TelemetryUpdate::channel` is `None` for it) and gets
+        // `telemetry: None`, so it never evaluates these kinds (spec/04
+        // §4.5: "Unbound channels simply have no RF/battery/quality series
+        // or alerts").
+        let telemetry_now = session.latest_telemetry.snapshot();
         let live_edge = session.transport_view.snapshot().live_edge;
         let sample_rate = session.capture.sample_rate();
 
@@ -3207,6 +4806,7 @@ impl MictraceApp {
 
         let mut fired: Vec<AlertEvent> = Vec::new();
         let channels_guard = self.channels.lock().unwrap_or_else(|p| p.into_inner());
+        let groups_guard = self.groups.lock().unwrap_or_else(|p| p.into_inner());
         for ch in channels_guard.iter() {
             let meter = meters
                 .iter()
@@ -3216,17 +4816,56 @@ impl MictraceApp {
                 .iter()
                 .find(|s| s.channel == u32::from(ch.id))
                 .map(|s| s.score);
+            let telemetry = telemetry_reading_for_channel(&telemetry_now, ch.id);
             let reading = ChannelReading {
                 channel: ch.id,
-                group: None,
+                group: groups::group_for_channel(&groups_guard, ch.id),
                 at: live_edge,
                 dt_s,
                 meter,
                 fd_score,
+                telemetry,
             };
             fired.extend(session.alert_engine.evaluate(&reading));
+
+            // Mic-asset fingerprint accumulation (spec/04 §4.7, spec/08
+            // §8.4, TODO M5.7): only mic-linked channels accrue anything,
+            // gated to qualified audio inside `FingerprintAccumulator`
+            // itself. Reuses this same per-frame meter/telemetry snapshot
+            // and the alert engine's own just-updated `Fd` state -- no
+            // second evaluation pass. `hf_ratio`/`click_rate` are `None`:
+            // raw per-tick `FdFeatures` aren't surfaced to this host loop
+            // yet (`FingerprintTick`'s own doc comment), so this wiring
+            // exercises the noise-floor/qualified-secs/cast-median half of
+            // the pipeline live, while hf/click accumulation is proven by
+            // `mictrace_core::mic_inventory`'s own unit tests instead.
+            if let (Some(mic), Some(meter)) = (ch.mic_link, meter) {
+                let noise_floor_gate_dbfs = session
+                    .alert_engine
+                    .config()
+                    .thresholds_for(ch.id, None)
+                    .silence_dbfs;
+                let carrier = telemetry.map(|t| t.carrier).unwrap_or(false);
+                let active_fd_event = session
+                    .alert_engine
+                    .open_events()
+                    .any(|e| e.channel == ch.id && e.kind == AlertKind::Fd);
+                session
+                    .fingerprint_accs
+                    .entry((ch.id, mic))
+                    .or_insert_with(|| FingerprintAccumulator::new(noise_floor_gate_dbfs))
+                    .push(&FingerprintTick {
+                        rms_dbfs: meter.rms_db,
+                        carrier,
+                        active_fd_event,
+                        hf_ratio: None,
+                        click_rate: None,
+                        dt_s,
+                    });
+            }
         }
         drop(channels_guard);
+        drop(groups_guard);
 
         let open_after: HashSet<u64> = session.alert_engine.open_events().map(|e| e.id).collect();
         for event in &fired {
@@ -3246,6 +4885,20 @@ impl MictraceApp {
                     ),
                 );
             }
+        }
+        // RF-correlation fusion revisions (TODO M5.6, spec/08 §8.3): an Fd
+        // event raised `Hardware`/`Unknown` from backward lookback alone can
+        // still upgrade to `RfLink` if a dip lands within the forward half
+        // of the ±2s window (`AlertEngine::advance_pending_fusion`, run
+        // inside every `evaluate()` call above) — the revision reaches
+        // clients the same way a fresh fire or a clear does.
+        for event in session.alert_engine.drain_cause_revisions() {
+            broadcast_delta_via_network(
+                session.network.as_ref(),
+                mictrace_proto::DeltaPayload::AlertUpdated(
+                    mictrace_core::wire::alert_event_to_proto(&event),
+                ),
+            );
         }
 
         // FD event capture buffers (spec/08 §8.10 "FD event capture buffer", TODO
@@ -3292,6 +4945,515 @@ impl MictraceApp {
             let samples = alerts_panel::chime_samples(kind, level, sample_rate);
             if !samples.is_empty() {
                 session.pending_impulse.queue(&samples);
+            }
+        }
+    }
+
+    /// Renders the Groups sidebar (spec/05 §5.1's "Sidebar: Groups / Alerts /
+    /// Notebook", spec/04 §4.1/§4.4, TODO M5.9) when open — group create/
+    /// rename/color/membership/reorder and per-group snapshot save/recall,
+    /// server-mode-only (this call site's own doc comment covers why).
+    fn render_groups_panel(&mut self, ui: &mut egui::Ui) {
+        if !self.show_groups_panel {
+            return;
+        }
+        let vm = {
+            let groups_guard = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+            let channels_guard = self.channels.lock().unwrap_or_else(|p| p.into_inner());
+            let snapshots_guard = self.snapshots.lock().unwrap_or_else(|p| p.into_inner());
+            groups_panel::build_groups_panel_vm(&groups_guard, &channels_guard, &snapshots_guard)
+        };
+        let mut actions = Vec::new();
+        egui::Panel::right("groups-panel")
+            .resizable(true)
+            .default_size(340.0)
+            .show(ui, |ui| {
+                actions = groups_panel::show(ui, &vm, &mut self.groups_panel_state);
+            });
+        for action in actions {
+            self.apply_group_action(action);
+        }
+    }
+
+    /// Applies one [`GroupAction`] the Groups panel produced this frame,
+    /// through `dispatch_command` (spec/04 §4.6's single chokepoint) — same
+    /// "server's own UI uses the identical command path" convention
+    /// `apply_alert_action` already follows for the Alerts panel.
+    fn apply_group_action(&mut self, action: GroupAction) {
+        match action {
+            GroupAction::Create { name, color } => {
+                self.dispatch_command(
+                    CommandOrigin::Server,
+                    mictrace_proto::Command::CreateGroup {
+                        name,
+                        color: mictrace_core::wire::group_color_to_proto(color),
+                    },
+                );
+            }
+            GroupAction::Rename { group, name } => {
+                self.dispatch_command(
+                    CommandOrigin::Server,
+                    mictrace_proto::Command::UpdateGroup {
+                        group,
+                        name: Some(name),
+                        color: None,
+                    },
+                );
+            }
+            GroupAction::Recolor { group, color } => {
+                self.dispatch_command(
+                    CommandOrigin::Server,
+                    mictrace_proto::Command::UpdateGroup {
+                        group,
+                        name: None,
+                        color: Some(mictrace_core::wire::group_color_to_proto(color)),
+                    },
+                );
+            }
+            GroupAction::Remove(group) => {
+                self.dispatch_command(
+                    CommandOrigin::Server,
+                    mictrace_proto::Command::RemoveGroup { group },
+                );
+            }
+            GroupAction::AssignChannel { channel, group } => {
+                self.dispatch_command(
+                    CommandOrigin::Server,
+                    mictrace_proto::Command::SetChannelGroup { channel, group },
+                );
+            }
+            GroupAction::Reorder { group, members } => {
+                self.dispatch_command(
+                    CommandOrigin::Server,
+                    mictrace_proto::Command::ReorderGroupMembers { group, members },
+                );
+            }
+            GroupAction::SaveSnapshot { group, name } => {
+                self.dispatch_command(
+                    CommandOrigin::Server,
+                    mictrace_proto::Command::SaveSnapshot { group, name },
+                );
+            }
+            GroupAction::RecallSnapshot(snapshot) => {
+                self.dispatch_command(
+                    CommandOrigin::Server,
+                    mictrace_proto::Command::RecallSnapshot { snapshot },
+                );
+            }
+            GroupAction::Close => {
+                self.show_groups_panel = false;
+            }
+        }
+    }
+
+    /// This frame's Notebook entries to render (spec/05 §5.7, TODO M5.11) —
+    /// server mode's live `self.notebook`, or client mode's mirror
+    /// (`ClientMirror::snapshot.notebook_entries`) converted back through
+    /// `mictrace_core::wire::notebook_entry_from_proto`, same "one core type
+    /// either mode's panel renders from" shape `mic_check_channels` already
+    /// establishes for the Mic Check overlay. A wire entry whose `target`
+    /// doesn't decode (a future variant this build predates) is dropped
+    /// rather than guessed at, matching that conversion's own "skip rather
+    /// than guess" doc comment.
+    fn notebook_entries_for_panel(&self) -> Vec<mictrace_core::notebook::NotebookEntry> {
+        if self.client_mode_active() {
+            self.client_session
+                .as_ref()
+                .and_then(|s| s.mirror())
+                .map(|m| {
+                    m.snapshot
+                        .notebook_entries
+                        .iter()
+                        .filter_map(mictrace_core::wire::notebook_entry_from_proto)
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            self.notebook
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .entries()
+                .to_vec()
+        }
+    }
+
+    /// Renders the Notebook sidebar (spec/05 §5.1's "Sidebar: Groups /
+    /// Alerts / Notebook", §5.7, TODO M5.11) when open — reverse-
+    /// chronological entries, tag/auto/manual filters, live search, and the
+    /// `[Add note]` composer. Available in both modes (this fn's own
+    /// `notebook_entries_for_panel` call resolves either).
+    fn render_notebook_panel(&mut self, ui: &mut egui::Ui) {
+        if !self.show_notebook_panel {
+            return;
+        }
+        let entries = self.notebook_entries_for_panel();
+        let mut actions = Vec::new();
+        egui::Panel::right("notebook-panel")
+            .resizable(true)
+            .default_size(340.0)
+            .show(ui, |ui| {
+                actions = notebook_panel::show(ui, &entries, &mut self.notebook_panel_state);
+            });
+        for action in actions {
+            self.apply_notebook_action(action);
+        }
+    }
+
+    /// Applies one [`NotebookAction`] the panel produced this frame — the
+    /// composer's `[Add note]` sends `Command::AddNote` through the mode-
+    /// aware [`send_note_command`](Self::send_note_command) chokepoint
+    /// (spec/04 §4.6), same "server's own UI uses the identical command
+    /// path" convention `apply_group_action` already follows.
+    fn apply_notebook_action(&mut self, action: NotebookAction) {
+        match action {
+            NotebookAction::AddNote { text } => {
+                self.send_note_command(mictrace_proto::Command::AddNote {
+                    target: mictrace_proto::NoteTarget::Show,
+                    text,
+                });
+            }
+            NotebookAction::ClearFilters => {
+                self.notebook_panel_state.filter_tag = None;
+                self.notebook_panel_state.filter_auto = None;
+                self.notebook_panel_state.search_text.clear();
+            }
+        }
+    }
+
+    /// Opens the card context menu's "Edit actor…" modal (spec/05 §5.2,
+    /// TODO M5.11) for `channel`, prefilling every field from that channel's
+    /// current `ActorProfile` (server mode's live `self.channels`; client
+    /// mode's mirror, same per-mode resolution `mic_check_channels` uses).
+    fn open_actor_edit(&mut self, channel: mictrace_proto::ChannelId) {
+        let actor = if self.client_mode_active() {
+            self.client_session
+                .as_ref()
+                .and_then(|s| s.mirror())
+                .and_then(|m| {
+                    m.snapshot
+                        .channels
+                        .iter()
+                        .find(|c| c.id == channel)
+                        .cloned()
+                })
+                .and_then(|c| c.actor)
+                .map(|a| mictrace_core::wire::actor_profile_from_proto(&a))
+        } else {
+            self.channels
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .find(|c| c.id == channel)
+                .and_then(|c| c.actor.clone())
+        };
+        self.actor_edit_form = match actor {
+            Some(actor) => ActorEditForm {
+                name: actor.name,
+                role: actor.role,
+                pronouns: actor.pronouns.unwrap_or_default(),
+                existing_photo: actor.photo,
+                picked_photo: None,
+                remove_photo: false,
+            },
+            None => ActorEditForm::default(),
+        };
+        self.actor_edit_target = Some(channel);
+    }
+
+    /// Renders the actor-edit modal (spec/05 §5.2's card context menu "Edit
+    /// actor…" — name/role/headshot upload, TODO M5.11) when open. Save
+    /// builds a whole-value `ActorProfileEntry` (or clears the actor
+    /// entirely if every field is left blank) and sends it via
+    /// `Command::EditChannel`'s `ChannelPatch::with_actor` through the
+    /// mode-aware [`send_note_command`](Self::send_note_command) chokepoint
+    /// (spec/04 §4.6) — reused here even though this isn't a note: its body
+    /// is command-agnostic (that method's own doc comment).
+    fn render_actor_edit_modal(&mut self, ctx: &egui::Context) {
+        let Some(channel) = self.actor_edit_target else {
+            return;
+        };
+        let mut open = true;
+        let mut save = false;
+        let mut cancel = false;
+        egui::Window::new("Edit actor")
+            .id(egui::Id::new("actor-edit-modal"))
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                egui::Grid::new("actor-edit-grid")
+                    .num_columns(2)
+                    .show(ui, |ui| {
+                        ui.label("Name");
+                        ui.text_edit_singleline(&mut self.actor_edit_form.name);
+                        ui.end_row();
+                        ui.label("Role");
+                        ui.text_edit_singleline(&mut self.actor_edit_form.role);
+                        ui.end_row();
+                        ui.label("Pronouns");
+                        ui.text_edit_singleline(&mut self.actor_edit_form.pronouns);
+                        ui.end_row();
+                        ui.label("Headshot");
+                        ui.horizontal(|ui| {
+                            let current = self
+                                .actor_edit_form
+                                .picked_photo
+                                .as_ref()
+                                .map(|p| p.display().to_string())
+                                .or_else(|| {
+                                    if self.actor_edit_form.remove_photo {
+                                        None
+                                    } else {
+                                        self.actor_edit_form.existing_photo.clone()
+                                    }
+                                })
+                                .unwrap_or_else(|| "(none)".to_string());
+                            ui.label(current);
+                            // Same `rfd::FileDialog` convention every other
+                            // file picker in this codebase already uses (e.g.
+                            // `open_show`/`save_show_as`).
+                            if ui.button("Choose photo…").clicked() {
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .set_title("Choose headshot")
+                                    .add_filter("Image", &["png", "jpg", "jpeg", "gif", "bmp"])
+                                    .pick_file()
+                                {
+                                    self.actor_edit_form.picked_photo = Some(path);
+                                    self.actor_edit_form.remove_photo = false;
+                                }
+                            }
+                            if (self.actor_edit_form.existing_photo.is_some()
+                                || self.actor_edit_form.picked_photo.is_some())
+                                && ui.button("Remove photo").clicked()
+                            {
+                                self.actor_edit_form.picked_photo = None;
+                                self.actor_edit_form.remove_photo = true;
+                            }
+                        });
+                        ui.end_row();
+                    });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Save").clicked() {
+                        save = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if save {
+            self.save_actor_edit(channel);
+            self.actor_edit_target = None;
+        } else if cancel || !open {
+            self.actor_edit_target = None;
+        }
+    }
+
+    /// The actor-edit modal's Save action: copies a freshly-picked headshot
+    /// into the project directory (spec/04 §4.6) if one was chosen, builds
+    /// the resulting `ActorProfileEntry` (or `None` to clear the actor
+    /// entirely when every field is blank and no photo remains), and sends
+    /// `Command::EditChannel`.
+    fn save_actor_edit(&mut self, channel: mictrace_proto::ChannelId) {
+        let form = self.actor_edit_form.clone();
+        let photo = if let Some(source) = &form.picked_photo {
+            match self.current_show_path.as_ref().and_then(|p| p.parent()) {
+                Some(project_dir) => {
+                    match actor_photo::copy_into_project_dir(project_dir, source) {
+                        Ok(relative) => Some(relative),
+                        Err(err) => {
+                            tracing::warn!(error = %err, "failed to copy headshot into project directory");
+                            form.existing_photo.clone()
+                        }
+                    }
+                }
+                // spec/04 §4.6: photos live beside the project *file* --
+                // with no saved show yet there is no directory to copy
+                // into, so the newly-picked photo is dropped rather than
+                // silently written somewhere outside the (not yet existing)
+                // project folder. The operator sees this as "the photo
+                // didn't take" until they save the show once and re-pick --
+                // an acceptable v1 rough edge for a case the UI doesn't yet
+                // warn about up front.
+                None => {
+                    tracing::warn!(
+                        "no saved show path; headshot upload dropped (save the show first)"
+                    );
+                    form.existing_photo.clone()
+                }
+            }
+        } else if form.remove_photo {
+            None
+        } else {
+            form.existing_photo.clone()
+        };
+        let pronouns = if form.pronouns.trim().is_empty() {
+            None
+        } else {
+            Some(form.pronouns.trim().to_string())
+        };
+        let actor = if form.name.trim().is_empty()
+            && form.role.trim().is_empty()
+            && pronouns.is_none()
+            && photo.is_none()
+        {
+            None
+        } else {
+            Some(mictrace_proto::ActorProfileEntry::new(
+                form.name.trim().to_string(),
+                form.role.trim().to_string(),
+                pronouns,
+                photo,
+            ))
+        };
+        self.send_note_command(mictrace_proto::Command::EditChannel {
+            channel,
+            patch: mictrace_proto::ChannelPatch::new(None).with_actor(actor),
+        });
+    }
+
+    /// The channel list Mic Check mode reads/acts on (spec/05 §5.6, TODO
+    /// M5.10), resolved per mode: server mode's live project channels, or
+    /// client mode's mirror snapshot converted back to core entries
+    /// (`mictrace_core::wire::channel_entry_from_proto` carries `mic_check`
+    /// as of this task) — one list for both the overlay's cards and the
+    /// keyboard actions' focused-channel resolution, so what the operator
+    /// sees and what Space acts on can never be two different lists.
+    fn mic_check_channels(&self) -> Vec<ChannelEntry> {
+        if self.client_mode_active() {
+            self.client_session
+                .as_ref()
+                .and_then(|s| s.mirror())
+                .map(|m| {
+                    m.snapshot
+                        .channels
+                        .iter()
+                        .map(mictrace_core::wire::channel_entry_from_proto)
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            self.channels
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+        }
+    }
+
+    /// The groups Mic Check mode's [Reset group ▾] menu lists, resolved per
+    /// mode the same way [`mic_check_channels`](Self::mic_check_channels)
+    /// resolves channels (groups are wire-synced since M5.9, so a client's
+    /// mirror has them).
+    fn mic_check_groups(&self) -> Vec<mictrace_core::groups::Group> {
+        if self.client_mode_active() {
+            self.client_session
+                .as_ref()
+                .and_then(|s| s.mirror())
+                .map(|m| {
+                    m.snapshot
+                        .groups
+                        .iter()
+                        .map(mictrace_core::wire::group_from_proto)
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            self.groups
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+        }
+    }
+
+    /// **The** mode-aware chokepoint every mic-check mutation flows through
+    /// (spec/04 §4.6, TODO M5.10) — the mic-check analog of
+    /// [`apply_selection`](Self::apply_selection)'s TODO M4.13 rule: server
+    /// mode dispatches locally through `dispatch_command` (spec/04 §4.6's
+    /// "the server's own UI uses the identical command path"); client mode
+    /// sends the same `Command` over the wire and mutates **nothing**
+    /// locally — the tap only lands once the server's resulting
+    /// `ChannelUpdated`/`MicCheckReset` broadcast comes back through the
+    /// mirror (spec/04 §4.6's "local optimistic edits are dropped"
+    /// philosophy). That server-side single apply order is what keeps two
+    /// clients checking in parallel consistent (spec/05 §5.6, spec/07 §M5's
+    /// acceptance).
+    fn send_mic_check_command(&mut self, command: mictrace_proto::Command) {
+        if self.client_mode_active() {
+            if let Some(session) = &self.client_session {
+                session.send_command(command);
+            }
+        } else {
+            self.dispatch_command(CommandOrigin::Server, command);
+        }
+    }
+
+    /// A mic-check card's primary tap (spec/05 §5.6's "space = check" /
+    /// big-button click): computes the toggle target from the *currently
+    /// visible* state via `mictrace_core::mic_check::toggle_checked` and
+    /// sends `Command::SetMicCheck` carrying that target — a client-computed
+    /// target, deliberately not a server-side toggle, so two simultaneous
+    /// taps of the same card converge on "checked" instead of flipping it
+    /// twice (`net::mic_check_commands`'s own doc comment). `by`/`at` in the
+    /// sent state are placeholders — the server re-stamps both.
+    fn mic_check_tap(&mut self, channel: mictrace_proto::ChannelId) {
+        let channels = self.mic_check_channels();
+        let Some(entry) = channels.iter().find(|c| c.id == channel) else {
+            return;
+        };
+        let target = mictrace_core::mic_check::toggle_checked(&entry.mic_check, String::new(), 0);
+        self.send_mic_check_command(mictrace_proto::Command::SetMicCheck {
+            channel,
+            state: mictrace_core::wire::mic_check_state_to_proto(&target),
+        });
+    }
+
+    /// spec/05 §5.6's "`a` = attention" / a card's "!" corner button —
+    /// always sets `Attention` outright (`mictrace_core::mic_check::
+    /// attention`'s "flagging an issue is never a toggle" doc comment).
+    fn mic_check_attention(&mut self, channel: mictrace_proto::ChannelId) {
+        let target = mictrace_core::mic_check::attention();
+        self.send_mic_check_command(mictrace_proto::Command::SetMicCheck {
+            channel,
+            state: mictrace_core::wire::mic_check_state_to_proto(&target),
+        });
+    }
+
+    /// The focused channel Mic Check mode's keyboard actions act on
+    /// (spec/05 §5.6's "arrows move focus, space = check") — resolved
+    /// against [`mic_check_channels`](Self::mic_check_channels) with the
+    /// shared `focused_index` wrapped into range, so a mode entered with a
+    /// stale index (e.g. the mirror has fewer channels than the local
+    /// project the grid was cycling) still lands on a real card.
+    fn mic_check_focused_channel(&self) -> Option<mictrace_proto::ChannelId> {
+        let channels = self.mic_check_channels();
+        if channels.is_empty() {
+            return None;
+        }
+        Some(channels[self.focused_index % channels.len()].id)
+    }
+
+    /// Applies one [`MicCheckAction`] the overlay produced this frame —
+    /// every mutation routes through
+    /// [`send_mic_check_command`](Self::send_mic_check_command)'s
+    /// mode-aware chokepoint, same convention `apply_group_action` follows
+    /// with `dispatch_command`.
+    fn apply_mic_check_action(&mut self, action: MicCheckAction) {
+        match action {
+            MicCheckAction::Tap(channel) => self.mic_check_tap(channel),
+            MicCheckAction::Attention(channel) => self.mic_check_attention(channel),
+            MicCheckAction::ResetAll => {
+                self.send_mic_check_command(mictrace_proto::Command::ResetMicCheck {
+                    scope: mictrace_proto::MicCheckResetScope::All,
+                });
+            }
+            MicCheckAction::ResetGroup(group) => {
+                self.send_mic_check_command(mictrace_proto::Command::ResetMicCheck {
+                    scope: mictrace_proto::MicCheckResetScope::Group(group),
+                });
+            }
+            MicCheckAction::Done => {
+                self.mic_check_mode = false;
             }
         }
     }
@@ -3354,16 +5516,48 @@ impl MictraceApp {
                 session.transport_view.snapshot().live_edge,
                 session.capture.sample_rate(),
                 &fd_captures,
+                true, // spec/08 §8.6, TODO M5.14: server-mode-only [Contribute…]
+            )
+        });
+        // spec/08 §8.6, spec/05 §5.3, TODO M5.14: the alerts panel's
+        // "Marks" section — server-mode-only, same as `rows` above (marks
+        // contribution needs the local `ReplayStore`/`marked_events`).
+        let mark_rows = self.audio.as_ref().map_or_else(Vec::new, |session| {
+            alerts_panel::build_mark_rows(
+                &session.marked_events,
+                &channels_guard,
+                session.transport_view.snapshot().live_edge,
+                session.capture.sample_rate(),
             )
         });
         drop(channels_guard);
+
+        // TODO M5.13, spec/08 §8.5: server-mode-only local state (see
+        // `apply_alert_action`'s `ApplySuggestion`/`DismissSuggestion` doc
+        // comment) — `group_for_channel` resolves each suggestion's
+        // channel's group the same way `evaluate_alerts` already does for
+        // live evaluation, against the same `self.groups`.
+        let groups_guard = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+        let suggestions = self.audio.as_ref().map_or_else(Vec::new, |session| {
+            session.alert_engine.threshold_suggestions(
+                mictrace_core::alerts::SuggestionRule::default(),
+                |channel| groups::group_for_channel(&groups_guard, channel),
+            )
+        });
+        drop(groups_guard);
 
         let mut actions = Vec::new();
         egui::Panel::right("alerts-panel")
             .resizable(true)
             .default_size(340.0)
             .show(ui, |ui| {
-                actions = alerts_panel::show(ui, &rows, &mut self.alert_ack_all_confirm);
+                actions = alerts_panel::show(
+                    ui,
+                    &rows,
+                    &mark_rows,
+                    &suggestions,
+                    &mut self.alert_ack_all_confirm,
+                );
             });
         for action in actions {
             self.apply_alert_action(action);
@@ -3456,7 +5650,13 @@ impl MictraceApp {
             .resizable(true)
             .default_size(340.0)
             .show(ui, |ui| {
-                actions = alerts_panel::show(ui, &rows, &mut self.alert_ack_all_confirm);
+                // TODO M5.13: no suggestions in client mode -- see
+                // `apply_network_alert_action`'s `ApplySuggestion`/
+                // `DismissSuggestion` doc comment. Likewise no "Marks"
+                // section (TODO M5.14): contribution needs the local
+                // `ReplayStore`, a server-mode-only concept (see
+                // `build_mark_rows`'s own doc comment).
+                actions = alerts_panel::show(ui, &rows, &[], &[], &mut self.alert_ack_all_confirm);
             });
         for action in actions {
             self.apply_network_alert_action(action);
@@ -3515,6 +5715,25 @@ impl MictraceApp {
             }
             alerts_panel::AlertAction::ExportFdCapture(_)
             | alerts_panel::AlertAction::FreeCapture(_) => {}
+            // TODO M5.13: client mode is never fed any suggestions (the
+            // network alert panel below always passes an empty slice --
+            // dismissal counts and `AlertConfig::channel_overrides` are
+            // server-machine-local state, spec/08 §8.5's own "local"), so
+            // `alerts_panel::show` never emits these two actions here in
+            // practice -- handled as harmless no-ops for completeness, same
+            // precedent as `ExportFdCapture`/`FreeCapture` just above.
+            alerts_panel::AlertAction::ApplySuggestion(_)
+            | alerts_panel::AlertAction::DismissSuggestion { .. } => {}
+            // TODO M5.14, spec/08 §8.6: [Contribute…] is server-mode-only
+            // (Stream A needs the local `ReplayStore`; keeping the whole
+            // dialog server-only is the simplest reading of the same
+            // precedent `ExportFdCapture`/`FreeCapture` set above) --
+            // `alerts_panel::show` never emits these here in practice since
+            // `build_network_alert_rows`/the empty `mark_rows` slice never
+            // set `contribute_allowed`/populate marks, same structural-
+            // gating precedent as those two.
+            alerts_panel::AlertAction::Contribute(_)
+            | alerts_panel::AlertAction::ContributeMark(_) => {}
         }
     }
 
@@ -3577,6 +5796,30 @@ impl MictraceApp {
                     session.fd_captures.remove(id);
                 }
             }
+            // TODO M5.13, spec/08 §8.5: applied/dismissed directly against
+            // the live `AlertEngine` — unlike Ack/Dismiss above, this never
+            // goes through `dispatch_command`/the wire (see
+            // `ThresholdSuggestion`'s own "local" doc note: counts and
+            // suggestions are server-machine-local, session-scoped state,
+            // exactly like `session.alert_engine`'s own lifecycle). Both are
+            // silent no-ops with no session running -- same "nothing to
+            // apply this against" treatment `FreeCapture` above gets.
+            alerts_panel::AlertAction::ApplySuggestion(suggestion) => {
+                if let Some(session) = &mut self.audio {
+                    session.alert_engine.apply_threshold_suggestion(&suggestion);
+                }
+            }
+            alerts_panel::AlertAction::DismissSuggestion { channel, kind } => {
+                if let Some(session) = &mut self.audio {
+                    session.alert_engine.acknowledge_suggestion(channel, kind);
+                }
+            }
+            alerts_panel::AlertAction::Contribute(id) => {
+                self.open_contribute_for_alert(id);
+            }
+            alerts_panel::AlertAction::ContributeMark(id) => {
+                self.open_contribute_for_mark(id);
+            }
         }
     }
 
@@ -3614,6 +5857,279 @@ impl MictraceApp {
         let status = self.export_status.clone();
         std::thread::spawn(move || {
             let message = match capture.export_wav(&path) {
+                Ok(()) => format!("Exported to {}", path.display()),
+                Err(err) => format!("Export failed: {err}"),
+            };
+            *status.lock().unwrap_or_else(|p| p.into_inner()) = Some(message);
+        });
+    }
+
+    /// PII-strips a channel's live session state down to just its mic model
+    /// (spec/08 §8.6: "channel names, actor names/photos, and notebook text
+    /// are stripped automatically") — the one place `[Contribute…]`'s
+    /// prefill gathering is allowed to read a channel's name/actor before
+    /// handing the result to `mictrace_core::mtfixture::sanitize_mic`.
+    fn contribute_mic_for_channel(&self, channel: ChannelId) -> String {
+        let channels_guard = self.channels.lock().unwrap_or_else(|p| p.into_inner());
+        let entry = channels_guard.iter().find(|c| c.id == channel).cloned();
+        drop(channels_guard);
+        let mic_model = entry.as_ref().and_then(|c| c.mic_link).and_then(|mic_id| {
+            self.mic_inventory
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(mic_id)
+                .map(|asset| asset.kind.clone())
+        });
+        mictrace_core::mtfixture::sanitize_mic(&mictrace_core::mtfixture::ChannelContext {
+            channel_name: entry.as_ref().map_or("", |c| c.name.as_str()),
+            actor_name: entry
+                .as_ref()
+                .and_then(|c| c.actor.as_ref())
+                .map(|a| a.name.as_str()),
+            note_text: None,
+            mic_model: mic_model.as_deref(),
+        })
+    }
+
+    /// This channel's single "current reading" telemetry entry (spec/08
+    /// §8.6's `telemetry.json`, "if bound") — see `mictrace_core::mtfixture`'s
+    /// module doc comment for why this is one best-effort snapshot rather
+    /// than a real sample-time-correlated series (documented scope cut, not
+    /// an oversight).
+    fn contribute_telemetry_for_channel(
+        &self,
+        channel: ChannelId,
+    ) -> Vec<mictrace_core::mtfixture::TelemetryEntry> {
+        self.telemetry_now
+            .iter()
+            .find(|t| t.channel == Some(channel))
+            .map(|t| {
+                vec![mictrace_core::mtfixture::TelemetryEntry {
+                    t_s: 0.0,
+                    rf_a_dbm: t.rf_a_dbm,
+                    rf_b_dbm: t.rf_b_dbm,
+                    quality: t.quality,
+                    battery: t.battery,
+                    carrier: t.carrier,
+                }]
+            })
+            .unwrap_or_default()
+    }
+
+    /// Opens the `[Contribute…]` dialog for an alert row (spec/08 §8.6,
+    /// spec/05 §5.8, TODO M5.14). An alert carries no embedded
+    /// `FeatureSlice` of its own (unlike `MarkedEvent`, spec/04 §4.8) — its
+    /// `features.json` is sampled fresh off the replay ring over the same
+    /// `at-10s..at+5s` auto-linked range `export_fd_capture`/the "▶ replay"
+    /// action already use, via the same `sample_feature_slice` helper the
+    /// Timeline's own mark-creation flow uses. If that range has already
+    /// aged out of the replay ring, there is nothing left to contribute for
+    /// this alert (neither stream — nothing else preserves its feature
+    /// series), so this reports why instead of opening an empty dialog.
+    fn open_contribute_for_alert(&mut self, id: u64) {
+        let Some(session) = &self.audio else {
+            return;
+        };
+        let Some(event) = session.alert_engine.event(id).cloned() else {
+            self.set_export_status("That alert is no longer open");
+            return;
+        };
+        let channel = u32::from(event.channel);
+        let range = event.replay_range.clone();
+        let features = match sample_feature_slice(&session.replay, channel, &range) {
+            Ok(slice) => slice.samples,
+            Err(err) => {
+                self.set_export_status(&format!(
+                    "Nothing left to contribute for that alert: {err}"
+                ));
+                return;
+            }
+        };
+        let sample_rate = session.capture.sample_rate();
+
+        self.contribute_dialog.open(
+            contribute_dialog::ContributeSubject::Alert(id),
+            contribute_dialog::ContributePrefill {
+                channel,
+                channel_display: format!("Ch {}", channel + 1),
+                mic: self.contribute_mic_for_channel(event.channel),
+                fault_class: None,
+                source: mictrace_core::mtfixture::source_from_alert(event.kind, &event.status),
+                sample_rate,
+                features,
+                telemetry: self.contribute_telemetry_for_channel(event.channel),
+                range,
+            },
+        );
+    }
+
+    /// Opens the `[Contribute…]` dialog for a "Marks" section row. Unlike
+    /// an alert, a `MarkedEvent` already embeds its own `FeatureSlice`
+    /// (spec/04 §4.8: "replay rings are transient, marks are not") — reused
+    /// verbatim rather than resampled, so a mark stays contributable
+    /// (Stream B, at least) long after its replay range itself has aged out.
+    fn open_contribute_for_mark(&mut self, id: mictrace_core::marked_events::MarkedEventId) {
+        let Some(session) = &self.audio else {
+            return;
+        };
+        let Some(mark) = session.marked_events.iter().find(|m| m.id == id).cloned() else {
+            self.set_export_status("That mark no longer exists");
+            return;
+        };
+        let channel = u32::from(mark.channel);
+        let sample_rate = session.capture.sample_rate();
+
+        self.contribute_dialog.open(
+            contribute_dialog::ContributeSubject::Mark(id),
+            contribute_dialog::ContributePrefill {
+                channel,
+                channel_display: format!("Ch {}", channel + 1),
+                mic: self.contribute_mic_for_channel(mark.channel),
+                fault_class: mark.class.map(|c| c.slug().to_string()),
+                source: mictrace_core::mtfixture::source_from_mark(),
+                sample_rate,
+                features: mark.features.samples.clone(),
+                telemetry: self.contribute_telemetry_for_channel(mark.channel),
+                range: mark.range.clone(),
+            },
+        );
+    }
+
+    /// Renders the `[Contribute…]` dialog (if open) and applies whatever it
+    /// produced this frame — called once per frame from `ui()`, same shape
+    /// `render_alerts_panel` follows for its own action list.
+    fn render_contribute_dialog(&mut self, ctx: &egui::Context) {
+        if !self.contribute_dialog.is_open() {
+            return;
+        }
+        let actions = contribute_dialog::show(ctx, &mut self.contribute_dialog);
+        for action in actions {
+            match action {
+                contribute_dialog::ContributeDialogAction::PlayExactClip => {
+                    if let Some(prefill) = &self.contribute_dialog.prefill {
+                        let channel = prefill.channel;
+                        let start = prefill.range.start;
+                        // Same solo-then-seek pairing the alerts panel's own
+                        // "▶ replay" action uses — a seek away from Live
+                        // starts playback immediately
+                        // (`mictrace_engine::transport`'s documented
+                        // behavior), which is what satisfies the
+                        // listen-through gate here (see
+                        // `contribute_dialog`'s own module doc comment).
+                        self.handle_command(UiCommand::SoloChannel(channel));
+                        self.handle_command(UiCommand::TransportSeek(start));
+                    }
+                    self.contribute_dialog.consent.mark_listened();
+                }
+                contribute_dialog::ContributeDialogAction::Export => {
+                    self.export_contribution();
+                }
+                contribute_dialog::ContributeDialogAction::Cancel => {
+                    self.contribute_dialog.close();
+                }
+            }
+        }
+    }
+
+    /// "Export…" in the `[Contribute…]` dialog: builds the `.mtfixture`
+    /// bundle from the dialog's current prefill/consent state, pops a
+    /// Save-As dialog, and writes it on a background thread — same shape
+    /// `export_fd_capture` established. Re-checks `can_export()` (defense
+    /// in depth: the button is already disabled otherwise) and pulls Stream
+    /// A audio fresh off the replay ring only now, not at dialog-open time,
+    /// so a ring that aged out between opening the dialog and clicking
+    /// Export is caught here rather than silently exporting stale/short
+    /// audio.
+    fn export_contribution(&mut self) {
+        let Some(prefill) = self.contribute_dialog.prefill.clone() else {
+            return;
+        };
+        if !self.contribute_dialog.consent.can_export() {
+            return;
+        }
+        let include_audio = self.contribute_dialog.consent.include_audio();
+
+        let audio_i16 = if include_audio {
+            let Some(session) = &self.audio else {
+                self.set_export_status("Export failed: no session running");
+                return;
+            };
+            let Ok(reader) = session.replay.open_reader(prefill.channel) else {
+                self.set_export_status("Export failed: no replay ring for this channel");
+                return;
+            };
+            let valid = reader.valid_range();
+            let clamped = prefill.range.start.max(valid.start)..prefill.range.end.min(valid.end);
+            if clamped.start >= clamped.end {
+                self.set_export_status(
+                    "Export failed: the exact clip has aged out of the replay window",
+                );
+                return;
+            }
+            let mut buf = vec![0i16; (clamped.end - clamped.start) as usize];
+            let read = reader.read_at(clamped.start, &mut buf);
+            buf.truncate(read);
+            if buf.is_empty() {
+                self.set_export_status("Export failed: nothing left to read for that range");
+                return;
+            }
+            Some(buf)
+        } else {
+            None
+        };
+
+        let stream = self.contribute_dialog.consent.stream();
+        let license = self.contribute_dialog.license.clone();
+        let contributor = if self.contribute_dialog.contributor.trim().is_empty() {
+            None
+        } else {
+            Some(self.contribute_dialog.contributor.trim().to_string())
+        };
+        let bundle =
+            mictrace_core::mtfixture::Bundle::build(mictrace_core::mtfixture::BuildParams {
+                stream,
+                source: prefill.source,
+                fault_class: prefill.fault_class,
+                mic: prefill.mic,
+                sample_rate: prefill.sample_rate,
+                license,
+                contributor,
+                app_ver: crate::version::VERSION.to_string(),
+                features: prefill.features,
+                telemetry: prefill.telemetry,
+                audio_i16,
+            });
+        let bundle = match bundle {
+            Ok(bundle) => bundle,
+            Err(err) => {
+                self.set_export_status(&format!("Export failed: {err}"));
+                return;
+            }
+        };
+
+        let default_name = format!(
+            "mictrace-ch{:03}-{}.mtfixture",
+            prefill.channel + 1,
+            match stream {
+                mictrace_core::mtfixture::Stream::A => "stream-a",
+                mictrace_core::mtfixture::Stream::B => "stream-b",
+            }
+        );
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Export fixture contribution")
+            .set_directory(export_output_dir())
+            .set_file_name(default_name)
+            .add_filter("mictrace fixture", &["mtfixture"])
+            .save_file()
+        else {
+            return;
+        };
+        self.contribute_dialog.close();
+        self.set_export_status("Exporting fixture…");
+        let status = self.export_status.clone();
+        std::thread::spawn(move || {
+            let bytes = bundle.to_bytes();
+            let message = match std::fs::write(&path, bytes) {
                 Ok(()) => format!("Exported to {}", path.display()),
                 Err(err) => format!("Export failed: {err}"),
             };
@@ -3661,6 +6177,14 @@ impl MictraceApp {
                 self.show_connect_window = false;
                 return;
             }
+            UiCommand::OpenMicHistory(asset) => {
+                self.mic_history_open = Some(asset);
+                return;
+            }
+            UiCommand::CloseMicHistory => {
+                self.mic_history_open = None;
+                return;
+            }
             // Closing a scrub window leaves the shared transport wherever it
             // was mid-scrub (spec/05 §5.4: one replay cursor for every
             // listener) — without snapping back to LIVE here, audio would
@@ -3696,6 +6220,42 @@ impl MictraceApp {
             // not just move the local accent ring.
             UiCommand::ClearAllSolos => {
                 self.apply_selection(ListenSelection::None);
+                return;
+            }
+            // Mic Check mode (spec/05 §5.6, TODO M5.10). The [Done] exit,
+            // and the check/attention taps on the focused card — resolved
+            // against `mic_check_channels()` (not the `self.channels` guard
+            // below, which is server-mode-local and can be empty/differently
+            // sized in client mode) and routed through the mode-aware
+            // mic-check chokepoint.
+            UiCommand::CloseMicCheckMode => {
+                self.mic_check_mode = false;
+                return;
+            }
+            UiCommand::MicCheckCheckFocused => {
+                if let Some(channel) = self.mic_check_focused_channel() {
+                    self.mic_check_tap(channel);
+                }
+                return;
+            }
+            UiCommand::MicCheckAttentionFocused => {
+                if let Some(channel) = self.mic_check_focused_channel() {
+                    self.mic_check_attention(channel);
+                }
+                return;
+            }
+            // spec/05 §5.6's "arrows move focus" must keep working over the
+            // overlay's own channel list in client mode too — the generic
+            // FocusNext/FocusPrev below cycles over the *local* project's
+            // channels, which client mode may not have any of.
+            UiCommand::FocusNext | UiCommand::FocusPrev if self.mic_check_mode => {
+                let count = self.mic_check_channels().len();
+                if count > 0 {
+                    self.focused_index = match cmd {
+                        UiCommand::FocusNext => (self.focused_index + 1) % count,
+                        _ => (self.focused_index + count - 1) % count,
+                    };
+                }
                 return;
             }
             _ => {}
@@ -3745,7 +6305,12 @@ impl MictraceApp {
             | UiCommand::CloseWaveformWindow(_)
             | UiCommand::ResetDiagnosticsCounters
             | UiCommand::ToggleSoloMode
-            | UiCommand::ClearAllSolos => {}
+            | UiCommand::ClearAllSolos
+            | UiCommand::OpenMicHistory(_)
+            | UiCommand::CloseMicHistory
+            | UiCommand::MicCheckCheckFocused
+            | UiCommand::MicCheckAttentionFocused
+            | UiCommand::CloseMicCheckMode => {}
         }
     }
 
@@ -3871,6 +6436,42 @@ impl MictraceApp {
         }
     }
 
+    /// Drains `pending_telemetry_actions` (Settings→Telemetry's add/edit/
+    /// remove-source and set-binding clicks, `telemetry_settings::show`'s
+    /// doc comment) and translates each 1:1 into the matching `Command`,
+    /// dispatched through the identical command path (spec/04 §4.6) —
+    /// unlike `apply_pending_network_actions` (which has no `Command` to
+    /// route through and mutates `paired_clients` directly), every telemetry
+    /// config mutation must go through `dispatch_command` so
+    /// `net::telemetry_commands::apply_*`/the `TelemetryPollerHandle::
+    /// set_sources` push happen exactly once, from exactly one place,
+    /// whether the edit came from this operator's own Settings window or a
+    /// remote client's identical `Command` (`dispatch_set_receiver_binding`'s
+    /// own doc comment). Same unconditional-every-frame-regardless-of-queue-
+    /// or-window-state shape as `apply_pending_network_actions`.
+    fn apply_pending_telemetry_actions(&mut self) {
+        let actions: Vec<TelemetryAction> = std::mem::take(
+            &mut *self
+                .pending_telemetry_actions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()),
+        );
+        for action in actions {
+            let command = match action {
+                TelemetryAction::UpsertSource(entry) => {
+                    mictrace_proto::Command::UpsertTelemetrySource(entry)
+                }
+                TelemetryAction::RemoveSource(source_id) => {
+                    mictrace_proto::Command::RemoveTelemetrySource { source_id }
+                }
+                TelemetryAction::SetBinding { channel, binding } => {
+                    mictrace_proto::Command::SetReceiverBinding { channel, binding }
+                }
+            };
+            self.dispatch_command(CommandOrigin::Server, command);
+        }
+    }
+
     /// Drains the Connect window's queued Connect/SubmitPairingCode/
     /// Disconnect clicks (`connect_window::show`'s doc comment) and applies
     /// each — same unconditional-every-frame-regardless-of-window-open
@@ -3907,6 +6508,12 @@ impl MictraceApp {
                     // own doc comment) — its `Drop` impl gracefully closes
                     // the connection and tears down its runtime.
                     self.client_session = None;
+                    // Same stale-RF-history guard as `stop_audio`'s own doc
+                    // comment — an operator-initiated disconnect is just as
+                    // much an epoch boundary as a fresh reconnect (below in
+                    // `start_client_connect`), so the old rig's RF readings
+                    // must not linger into whatever connects next.
+                    self.telemetry_history.clear();
                 }
             }
         }
@@ -4036,6 +6643,14 @@ impl MictraceApp {
                 // etc. on every `Welcome` (TODO M4.14).
                 self.client_transport = mictrace_engine::transport::Transport::new();
                 self.client_transport_last_tick = None;
+                // Same epoch-reset rationale for the in-app RF/quality
+                // history ring — `ClientSession::network_telemetry` resets
+                // on every `Welcome` (TODO M4.8's epoch handling), but this
+                // ring lives here on `MictraceApp`, one level up, so it
+                // needs its own clear: a fresh connect attempt may be a
+                // completely different show/rig, and old RF history must
+                // never render as this one's.
+                self.telemetry_history.clear();
             }
             Err(err) => {
                 *self.connect_error.lock().unwrap_or_else(|p| p.into_inner()) =
@@ -4147,6 +6762,43 @@ impl MictraceApp {
         }
     }
 
+    /// Resolves + paints the card photo overlay (spec/05 §5.2, TODO
+    /// M5.12) into `rect` — shared by [`Self::show_card`]/
+    /// [`Self::show_network_card`], both of which call this at the very
+    /// top of their `allocate_ui` closure, before the card's
+    /// `egui::Frame` is built (`card_photo`'s own "Paint order" doc
+    /// comment covers why that single ordering rule is what puts the
+    /// existing alert tint — and, in full-bleed, the scrim — above the
+    /// photo for free). `card.photo_relative` (server mode only — see
+    /// `ChannelCardVm::photo_relative`'s doc comment for why it's always
+    /// `None` in client mode) is resolved to an absolute path against the
+    /// current show's directory here, the same `current_show_path.
+    /// parent()` this app already uses the other direction in
+    /// `save_actor_edit` (spec/04 §4.6: photos live beside the project
+    /// file).
+    fn paint_card_photo(&mut self, ui: &egui::Ui, rect: egui::Rect, card: &ChannelCardVm) {
+        let photo_path = card.photo_relative.as_deref().and_then(|relative| {
+            self.current_show_path
+                .as_ref()
+                .and_then(|p| p.parent())
+                .map(|dir| dir.join(relative))
+        });
+        let settings = *self
+            .appearance_settings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        card_photo::paint(
+            &mut self.photo_textures,
+            ui.ctx(),
+            ui.painter(),
+            rect,
+            &settings,
+            card.actor_name.as_deref(),
+            &card.name,
+            photo_path.as_deref(),
+        );
+    }
+
     fn show_card(&mut self, ui: &mut egui::Ui, card: &ChannelCardVm) {
         let audio_running = self.audio.is_some();
         // `egui::Frame::show` positions itself via `available_rect_before_wrap`
@@ -4158,6 +6810,13 @@ impl MictraceApp {
         // *does* check "does this fit in what's left of the row" — that's
         // what makes wrapping actually happen.
         let outer = ui.allocate_ui(egui::vec2(CARD_SIZE, CARD_SIZE), |ui| {
+            // Card photo overlay (spec/05 §5.2, TODO M5.12) — painted
+            // directly onto this `Ui`'s `Painter` *before* the `Frame`
+            // below is built, so it lands behind the frame's own alert-
+            // tint fill/stroke and the metric content painted inside it
+            // (`Self::paint_card_photo`'s own doc comment covers why that
+            // ordering is what the spec calls for).
+            self.paint_card_photo(ui, ui.max_rect(), card);
             let mut frame = egui::Frame::group(ui.style()).inner_margin(CARD_MARGIN);
             // Card alert tinting (spec/05 §5.2: "alert states tint the
             // whole card — peak = red flash, FD = amber, silence =
@@ -4215,6 +6874,13 @@ impl MictraceApp {
                     // height budget up front so both rows fit in the card's
                     // fixed square footprint.
                     let fd_sparkline_height: f32 = 12.0;
+                    // Reserved for the RF and battery rows painted below the
+                    // FD sparkline (spec/05 §5.2's "RF A ▂▄▆..." / "🔋 74%",
+                    // TODO M5.4) — same up-front-subtraction discipline as
+                    // `fd_sparkline_height`, so the card's fixed square
+                    // footprint holds regardless of whether this channel
+                    // actually has any telemetry.
+                    let telemetry_row_height: f32 = 12.0;
 
                     // Half-waveform (spec/05 §5.2): the last ~60 s as a unipolar
                     // envelope — baseline at the bottom, flat when silent,
@@ -4229,8 +6895,11 @@ impl MictraceApp {
                     // using. No more reserved button-row height (M3.16
                     // removed the card's 🎧/Scrub buttons) — the waveform
                     // just grows to fill what that row used to take.
-                    let waveform_height =
-                        (ui.available_height() - fd_sparkline_height - CARD_SPACING).max(16.0);
+                    let waveform_height = (ui.available_height()
+                        - fd_sparkline_height
+                        - CARD_SPACING
+                        - 2.0 * (telemetry_row_height + CARD_SPACING))
+                        .max(16.0);
                     let (rect, _resp) = ui.allocate_exact_size(
                         egui::vec2(content_size, waveform_height),
                         egui::Sense::hover(),
@@ -4278,10 +6947,7 @@ impl MictraceApp {
                     // above — just unipolar over the fixed 0-100 FD scale
                     // (`fd_amplitudes`) instead of dBFS, and amber to match
                     // the FD alert tint elsewhere on the card (spec/05
-                    // §5.2's "FD = amber"). Battery/RF (the rest of that
-                    // spec row) stay out — no telemetry entity exists yet in
-                    // this codebase (M5.1+), the same cut every other
-                    // telemetry-dependent card element has made so far.
+                    // §5.2's "FD = amber").
                     ui.horizontal(|ui| {
                         ui.small("FD");
                         let (rect, _resp) = ui.allocate_exact_size(
@@ -4315,9 +6981,24 @@ impl MictraceApp {
                             }
                         }
                     });
+
+                    // RF + battery rows (spec/05 §5.2's "RF A ▂▄▆  B ▂▃▁
+                    // Q ●●●●○" / "🔋 74%", TODO M5.4) — reserved space held
+                    // regardless of whether this channel has any telemetry
+                    // (`waveform_height`'s own comment), so the grid stays
+                    // uniformly scannable; the row itself paints an absent
+                    // placeholder when it doesn't (`paint_card_rf_row`/
+                    // `paint_card_battery_row`'s own doc comments).
+                    paint_card_rf_row(ui, card, telemetry_row_height);
+                    paint_card_battery_row(ui, card, telemetry_row_height);
                 });
             });
         });
+
+        // Group color edge (spec/04 §4.1's "color-inherit-from-group",
+        // spec/05 §5.2's "group color on the edge + name chip", TODO M5.9).
+        paint_card_group_edge(ui, outer.response.rect, card.group_color);
+        paint_card_mic_check_badge(ui, outer.response.rect, card.mic_check);
 
         // Card clicks are moded by the global Solo toggle (spec/05 §5.2 rev.
         // 2026-07-17, M3.16) — this one click target spanning the whole card
@@ -4330,6 +7011,23 @@ impl MictraceApp {
         // will eventually do (spec/05 §5.2's "drag to reorder").
         let card_id = ui.id().with(("channel-card", card.channel));
         let response = ui.interact(outer.response.rect, card_id, egui::Sense::click());
+        // Card context menu (spec/05 §5.2: "a card context menu → 'Edit
+        // actor…' sets name/role and uploads the headshot", TODO M5.11).
+        // `context_menu`'s closure only captures a plain local (never
+        // `self`), same "closure can't hold `&mut self`" constraint every
+        // deferred-viewport closure in this file already works around —
+        // the actual `&mut self` call happens just below, once the menu
+        // closure (and its borrow of `response`) has already returned.
+        let mut open_actor_edit = None;
+        response.context_menu(|ui| {
+            if ui.button("Edit actor…").clicked() {
+                open_actor_edit = Some(card.channel as u16);
+                ui.close();
+            }
+        });
+        if let Some(channel) = open_actor_edit {
+            self.open_actor_edit(channel);
+        }
         if audio_running {
             let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
             let now = ui.input(|i| i.time);
@@ -4402,6 +7100,15 @@ impl MictraceApp {
     ///   `SharedSelection`.
     fn show_network_card(&mut self, ui: &mut egui::Ui, card: &ChannelCardVm) {
         let outer = ui.allocate_ui(egui::vec2(CARD_SIZE, CARD_SIZE), |ui| {
+            // Card photo overlay (spec/05 §5.2, TODO M5.12) — same
+            // painted-before-the-`Frame` ordering as `show_card`'s own
+            // (`Self::paint_card_photo`'s doc comment). `card.
+            // photo_relative` is always `None` here (client mode never
+            // resolves a headshot path — `ChannelCardVm::photo_relative`'s
+            // doc comment), so this always falls through to the initials
+            // placeholder, which is exactly spec/05 §5.2's client-mode
+            // card parity rule for the photo overlay.
+            self.paint_card_photo(ui, ui.max_rect(), card);
             let mut frame = egui::Frame::group(ui.style()).inner_margin(CARD_MARGIN);
             if let Some(tint) = card.alert_tint {
                 let (r, g, b) = tint.rgb();
@@ -4466,8 +7173,17 @@ impl MictraceApp {
                     // of the local session's `LatestWaveforms`, and dimmed
                     // like the meter bar above when `card.stale`.
                     let fd_sparkline_height: f32 = 12.0;
-                    let waveform_height =
-                        (ui.available_height() - fd_sparkline_height - CARD_SPACING).max(16.0);
+                    // Same reserved-regardless-of-telemetry rows as
+                    // `show_card`'s own `telemetry_row_height` (that
+                    // field's doc comment) — kept identical between both
+                    // card paths so the grid's card height never differs
+                    // by mode.
+                    let telemetry_row_height: f32 = 12.0;
+                    let waveform_height = (ui.available_height()
+                        - fd_sparkline_height
+                        - CARD_SPACING
+                        - 2.0 * (telemetry_row_height + CARD_SPACING))
+                        .max(16.0);
                     let (rect, _resp) = ui.allocate_exact_size(
                         egui::vec2(content_size, waveform_height),
                         egui::Sense::hover(),
@@ -4557,9 +7273,24 @@ impl MictraceApp {
                             }
                         }
                     });
+
+                    // RF + battery rows (TODO M5.4) — identical painting to
+                    // `show_card`'s own, fed from `card`'s telemetry fields
+                    // (already joined against `ClientSession::
+                    // network_telemetry` by `viewmodel::
+                    // build_network_channel_cards` before this closure ever
+                    // runs, spec/05 §5.2's client-mode card parity).
+                    paint_card_rf_row(ui, card, telemetry_row_height);
+                    paint_card_battery_row(ui, card, telemetry_row_height);
                 });
             });
         });
+
+        // Group color edge (spec/04 §4.1/spec/05 §5.2, TODO M5.9) — same
+        // painting as `show_card`'s own; groups are wire-synced (unlike
+        // Snapshots), so a client mode card renders this identically.
+        paint_card_group_edge(ui, outer.response.rect, card.group_color);
+        paint_card_mic_check_badge(ui, outer.response.rect, card.mic_check);
 
         let card_id = ui.id().with(("network-channel-card", card.channel));
         let response = ui
@@ -4664,6 +7395,19 @@ impl MictraceApp {
         let window_secs = self.replay_window_secs;
         let export_status = self.export_status.clone();
         let replay_store = session.replay.clone();
+        // Feeds the Timeline RF lane's in-app history ring (spec/05 §5.3
+        // item 3, TODO M5.4) once per frame regardless of which channel's
+        // window (if any) is currently open — see `telemetry_history`'s
+        // own module doc comment for why this can't just replay a
+        // server-authoritative series the way the level/FD lanes do.
+        // `self.telemetry_now` is this frame's already-snapshotted active
+        // holder (`ui()`'s own snapshot-once-per-frame comment), not a fresh
+        // `latest_telemetry.snapshot()` here.
+        telemetry_history::update_telemetry_history(
+            &mut self.telemetry_history,
+            &self.telemetry_now,
+            Instant::now(),
+        );
 
         // LIVE/REPLAY readout (spec/05 §5.4): one shared transport, so this
         // is computed once and shown identically in every open per-channel
@@ -4709,22 +7453,72 @@ impl MictraceApp {
         // can safely clear the real field mid-loop without this needing to
         // change.
         if let Some(channel) = self.open_waveform_window {
-            let Some((channel_id, name)) = ({
+            let Some((channel_id, name, mic_check_status)) = ({
                 let channels_guard = self.channels.lock().unwrap_or_else(|p| p.into_inner());
                 channels_guard
                     .iter()
                     .find(|ch| u32::from(ch.id) == channel)
-                    .map(|ch| (ch.id, ch.name.clone()))
+                    .map(|ch| {
+                        (
+                            ch.id,
+                            ch.name.clone(),
+                            mic_check_status_label(&ch.mic_check),
+                        )
+                    })
             }) else {
                 return;
             };
             let waveforms = waveforms.clone();
             let timeline = timeline.clone();
+            // This channel's RF/quality history ring (spec/05 §5.3 item 3,
+            // TODO M5.4) — cloned out into an owned `Vec` before entering
+            // the deferred viewport closure, same "closure can't hold a
+            // `&mut self` reference" reason `waveforms`/`timeline` are
+            // cloned rather than referenced.
+            let rf_history: Vec<TelemetrySample> = self
+                .telemetry_history
+                .get(&channel)
+                .map(|h| h.samples().to_vec())
+                .unwrap_or_default();
             let pending = self.pending_ui_commands.clone();
             let pending_channel_export = self.pending_channel_export.clone();
             let pending_range_export = self.pending_range_export.clone();
             let pending_server_commands = self.pending_server_commands.clone();
             let timeline_drag = self.timeline_drag.clone();
+            // The Timeline header's mic-asset chip (spec/05 §5.3, M5.8) reads
+            // and writes `mic_link`/`MicInventory` live from inside the
+            // closure below, the same "clone the `Arc` in, lock fresh each
+            // frame" shape `patch_editor.rs`'s viewport already uses for its
+            // own direct (not-wire-synced) mutations — see
+            // `crate::mic_asset_view`'s doc comment for why this is a direct
+            // mutation rather than a queued `Command`.
+            let channels_for_chip = self.channels.clone();
+            let mic_inventory_for_chip = self.mic_inventory.clone();
+            // The mic-swap auto-note (spec/04 §4.7, TODO M5.11) mutates
+            // `Notebook` directly from inside the closure below, the exact
+            // same "clone the `Arc` in, lock fresh each frame, direct
+            // mutation rather than a queued `Command`" shape
+            // `channels_for_chip`/`mic_inventory_for_chip` just above already
+            // use for the mic-link edit it's a side effect of — it doesn't
+            // broadcast a `NotebookEntryAdded` delta the way every other
+            // auto-note call site does; the entry still lands in this
+            // session's own Notebook (and reaches a *newly* connecting
+            // client via the next full snapshot), a documented scope cut
+            // that rides along with mic_link's own not-wire-synced-yet one.
+            let notebook_for_chip = self.notebook.clone();
+            // The Timeline header's "latest note" readout (spec/05 §5.3) +
+            // `[Add note]` composer (TODO M5.11): the latest note's text is
+            // resolved once here (same 15 Hz-rebuild-is-fresh-enough
+            // precedent `mic_check_status` above already uses); `[Add note]`
+            // itself queues a real `Command::AddNote` through
+            // `pending_server_commands` (declared just above) exactly like
+            // the Patch Editor's renames do — this module's own doc comment
+            // on that field.
+            let latest_note = {
+                let notebook_guard = self.notebook.lock().unwrap_or_else(|p| p.into_inner());
+                notebook_panel::latest_note_for_channel(notebook_guard.entries(), channel_id)
+                    .map(str::to_string)
+            };
             let replay_store = replay_store.clone();
             let export_status = export_status.clone();
             let title = name.clone();
@@ -4747,11 +7541,14 @@ impl MictraceApp {
                 .config()
                 .thresholds_for(channel_id, None)
                 .fd_score;
-            let alert_marks: Vec<u64> = session
+            // spec/08 §8.3, TODO M5.6: paired with each mark's fused
+            // `likely_cause` so the Timeline window's marker can color/label
+            // it (`paint_alert_markers`).
+            let alert_marks: Vec<(u64, mictrace_core::alerts::LikelyCause)> = session
                 .alert_engine
                 .open_events()
                 .filter(|e| u32::from(e.channel) == channel)
-                .map(|e| e.replay_range.start)
+                .map(|e| (e.replay_range.start, e.likely_cause))
                 .collect();
             let fault_marks: Vec<u64> = session
                 .marked_events
@@ -4796,6 +7593,123 @@ impl MictraceApp {
                     ctx.request_repaint_after(Duration::from_millis(66));
                     egui::CentralPanel::default().show(ui, |ui| {
                         ui.heading(&title);
+                        // Mic-check state in the Timeline header (spec/05
+                        // §5.3's "actor photo, name, role, mic-check
+                        // state...", TODO M5.10) — captured at window-build
+                        // time like `title`; the 15 Hz rebuild keeps it
+                        // fresh enough for a state that changes at
+                        // human tap speed.
+                        ui.weak(&mic_check_status);
+
+                        // Timeline drag-select/mark-form state (M3.13),
+                        // read once as an owned clone and released
+                        // immediately — see this fn's doc comment on why
+                        // the mutex isn't held across the rest of this
+                        // closure. Loaded here (rather than right before
+                        // the drag-select toolbar, M3.13's original spot)
+                        // since the mic-asset chip below also needs its
+                        // `mic_link_form` sub-state.
+                        let mut state: TimelineDragState = {
+                            let mut map = timeline_drag.lock().unwrap_or_else(|p| p.into_inner());
+                            map.entry(channel).or_default().clone()
+                        };
+
+                        // Mic-asset chip (spec/05 §5.3, M5.8): reads
+                        // `mic_link`/`MicInventory` fresh each frame (a mid-
+                        // show swap from another operator's click, or this
+                        // very click, must show up immediately) rather than
+                        // a value captured before entering this closure.
+                        {
+                            let mic_link = channels_for_chip
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .iter()
+                                .find(|c| c.id == channel_id)
+                                .and_then(|c| c.mic_link);
+                            let outcome = {
+                                let inventory = mic_inventory_for_chip
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner());
+                                mic_asset_view::show_chip(
+                                    ui,
+                                    &inventory,
+                                    mic_link,
+                                    &mut state.mic_link_form,
+                                )
+                            };
+                            if let Some(asset) = outcome.open_history {
+                                pending
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .push(UiCommand::OpenMicHistory(asset));
+                            }
+                            if let Some(action) = outcome.action {
+                                let mut channels_guard = channels_for_chip
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner());
+                                let mut inventory_guard = mic_inventory_for_chip
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner());
+                                let new_mic_link = channels_guard
+                                    .iter()
+                                    .find(|c| c.id == channel_id)
+                                    .and_then(|c| c.mic_link);
+                                if let Some(note) = apply_mic_link_action(
+                                    &mut channels_guard,
+                                    &mut inventory_guard,
+                                    channel_id,
+                                    action,
+                                ) {
+                                    tracing::info!(
+                                        channel = u32::from(channel_id),
+                                        "{note}"
+                                    );
+                                    // Real auto Notebook entry (spec/04 §4.7:
+                                    // "auto-notes it", TODO M5.11) — see
+                                    // `notebook_for_chip`'s own doc comment
+                                    // for why this mutates directly rather
+                                    // than broadcasting a delta.
+                                    notebook_for_chip
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .add_auto(
+                                            live_edge,
+                                            note,
+                                            mictrace_core::notebook::NoteTarget::Channel(
+                                                channel_id,
+                                            ),
+                                            new_mic_link,
+                                        );
+                                }
+                                drop(channels_guard);
+                                drop(inventory_guard);
+                                ctx.request_repaint_of(egui::ViewportId::ROOT);
+                            }
+                        }
+
+                        // Latest note + `[Add note]` composer (spec/05
+                        // §5.3, TODO M5.11).
+                        ui.horizontal(|ui| {
+                            match &latest_note {
+                                Some(text) => ui.weak(format!("Note: {text}")),
+                                None => ui.weak("No notes yet"),
+                            };
+                        });
+                        ui.horizontal(|ui| {
+                            ui.text_edit_singleline(&mut state.note_draft);
+                            if ui.button("Add note").clicked()
+                                && !state.note_draft.trim().is_empty()
+                            {
+                                pending_server_commands.lock().unwrap_or_else(|p| p.into_inner()).push(
+                                    mictrace_proto::Command::AddNote {
+                                        target: mictrace_proto::NoteTarget::Channel(channel_id),
+                                        text: state.note_draft.trim().to_string(),
+                                    },
+                                );
+                                state.note_draft.clear();
+                            }
+                        });
+
                         ui.horizontal(|ui| {
                             ui.colored_label(readout_color, &readout);
                             ui.small("keys: L = LIVE, R = back 10 s, P = play/pause");
@@ -4882,15 +7796,6 @@ impl MictraceApp {
                                 ui.small(status);
                             }
                         });
-
-                        // Timeline drag-select/mark-form state (M3.13): read
-                        // once as an owned clone, released immediately —
-                        // see this fn's doc comment on why the mutex isn't
-                        // held across the rest of this closure.
-                        let mut state: TimelineDragState = {
-                            let mut map = timeline_drag.lock().unwrap_or_else(|p| p.into_inner());
-                            map.entry(channel).or_default().clone()
-                        };
 
                         // Drag-select toolbar (spec/05 §5.3: "export range
                         // to WAV or Mark as fault"), shown only once a
@@ -5066,8 +7971,13 @@ impl MictraceApp {
                         let mut fd_amps = Vec::new();
                         let total_size = ui.available_size().max(egui::vec2(200.0, 160.0));
                         let fd_lane_height: f32 = 60.0;
+                        let rf_lane_height: f32 = 50.0;
                         let lane_gap: f32 = 4.0;
-                        let level_height = (total_size.y - fd_lane_height - lane_gap).max(60.0);
+                        let level_height = (total_size.y
+                            - fd_lane_height
+                            - rf_lane_height
+                            - 2.0 * lane_gap)
+                            .max(60.0);
                         let (rect, response) = ui.allocate_exact_size(
                             egui::vec2(total_size.x, level_height),
                             egui::Sense::click_and_drag(),
@@ -5123,20 +8033,17 @@ impl MictraceApp {
                         // level lane is already click-to-seek anywhere,
                         // including right at a marker's own position.
                         let marker_len = 8.0_f32;
-                        let alert_marker_stroke =
-                            egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(220, 80, 80));
-                        for &at in &alert_marks {
-                            let x = rect.left()
-                                + marker_fraction(at, live_edge, sample_rate, window_secs)
-                                    * rect.width();
-                            painter.line_segment(
-                                [
-                                    egui::pos2(x, rect.top()),
-                                    egui::pos2(x, rect.top() + marker_len),
-                                ],
-                                alert_marker_stroke,
-                            );
-                        }
+                        paint_alert_markers(
+                            ui,
+                            painter,
+                            rect,
+                            &alert_marks,
+                            live_edge,
+                            sample_rate,
+                            window_secs,
+                            marker_len,
+                            "alert-marker-server",
+                        );
                         let fault_marker_stroke =
                             egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(90, 180, 255));
                         for &at in &fault_marks {
@@ -5418,6 +8325,16 @@ impl MictraceApp {
                             );
                         }
 
+                        ui.add_space(lane_gap);
+
+                        // RF lane (spec/05 §5.3 item 3, TODO M5.4) — see
+                        // `paint_rf_lane`'s own doc comment.
+                        let (rf_rect, _rf_response) = ui.allocate_exact_size(
+                            egui::vec2(total_size.x, rf_lane_height),
+                            egui::Sense::hover(),
+                        );
+                        paint_rf_lane(ui.painter(), rf_rect, &rf_history, window_secs);
+
                         // Write this frame's state back — a brief re-lock,
                         // not held across everything above (see this fn's
                         // doc comment).
@@ -5457,8 +8374,35 @@ impl MictraceApp {
     /// deny toasts on refusal are `client_deny_toast`'s job, unchanged.
     /// **Export is hidden in client mode** (spec/05 §5.3: pulled via
     /// `Command::RequestReplay` and written locally, TODO M4.15) — this is
-    /// the doc-marked insertion point that button lands at.
+    /// the doc-marked insertion point that button lands at. **The mic-asset
+    /// chip is hidden in client mode too** (spec/05 §5.3, M5.8): `mic_link`/
+    /// `MicInventory` aren't wire-synced (`crate::mic_asset_view`'s own doc
+    /// comment), so a client has no way to know a channel's mic link at
+    /// all — this function never calls into that module, same scope-cut
+    /// shape as the Export button just above.
     fn show_network_waveform_window(&mut self, ctx: &egui::Context) {
+        // Feeds the Timeline RF lane's in-app history ring every frame this
+        // is called, regardless of whether a Timeline window is even open —
+        // same "once per frame, independent of window-open state" lifecycle
+        // point server mode's `show_waveform_windows` feeds it from (that
+        // method's own doc comment), placed here (this whole method's own
+        // per-frame entry point in client mode) rather than after the
+        // `open_waveform_window`/`Connected`/`window_secs` early returns
+        // below: gating it on those would mean a channel's history only
+        // accumulates while its window happens to be open, so reopening it
+        // later would show a lane that just started, not the RF history
+        // that's actually been arriving in the background the whole time.
+        // `self.telemetry_now` is this frame's already-snapshotted active
+        // holder (`ui()`'s own snapshot-once-per-frame comment) — empty
+        // (a harmless no-op below) whenever no client session is actually
+        // connected yet, same "reads empty, never fake" contract every other
+        // telemetry consumer here already follows.
+        telemetry_history::update_telemetry_history(
+            &mut self.telemetry_history,
+            &self.telemetry_now,
+            Instant::now(),
+        );
+
         let Some(channel) = self.open_waveform_window else {
             return;
         };
@@ -5495,29 +8439,52 @@ impl MictraceApp {
         let window_secs = u64::from(window_secs);
 
         let mirror = session.mirror();
-        let (channel_id, title): (mictrace_proto::ChannelId, String) = mirror
-            .as_ref()
-            .and_then(|m| {
-                m.snapshot
-                    .channels
-                    .iter()
-                    .find(|c| u32::from(c.id) == channel)
-            })
-            .map(|c| (c.id, c.name.clone()))
-            .unwrap_or_else(|| {
-                (
-                    u16::try_from(channel).unwrap_or(u16::MAX),
-                    format!("Channel {}", channel + 1),
-                )
-            });
-        let alert_marks: Vec<u64> = mirror
+        let (channel_id, title, mic_check_status): (mictrace_proto::ChannelId, String, String) =
+            mirror
+                .as_ref()
+                .and_then(|m| {
+                    m.snapshot
+                        .channels
+                        .iter()
+                        .find(|c| u32::from(c.id) == channel)
+                })
+                .map(|c| {
+                    (
+                        c.id,
+                        c.name.clone(),
+                        // Same header line as server mode's (spec/05 §5.3's
+                        // "mic-check state" — client parity), converted from
+                        // the mirror's wire state.
+                        mic_check_status_label(&mictrace_core::wire::mic_check_state_from_proto(
+                            &c.mic_check,
+                        )),
+                    )
+                })
+                .unwrap_or_else(|| {
+                    (
+                        u16::try_from(channel).unwrap_or(u16::MAX),
+                        format!("Channel {}", channel + 1),
+                        mic_check_status_label(&mictrace_core::mic_check::CheckState::Unchecked),
+                    )
+                });
+        // spec/08 §8.3, TODO M5.6: the mirror's alerts are wire
+        // `proto::AlertEvent`s -- convert `likely_cause` back to the core
+        // type via `mictrace_core::wire::likely_cause_from_proto` (never
+        // fails; `Unknown` is already its own fallback) so
+        // `paint_alert_markers` shares one type with server mode.
+        let alert_marks: Vec<(u64, mictrace_core::alerts::LikelyCause)> = mirror
             .as_ref()
             .map(|m| {
                 m.snapshot
                     .alerts
                     .iter()
                     .filter(|e| u32::from(e.channel) == channel)
-                    .map(|e| e.replay_range.start)
+                    .map(|e| {
+                        (
+                            e.replay_range.start,
+                            mictrace_core::wire::likely_cause_from_proto(e.likely_cause),
+                        )
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -5566,6 +8533,15 @@ impl MictraceApp {
 
         let waveforms = session.network_waveforms();
         let timeline = session.network_timeline();
+        // The history ring itself was already fed once per frame at the top
+        // of this method, regardless of whether this window-open branch is
+        // even reached (this method's own doc comment) — this just reads
+        // this channel's slice back out of it.
+        let rf_history: Vec<TelemetrySample> = self
+            .telemetry_history
+            .get(&channel)
+            .map(|h| h.samples().to_vec())
+            .unwrap_or_default();
         let pending = self.pending_ui_commands.clone();
         let pending_client_commands = self.pending_client_commands.clone();
         let pending_client_replay_export = self.pending_client_replay_export.clone();
@@ -5600,6 +8576,9 @@ impl MictraceApp {
                 ctx.request_repaint_after(Duration::from_millis(66));
                 egui::CentralPanel::default().show(ui, |ui| {
                     ui.heading(&title);
+                    // Mic-check state in the Timeline header (spec/05 §5.3,
+                    // TODO M5.10) — same line server mode's window shows.
+                    ui.weak(&mic_check_status);
                     ui.horizontal(|ui| {
                         ui.colored_label(readout_color, &readout);
                         ui.small("keys: L = LIVE, R = back 10 s, P = play/pause");
@@ -5791,8 +8770,10 @@ impl MictraceApp {
                     let mut fd_amps = Vec::new();
                     let total_size = ui.available_size().max(egui::vec2(200.0, 160.0));
                     let fd_lane_height: f32 = 60.0;
+                    let rf_lane_height: f32 = 50.0;
                     let lane_gap: f32 = 4.0;
-                    let level_height = (total_size.y - fd_lane_height - lane_gap).max(60.0);
+                    let level_height =
+                        (total_size.y - fd_lane_height - rf_lane_height - 2.0 * lane_gap).max(60.0);
                     let (rect, response) = ui.allocate_exact_size(
                         egui::vec2(total_size.x, level_height),
                         egui::Sense::click_and_drag(),
@@ -5829,20 +8810,17 @@ impl MictraceApp {
                     );
 
                     let marker_len = 8.0_f32;
-                    let alert_marker_stroke =
-                        egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(220, 80, 80));
-                    for &at in &alert_marks {
-                        let x = rect.left()
-                            + marker_fraction(at, live_edge, sample_rate, window_secs)
-                                * rect.width();
-                        painter.line_segment(
-                            [
-                                egui::pos2(x, rect.top()),
-                                egui::pos2(x, rect.top() + marker_len),
-                            ],
-                            alert_marker_stroke,
-                        );
-                    }
+                    paint_alert_markers(
+                        ui,
+                        painter,
+                        rect,
+                        &alert_marks,
+                        live_edge,
+                        sample_rate,
+                        window_secs,
+                        marker_len,
+                        "alert-marker-client",
+                    );
                     let fault_marker_stroke =
                         egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(90, 180, 255));
                     for &at in &fault_marks {
@@ -6046,6 +9024,18 @@ impl MictraceApp {
                             egui::Color32::from_rgba_unmultiplied(120, 170, 255, 35),
                         );
                     }
+
+                    ui.add_space(lane_gap);
+
+                    // RF lane (TODO M5.4) — identical painting to server
+                    // mode's own, fed from `rf_history` (already sourced
+                    // from `ClientSession::network_telemetry` above,
+                    // spec/05 §5.2's client-mode parity).
+                    let (rf_rect, _rf_response) = ui.allocate_exact_size(
+                        egui::vec2(total_size.x, rf_lane_height),
+                        egui::Sense::hover(),
+                    );
+                    paint_rf_lane(ui.painter(), rf_rect, &rf_history, window_secs);
 
                     timeline_drag
                         .lock()
@@ -6279,6 +9269,10 @@ impl eframe::App for MictraceApp {
                 crate::native_menu::FileMenuAction::About => self.show_about = true,
             }
         }
+        // `mic_check_mode` remaps Space/`a`/Escape while the Mic Check
+        // overlay is up (spec/05 §5.6's keyboard, TODO M5.10) — read before
+        // the `ctx.input` closure since `self` can't be borrowed inside it.
+        let mic_check_mode = self.mic_check_mode;
         ctx.input(|i| {
             for event in &i.events {
                 if let egui::Event::Key {
@@ -6288,7 +9282,7 @@ impl eframe::App for MictraceApp {
                     ..
                 } = event
                 {
-                    if let Some(cmd) = command_for_key(*key, *modifiers) {
+                    if let Some(cmd) = command_for_key(*key, *modifiers, mic_check_mode) {
                         // Deferred: mutating self inside `ctx.input` would double-borrow.
                         self.pending_command = Some(cmd);
                     }
@@ -6358,6 +9352,9 @@ impl eframe::App for MictraceApp {
         // Settings→Network's Revoke/permission-edit/Cancel-pending clicks
         // (see `pending_network_actions`'s doc comment).
         self.apply_pending_network_actions();
+        // Settings→Telemetry's add/edit/remove-source and set-binding
+        // clicks (see `pending_telemetry_actions`'s doc comment).
+        self.apply_pending_telemetry_actions();
         // The Connect window's Connect/SubmitPairingCode/Disconnect clicks
         // (see `pending_connect_actions`'s doc comment).
         self.apply_pending_connect_actions();
@@ -6394,6 +9391,22 @@ impl eframe::App for MictraceApp {
         // this function (Settings/Diagnostics/Connect-window viewports,
         // keyboard handling) stays shared between both modes.
         let client_mode = self.client_mode_active();
+        // Snapshotted exactly once per frame here (`telemetry_now`'s own
+        // field doc comment on the snapshot-once discipline this restores)
+        // — the cards below, the Timeline RF history feed
+        // (`show_waveform_windows`/`show_network_waveform_window`), and
+        // Settings→Telemetry's live probe all read this same frame's value
+        // instead of each locking+cloning the active holder separately.
+        self.telemetry_now = self.snapshot_active_telemetry();
+        // spec/08 §8.6, spec/05 §5.8/§5.3, TODO M5.14: the `[Contribute…]`
+        // dialog is a plain `egui::Window`, not docked into `ui` like the
+        // alerts panel's `egui::Panel` below — rendered once per frame
+        // regardless of client/server mode (`render_contribute_dialog`
+        // itself is a no-op unless a session actually opened it, and
+        // opening it is server-mode-only, see `alerts_panel::AlertRowVm::
+        // contribute_allowed`'s doc comment).
+        let contribute_dialog_ctx = ui.ctx().clone();
+        self.render_contribute_dialog(&contribute_dialog_ctx);
         // Docked before the central panel so it claims its slice of `ui`
         // first (spec/05 §5.1's sidebar is part of the Main Window, not a
         // separate viewport — see `render_alerts_panel`'s doc comment).
@@ -6430,6 +9443,21 @@ impl eframe::App for MictraceApp {
                     )
                 })
                 .unwrap_or((None, 48_000));
+            // Server mode's card telemetry rows come off `LatestTelemetry`
+            // (`AudioSession`'s own field); client mode joins the same wire
+            // `TelemetryUpdate` shape from `ClientSession::network_telemetry`
+            // (spec/05 §5.2's client-mode card parity, extended to
+            // telemetry — `viewmodel::join_channel_telemetry`'s doc
+            // comment). Both read `self.telemetry_now`, this frame's
+            // already-snapshotted active holder, rather than re-snapshotting
+            // it themselves.
+            // Groups (spec/04 §4.1, TODO M5.9) are wire-synced (unlike
+            // Snapshots), so a client's own mirror already has them — group
+            // colors render identically in both modes.
+            let network_groups = mirror
+                .as_ref()
+                .map(|m| m.snapshot.groups.clone())
+                .unwrap_or_default();
             let cards = build_network_channel_cards(
                 &channels,
                 meters.as_ref(),
@@ -6437,6 +9465,8 @@ impl eframe::App for MictraceApp {
                 sample_rate,
                 &self.selection,
                 &alert_tints,
+                &self.telemetry_now,
+                &network_groups,
             );
             (alert_badge, cards)
         } else {
@@ -6445,12 +9475,41 @@ impl eframe::App for MictraceApp {
                 .as_ref()
                 .map(|a| a.meters.snapshot())
                 .unwrap_or_default();
+            // Groups panel (spec/05 §5.1, TODO M5.9) — server-mode-only,
+            // same "management surface, not just display" scope cut
+            // `mic_asset_view`'s M5.8 doc comment already established
+            // (create/rename/color/membership/reorder/snapshot save-recall
+            // all mutate through `dispatch_command`, which only a server-
+            // mode instance's own UI reaches directly here — a client would
+            // need its own `Command` round trip, not built yet). Docked
+            // before the alerts panel so both claim their slice of `ui`
+            // before the central grid panel, same ordering rationale
+            // `render_alerts_panel`'s own doc comment gives.
+            self.render_groups_panel(ui);
+            // Notebook panel (spec/05 §5.1/§5.7, TODO M5.11) — unlike Groups,
+            // available in both modes (`render_notebook_panel`'s own doc
+            // comment), docked the same "before the central grid panel"
+            // ordering as Groups/Alerts.
+            self.render_notebook_panel(ui);
+            // Actor-edit modal (spec/05 §5.2's card context menu "Edit
+            // actor…", TODO M5.11) — renders as an ordinary `egui::Window`
+            // over the main viewport, not a deferred viewport, so it can
+            // call `&mut self` methods directly on Save/Cancel.
+            self.render_actor_edit_modal(&ctx);
             let open_alerts = self.render_alerts_panel(ui);
             let alert_badge = alerts_panel::badge_count(open_alerts.iter());
             let alert_tints = alerts_panel::card_tints(open_alerts.iter());
             let cards = {
                 let channels_guard = self.channels.lock().unwrap_or_else(|p| p.into_inner());
-                build_channel_cards(&channels_guard, &meters, &self.selection, &alert_tints)
+                let groups_guard = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+                build_channel_cards(
+                    &channels_guard,
+                    &meters,
+                    &self.selection,
+                    &alert_tints,
+                    &self.telemetry_now,
+                    &groups_guard,
+                )
             };
             (alert_badge, cards)
         };
@@ -6568,6 +9627,40 @@ impl eframe::App for MictraceApp {
                 if ui.button(connect_label).clicked() {
                     self.show_connect_window = !self.show_connect_window;
                 }
+                // Groups sidebar toggle (spec/05 §5.1, TODO M5.9) —
+                // server-mode-only, same disabled-not-hidden convention as
+                // the Patch Editor button above.
+                if ui
+                    .add_enabled(!client_mode, egui::Button::new("Groups"))
+                    .on_disabled_hover_text("Server-mode only.")
+                    .clicked()
+                {
+                    self.show_groups_panel = !self.show_groups_panel;
+                }
+                // Mic Check mode toggle (spec/05 §5.6, TODO M5.10) —
+                // available in **both** modes (spec/04 §4.2: "Any client
+                // with `mark` permission can check"; spec/05 §5.6's "two
+                // people can split the stage" is exactly a client doing
+                // this). Fill color carries the active-mode state, same
+                // font-coverage-safe convention as the Solo toggle.
+                {
+                    let mic_check_button =
+                        egui::Button::new("Mic check").fill(if self.mic_check_mode {
+                            egui::Color32::from_rgb(46, 139, 60)
+                        } else {
+                            ui.visuals().widgets.inactive.bg_fill
+                        });
+                    if ui
+                        .add(mic_check_button)
+                        .on_hover_text(
+                            "Mic check mode (spec 5.6): cards become tri-state check buttons. \
+                             Arrows move focus, Space = check, A = attention, Esc = done.",
+                        )
+                        .clicked()
+                    {
+                        self.mic_check_mode = !self.mic_check_mode;
+                    }
+                }
                 // Sidebar tab toggle + badge count (spec/05 §5.8). Fill
                 // color carries the "has active alerts" state rather than an
                 // appended glyph — same font-coverage-safe convention the
@@ -6584,6 +9677,12 @@ impl eframe::App for MictraceApp {
                 });
                 if ui.add(alerts_button).clicked() {
                     self.show_alerts_panel = !self.show_alerts_panel;
+                }
+                // Notebook sidebar toggle (spec/05 §5.1/§5.7, TODO M5.11) —
+                // available in both modes, unlike Groups above (`render_
+                // notebook_panel`'s own doc comment).
+                if ui.button("Notebook").clicked() {
+                    self.show_notebook_panel = !self.show_notebook_panel;
                 }
                 // Transport-strip mini LTC (spec/05 §5.5) — the always-
                 // visible strip itself was moved off the main screen by
@@ -6689,34 +9788,60 @@ impl eframe::App for MictraceApp {
 
             ui.separator();
 
-            ui.label("Channel grid");
-            egui::ScrollArea::vertical()
-                .id_salt("channel-grid")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    // Flex-wrap layout (CSS-grid-style "auto-fill"): as many
-                    // square cards as fit the panel's width per row, with
-                    // overflow spilling to the next row — instead of a
-                    // fixed column count that ran cards off the right edge
-                    // of the panel with no horizontal scroll to recover them.
-                    // `ScrollArea` defaults to shrinking its width to fit
-                    // its content on the non-scrolling axis, which left
-                    // `horizontal_wrapped` with no bounded width to wrap
-                    // against (it just grew to fit however wide the
-                    // unwrapped row of cards wanted to be) — pinning the
-                    // width to the panel's available width here is what
-                    // actually makes wrapping kick in.
-                    ui.set_width(ui.available_width());
-                    ui.horizontal_wrapped(|ui| {
-                        for card in cards.iter() {
-                            if client_mode {
-                                self.show_network_card(ui, card);
-                            } else {
-                                self.show_card(ui, card);
+            // Mic Check mode (spec/05 §5.6, TODO M5.10): the modal overlay
+            // over the grid (spec/05 §5.1's "Mic Check Overlay") — while
+            // active, the grid area renders the big tri-state buttons +
+            // progress header instead of the channel cards ("dims
+            // non-essential chrome and turns every card into a big
+            // tri-state button"). Identical in both modes: the VM builds
+            // from `mic_check_channels()`/`mic_check_groups()`'s per-mode
+            // resolution, and every action routes through the mode-aware
+            // mic-check chokepoint.
+            if self.mic_check_mode {
+                let vm = {
+                    let channels = self.mic_check_channels();
+                    let groups = self.mic_check_groups();
+                    let focused = if channels.is_empty() {
+                        0
+                    } else {
+                        self.focused_index % channels.len()
+                    };
+                    mic_check_view::build_mic_check_vm(&channels, &groups, focused)
+                };
+                let actions = mic_check_view::show(ui, &vm);
+                for action in actions {
+                    self.apply_mic_check_action(action);
+                }
+            } else {
+                ui.label("Channel grid");
+                egui::ScrollArea::vertical()
+                    .id_salt("channel-grid")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        // Flex-wrap layout (CSS-grid-style "auto-fill"): as many
+                        // square cards as fit the panel's width per row, with
+                        // overflow spilling to the next row — instead of a
+                        // fixed column count that ran cards off the right edge
+                        // of the panel with no horizontal scroll to recover them.
+                        // `ScrollArea` defaults to shrinking its width to fit
+                        // its content on the non-scrolling axis, which left
+                        // `horizontal_wrapped` with no bounded width to wrap
+                        // against (it just grew to fit however wide the
+                        // unwrapped row of cards wanted to be) — pinning the
+                        // width to the panel's available width here is what
+                        // actually makes wrapping kick in.
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            for card in cards.iter() {
+                                if client_mode {
+                                    self.show_network_card(ui, card);
+                                } else {
+                                    self.show_card(ui, card);
+                                }
                             }
-                        }
+                        });
                     });
-                });
+            }
         });
 
         if self.show_patch_editor {
@@ -6811,6 +9936,7 @@ impl eframe::App for MictraceApp {
             let audio_settings = self.audio_settings.clone();
             let alert_sound_settings = self.alert_sound_settings.clone();
             let alert_thresholds = self.alert_thresholds.clone();
+            let appearance_settings = self.appearance_settings.clone();
             let audio_running = self.audio.is_some();
             let pending = self.pending_ui_commands.clone();
             // Settings→Network's three data sources (spec/05 §5.9,
@@ -6838,6 +9964,36 @@ impl eframe::App for MictraceApp {
             // while Settings is sitting open.
             let interfaces = mictrace_server::net::interfaces::enumerate_interfaces();
             let pending_network_actions = self.pending_network_actions.clone();
+            // Settings→Telemetry's data sources (spec/05 §5.9, TODO M5.4):
+            // sources/bindings/channels are project config, always
+            // available; the live probe reads `self.telemetry_now` — this
+            // frame's already-snapshotted active holder (server mode's
+            // `AudioSession::latest_telemetry`, client mode's
+            // `ClientSession::network_telemetry`, `snapshot_active_
+            // telemetry`'s own doc comment), same source the channel-grid
+            // cards and Timeline RF history feed read this frame — rather
+            // than only ever reading server mode's holder (which read empty
+            // — never fake data — in client mode, `LatestTelemetry::
+            // default()`'s own "reads empty" contract, just never the
+            // *right* holder there).
+            let telemetry_sources = self
+                .telemetry_sources
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            let telemetry_bindings = self
+                .bindings
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            let telemetry_channels = self
+                .channels
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            let telemetry_probe = self.telemetry_now.clone();
+            let telemetry_source_form = self.telemetry_source_form.clone();
+            let pending_telemetry_actions = self.pending_telemetry_actions.clone();
             let window_sizes = self.window_sizes.clone();
             let initial_size = window_sizes
                 .lock()
@@ -6877,6 +10033,12 @@ impl eframe::App for MictraceApp {
                             .id_salt("settings-scroll")
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
+                                let mut appearance_guard = appearance_settings
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner());
+                                settings::show_appearance(ui, &mut appearance_guard);
+                                drop(appearance_guard);
+                                ui.separator();
                                 let mut guard =
                                     audio_settings.lock().unwrap_or_else(|p| p.into_inner());
                                 settings::show(ui, &devices, &mut guard, audio_running);
@@ -6918,6 +10080,30 @@ impl eframe::App for MictraceApp {
                                     // the main window, same convention as
                                     // every other deferred-viewport click
                                     // queued here.
+                                    ctx.request_repaint_of(egui::ViewportId::ROOT);
+                                }
+                                ui.separator();
+                                let mut form_guard = telemetry_source_form
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner());
+                                let telemetry_actions = telemetry_settings::show(
+                                    ui,
+                                    &telemetry_sources,
+                                    &telemetry_bindings,
+                                    &telemetry_channels,
+                                    &telemetry_probe,
+                                    &mut form_guard,
+                                );
+                                drop(form_guard);
+                                if !telemetry_actions.is_empty() {
+                                    pending_telemetry_actions
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .extend(telemetry_actions);
+                                    // Applied next `ui()` pass
+                                    // (`apply_pending_telemetry_actions`),
+                                    // same convention as the network
+                                    // actions above.
                                     ctx.request_repaint_of(egui::ViewportId::ROOT);
                                 }
                             });
@@ -7111,6 +10297,111 @@ impl eframe::App for MictraceApp {
         // (spec/05 §5.2, M3.16 — see `show_card`); opening a different
         // channel's window replaces it rather than stacking another one.
         self.show_waveform_windows(&ctx);
+
+        // Mic-asset history view (spec/05 §5.3, M5.8) — opened by clicking
+        // the Timeline header's chip (`mic_asset_view::show_chip`). Server-
+        // mode only: nothing in client mode ever sets `mic_history_open`
+        // (`show_network_waveform_window`'s own doc comment on why the chip
+        // that opens this is hidden there).
+        if let Some(asset_id) = self.mic_history_open {
+            let asset: Option<MicAsset> = self
+                .mic_inventory
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(asset_id)
+                .cloned();
+            match asset {
+                Some(asset) => {
+                    let today = Date::today();
+                    let incidents = self
+                        .audio
+                        .as_ref()
+                        .map(|session| {
+                            mic_asset_view::asset_incidents(&session.marked_events, asset_id)
+                        })
+                        .unwrap_or_default();
+                    let marked_dates = self
+                        .audio
+                        .as_ref()
+                        .map(|session| {
+                            mic_asset_view::resolve_incident_dates(
+                                &session.marked_events,
+                                asset_id,
+                                today,
+                            )
+                        })
+                        .unwrap_or_default();
+                    let advisories = evaluate_maintenance_advisories(
+                        &asset,
+                        &marked_dates,
+                        IncidentRule::default(),
+                    );
+                    let channel_names: HashMap<u16, String> = self
+                        .channels
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .iter()
+                        .map(|c| (c.id, c.name.clone()))
+                        .collect();
+                    let pending = self.pending_ui_commands.clone();
+                    let window_sizes = self.window_sizes.clone();
+                    let initial_size = window_sizes
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .mic_history;
+                    ctx.show_viewport_deferred(
+                        egui::ViewportId::from_hash_of(("mic-history", asset_id)),
+                        egui::ViewportBuilder::default()
+                            .with_title(format!("{} — mic history", asset.label))
+                            .with_inner_size(initial_size),
+                        move |ui, _class| {
+                            let ctx = ui.ctx().clone();
+                            if let Some(rect) = ctx.input(|i| i.viewport().inner_rect) {
+                                window_sizes
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .mic_history = rect.size();
+                            }
+                            // The OS close button only requests this
+                            // viewport close; it doesn't touch
+                            // `mic_history_open`, so without this the
+                            // viewport would just get recreated next frame.
+                            // Queued like every other click here since the
+                            // closure can't call `&mut self` methods
+                            // directly.
+                            if ctx.input(|i| i.viewport().close_requested()) {
+                                pending
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .push(UiCommand::CloseMicHistory);
+                                ctx.request_repaint_of(egui::ViewportId::ROOT);
+                            }
+                            egui::CentralPanel::default().show(ui, |ui| {
+                                mic_asset_view::show_history(
+                                    ui,
+                                    &asset,
+                                    &incidents,
+                                    &advisories,
+                                    |channel| {
+                                        channel_names
+                                            .get(&channel)
+                                            .cloned()
+                                            .unwrap_or_else(|| format!("Ch {}", channel + 1))
+                                    },
+                                );
+                            });
+                        },
+                    );
+                }
+                None => {
+                    // Deleted out from under an open view (no delete UI
+                    // exists yet, but this stays total rather than
+                    // assuming) — nothing to show; clear the flag so this
+                    // doesn't retry every frame.
+                    self.mic_history_open = None;
+                }
+            }
+        }
 
         if self.show_about {
             let pending = self.pending_ui_commands.clone();
@@ -7546,6 +10837,183 @@ mod tests {
     fn buffer_frames_label_distinguishes_known_from_device_default() {
         assert_eq!(buffer_frames_label(Some(240)), "240 frames");
         assert_eq!(buffer_frames_label(None), "device default");
+    }
+
+    // --- paint_rf_lane's window-cull + gap-segmented polyline ---------------
+
+    fn sample_at(at: Instant, rf_a_dbm: Option<i16>) -> TelemetrySample {
+        TelemetrySample {
+            at,
+            rf_a_dbm,
+            rf_b_dbm: None,
+            quality: None,
+        }
+    }
+
+    #[test]
+    fn rf_samples_in_window_culls_entries_older_than_the_window_entirely() {
+        let t0 = Instant::now();
+        let history = vec![
+            sample_at(t0, Some(-50)),
+            sample_at(t0 + Duration::from_secs(1), Some(-51)),
+            sample_at(t0 + Duration::from_secs(2), Some(-52)),
+            sample_at(t0 + Duration::from_secs(3), Some(-53)),
+        ];
+        // "now" lands exactly on the last sample; a 500 ms window keeps only
+        // that one (the others are 1-3 s old).
+        let now = t0 + Duration::from_secs(3);
+        let visible = rf_samples_in_window(&history, now, Duration::from_millis(500));
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].rf_a_dbm, Some(-53));
+    }
+
+    #[test]
+    fn rf_samples_in_window_keeps_everything_when_the_window_covers_all_of_it() {
+        let t0 = Instant::now();
+        let history = vec![sample_at(t0, Some(-50)), sample_at(t0, Some(-51))];
+        let visible = rf_samples_in_window(&history, t0, Duration::from_secs(300));
+        assert_eq!(visible.len(), 2);
+    }
+
+    #[test]
+    fn rf_line_segments_joins_a_contiguous_run_into_one_segment() {
+        let t0 = Instant::now();
+        let history = vec![
+            sample_at(t0, Some(-50)),
+            sample_at(t0, Some(-51)),
+            sample_at(t0, Some(-52)),
+        ];
+        let segments = rf_line_segments(&history, |s| s.rf_a_dbm, |_| 0.0, f32::from);
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].len(), 3);
+    }
+
+    #[test]
+    fn rf_line_segments_breaks_into_a_new_segment_across_a_missing_reading() {
+        let t0 = Instant::now();
+        let history = vec![
+            sample_at(t0, Some(-50)),
+            sample_at(t0, Some(-51)),
+            sample_at(t0, None), // a real gap: the receiver reported nothing this tick
+            sample_at(t0, Some(-52)),
+            sample_at(t0, Some(-53)),
+        ];
+        let segments = rf_line_segments(&history, |s| s.rf_a_dbm, |_| 0.0, f32::from);
+        assert_eq!(
+            segments.len(),
+            2,
+            "a missing reading must never bridge into one connected line"
+        );
+        assert_eq!(segments[0].len(), 2);
+        assert_eq!(segments[1].len(), 2);
+    }
+
+    #[test]
+    fn rf_line_segments_drops_a_lone_point_stranded_by_gaps_on_both_sides() {
+        let t0 = Instant::now();
+        let history = vec![
+            sample_at(t0, None),
+            sample_at(t0, Some(-50)),
+            sample_at(t0, None),
+        ];
+        let segments = rf_line_segments(&history, |s| s.rf_a_dbm, |_| 0.0, f32::from);
+        assert!(
+            segments.is_empty(),
+            "a single isolated point has nothing to draw a line between"
+        );
+    }
+
+    // --- telemetry_reading_for_channel (evaluate_alerts' telemetry join,
+    // spec/04 §4.5, TODO M5.5) -----------------------------------------
+
+    fn telemetry_update(
+        channel: Option<u16>,
+        battery: Option<u8>,
+    ) -> mictrace_proto::TelemetryUpdate {
+        mictrace_proto::TelemetryUpdate::new(
+            "mock:demo".into(),
+            0,
+            channel,
+            battery,
+            Some(-40),
+            Some(-40),
+            Some(5),
+            true,
+        )
+    }
+
+    #[test]
+    fn telemetry_reading_for_channel_finds_the_bound_update() {
+        let updates = vec![
+            telemetry_update(Some(1), Some(80)),
+            telemetry_update(Some(2), Some(15)),
+        ];
+        let reading = telemetry_reading_for_channel(&updates, 2).expect("channel 2 is bound");
+        assert_eq!(reading.battery, Some(15));
+        assert_eq!(reading.rf_a_dbm, Some(-40));
+        assert!(reading.carrier);
+    }
+
+    #[test]
+    fn telemetry_reading_for_channel_is_none_for_an_unbound_or_missing_channel() {
+        let updates = vec![
+            telemetry_update(None, Some(80)), // reported, but not bound to any channel
+            telemetry_update(Some(1), Some(80)),
+        ];
+        // Channel 3 has no entry at all.
+        assert!(telemetry_reading_for_channel(&updates, 3).is_none());
+        // The one entry that IS present but unbound (`channel: None`) must
+        // never be mistaken for channel 3's (or anyone's) reading.
+        assert!(telemetry_reading_for_channel(&[telemetry_update(None, Some(80))], 3).is_none());
+    }
+
+    // --- telemetry_history must not survive a project/session swap ---------
+
+    fn stub_telemetry_history() -> HashMap<u32, TelemetryHistory> {
+        let mut history = HashMap::new();
+        let mut ring = TelemetryHistory::default();
+        ring.push_if_due(Instant::now(), Some(-45), Some(-48), Some(4));
+        history.insert(0, ring);
+        history
+    }
+
+    #[test]
+    fn new_show_clears_the_telemetry_history_ring() {
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        app.telemetry_history = stub_telemetry_history();
+        app.new_show();
+        assert!(
+            app.telemetry_history.is_empty(),
+            "File > New must not let a previous show's RF history bleed into the new one"
+        );
+    }
+
+    #[test]
+    fn apply_show_file_clears_the_telemetry_history_ring() {
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        app.telemetry_history = stub_telemetry_history();
+        app.apply_show_file(app.build_show_file());
+        assert!(
+            app.telemetry_history.is_empty(),
+            "File > Open must not let the previously-loaded show's RF history bleed into the \
+             newly-opened one"
+        );
+    }
+
+    #[test]
+    fn disconnect_action_clears_the_telemetry_history_ring() {
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        app.telemetry_history = stub_telemetry_history();
+        app.pending_connect_actions
+            .lock()
+            .unwrap()
+            .push(crate::connect_window::ConnectAction::Disconnect);
+        app.apply_pending_connect_actions();
+        assert!(
+            app.telemetry_history.is_empty(),
+            "an operator disconnect must not let the old rig's RF history bleed into whatever \
+             connects next"
+        );
     }
 
     // --- TODO M4.15: client-mode replay-export WAV bytes -------------------
@@ -8175,6 +11643,7 @@ mod tests {
                 clip: false,
             }),
             fd_score: None,
+            telemetry: None,
         };
         let fired = engine.evaluate(&reading);
         assert_eq!(fired.len(), 1, "test setup must fire exactly one alert");
@@ -8268,10 +11737,16 @@ mod tests {
             ChannelEntry {
                 id: 1,
                 name: "Ch 1".into(),
+                mic_link: None,
+                mic_check: Default::default(),
+                actor: None,
             },
             ChannelEntry {
                 id: 2,
                 name: "Ch 2".into(),
+                mic_link: None,
+                mic_check: Default::default(),
+                actor: None,
             },
         ];
         let snapshot = apply_edit_channel(
@@ -8291,6 +11766,9 @@ mod tests {
         let mut channels = vec![ChannelEntry {
             id: 1,
             name: "Ch 1".into(),
+            mic_link: None,
+            mic_check: Default::default(),
+            actor: None,
         }];
         assert!(apply_edit_channel(
             &mut channels,
@@ -8305,6 +11783,9 @@ mod tests {
         let mut channels = vec![ChannelEntry {
             id: 1,
             name: "Ch 1".into(),
+            mic_link: None,
+            mic_check: Default::default(),
+            actor: None,
         }];
         assert!(
             apply_edit_channel(&mut channels, 1, mictrace_proto::ChannelPatch::new(None)).is_none()
@@ -8330,6 +11811,7 @@ mod tests {
             0..1_000,
             Some(mictrace_core::marked_events::FaultClass::Moisture),
             "tech1".to_string(),
+            &HashMap::new(),
         )
         .expect("a covered range must sample successfully");
 
@@ -8343,6 +11825,39 @@ mod tests {
         );
         assert_eq!(marked_events[0].author, "tech1");
         assert!(!marked_events[0].features.samples.is_empty());
+    }
+
+    /// M5.8's fix: before this, `dispatch_mark_fault` always passed an empty
+    /// map, so `MarkedEvent::mic` was silently `None` forever regardless of
+    /// the channel's actual `mic_link` — which would have made the mic-asset
+    /// history view's incident list (spec/05 §5.3) permanently empty. Pins
+    /// that `apply_mark_fault` now actually resolves `mic` from whatever
+    /// snapshot it's handed.
+    #[test]
+    fn apply_mark_fault_resolves_mic_from_the_supplied_link_snapshot() {
+        let (mut writer, handle) = ReplayWriter::create_with_capacity(48_000, 1_000)
+            .unwrap_or_else(|e| panic!("create ring: {e}"));
+        writer.append(&[0.5_f32; 1_000]);
+        let store = ReplayStore(vec![Some(handle)]);
+        let mut marked_events = Vec::new();
+        let mut next_id = 1u64;
+        let mut mic_links = HashMap::new();
+        mic_links.insert(0u16, 7u32);
+
+        let event = apply_mark_fault(
+            &store,
+            &mut marked_events,
+            &mut next_id,
+            500,
+            0,
+            0..1_000,
+            None,
+            "tech1".to_string(),
+            &mic_links,
+        )
+        .expect("a covered range must sample successfully");
+
+        assert_eq!(event.mic, Some(7));
     }
 
     #[test]
@@ -8360,11 +11875,120 @@ mod tests {
             0..100,
             None,
             "tech1".to_string(),
+            &HashMap::new(),
         );
 
         assert!(result.is_err());
         assert!(marked_events.is_empty());
         assert_eq!(next_id, 1, "the counter must not advance on failure");
+    }
+
+    // --- apply_mic_link_action (spec/04 §4.7, spec/05 §5.3, M5.8) ---
+
+    #[test]
+    fn apply_mic_link_action_links_an_unlinked_channel_to_an_existing_asset() {
+        let mut channels = vec![ChannelEntry {
+            id: 1,
+            name: "Lav 12".into(),
+            mic_link: None,
+            mic_check: Default::default(),
+            actor: None,
+        }];
+        let mut inventory = MicInventory::default();
+        let id = inventory.add("H-14", "DPA 4061");
+
+        let note = apply_mic_link_action(&mut channels, &mut inventory, 1, MicLinkAction::Link(id))
+            .expect("channel 1 exists");
+
+        assert_eq!(channels[0].mic_link, Some(id));
+        assert!(note.contains("linked to H-14"), "note was: {note}");
+    }
+
+    #[test]
+    fn apply_mic_link_action_unlink_clears_the_field_and_notes_it() {
+        let mut inventory = MicInventory::default();
+        let id = inventory.add("H-14", "DPA 4061");
+        let mut channels = vec![ChannelEntry {
+            id: 1,
+            name: "Lav 12".into(),
+            mic_link: Some(id),
+            mic_check: Default::default(),
+            actor: None,
+        }];
+
+        let note = apply_mic_link_action(&mut channels, &mut inventory, 1, MicLinkAction::Unlink)
+            .expect("channel 1 exists");
+
+        assert_eq!(channels[0].mic_link, None);
+        assert!(note.contains("unlinked"), "note was: {note}");
+    }
+
+    #[test]
+    fn apply_mic_link_action_create_and_link_adds_a_fresh_asset() {
+        let mut channels = vec![ChannelEntry {
+            id: 1,
+            name: "Lav 12".into(),
+            mic_link: None,
+            mic_check: Default::default(),
+            actor: None,
+        }];
+        let mut inventory = MicInventory::default();
+
+        let note = apply_mic_link_action(
+            &mut channels,
+            &mut inventory,
+            1,
+            MicLinkAction::CreateAndLink {
+                label: "H-99".into(),
+                kind: "Sanken COS-11".into(),
+            },
+        )
+        .expect("channel 1 exists");
+
+        let linked_id = channels[0]
+            .mic_link
+            .expect("must have linked the new asset");
+        assert_eq!(inventory.get(linked_id).unwrap().label, "H-99");
+        assert_eq!(inventory.get(linked_id).unwrap().kind, "Sanken COS-11");
+        assert!(note.contains("linked to H-99"), "note was: {note}");
+    }
+
+    #[test]
+    fn apply_mic_link_action_swap_notes_the_transition_between_two_linked_assets() {
+        let mut inventory = MicInventory::default();
+        let old_id = inventory.add("H-14", "DPA 4061");
+        let new_id = inventory.add("H-15", "DPA 4061");
+        let mut channels = vec![ChannelEntry {
+            id: 1,
+            name: "Lav 12".into(),
+            mic_link: Some(old_id),
+            mic_check: Default::default(),
+            actor: None,
+        }];
+
+        let note = apply_mic_link_action(
+            &mut channels,
+            &mut inventory,
+            1,
+            MicLinkAction::Link(new_id),
+        )
+        .expect("channel 1 exists");
+
+        assert_eq!(channels[0].mic_link, Some(new_id));
+        assert!(
+            note.contains("swapped from H-14 to H-15"),
+            "note was: {note}"
+        );
+    }
+
+    #[test]
+    fn apply_mic_link_action_returns_none_for_an_unknown_channel() {
+        let mut channels: Vec<ChannelEntry> = Vec::new();
+        let mut inventory = MicInventory::default();
+        assert!(
+            apply_mic_link_action(&mut channels, &mut inventory, 1, MicLinkAction::Unlink)
+                .is_none()
+        );
     }
 
     /// The alerts panel's Ack/Dismiss/"Ack all" click handlers construct
@@ -8407,20 +12031,15 @@ mod tests {
 
     /// Commands that decode fine but have no landing logic yet from a
     /// `Server` origin (spec/04 §4.6, TODO M4.5's design note:
-    /// `SetMicCheck`/`AddNote`/`RecallSnapshot`, plus `RequestReplay`'s own
+    /// `AddNote`/`RecallSnapshot`, plus `RequestReplay`'s own
     /// documented `Server`-origin no-op, TODO M4.15's
     /// `dispatch_request_replay` doc comment) must be pure no-ops -- logged,
-    /// never a panic, nothing queued or mutated.
+    /// never a panic, nothing queued or mutated. (`SetMicCheck` left this
+    /// list at M5.10 — it applies for real now, covered by its own
+    /// dispatch tests below.)
     #[test]
     fn dispatch_command_ignores_not_yet_implemented_commands_without_panicking() {
         let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
-        app.dispatch_command(
-            CommandOrigin::Server,
-            mictrace_proto::Command::SetMicCheck {
-                channel: 1,
-                state: mictrace_proto::CheckState::Unchecked,
-            },
-        );
         app.dispatch_command(
             CommandOrigin::Server,
             mictrace_proto::Command::AddNote {
@@ -8494,6 +12113,120 @@ mod tests {
         );
         let channels = app.channels.lock().unwrap_or_else(|p| p.into_inner());
         assert_eq!(channels[0].name, "Renamed by operator");
+    }
+
+    /// `Command::SetMicCheck` from the server's own UI (spec/04 §4.2/§4.6,
+    /// TODO M5.10): applies to the live project channels through the one
+    /// dispatch chokepoint, re-stamping `Checked`'s `by` with the resolved
+    /// origin name (the local operator here) rather than trusting the
+    /// command's own claimed value.
+    #[test]
+    fn dispatch_set_mic_check_applies_and_stamps_the_resolved_actor() {
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        app.dispatch_command(
+            CommandOrigin::Server,
+            mictrace_proto::Command::SetMicCheck {
+                channel: 0,
+                state: mictrace_proto::CheckState::Checked {
+                    by: "Spoofed".into(),
+                    at: 42,
+                },
+            },
+        );
+        let channels = app.channels.lock().unwrap_or_else(|p| p.into_inner());
+        match &channels[0].mic_check {
+            mictrace_core::mic_check::CheckState::Checked { by, .. } => {
+                assert_eq!(by, alerts_panel::LOCAL_OPERATOR);
+            }
+            other => panic!("expected Checked, got {other:?}"),
+        }
+    }
+
+    /// `Command::ResetMicCheck` (spec/04 §4.2's "Start mic check", spec/05
+    /// §5.6's [Reset all]): every channel back to `Unchecked`, and the
+    /// completion-note edge detector re-armed.
+    #[test]
+    fn dispatch_reset_mic_check_all_resets_every_channel() {
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        app.dispatch_command(
+            CommandOrigin::Server,
+            mictrace_proto::Command::SetMicCheck {
+                channel: 0,
+                state: mictrace_proto::CheckState::Attention,
+            },
+        );
+        app.dispatch_command(
+            CommandOrigin::Server,
+            mictrace_proto::Command::ResetMicCheck {
+                scope: mictrace_proto::MicCheckResetScope::All,
+            },
+        );
+        let channels = app.channels.lock().unwrap_or_else(|p| p.into_inner());
+        assert!(channels
+            .iter()
+            .all(|c| c.mic_check == mictrace_core::mic_check::CheckState::Unchecked));
+        assert!(!app.mic_check_was_complete);
+    }
+
+    /// spec/04 §4.2's "Mic check complete 18/18" edge detector: checking
+    /// every channel flips `mic_check_was_complete` exactly at the
+    /// crossing (the auto note fires once there), and a reset re-arms it.
+    #[test]
+    fn mic_check_completion_edge_fires_once_when_the_last_channel_is_checked() {
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let ids: Vec<u16> = {
+            let channels = app.channels.lock().unwrap_or_else(|p| p.into_inner());
+            channels.iter().map(|c| c.id).collect()
+        };
+        assert!(!ids.is_empty(), "the default project must seed channels");
+        for (i, id) in ids.iter().enumerate() {
+            app.dispatch_command(
+                CommandOrigin::Server,
+                mictrace_proto::Command::SetMicCheck {
+                    channel: *id,
+                    state: mictrace_proto::CheckState::Checked {
+                        by: String::new(),
+                        at: 0,
+                    },
+                },
+            );
+            let expected_complete = i + 1 == ids.len();
+            assert_eq!(
+                app.mic_check_was_complete, expected_complete,
+                "complete flag must flip only on the last channel"
+            );
+        }
+        app.dispatch_command(
+            CommandOrigin::Server,
+            mictrace_proto::Command::ResetMicCheck {
+                scope: mictrace_proto::MicCheckResetScope::All,
+            },
+        );
+        assert!(
+            !app.mic_check_was_complete,
+            "a reset must re-arm the completion edge"
+        );
+    }
+
+    /// The `Client`-origin fail-closed mirror for mic check (spec/03 §3.6,
+    /// spec/04 §4.2's "any client with `mark` permission"): with no session
+    /// running, a client's permissions can't be resolved, so `SetMicCheck`
+    /// (mark-gated) must be denied before it ever mutates state.
+    #[test]
+    fn dispatch_command_client_origin_set_mic_check_is_denied_and_does_not_mutate_state() {
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        app.dispatch_command(
+            CommandOrigin::Client(1),
+            mictrace_proto::Command::SetMicCheck {
+                channel: 0,
+                state: mictrace_proto::CheckState::Attention,
+            },
+        );
+        let channels = app.channels.lock().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(
+            channels[0].mic_check,
+            mictrace_core::mic_check::CheckState::Unchecked
+        );
     }
 
     /// The `Client`-origin mirror of the test above: with no session

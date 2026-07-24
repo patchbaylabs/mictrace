@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 use crate::delta::StateDelta;
 use crate::error::ProtoError;
 use crate::types::{
-    AlertEvent, DeniedPermission, LtcFrame, MeterBatch, StateSnapshot, TimelineBatch, WaveformBatch,
+    AlertEvent, DeniedPermission, LtcFrame, MeterBatch, StateSnapshot, TelemetryUpdate,
+    TimelineBatch, WaveformBatch,
 };
 
 /// Server → client (spec/03 §3.3). `Meters`/`Timeline` travel over
@@ -82,6 +83,16 @@ pub enum Event {
     ReplayConfig {
         window_secs: u32,
     },
+    /// Periodic wireless-receiver telemetry (spec/04 §4.5, TODO M5.4): one
+    /// [`TelemetryUpdate`] per receiver channel from one poll tick (1-4 Hz,
+    /// low-volume — sent over the **reliable control stream**, exactly like
+    /// [`Event::Alert`], not as a datagram; the lossy/unordered semantics
+    /// `Meters`/`Timeline`/`Waveform` accept are for high-rate streams,
+    /// which this isn't). Appended at the end of the enum for the same
+    /// in-place-v1-amendment reason [`PairRequired`]'s doc comment explains
+    /// above — no `PROTO_VER` bump, existing variant discriminants and
+    /// golden bytes are untouched.
+    Telemetry(Vec<TelemetryUpdate>),
 }
 
 impl Event {
@@ -115,6 +126,7 @@ mod tests {
                 id: 1,
                 name: "Host".into(),
                 mic_check: CheckState::Unchecked,
+                actor: None,
             }],
             patch: vec![PatchEntry {
                 device_input: 0,
@@ -122,6 +134,10 @@ mod tests {
             }],
             alerts: Vec::new(),
             marked_events: Vec::new(),
+            telemetry_sources: Vec::new(),
+            bindings: Vec::new(),
+            groups: Vec::new(),
+            notebook_entries: Vec::new(),
         }
     }
 
@@ -246,5 +262,31 @@ mod tests {
     #[test]
     fn replay_config_round_trips() {
         assert_round_trips(&Event::ReplayConfig { window_secs: 300 });
+    }
+
+    #[test]
+    fn telemetry_round_trips_with_bound_and_unbound_updates() {
+        assert_round_trips(&Event::Telemetry(vec![
+            crate::types::TelemetryUpdate::new(
+                "mock:demo".into(),
+                0,
+                Some(4),
+                Some(90),
+                Some(-45),
+                Some(-48),
+                Some(5),
+                true,
+            ),
+            crate::types::TelemetryUpdate::new(
+                "mock:demo".into(),
+                1,
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+            ),
+        ]));
     }
 }

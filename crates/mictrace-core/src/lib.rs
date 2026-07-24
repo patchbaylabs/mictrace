@@ -1,13 +1,21 @@
 //! Shared app logic: state model, alert engine, session, patch, groups,
 //! snapshots, notebook (spec/04-data-model.md). No UI deps.
 
+pub mod actor;
 pub mod alerts;
 pub mod diagnosis;
 pub mod diagnostics;
+pub mod groups;
 pub mod marked_events;
+pub mod mic_check;
+pub mod mic_inventory;
+pub mod mtfixture;
+pub mod notebook;
 pub mod patch;
 pub mod project;
+pub mod telemetry_cfg;
 pub mod wire;
+mod zip_store;
 
 pub fn crate_name() -> &'static str {
     env!("CARGO_PKG_NAME")

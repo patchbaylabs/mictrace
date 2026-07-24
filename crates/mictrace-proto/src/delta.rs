@@ -29,7 +29,10 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::ProtoError;
-use crate::types::{AlertEvent, ChannelSnapshot, MarkedEvent, PatchEntry};
+use crate::types::{
+    AlertEvent, ChannelSnapshot, GroupEntry, GroupId, MarkedEvent, NotebookEntry, PatchEntry,
+    ReceiverBindingEntry, TelemetrySourceEntry,
+};
 
 /// Stable numeric tags for [`DeltaPayload`] variants. Never renumber an
 /// existing constant — that would silently reinterpret old bytes on the
@@ -50,18 +53,41 @@ pub mod delta_kind {
     /// even need that excuse — it's a genuinely new, additive `kind`, not a
     /// renumbering).
     pub const STATE_HASH: u16 = 6;
+    /// spec/04 §4.5/§4.6's telemetry-source/binding-table config, TODO
+    /// M5.4: a full-list replace of both, matching `PATCH_CHANGED`'s own
+    /// "the whole table, not per-entry" precedent (`DeltaPayload::
+    /// TelemetryConfigChanged`'s own doc comment) — both lists are small
+    /// enough that per-entry diffing isn't worth the complexity. Purely
+    /// additive, same "old readers already tolerate an unknown `kind`"
+    /// reasoning [`STATE_HASH`]'s own doc comment gives — no `PROTO_VER`
+    /// bump needed.
+    pub const TELEMETRY_CONFIG: u16 = 7;
+    /// spec/04 §4.1's `Group` list (TODO M5.9): a full-list replace, same
+    /// "not worth per-entry diffing" precedent as [`TELEMETRY_CONFIG`] —
+    /// groups are expected to number in the tens at most, not per-channel.
+    /// Purely additive, same reasoning as every constant above — no
+    /// `PROTO_VER` bump needed.
+    pub const GROUPS_CHANGED: u16 = 8;
+    /// spec/04 §4.1's `Notebook` entries (spec/05 §5.7, TODO M5.11): one new
+    /// entry per broadcast, matching [`MARKED_EVENT_ADDED`]'s own "append,
+    /// don't replace" shape — a notebook only ever grows, entries are never
+    /// edited or removed once created. Purely additive, same reasoning as
+    /// every constant above — no `PROTO_VER` bump needed.
+    pub const NOTEBOOK_ENTRY_ADDED: u16 = 9;
 }
 
 /// spec/04 §4.2: "Start mic check" resets channels to `Unchecked`, scoped
-/// to everything or one group. `Group` (spec/04 §4.1) doesn't exist in
-/// `mictrace-core` yet (lands M5.9, matching `mictrace_core::alerts`'s
-/// identical `GroupId`-placeholder deviation note) — v1 only ever sends
-/// `All`; `Group(GroupId)` is a natural non-breaking addition once groups
-/// exist.
+/// to everything or one group (spec/05 §5.6's "[Reset all], [Reset group
+/// ▾]"). `Group(GroupId)` was added at TODO M5.10, once per-channel
+/// mic-check tracking existed to actually reset — purely additive
+/// (`Group` appended after `All`, never renumbering it), same "no
+/// `PROTO_VER` bump" reasoning every other in-place v1 addition in this
+/// module already documents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum MicCheckResetScope {
     All,
+    Group(GroupId),
 }
 
 /// A decoded [`StateDelta`]'s meaning, or [`DeltaPayload::Unknown`] if
@@ -89,6 +115,27 @@ pub enum DeltaPayload {
     /// over its own mirrored state and flags a mismatch rather than trying
     /// to reconcile it in place (v1's remedy is a full reconnect, M4.8).
     StateHash(u64),
+    /// The telemetry-source list and/or receiver-binding table changed
+    /// (spec/04 §4.5/§4.6, TODO M5.4) — a full-list replace of both (see
+    /// [`delta_kind::TELEMETRY_CONFIG`]'s doc comment), sent whenever
+    /// `Command::SetReceiverBinding`/`UpsertTelemetrySource`/
+    /// `RemoveTelemetrySource` is applied.
+    TelemetryConfigChanged {
+        sources: Vec<TelemetrySourceEntry>,
+        bindings: Vec<ReceiverBindingEntry>,
+    },
+    /// The group list changed — created, renamed, recolored, removed,
+    /// membership edited, or member order reordered (spec/04 §4.1, spec/05
+    /// §5.2's drag reorder, TODO M5.9). A full-list replace, same
+    /// [`delta_kind::GROUPS_CHANGED`] "not worth per-entry diffing"
+    /// reasoning [`TelemetryConfigChanged`] already established.
+    GroupsChanged(Vec<GroupEntry>),
+    /// A new Notebook entry (spec/04 §4.1, spec/05 §5.7, TODO M5.11) —
+    /// `Command::AddNote`'s broadcast, plus every auto-note call site
+    /// (`mictrace_core::notebook`'s own doc comment lists all four). An
+    /// append, matching [`MARKED_EVENT_ADDED`](delta_kind::MARKED_EVENT_ADDED)'s
+    /// own "entries are never edited or removed once created" shape.
+    NotebookEntryAdded(NotebookEntry),
     /// A delta kind this build doesn't recognize — skippable, see this
     /// module's doc comment.
     Unknown { kind: u16, payload: Vec<u8> },
@@ -120,6 +167,17 @@ impl StateDelta {
                 (delta_kind::MIC_CHECK_RESET, postcard::to_allocvec(v)?)
             }
             DeltaPayload::StateHash(v) => (delta_kind::STATE_HASH, postcard::to_allocvec(v)?),
+            DeltaPayload::TelemetryConfigChanged { sources, bindings } => (
+                delta_kind::TELEMETRY_CONFIG,
+                postcard::to_allocvec(&(sources, bindings))?,
+            ),
+            DeltaPayload::GroupsChanged(groups) => {
+                (delta_kind::GROUPS_CHANGED, postcard::to_allocvec(groups)?)
+            }
+            DeltaPayload::NotebookEntryAdded(entry) => (
+                delta_kind::NOTEBOOK_ENTRY_ADDED,
+                postcard::to_allocvec(entry)?,
+            ),
             DeltaPayload::Unknown { kind, payload } => (*kind, payload.clone()),
         };
         Ok(Self {
@@ -150,6 +208,17 @@ impl StateDelta {
                 DeltaPayload::MicCheckReset(postcard::from_bytes(&self.payload)?)
             }
             delta_kind::STATE_HASH => DeltaPayload::StateHash(postcard::from_bytes(&self.payload)?),
+            delta_kind::TELEMETRY_CONFIG => {
+                let (sources, bindings): (Vec<TelemetrySourceEntry>, Vec<ReceiverBindingEntry>) =
+                    postcard::from_bytes(&self.payload)?;
+                DeltaPayload::TelemetryConfigChanged { sources, bindings }
+            }
+            delta_kind::GROUPS_CHANGED => {
+                DeltaPayload::GroupsChanged(postcard::from_bytes(&self.payload)?)
+            }
+            delta_kind::NOTEBOOK_ENTRY_ADDED => {
+                DeltaPayload::NotebookEntryAdded(postcard::from_bytes(&self.payload)?)
+            }
             kind => DeltaPayload::Unknown {
                 kind,
                 payload: self.payload.clone(),
@@ -168,6 +237,7 @@ mod tests {
             id: 5,
             name: "Host Mic".into(),
             mic_check: CheckState::Unchecked,
+            actor: None,
         }
     }
 
@@ -198,6 +268,14 @@ mod tests {
     }
 
     #[test]
+    fn mic_check_reset_group_scope_round_trips() {
+        let payload = DeltaPayload::MicCheckReset(MicCheckResetScope::Group(3));
+        let envelope = StateDelta::encode(&payload).expect("encode");
+        assert_eq!(envelope.kind, delta_kind::MIC_CHECK_RESET);
+        assert_eq!(envelope.decode().expect("decode"), payload);
+    }
+
+    #[test]
     fn state_hash_round_trips() {
         let payload = DeltaPayload::StateHash(0xDEAD_BEEF_0BAD_F00D);
         let envelope = StateDelta::encode(&payload).expect("encode");
@@ -223,6 +301,99 @@ mod tests {
                 payload: vec![1, 2, 3, 4, 5],
             }
         );
+    }
+
+    #[test]
+    fn telemetry_config_changed_round_trips() {
+        use crate::types::{ShureSlpFamily, TelemetrySourceKind};
+        let payload = DeltaPayload::TelemetryConfigChanged {
+            sources: vec![TelemetrySourceEntry::new(
+                "shure-slp:10.0.0.5:2202".into(),
+                "Shure ULX-D/QLX-D @ 10.0.0.5:2202".into(),
+                TelemetrySourceKind::ShureSlp {
+                    host: "10.0.0.5".into(),
+                    port: 2202,
+                    family: ShureSlpFamily::UlxQlx,
+                    channels: 4,
+                },
+            )],
+            bindings: vec![ReceiverBindingEntry {
+                channel: 3,
+                source_id: "shure-slp:10.0.0.5:2202".into(),
+                rx_channel: 1,
+            }],
+        };
+        let envelope = StateDelta::encode(&payload).expect("encode");
+        assert_eq!(envelope.kind, delta_kind::TELEMETRY_CONFIG);
+        assert_eq!(envelope.decode().expect("decode"), payload);
+    }
+
+    #[test]
+    fn groups_changed_round_trips() {
+        use crate::types::GroupColor;
+        let payload = DeltaPayload::GroupsChanged(vec![GroupEntry::new(
+            0,
+            "Act 1".into(),
+            GroupColor::new(200, 0, 0, 255),
+            vec![1, 2],
+        )]);
+        let envelope = StateDelta::encode(&payload).expect("encode");
+        assert_eq!(envelope.kind, delta_kind::GROUPS_CHANGED);
+        assert_eq!(envelope.decode().expect("decode"), payload);
+    }
+
+    #[test]
+    fn notebook_entry_added_round_trips() {
+        use crate::types::NoteTarget;
+
+        let payload = DeltaPayload::NotebookEntryAdded(NotebookEntry::new(
+            1,
+            480_000,
+            "Cole".into(),
+            "buzzing on cue 12".into(),
+            vec!["rf".into()],
+            false,
+            NoteTarget::Channel(4),
+            Some(7),
+        ));
+        let envelope = StateDelta::encode(&payload).expect("encode");
+        assert_eq!(envelope.kind, delta_kind::NOTEBOOK_ENTRY_ADDED);
+        assert_eq!(envelope.decode().expect("decode"), payload);
+    }
+
+    #[test]
+    fn notebook_entry_added_round_trips_an_auto_entry() {
+        use crate::types::NoteTarget;
+
+        let payload = DeltaPayload::NotebookEntryAdded(NotebookEntry::new(
+            2,
+            500_000,
+            "mictrace".into(),
+            "Mic check complete 18/18 — 19:42:05".into(),
+            Vec::new(),
+            true,
+            NoteTarget::Show,
+            None,
+        ));
+        let envelope = StateDelta::encode(&payload).expect("encode");
+        assert_eq!(envelope.decode().expect("decode"), payload);
+    }
+
+    #[test]
+    fn groups_changed_round_trips_when_empty() {
+        let payload = DeltaPayload::GroupsChanged(Vec::new());
+        let envelope = StateDelta::encode(&payload).expect("encode");
+        assert_eq!(envelope.decode().expect("decode"), payload);
+    }
+
+    #[test]
+    fn telemetry_config_changed_round_trips_when_empty() {
+        let payload = DeltaPayload::TelemetryConfigChanged {
+            sources: Vec::new(),
+            bindings: Vec::new(),
+        };
+        let envelope = StateDelta::encode(&payload).expect("encode");
+        assert_eq!(envelope.decode().expect("decode"), payload);
     }
 
     /// The envelope itself must also survive a raw postcard round trip

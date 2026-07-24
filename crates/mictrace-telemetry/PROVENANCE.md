@@ -41,22 +41,97 @@ Use the template at the bottom.
 
 ## Integrations
 
-### Sennheiser SSC — _planned (M5.1)_
+### Sennheiser SSC — Sennheiser (implemented M5.3, pending hardware validation)
 
-- **Protocol:** Sennheiser Sound Control Protocol (SSC), OSC/JSON-based.
-- **Source:** Sennheiser's publicly published SSC documentation. _(Fill in exact
-  document title + version when implemented.)_
-- **NDA / TPM:** none used.
-- **Copied code:** none — reimplemented from the public spec.
+- **Module:** src/sennheiser_ssc.rs
+- **Protocol:** Sennheiser Sound Control Protocol (SSC v1), JSON-over-UDP :45,
+  OSC-style hierarchical addressing with `null`-argument getters. Covers two
+  receiver families with genuinely different address trees — modeled as
+  `SscFamily::EwDx` and `SscFamily::Digital6000`:
+  - **EW-DX** (e.g. EW-DX EM 2): numeric RF metering at `/m/rx<n>/{rssi,rsqi,divi}`,
+    numeric transmitter battery percent at `/mates/tx<n>/battery/gauge`, warning
+    arrays at `/rx<n>/warnings` and `/mates/tx<n>/warnings`.
+  - **Digital 6000** (e.g. EM 6000): no numeric RF metering is exposed in the
+    public dev guide at all — only `/rx<n>/active_warnings`, sync state at
+    `/rx<n>/active_status`, and a coarse 4-value transmitter battery bucket at
+    `/rx<n>/skx/battery` (`"100%"`/`"70%"`/`"30%"`/`"low"`).
+- **Source:** two official, first-party Sennheiser developer guides, both freely
+  downloadable with no login/NDA click-through:
+  - *"Sound Control Protocol (SSC) — Developer's guide for EW-DX"* (covers EW-DX
+    EM 2 firmware 1.1.3 and CHG 70N firmware 1.0.6), Sennheiser electronic GmbH &
+    Co. KG, Publ. 03/2023.
+    <https://www.sennheiser.com/globalassets/digizuite/40838-en-ew-dx_sound_control_protocol_03_2023_en.pdf>
+  - *"Sound Control Protocol (SSC) — Developer's guide for Digital 6000"* (covers
+    EM 6000 / L 6000), Sennheiser electronic GmbH & Co. KG, TI 1109 v2.2.
+    <https://www.sennheiser.com/globalassets/digizuite/41931-en-ti_1109_v2.2_sennheiser_sound_control_protocol_digital_6000_en.pdf>
 
-### Shure SLP — _planned (M5.1)_
+  Protocol facts only (transport, JSON message syntax, exact SSC address paths,
+  field types/ranges, and the worked TX/RX examples reproduced verbatim in the
+  module's unit tests) were read from these guides. UDP transport, port 45
+  default, and one-datagram-per-message framing are documented in both guides'
+  §6.1 "UDP/IP". No third-party OSS reference or reverse engineering was used
+  for this integration — the manufacturer publishes SSC as an open developer API.
+- **NDA / TPM:** none used — no confidential/NDA material, no circumvention of
+  any technical protection measure. Both PDFs are public marketing-site
+  downloads, not gated behind any developer program or agreement.
+- **Copied code:** none — reimplemented from facts in `src/sennheiser_ssc.rs`,
+  including a hand-rolled JSON parser (not derived from any third-party JSON
+  library) to keep this crate dependency-light per `AGENTS.md`.
+- **Deviation from the milestone's sketched `SscConfig` shape:** an explicit
+  `family: SscFamily` field was added (mirroring `shure_slp::SlpFamily`) once
+  the two device families' address trees turned out to differ this much — see
+  above. Not knowable before reading the actual docs.
+- **Fields pending ⛔ HUMAN hardware validation** (no EW-DX or Digital 6000
+  hardware was available to confirm against; all of the below are documented
+  choices/interpretations, not blind guesses, but are unverified against a real
+  receiver):
+  1. **EW-DX carrier-lock inference:** `carrier` is derived as "heard from this
+     channel at all, and its most recent `warnings` array does not contain
+     `NoLink`" — the dev guide doesn't state whether `NoLink` is guaranteed to
+     appear promptly on link loss, or whether other warning combinations (e.g.
+     `LowSignal` alone) should also suppress `carrier`.
+  2. **EW-DX single RSSI value:** `/m/rx<n>/rssi` is a single post-diversity-
+     combiner reading, not per-antenna A/B levels like Shure's SLP — mapped to
+     `rf_a_dbm` with `rf_b_dbm` left `None`. The `divi` (active-antenna: none/A/B)
+     indicator is tracked in `ChannelState` but has no field to land on in
+     `TelemetrySample`. Unconfirmed whether real EW-DX hardware ever reports
+     per-branch levels through some other undocumented path.
+  3. **Digital 6000 `"low"` battery bucket → 10%:** the dev guide's
+     `/rx<n>/skx/battery` only defines the four wire strings `"100%"`/`"70%"`/
+     `"30%"`/`"low"` — `"low"` has no stated percent equivalent; `10` was chosen
+     as a conservative placeholder (see `d6000_battery_percent` in the module).
+  4. **Digital 6000 carrier-lock inference:** derived from
+     `/rx<n>/active_status[0] == "SyncOK"`. Untested against real
+     `SyncFail`→`SyncOK` reconnect transitions or timing.
+  5. **Digital 6000 has no numeric RF-quality field** in this dev guide revision
+     (TI 1109 v2.2), so `quality`/`rf_a_dbm`/`rf_b_dbm` are always `None` for that
+     family. Flagging in case a firmware/protocol revision beyond v2.2 adds one
+     that this guide doesn't cover.
 
-- **Protocol:** Shure receiver telemetry protocol.
-- **Source:** _(Fill in: public open-source reference project(s) — name, URL, license —
-  and/or black-box packet capture on our own hardware.)_
-- **NDA / TPM:** none used — no confidential docs, no firmware decryption/circumvention.
-- **Copied code:** _(Fill in: "none — reimplemented from facts", or source project +
-  license + where notices are preserved.)_
+### Shure SLP — Shure (implemented M5.2, pending hardware validation)
+
+- **Module:** src/shure_slp.rs
+- **Protocol:** Shure receiver telemetry protocol ("SLP"), plain-ASCII `< GET/SET/REP >`
+  polling and `< SAMPLE >` push metering over TCP port 2202. Covers the ULX-D/QLX-D,
+  Axient Digital (AD), and SLX-D receiver families.
+- **Source:** OSS reference: `bitfocus/companion-module-shure-wireless`
+  <https://github.com/bitfocus/companion-module-shure-wireless> (MIT). Protocol facts
+  only (message framing, `REP`/`SAMPLE` field layouts, byte offsets, RF-level/quality
+  encodings) were read from that project's source to document the wire format; its code
+  was not copied or translated line-by-line. Black-box validation against our own
+  ULXD4Q hardware is the outstanding ⛔ HUMAN half of M5.2 — until that lands, treat the
+  field offsets/sentinels here as "believed correct per the reference implementation,
+  not yet independently confirmed," most notably the ULX/QLX RF dBm offset (the
+  reference computes `dBm = raw - 128` but its own comment claims `-120`; we followed
+  the code, not the comment, and flagged the discrepancy for hardware validation).
+- **NDA / TPM:** none used — no confidential/NDA material, no circumvention of any
+  technical protection measure. The reference project is itself a clean-room/public
+  community integration, not derived from Shure NDA material as far as we could
+  determine.
+- **Copied code:** none — reimplemented from facts in `src/shure_slp.rs`. No code from
+  `companion-module-shure-wireless` was copied, adapted, or translated; only the
+  protocol facts enumerated above were used, per this file's "Copying protocol facts is
+  fine; copying code pulls in its license" policy.
 
 ---
 

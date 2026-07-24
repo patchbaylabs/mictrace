@@ -8,13 +8,15 @@
 //! nontrivial state.
 //!
 //! Scope cuts, both noted in TODO M3.12's completion entry:
-//! - The alert *detail* view (rule-table diagnosis text + [Contribute…],
-//!   spec/05 §5.8's second paragraph) is out of scope here — it needs
+//! - The alert *detail* view (rule-table diagnosis text, spec/05 §5.8's
+//!   second paragraph) is still out of scope here — it needs
 //!   `mictrace_core::diagnosis` fed a `FaultClass` guess, which nothing
 //!   classifies automatically yet (only `MarkedEvent`, M3.10, carries one,
-//!   supplied by a human at mark time), and the fixture-export dialog it
-//!   offers is M5.14. TODO M3.12's own task line lists rows/badge/ack-
-//!   dismiss/replay/sound/tinting, not the detail view.
+//!   supplied by a human at mark time). TODO M5.14's own task line lists
+//!   "[Contribute…] on alerts and marks", not the diagnosis-text detail
+//!   view, so `[Contribute…]` (below) is wired directly onto each row
+//!   instead of behind a detail view that has nothing to classify an
+//!   alert's `FaultClass` from yet.
 //! - `AlertKind::Fd` fires live as of M3.15: `app.rs`'s `evaluate_alerts`
 //!   joins `session.fd.snapshot()` into each frame's `ChannelReading::
 //!   fd_score`, closing the earlier M3.5/M3.6/M3.7 "nothing feeds it a score
@@ -26,7 +28,10 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use mictrace_core::alerts::{AlertEvent, AlertKind, AlertStatus, LikelyCause, SampleTime};
+use mictrace_core::alerts::{
+    AlertEvent, AlertKind, AlertStatus, ChannelId, LikelyCause, SampleTime, ThresholdSuggestion,
+};
+use mictrace_core::marked_events::{MarkedEvent, MarkedEventId};
 use mictrace_core::project::ChannelEntry;
 use serde::{Deserialize, Serialize};
 
@@ -75,10 +80,12 @@ impl SoundLevel {
     }
 }
 
-/// Per-kind sound preference (spec/05 §5.8). Only the three kinds the alert
-/// engine actually evaluates today (M3.9's scope cut: `Battery`/`LowRf` need
-/// `TelemetrySample`, which lands in M5.1) get a control — those two always
-/// read `Off` and are never consulted.
+/// Per-kind sound preference (spec/05 §5.8). Only Peak/FD/Silence get a
+/// control — `Battery`/`LowRf` are evaluated now (TODO M5.5) but
+/// deliberately stay silent: spec/05 §5.2 gives them "badge icons" instead
+/// of the card flash/tint the audio-domain kinds get, matching this
+/// existing "quieter, at-a-glance" treatment rather than adding a fourth
+/// chime. Those two always read `Off` and are never consulted.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct AlertSoundSettings {
     pub peak: SoundLevel,
@@ -201,8 +208,11 @@ pub fn sounds_for_newly_fired<'a>(
 }
 
 /// spec/05 §5.2: "peak = red flash, FD = amber, silence = blue-grey".
-/// `Battery`/`LowRf` get "badge icons" instead (spec) — and aren't evaluated
-/// yet anyway (M5.1) — so they have no tint.
+/// `Battery`/`LowRf` get "badge icons" instead (same line of spec) even
+/// though they're evaluated now too (TODO M5.5) — the per-channel telemetry
+/// gauges `paint_card_battery_row`/`paint_card_rf_row` already paint on the
+/// card are that badge, so these two kinds deliberately have no card tint
+/// here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AlertTint {
     Peak,
@@ -325,11 +335,30 @@ fn value_label(kind: AlertKind, value: f32) -> String {
     }
 }
 
-fn likely_cause_label(cause: LikelyCause) -> &'static str {
+/// spec/08 §8.3: text for the `likely_cause` badge (alerts-panel row) and
+/// the Timeline window's alert-marker hover tooltip (`app.rs`'s
+/// `paint_alert_markers`) — the single source of truth for that label so
+/// both views read identically.
+pub fn likely_cause_label(cause: LikelyCause) -> &'static str {
     match cause {
         LikelyCause::Unknown => "Unknown",
         LikelyCause::RfLink => "RF link",
         LikelyCause::Hardware => "Hardware",
+    }
+}
+
+/// spec/08 §8.3: color for the `likely_cause` badge/marker, shared between
+/// the alerts panel row (below) and the Timeline window's alert marker tick
+/// (`app.rs`'s `paint_alert_markers`) so a tech sees one consistent color
+/// vocabulary in both places. `Unknown` reuses [`tint_color`]'s own `None`
+/// fallback gray — the vast majority of alerts (every kind except
+/// `AlertKind::Fd` with bound telemetry) never get classified away from it,
+/// so their badge/marker looks exactly as it did before this task.
+pub fn likely_cause_color(cause: LikelyCause) -> egui::Color32 {
+    match cause {
+        LikelyCause::Unknown => egui::Color32::GRAY,
+        LikelyCause::RfLink => egui::Color32::from_rgb(230, 160, 50),
+        LikelyCause::Hardware => egui::Color32::from_rgb(150, 110, 220),
     }
 }
 
@@ -386,6 +415,10 @@ pub struct AlertRowVm {
     pub channel_label: String,
     pub age: Duration,
     pub value_label: String,
+    /// The raw fused cause (spec/08 §8.3, TODO M5.6), kept alongside
+    /// `likely_cause_label` so `show()` can color the badge
+    /// (`likely_cause_color`) without re-deriving it from the label text.
+    pub likely_cause: LikelyCause,
     pub likely_cause_label: &'static str,
     pub status_label: &'static str,
     /// Ack/Dismiss are only legal from `Active` (`mictrace_core::alerts`'
@@ -401,6 +434,12 @@ pub struct AlertRowVm {
     /// and for an Fd row whose capture was refused (low-memory channel, or
     /// the store's `FD_CAPTURE_MAX_EVENTS` bound) or already freed.
     pub fd_capture: Option<FdCaptureVm>,
+    /// Whether `[Contribute…]` (spec/08 §8.6, TODO M5.14) should render on
+    /// this row — `false` for every client-mode row (`build_network_alert_
+    /// rows` always passes `false`; contribution needs the local
+    /// `ReplayStore`/`AlertEngine`, server-mode-only concepts, same
+    /// precedent `fd_capture` above already follows for `ExportFdCapture`).
+    pub contribute_allowed: bool,
 }
 
 /// Builds the panel's rows from the engine's open (non-`Cleared`) events,
@@ -414,6 +453,7 @@ pub fn build_alert_rows<'a>(
     now: SampleTime,
     sample_rate: u32,
     fd_captures: &HashMap<u64, FdCaptureVm>,
+    contribute_allowed: bool,
 ) -> Vec<AlertRowVm> {
     let mut rows: Vec<AlertRowVm> = open_events
         .map(|event| {
@@ -432,11 +472,13 @@ pub fn build_alert_rows<'a>(
                 channel_label,
                 age,
                 value_label: value_label(event.kind, event.value),
+                likely_cause: event.likely_cause,
                 likely_cause_label: likely_cause_label(event.likely_cause),
                 status_label: status_label(&event.status),
                 ackable: matches!(event.status, AlertStatus::Active),
                 replay_at: event.replay_range.start,
                 fd_capture: fd_captures.get(&event.id).copied(),
+                contribute_allowed,
             }
         })
         .collect();
@@ -485,12 +527,67 @@ pub fn build_network_alert_rows(
         now,
         sample_rate,
         &HashMap::new(),
+        false,
     );
     if !mark_allowed {
         for row in &mut rows {
             row.ackable = false;
         }
     }
+    rows
+}
+
+/// One "Marks" section row (spec/05 §5.3's marker-pin note, TODO M5.14):
+/// enough of a [`MarkedEvent`] to list it and offer `[Contribute…]`. There
+/// is no per-mark list UI anywhere else in the app yet (marks otherwise
+/// only render as tick pins on the Timeline's level lane, `app.rs`'s
+/// `paint_fault_marks`) — this reuses the alerts panel's existing sidebar
+/// rather than adding new hit-testing to the waveform lane, which stayed a
+/// documented scope cut through M3.13 (`timeline_window.rs`'s own doc
+/// comment).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MarkRowVm {
+    pub id: MarkedEventId,
+    pub channel: u32,
+    pub channel_label: String,
+    pub class_label: String,
+    pub age: Duration,
+}
+
+/// Builds the "Marks" section rows, newest-first — mirrors
+/// [`build_alert_rows`]'s channel-label join and age computation. Server-
+/// mode only in practice: `app.rs` only ever calls this with the session's
+/// own `marked_events` (client mode passes an empty slice, same structural-
+/// gating precedent `fd_capture`/`contribute_allowed` above follow).
+pub fn build_mark_rows(
+    marks: &[MarkedEvent],
+    channels: &[ChannelEntry],
+    now: SampleTime,
+    sample_rate: u32,
+) -> Vec<MarkRowVm> {
+    let mut rows: Vec<MarkRowVm> = marks
+        .iter()
+        .map(|mark| {
+            let channel_label = channels
+                .iter()
+                .find(|c| c.id == mark.channel)
+                .map(|c| format!("Ch {} — {}", c.id + 1, c.name))
+                .unwrap_or_else(|| format!("Ch {}", mark.channel + 1));
+            let age_samples = now.saturating_sub(mark.at);
+            let age = Duration::from_secs_f64(age_samples as f64 / f64::from(sample_rate.max(1)));
+            MarkRowVm {
+                id: mark.id,
+                channel: u32::from(mark.channel),
+                channel_label,
+                class_label: mark
+                    .class
+                    .map(|c| c.slug().to_string())
+                    .unwrap_or_else(|| "unclassified".to_string()),
+                age,
+            }
+        })
+        .collect();
+    rows.sort_by_key(|r| std::cmp::Reverse(r.id));
     rows
 }
 
@@ -521,6 +618,25 @@ pub enum AlertAction {
     /// with. Wired straight to `FdCaptureStore::remove`, not through
     /// `AlertEngine`.
     FreeCapture(u64),
+    /// "Apply" on a threshold-suggestion banner row (TODO M5.13, spec/08
+    /// §8.5) — `app.rs` calls `AlertEngine::apply_threshold_suggestion`
+    /// directly (server-mode local state, no `Command`/wire round-trip;
+    /// see [`ThresholdSuggestion`]'s own "local" doc note).
+    ApplySuggestion(ThresholdSuggestion),
+    /// "Not now" on a threshold-suggestion banner row — clears the tally
+    /// without applying anything (`AlertEngine::acknowledge_suggestion`).
+    DismissSuggestion {
+        channel: ChannelId,
+        kind: AlertKind,
+    },
+    /// "[Contribute…]" on an alert row (spec/08 §8.6, spec/05 §5.8, TODO
+    /// M5.14) — `app.rs` gathers this alert's channel/mic/features/
+    /// telemetry into a `contribute_dialog::ContributePrefill` and opens
+    /// the consent-gated export dialog.
+    Contribute(u64),
+    /// "[Contribute…]" on a "Marks" section row (spec/08 §8.6, spec/05
+    /// §5.3, TODO M5.14) — same dialog, fed from a `MarkedEvent` instead.
+    ContributeMark(MarkedEventId),
 }
 
 fn tint_color(tint: Option<AlertTint>) -> egui::Color32 {
@@ -533,16 +649,19 @@ fn tint_color(tint: Option<AlertTint>) -> egui::Color32 {
     }
 }
 
-/// Renders the alerts panel body (spec/05 §5.8) into `ui`: "Ack all" (with
-/// an inline confirm, `ack_all_confirm` tracks whether that confirm is
-/// currently showing) and one row per open alert. Per-kind sound is
-/// configured from Settings→Alerts (`settings::show_alerts`) instead of here
-/// — see that function's doc comment for why it moved. Returns whatever
-/// actions were clicked this frame; never mutates `rows` or the engine
+/// Renders the alerts panel body (spec/05 §5.8) into `ui`: threshold
+/// suggestions (TODO M5.13, spec/08 §8.5), "Ack all" (with an inline
+/// confirm, `ack_all_confirm` tracks whether that confirm is currently
+/// showing), and one row per open alert. Per-kind sound is configured from
+/// Settings→Alerts (`settings::show_alerts`) instead of here — see that
+/// function's doc comment for why it moved. Returns whatever actions were
+/// clicked this frame; never mutates `rows`/`suggestions` or the engine
 /// directly.
 pub fn show(
     ui: &mut egui::Ui,
     rows: &[AlertRowVm],
+    mark_rows: &[MarkRowVm],
+    suggestions: &[ThresholdSuggestion],
     ack_all_confirm: &mut bool,
 ) -> Vec<AlertAction> {
     let mut actions = Vec::new();
@@ -553,11 +672,56 @@ pub fn show(
         }
     });
 
-    if rows.is_empty() {
-        ui.label("No alerts.");
-        return actions;
+    // Rendered ahead of the empty-alerts early return below: a suggestion is
+    // driven by *historical* dismissal counts (`mictrace_core::alerts::
+    // AlertEngine::threshold_suggestions`), independent of whether any
+    // alert happens to be open right now — every alert that fed the tally
+    // may well have already cleared.
+    if !suggestions.is_empty() {
+        ui.separator();
+        ui.label("Suggestions");
+        for suggestion in suggestions {
+            ui.group(|ui| {
+                ui.small(suggestion.message());
+                ui.horizontal(|ui| {
+                    if ui.button("Apply").clicked() {
+                        actions.push(AlertAction::ApplySuggestion(*suggestion));
+                    }
+                    if ui.button("Not now").clicked() {
+                        actions.push(AlertAction::DismissSuggestion {
+                            channel: suggestion.channel,
+                            kind: suggestion.kind,
+                        });
+                    }
+                });
+            });
+        }
+        ui.separator();
     }
 
+    if rows.is_empty() {
+        ui.label("No alerts.");
+    } else {
+        show_alert_rows(ui, rows, ack_all_confirm, &mut actions);
+    }
+
+    if !mark_rows.is_empty() {
+        show_mark_rows(ui, mark_rows, &mut actions);
+    }
+
+    actions
+}
+
+/// The "Ack all" control plus the scrollable alert-row list — split out of
+/// [`show`] so the empty-alerts/marks-still-present case (handled by
+/// `show`'s own caller-facing early branch above) doesn't have to duplicate
+/// this block.
+fn show_alert_rows(
+    ui: &mut egui::Ui,
+    rows: &[AlertRowVm],
+    ack_all_confirm: &mut bool,
+    actions: &mut Vec<AlertAction>,
+) {
     ui.horizontal(|ui| {
         if *ack_all_confirm {
             ui.label("Ack all open alerts?");
@@ -591,7 +755,14 @@ pub fn show(
                     });
                     ui.horizontal(|ui| {
                         ui.label(&row.value_label);
-                        ui.small(format!("cause: {}", row.likely_cause_label));
+                        // spec/08 §8.3: "UIs render it as a badge on the
+                        // alert row" -- a small colored tag, same color
+                        // vocabulary as the Timeline window's alert marker
+                        // (`likely_cause_color`).
+                        ui.colored_label(
+                            likely_cause_color(row.likely_cause),
+                            format!("cause: {}", row.likely_cause_label),
+                        );
                         ui.small(row.status_label);
                     });
                     if let Some(capture) = row.fd_capture {
@@ -624,12 +795,49 @@ pub fn show(
                                 actions.push(AlertAction::Dismiss(row.id));
                             }
                         }
+                        // spec/08 §8.6, spec/05 §5.8: the alert-side
+                        // [Contribute…] entry point (TODO M5.14) — opens
+                        // the consent-gated *.mtfixture export dialog.
+                        // Server-mode only (`row.contribute_allowed`'s own
+                        // doc comment).
+                        if row.contribute_allowed && ui.button("Contribute…").clicked() {
+                            actions.push(AlertAction::Contribute(row.id));
+                        }
                     });
                 });
             }
         });
+}
 
-    actions
+/// The "Marks" section (spec/08 §8.6, spec/05 §5.3, TODO M5.14) — split out
+/// of [`show`] the same way [`show_alert_rows`] is, and only called when
+/// `mark_rows` is non-empty.
+fn show_mark_rows(ui: &mut egui::Ui, mark_rows: &[MarkRowVm], actions: &mut Vec<AlertAction>) {
+    ui.separator();
+    ui.label("Marks");
+    egui::ScrollArea::vertical()
+        .id_salt("mark-rows")
+        .auto_shrink([false, false])
+        .max_height(200.0)
+        .show(ui, |ui| {
+            for row in mark_rows {
+                ui.group(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(&row.channel_label);
+                        ui.small(&row.class_label);
+                        ui.small(format_age(row.age));
+                    });
+                    // spec/08 §8.6, spec/05 §5.3: the mark-side
+                    // [Contribute…] entry point (TODO M5.14). Marks are
+                    // always server-mode-only here (`app.rs` only ever
+                    // feeds `mark_rows` from the local session) — see
+                    // `build_mark_rows`'s own doc comment.
+                    if ui.button("Contribute…").clicked() {
+                        actions.push(AlertAction::ContributeMark(row.id));
+                    }
+                });
+            }
+        });
 }
 
 #[cfg(test)]
@@ -801,10 +1009,16 @@ mod tests {
             ChannelEntry {
                 id: 1,
                 name: "Anna".into(),
+                mic_link: None,
+                mic_check: Default::default(),
+                actor: None,
             },
             ChannelEntry {
                 id: 2,
                 name: "Ben".into(),
+                mic_link: None,
+                mic_check: Default::default(),
+                actor: None,
             },
         ]
     }
@@ -819,6 +1033,7 @@ mod tests {
             480_000 + 96_000,
             48_000,
             &HashMap::new(),
+            true,
         );
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].channel_label, "Ch 2 — Anna");
@@ -826,19 +1041,34 @@ mod tests {
         assert_eq!(rows[0].value_label, "-0.2 dBFS");
         assert!(rows[0].ackable);
         assert_eq!(rows[0].replay_at, events[0].replay_range.start);
+        assert!(rows[0].contribute_allowed);
+    }
+
+    #[test]
+    fn build_alert_rows_contribute_allowed_reflects_the_flag() {
+        let events = [event(0, AlertKind::Peak, 1, 0, -0.2)];
+        let rows = build_alert_rows(
+            events.iter(),
+            &channels(),
+            0,
+            48_000,
+            &HashMap::new(),
+            false,
+        );
+        assert!(!rows[0].contribute_allowed);
     }
 
     #[test]
     fn build_alert_rows_falls_back_to_bare_channel_number_when_unmatched() {
         let events = [event(0, AlertKind::Fd, 99, 0, 75.0)];
-        let rows = build_alert_rows(events.iter(), &channels(), 0, 48_000, &HashMap::new());
+        let rows = build_alert_rows(events.iter(), &channels(), 0, 48_000, &HashMap::new(), true);
         assert_eq!(rows[0].channel_label, "Ch 100");
     }
 
     #[test]
     fn build_alert_rows_age_saturates_at_zero_when_now_precedes_at() {
         let events = [event(0, AlertKind::Peak, 1, 480_000, -0.2)];
-        let rows = build_alert_rows(events.iter(), &channels(), 0, 48_000, &HashMap::new());
+        let rows = build_alert_rows(events.iter(), &channels(), 0, 48_000, &HashMap::new(), true);
         assert_eq!(rows[0].age, Duration::ZERO);
     }
 
@@ -849,7 +1079,14 @@ mod tests {
             event(1, AlertKind::Silence, 2, 100, -70.0),
             event(2, AlertKind::Fd, 1, 200, 75.0),
         ];
-        let rows = build_alert_rows(events.iter(), &channels(), 1_000, 48_000, &HashMap::new());
+        let rows = build_alert_rows(
+            events.iter(),
+            &channels(),
+            1_000,
+            48_000,
+            &HashMap::new(),
+            true,
+        );
         assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), vec![2, 1, 0]);
     }
 
@@ -865,6 +1102,7 @@ mod tests {
             0,
             48_000,
             &HashMap::new(),
+            true,
         );
         assert!(!rows[0].ackable);
         assert_eq!(rows[0].status_label, "Acked");
@@ -884,7 +1122,7 @@ mod tests {
                 truncated: false,
             },
         );
-        let rows = build_alert_rows(events.iter(), &channels(), 0, 48_000, &captures);
+        let rows = build_alert_rows(events.iter(), &channels(), 0, 48_000, &captures, true);
         let fd_row = rows.iter().find(|r| r.id == 0).unwrap();
         assert_eq!(
             fd_row.fd_capture,
@@ -915,7 +1153,14 @@ mod tests {
                 truncated: false,
             },
         );
-        let rows = build_alert_rows(std::iter::once(&cleared), &channels(), 0, 48_000, &captures);
+        let rows = build_alert_rows(
+            std::iter::once(&cleared),
+            &channels(),
+            0,
+            48_000,
+            &captures,
+            true,
+        );
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].status_label, "Cleared");
         assert!(!rows[0].ackable);

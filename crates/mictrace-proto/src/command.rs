@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::ProtoError;
 use crate::types::{
-    ChannelId, ChannelPatch, CheckState, ClientKind, FaultClass, ListenSelection, NoteTarget,
-    SnapshotId, TimeRange, TransportCommand,
+    ChannelId, ChannelPatch, CheckState, ClientKind, FaultClass, GroupColor, GroupId,
+    ListenSelection, NoteTarget, SnapshotId, TelemetrySourceEntry, TimeRange, TransportCommand,
 };
 use crate::AlertId;
 
@@ -85,6 +85,100 @@ pub enum Command {
     /// [`Pair`]'s doc comment explains above — no `PROTO_VER` bump, existing
     /// variant discriminants and golden bytes are untouched.
     Transport(TransportCommand),
+    /// Binds (or unbinds, if `binding` is `None`) `channel` to a receiver
+    /// channel (spec/04 §4.5's binding UI, TODO M5.4). Permission-gated
+    /// (`edit`, spec/03 §3.6 — same tier as `EditChannel`/patch edits: both
+    /// are administrative configuration, not the moment-to-moment
+    /// `mark`-level actions). Appended at the end of the enum for the same
+    /// in-place-v1-amendment reason [`Pair`]'s doc comment explains above —
+    /// no `PROTO_VER` bump, existing variant discriminants and golden bytes
+    /// are untouched.
+    SetReceiverBinding {
+        channel: ChannelId,
+        /// `Some((source_id, rx_channel))` to bind; `None` to unbind.
+        binding: Option<(String, u16)>,
+    },
+    /// Adds a new configured telemetry source, or replaces the existing one
+    /// with the same `source_id` (spec/05 §5.9's "add/edit receiver sources
+    /// (type, IP)"). Same permission tier as [`SetReceiverBinding`].
+    UpsertTelemetrySource(TelemetrySourceEntry),
+    /// Removes a configured telemetry source and every binding-table entry
+    /// referencing it. Same permission tier as [`SetReceiverBinding`].
+    RemoveTelemetrySource {
+        source_id: String,
+    },
+    /// Creates a new, empty group (spec/04 §4.1, TODO M5.9). Permission-gated
+    /// (`edit`, spec/03 §3.6 — "patch, groups, thresholds, snapshots" is
+    /// literally this tier's own spec wording). The server allocates the new
+    /// `GroupId`; every client (including the sender) learns it from the
+    /// resulting `DeltaPayload::GroupsChanged` broadcast, same "no direct
+    /// reply, state broadcasts to everyone" shape every other id-allocating
+    /// command here already uses (e.g. `Command::MarkFault`).
+    CreateGroup {
+        name: String,
+        color: GroupColor,
+    },
+    /// Renames and/or recolors an existing group in place (`None` fields
+    /// left untouched, matching [`ChannelPatch`]'s own shape). Same
+    /// permission tier as [`CreateGroup`].
+    UpdateGroup {
+        group: GroupId,
+        name: Option<String>,
+        color: Option<GroupColor>,
+    },
+    /// Deletes a group and every snapshot scoped to it
+    /// (`mictrace_core::groups::remove_group`'s own doc comment). Same
+    /// permission tier as [`CreateGroup`].
+    RemoveGroup {
+        group: GroupId,
+    },
+    /// Assigns `channel` to `group`, or un-assigns it entirely if `group` is
+    /// `None` (spec/04 §4.1: a channel belongs to at most one group at a
+    /// time, `mictrace_core::groups::set_channel_group`'s own doc comment).
+    /// Same permission tier as [`CreateGroup`].
+    SetChannelGroup {
+        channel: ChannelId,
+        group: Option<GroupId>,
+    },
+    /// spec/05 §5.2's "Drag to reorder within a group": replaces `group`'s
+    /// member order wholesale. `members` must be exactly a permutation of
+    /// the group's current members or the server silently ignores it
+    /// (`mictrace_core::groups::reorder_group_members`'s own doc comment —
+    /// a reorder must never smuggle in a membership change). Same
+    /// permission tier as [`CreateGroup`].
+    ReorderGroupMembers {
+        group: GroupId,
+        members: Vec<ChannelId>,
+    },
+    /// Captures `group`'s current member state into a new, named `Snapshot`
+    /// (spec/04 §4.4, TODO M5.9) — the server allocates the new
+    /// `SnapshotId`, same "no direct reply" shape as [`CreateGroup`].
+    /// Snapshots stay server-side/project-only (not wire-synced, see
+    /// `mictrace_core::project::Project::snapshots`'s own doc comment), so
+    /// unlike every other group command this one has no corresponding
+    /// broadcast at all — only [`Command::RecallSnapshot`]'s *effects*
+    /// (per-member name/alert-override changes) reach clients, through the
+    /// ordinary per-field delta paths. Same permission tier as
+    /// [`CreateGroup`].
+    SaveSnapshot {
+        group: GroupId,
+        name: String,
+    },
+    /// spec/04 §4.2's "Start mic check": resets every channel (or one
+    /// group's members) to `Unchecked` (spec/05 §5.6's "[Reset all], [Reset
+    /// group ▾]", TODO M5.10). `mark` permission — the same tier as
+    /// [`SetMicCheck`](Command::SetMicCheck) itself (spec/03 §3.6's `mark`
+    /// gates "mic check", and starting a check session is part of the same
+    /// workflow §5.6 expects any checking client to drive, e.g. two techs
+    /// splitting the stage). Appended at the end of the enum for the same
+    /// in-place-v1-amendment reason [`Pair`](Command::Pair)'s doc comment
+    /// explains — no `PROTO_VER` bump, existing variant discriminants and
+    /// golden bytes are untouched. The server applies the reset and
+    /// broadcasts `crate::DeltaPayload::MicCheckReset` with the same scope;
+    /// every mirror applies the identical reset locally.
+    ResetMicCheck {
+        scope: crate::delta::MicCheckResetScope,
+    },
 }
 
 impl Command {
@@ -185,7 +279,27 @@ mod tests {
             channel: 2,
             patch: ChannelPatch {
                 name: Some("Lav 12".into()),
+                actor: None,
             },
+        });
+    }
+
+    #[test]
+    fn edit_channel_round_trips_an_actor_edit() {
+        use crate::types::ActorProfileEntry;
+
+        assert_round_trips(&Command::EditChannel {
+            channel: 2,
+            patch: ChannelPatch::new(None).with_actor(Some(ActorProfileEntry::new(
+                "Anna".into(),
+                "Lead".into(),
+                Some("she/her".into()),
+                Some("actors/anna.jpg".into()),
+            ))),
+        });
+        assert_round_trips(&Command::EditChannel {
+            channel: 2,
+            patch: ChannelPatch::new(None).with_actor(None),
         });
     }
 
@@ -217,5 +331,102 @@ mod tests {
         assert_round_trips(&Command::Transport(TransportCommand::JumpBack(480_000)));
         assert_round_trips(&Command::Transport(TransportCommand::JumpForward(480_000)));
         assert_round_trips(&Command::Transport(TransportCommand::TogglePlay));
+    }
+
+    #[test]
+    fn set_receiver_binding_round_trips_bind_and_unbind() {
+        assert_round_trips(&Command::SetReceiverBinding {
+            channel: 4,
+            binding: Some(("mock:demo".into(), 2)),
+        });
+        assert_round_trips(&Command::SetReceiverBinding {
+            channel: 4,
+            binding: None,
+        });
+    }
+
+    #[test]
+    fn upsert_telemetry_source_round_trips() {
+        use crate::types::TelemetrySourceKind;
+        assert_round_trips(&Command::UpsertTelemetrySource(TelemetrySourceEntry::new(
+            "mock:demo".into(),
+            "Demo receiver".into(),
+            TelemetrySourceKind::MockDemo { channels: 4 },
+        )));
+    }
+
+    #[test]
+    fn remove_telemetry_source_round_trips() {
+        assert_round_trips(&Command::RemoveTelemetrySource {
+            source_id: "mock:demo".into(),
+        });
+    }
+
+    #[test]
+    fn create_group_round_trips() {
+        use crate::types::GroupColor;
+        assert_round_trips(&Command::CreateGroup {
+            name: "Act 1".into(),
+            color: GroupColor::new(200, 0, 0, 255),
+        });
+    }
+
+    #[test]
+    fn update_group_round_trips_with_and_without_optional_fields() {
+        use crate::types::GroupColor;
+        assert_round_trips(&Command::UpdateGroup {
+            group: 1,
+            name: Some("Renamed".into()),
+            color: Some(GroupColor::new(1, 2, 3, 255)),
+        });
+        assert_round_trips(&Command::UpdateGroup {
+            group: 1,
+            name: None,
+            color: None,
+        });
+    }
+
+    #[test]
+    fn remove_group_round_trips() {
+        assert_round_trips(&Command::RemoveGroup { group: 3 });
+    }
+
+    #[test]
+    fn set_channel_group_round_trips_assign_and_unassign() {
+        assert_round_trips(&Command::SetChannelGroup {
+            channel: 4,
+            group: Some(1),
+        });
+        assert_round_trips(&Command::SetChannelGroup {
+            channel: 4,
+            group: None,
+        });
+    }
+
+    #[test]
+    fn reorder_group_members_round_trips() {
+        assert_round_trips(&Command::ReorderGroupMembers {
+            group: 1,
+            members: vec![3, 1, 2],
+        });
+    }
+
+    #[test]
+    fn save_snapshot_round_trips() {
+        assert_round_trips(&Command::SaveSnapshot {
+            group: 1,
+            name: "Act 1 cast".into(),
+        });
+    }
+
+    #[test]
+    fn reset_mic_check_round_trips_both_scopes() {
+        use crate::delta::MicCheckResetScope;
+        assert_round_trips(&Command::ResetMicCheck {
+            scope: MicCheckResetScope::All,
+        });
+        assert_round_trips(&Command::ResetMicCheck {
+            scope: MicCheckResetScope::Group(2),
+        });
     }
 }

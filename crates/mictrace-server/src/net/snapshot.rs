@@ -49,7 +49,7 @@ mod tests {
     #[test]
     fn publish_then_get_round_trips() {
         let shared = SharedSnapshot::default();
-        let snapshot = StateSnapshot::new(vec![], vec![], vec![], vec![]);
+        let snapshot = StateSnapshot::new(vec![], vec![], vec![], vec![], vec![], vec![], vec![]);
         shared.publish(snapshot.clone());
         assert_eq!(shared.get(), snapshot);
     }
@@ -58,7 +58,7 @@ mod tests {
     fn clones_share_the_same_underlying_slot() {
         let a = SharedSnapshot::default();
         let b = a.clone();
-        let snapshot = StateSnapshot::new(vec![], vec![], vec![], vec![]);
+        let snapshot = StateSnapshot::new(vec![], vec![], vec![], vec![], vec![], vec![], vec![]);
         a.publish(snapshot.clone());
         assert_eq!(b.get(), snapshot);
     }

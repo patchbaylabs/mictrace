@@ -36,7 +36,11 @@ fn print_usage() {
          \x20                            [--source bench|contributed] [--license <str>]\n\
          \x20                            scaffold a new fixture, converting an external\n\
          \x20                            label-track export into fixture.json regions\n\
-         \x20 fixture import <file>        import a *.mtfixture bundle (stub)\n\
+         \x20 fixture import <file>        import a *.mtfixture bundle (spec/08 §8.6, §8.9):\n\
+         \x20                            validates it, then places a Stream A (full-audio)\n\
+         \x20                            bundle under faults/<class>/NNN-slug/; a Stream B\n\
+         \x20                            (feature-only) bundle has no home in that WAV-based\n\
+         \x20                            layout, so this prints maintainer-PR guidance instead\n\
          \x20 fixture-gen [--preview <dir>]\n\
          \x20                            synthesize labeled fixtures in memory (impulse\n\
          \x20                            trains, gated dropouts, HF-rolloff ramps, envelope\n\

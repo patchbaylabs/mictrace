@@ -27,11 +27,17 @@ use mictrace_proto::{
 const PING_BYTES: [u8; 2] = [9, 42];
 
 /// `Command::EditChannel { channel: 2, patch: ChannelPatch { name:
-/// Some("Lav 12".into()) } }`, postcard-encoded: variant index `7`
-/// (`EditChannel`), `channel = 2` (one-byte varint), the `Option<String>`
+/// Some("Lav 12".into()), actor: None } }`, postcard-encoded: variant index
+/// `7` (`EditChannel`), `channel = 2` (one-byte varint), the `Option<String>`
 /// discriminant `1` (Some), the string's byte length `6` (one-byte varint),
-/// then the 6 UTF-8 bytes of `"Lav 12"`. Frozen wire format v1.
-const EDIT_CHANNEL_BYTES: [u8; 10] = [7, 2, 1, 6, b'L', b'a', b'v', b' ', b'1', b'2'];
+/// the 6 UTF-8 bytes of `"Lav 12"`, then `ChannelPatch::actor`'s
+/// `Option<Option<ActorProfileEntry>>` discriminant `0` (None) — a single
+/// trailing byte. `actor` joined `ChannelPatch` at TODO M5.11, same
+/// in-place-v1-amendment precedent `Command::Pair`/`Event::PairRequired`
+/// documented first (v1 has never shipped, so this is an amendment of the
+/// still-unreleased wire format, not a break of an already-deployed one):
+/// `PROTO_VER` stays 1, only this golden constant needed updating.
+const EDIT_CHANNEL_BYTES: [u8; 11] = [7, 2, 1, 6, b'L', b'a', b'v', b' ', b'1', b'2', 0];
 
 /// `Event::Pong { t: 1, server_clock: 2 }`, postcard-encoded: variant index
 /// `6` (`Pong` is the 7th, zero-indexed, `Event` variant), then `t = 1` and

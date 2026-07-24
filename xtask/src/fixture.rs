@@ -2,7 +2,9 @@
 
 use crate::fixtures_lock::FixturesLock;
 use crate::label_track;
-use mictrace_engine::fixture::{Fixture, Region, Source, SCHEMA_VER};
+use mictrace_core::marked_events::FaultClass;
+use mictrace_core::mtfixture::{Bundle, Stream};
+use mictrace_engine::fixture::{Fixture, Region, Source, TelemetrySample, SCHEMA_VER};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
@@ -326,15 +328,178 @@ fn scaffold(fixtures_root: &Path, parsed: &NewArgs) -> anyhow::Result<String> {
     ))
 }
 
+/// `cargo xtask fixture import <file.mtfixture>` (spec/08 §8.6's
+/// "Submission and curation": "convert a bundle to corpus layout via
+/// `cargo xtask fixture import`, §8.9"). Un-stubbed for M5.14:
+/// un-zips + structurally validates the bundle
+/// (`mictrace_core::mtfixture::Bundle::from_bytes` already enforces
+/// schema_ver and the Stream A/B ↔ audio-presence invariant), then layers
+/// on the checks that need this crate's own corpus knowledge (fault class
+/// must be present and a recognized taxonomy slug; a Stream A clip's
+/// `audio.wav` must have a sane nonzero duration) before placing it under
+/// `faults/<class>/NNN-slug/`, reusing [`slugify`]/[`next_sequence`]'s
+/// existing scaffolding logic so a contributed and a bench-recorded fixture
+/// land through the exact same numbering scheme.
+///
+/// **Stream B has no home in the WAV-based `faults/` layout** (spec/08
+/// §8.9's tree diagram has no audio-less variant) — rather than fabricate
+/// one, this prints what a maintainer PR to `mictrace-fixtures` needs
+/// instead, per this function's own original stub comment and spec/08
+/// §8.6's "Submission and curation" (PRs carry the license grant + claimed
+/// fault class; a maintainer reviews before merge).
 fn import(file: &str) -> anyhow::Result<()> {
-    println!(
-        "contract: cargo xtask fixture import {file}\n\
-         - unzips a *.mtfixture bundle (manifest.json + features.json + telemetry.json[+ audio.wav])\n\
-         - converts the Stream A/B bundle into corpus layout under faults/<class>/NNN-<slug>/\n\
-         - the manifest's license grant + fault class flow straight into fixture.json (spec/08 §8.6, §8.9)\n\
-         - stub: not yet implemented"
-    );
+    let bytes = std::fs::read(file).map_err(|e| anyhow::anyhow!("reading {file}: {e}"))?;
+    let bundle = Bundle::from_bytes(&bytes).map_err(|e| anyhow::anyhow!("{file}: {e}"))?;
+    let summary = import_bundle(Path::new(".fixtures"), &bundle, file)?;
+    println!("{summary}");
     Ok(())
+}
+
+/// Does the actual import under `fixtures_root` (`.fixtures` for the real
+/// CLI; a temp dir in tests) — split out the same way [`scaffold`] is, so
+/// tests don't need to touch the real corpus cache. Returns a human-
+/// readable summary (or guidance, for a Stream B bundle / one missing a
+/// class) rather than writing anything for the cases that can't be placed.
+fn import_bundle(
+    fixtures_root: &Path,
+    bundle: &Bundle,
+    source_name: &str,
+) -> anyhow::Result<String> {
+    let manifest = &bundle.manifest;
+
+    let Some(class) = &manifest.fault_class else {
+        return Ok(format!(
+            "{source_name} has no fault class in its manifest — nothing to file it under in \
+             the corpus. Pick a class (spec/08 §8.1's taxonomy) and re-export, or route this \
+             bundle through CONTRIBUTING's email/web-form fallback with the class noted by hand."
+        ));
+    };
+    if !FaultClass::ALL.iter().any(|c| c.slug() == class) {
+        anyhow::bail!(
+            "{source_name}: fault class {class:?} isn't in spec/08 §8.1's taxonomy \
+             (known slugs: {})",
+            FaultClass::ALL
+                .iter()
+                .map(|c| c.slug())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+
+    if manifest.stream == Stream::B {
+        return Ok(format!(
+            "{source_name} is a Stream B (feature-only) bundle — spec/08 §8.9's `faults/` corpus \
+             layout is WAV-based and has no audio-less slot for it. Its features.json/telemetry.json \
+             are still valuable (spec/08 §8.6: \"labels are valuable even if never submitted\") — \
+             open a PR against mictrace-fixtures attaching this file directly (or use CONTRIBUTING's \
+             email/web-form fallback), with claimed class {class:?} and license {:?} noted for the \
+             maintainer to review; there's nothing this command can place on disk for it.",
+            manifest.license
+        ));
+    }
+
+    let audio = bundle
+        .audio_wav
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("{source_name}: Stream A bundle has no audio.wav"))?;
+    let duration_s = wav_duration_s(audio, manifest.sample_rate)
+        .ok_or_else(|| anyhow::anyhow!("{source_name}: audio.wav has no readable `data` chunk"))?;
+    if duration_s <= 0.0 {
+        anyhow::bail!("{source_name}: audio.wav has zero duration -- nothing to import");
+    }
+
+    let class_dir = fixtures_root.join("faults").join(class);
+    std::fs::create_dir_all(&class_dir)
+        .map_err(|e| anyhow::anyhow!("creating {}: {e}", class_dir.display()))?;
+    let seq = next_sequence(&class_dir)?;
+    let slug = slugify(source_slug(&manifest.source));
+    let fixture_dir = class_dir.join(format!("{seq:03}-{slug}"));
+    if fixture_dir.exists() {
+        anyhow::bail!("{} already exists", fixture_dir.display());
+    }
+    std::fs::create_dir_all(&fixture_dir)
+        .map_err(|e| anyhow::anyhow!("creating {}: {e}", fixture_dir.display()))?;
+    std::fs::write(fixture_dir.join("audio.wav"), audio)
+        .map_err(|e| anyhow::anyhow!("writing audio.wav: {e}"))?;
+
+    // The whole exported clip *is* the fault occurrence (an alert's replay
+    // range or a mark's drag-selected range, spec/08 §8.6) -- there's no
+    // finer per-event annotation in the bundle to rebase, so the region is
+    // the clip's full span. A maintainer reviewing the PR can tighten this
+    // before merge if the clip has generous lead-in/lead-out.
+    let regions = vec![Region {
+        start_s: 0.0,
+        end_s: duration_s,
+    }];
+    let telemetry: Vec<TelemetrySample> = bundle
+        .telemetry
+        .iter()
+        .filter_map(|t| {
+            t.rf_a_dbm.map(|rf_a_dbm| TelemetrySample {
+                t_s: t.t_s,
+                rf_a_dbm: f64::from(rf_a_dbm),
+                carrier: t.carrier,
+            })
+        })
+        .collect();
+
+    let fixture = Fixture {
+        schema_ver: SCHEMA_VER,
+        class: class.clone(),
+        regions,
+        telemetry,
+        mic: manifest.mic.clone(),
+        method: format!("contributed via *.mtfixture import ({:?})", manifest.source),
+        chain: "unknown -- contributed bundle, no chain metadata".to_string(),
+        rate: manifest.sample_rate,
+        source: Source::Contributed,
+        license: manifest.license.clone(),
+    };
+    let fixture_json = fixture_dir.join("fixture.json");
+    fixture
+        .save(&fixture_json)
+        .map_err(|e| anyhow::anyhow!("writing {}: {e}", fixture_json.display()))?;
+
+    Ok(format!(
+        "imported {source_name} -> {}\n  class: {class}\n  duration: {duration_s:.2}s\n  \
+         license: {}\n  fill in `chain` in fixture.json before submitting -- a contributed \
+         bundle carries no signal-chain metadata",
+        fixture_dir.display(),
+        fixture.license,
+    ))
+}
+
+fn source_slug(source: &mictrace_core::mtfixture::Source) -> &'static str {
+    match source {
+        mictrace_core::mtfixture::Source::Alert { .. } => "contributed-alert",
+        mictrace_core::mtfixture::Source::Mark => "contributed-mark",
+    }
+}
+
+/// The `data` chunk's sample count, in seconds, from a canonical (or
+/// merely chunk-ordered) mono 16-bit PCM WAV file's bytes -- scans chunks
+/// from offset 12 rather than assuming the fixed 44-byte header
+/// `wav_bytes_from_i16_mono` always writes, so this also tolerates a WAV
+/// with extra chunks before `data` (e.g. one round-tripped through another
+/// tool). `None` if no `data` chunk is found before the bytes run out.
+fn wav_duration_s(bytes: &[u8], sample_rate: u32) -> Option<f64> {
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut cursor = 12usize;
+    while cursor + 8 <= bytes.len() {
+        let chunk_id = &bytes[cursor..cursor + 4];
+        let chunk_len = u32::from_le_bytes(bytes[cursor + 4..cursor + 8].try_into().ok()?) as usize;
+        let data_start = cursor + 8;
+        if chunk_id == b"data" {
+            let data_len = chunk_len.min(bytes.len().saturating_sub(data_start));
+            let samples = data_len / 2; // mono i16
+            return Some(samples as f64 / f64::from(sample_rate.max(1)));
+        }
+        // Chunks are word-aligned: an odd-length chunk has a pad byte.
+        cursor = data_start + chunk_len + (chunk_len % 2);
+    }
+    None
 }
 
 #[cfg(test)]
@@ -508,5 +673,127 @@ mod tests {
         let root = temp_dir("scaffold-bad-slug");
         let parsed = bare_args("rattle", "###");
         assert!(scaffold(&root, &parsed).is_err());
+    }
+
+    // --- `fixture import` (M5.14) ------------------------------------------
+
+    fn sample_feature() -> mictrace_core::marked_events::FeatureSample {
+        mictrace_core::marked_events::FeatureSample {
+            at: 0,
+            rms_db: -20.0,
+            peak_db: -12.0,
+            fd_score: 80.0,
+            moisture: false,
+            click_rate: 0.0,
+            hf_ratio: 0.5,
+            dropout: false,
+            dc_offset: 0.0,
+            mute_stuck: false,
+            lf_thump: 0.0,
+            click_low: 0.0,
+            rattle: 0.0,
+            env_ceiling: false,
+        }
+    }
+
+    fn build_bundle(stream: Stream, class: Option<&str>, audio: Option<Vec<i16>>) -> Bundle {
+        Bundle::build(mictrace_core::mtfixture::BuildParams {
+            stream,
+            source: mictrace_core::mtfixture::source_from_mark(),
+            fault_class: class.map(str::to_string),
+            mic: "DPA 4061".to_string(),
+            sample_rate: 48_000,
+            license: "CC0".to_string(),
+            contributor: None,
+            app_ver: "0.1.0".to_string(),
+            features: vec![sample_feature()],
+            telemetry: Vec::new(),
+            audio_i16: audio,
+        })
+        .expect("well-formed test bundle")
+    }
+
+    #[test]
+    fn import_bundle_places_stream_a_into_corpus_layout() {
+        let root = temp_dir("import-stream-a");
+        let samples: Vec<i16> = (0..48_000).map(|i| ((i % 2000) - 1000) as i16).collect();
+        let bundle = build_bundle(Stream::A, Some("solder-intermittent"), Some(samples));
+
+        let summary = import_bundle(&root, &bundle, "test.mtfixture").unwrap();
+        assert!(summary.contains("imported"));
+
+        let fixture_dir = root.join("faults/solder-intermittent/001-contributed-mark");
+        assert!(fixture_dir.join("audio.wav").exists());
+        let fixture = Fixture::load(&fixture_dir.join("fixture.json")).unwrap();
+        assert_eq!(fixture.class, "solder-intermittent");
+        assert_eq!(fixture.source, Source::Contributed);
+        assert_eq!(fixture.regions.len(), 1);
+        assert!((fixture.regions[0].end_s - 1.0).abs() < 0.01);
+        assert_eq!(fixture.license, "CC0");
+    }
+
+    /// The full spec/08 §8.6 -> §8.9 loop: a bundle built the way
+    /// `contribute_dialog` would, imported into a fresh corpus root, must
+    /// land a fixture `mictrace_engine::fixture_gate`'s real corpus reader
+    /// (the fixture gate / calibrate / mine's shared consumer) accepts.
+    #[test]
+    fn import_bundle_round_trips_through_the_fixture_gate_reader() {
+        let root = temp_dir("import-round-trip");
+        let samples: Vec<i16> = (0..48_000).map(|i| ((i % 2000) - 1000) as i16).collect();
+        let bundle = build_bundle(Stream::A, Some("loose-housing"), Some(samples.clone()));
+        import_bundle(&root, &bundle, "test.mtfixture").unwrap();
+
+        let corpus = mictrace_engine::fixture_gate::load_corpus(&root).unwrap();
+        assert_eq!(corpus.len(), 1);
+        assert_eq!(corpus[0].fixture.class, "loose-housing");
+        assert_eq!(corpus[0].sample_rate, 48_000);
+        assert_eq!(corpus[0].samples.len(), samples.len());
+    }
+
+    #[test]
+    fn import_bundle_prints_guidance_for_stream_b_instead_of_writing_anything() {
+        let root = temp_dir("import-stream-b");
+        let bundle = build_bundle(Stream::B, Some("moisture"), None);
+        let summary = import_bundle(&root, &bundle, "test.mtfixture").unwrap();
+        assert!(summary.contains("Stream B"));
+        assert!(!root.join("faults").exists());
+    }
+
+    #[test]
+    fn import_bundle_rejects_an_unknown_fault_class() {
+        let root = temp_dir("import-unknown-class");
+        let bundle = build_bundle(Stream::A, Some("not-a-real-class"), Some(vec![0; 48_000]));
+        assert!(import_bundle(&root, &bundle, "test.mtfixture").is_err());
+    }
+
+    #[test]
+    fn import_bundle_prints_guidance_when_no_fault_class_present() {
+        let root = temp_dir("import-no-class");
+        let bundle = build_bundle(Stream::A, None, Some(vec![0; 48_000]));
+        let summary = import_bundle(&root, &bundle, "test.mtfixture").unwrap();
+        assert!(summary.contains("no fault class"));
+        assert!(!root.join("faults").exists());
+    }
+
+    #[test]
+    fn import_rejects_a_malformed_mtfixture_file() {
+        let dir = temp_dir("import-malformed-file");
+        let path = dir.join("bad.mtfixture");
+        std::fs::write(&path, b"not a zip at all").unwrap();
+        let err = import(path.to_str().expect("utf8 path")).unwrap_err();
+        assert!(format!("{err:#}").contains("zip"));
+    }
+
+    #[test]
+    fn wav_duration_s_reads_the_data_chunk_length() {
+        let samples: Vec<i16> = vec![0; 48_000]; // 1 second at 48kHz
+        let wav = mictrace_core::mtfixture::wav_bytes_from_i16_mono(48_000, &samples);
+        let duration = wav_duration_s(&wav, 48_000).unwrap();
+        assert!((duration - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn wav_duration_s_rejects_non_wav_bytes() {
+        assert!(wav_duration_s(b"not a wav", 48_000).is_none());
     }
 }

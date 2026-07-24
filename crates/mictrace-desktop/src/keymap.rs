@@ -75,10 +75,59 @@ pub enum UiCommand {
     /// Closes the Connect window (spec/03 §3.1, TODO M4.4). Not key-bound —
     /// same `close_requested` path as `ClosePatchEditor`.
     CloseConnectWindow,
+    /// Opens the mic-asset history view (spec/05 §5.3, M5.8) for the given
+    /// asset — produced by clicking the Timeline header's mic-asset chip.
+    /// Not key-bound. The deferred-viewport closure that owns the chip can't
+    /// flip `MictraceApp::mic_history_open` on `self` directly (the same
+    /// constraint every other queued-here click works around), so this just
+    /// carries the id across that boundary. Payload is a plain `u32` rather
+    /// than `mictrace_core::mic_inventory::MicAssetId` so `keymap.rs` (like
+    /// `SoloChannel(u32)`'s identical `ChannelId`-as-raw-`u32` choice above)
+    /// doesn't need a `mictrace-core` import for one type alias — the two
+    /// are the same primitive.
+    OpenMicHistory(u32),
+    /// Closes the mic-asset history viewport. Not key-bound — same
+    /// `close_requested` path as `ClosePatchEditor`.
+    CloseMicHistory,
+    /// Mic check mode (spec/05 §5.6, M5.10): "space = check" — toggles the
+    /// focused channel's mic-check state (Unchecked/Attention -> Checked,
+    /// Checked -> Unchecked; `mictrace_core::mic_check::toggle_checked`'s
+    /// doc comment covers the toggle semantics). Only produced while
+    /// mic-check mode is active (`command_for_key`'s `mic_check_mode`
+    /// flag) — the same Space key is `ToggleSoloFocused` otherwise.
+    MicCheckCheckFocused,
+    /// Mic check mode (spec/05 §5.6): "`a` = attention" — flags the focused
+    /// channel as `Attention` ("checked but has an issue", spec/04 §4.2).
+    /// Only produced while mic-check mode is active.
+    MicCheckAttentionFocused,
+    /// Leaves mic check mode (spec/05 §5.6's [Done]): Escape while the mode
+    /// is active, plus the mic-check header's own [Done] button.
+    CloseMicCheckMode,
 }
 
 /// Maps a key press to a `UiCommand`, or `None` if this key isn't bound.
-pub fn command_for_key(key: egui::Key, modifiers: egui::Modifiers) -> Option<UiCommand> {
+///
+/// `mic_check_mode` (spec/05 §5.6, M5.10) remaps the keys that mode
+/// redefines — "arrows move focus, space = check, `a` = attention" — while
+/// it's active: arrows/Tab keep their focus bindings, Space becomes the
+/// check tap instead of a solo toggle (a key that's supposed to mark a
+/// checklist must never change what the operator *hears* mid-check), `A`
+/// (unbound otherwise) becomes attention, and Escape becomes [Done]
+/// instead of clearing the listen selection. Every other binding passes
+/// through unchanged.
+pub fn command_for_key(
+    key: egui::Key,
+    modifiers: egui::Modifiers,
+    mic_check_mode: bool,
+) -> Option<UiCommand> {
+    if mic_check_mode {
+        match key {
+            egui::Key::Space | egui::Key::Enter => return Some(UiCommand::MicCheckCheckFocused),
+            egui::Key::A => return Some(UiCommand::MicCheckAttentionFocused),
+            egui::Key::Escape => return Some(UiCommand::CloseMicCheckMode),
+            _ => {}
+        }
+    }
     match key {
         egui::Key::ArrowRight => Some(UiCommand::FocusNext),
         egui::Key::ArrowLeft => Some(UiCommand::FocusPrev),
@@ -109,11 +158,11 @@ mod tests {
     fn arrow_keys_move_focus() {
         let none = egui::Modifiers::default();
         assert_eq!(
-            command_for_key(egui::Key::ArrowRight, none),
+            command_for_key(egui::Key::ArrowRight, none, false),
             Some(UiCommand::FocusNext)
         );
         assert_eq!(
-            command_for_key(egui::Key::ArrowLeft, none),
+            command_for_key(egui::Key::ArrowLeft, none, false),
             Some(UiCommand::FocusPrev)
         );
     }
@@ -126,11 +175,11 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            command_for_key(egui::Key::Tab, none),
+            command_for_key(egui::Key::Tab, none, false),
             Some(UiCommand::FocusNext)
         );
         assert_eq!(
-            command_for_key(egui::Key::Tab, shift),
+            command_for_key(egui::Key::Tab, shift, false),
             Some(UiCommand::FocusPrev)
         );
     }
@@ -143,11 +192,11 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            command_for_key(egui::Key::Space, none),
+            command_for_key(egui::Key::Space, none, false),
             Some(UiCommand::ToggleSoloFocused)
         );
         assert_eq!(
-            command_for_key(egui::Key::Space, cmd),
+            command_for_key(egui::Key::Space, cmd, false),
             Some(UiCommand::ToggleMultiFocused)
         );
     }
@@ -155,7 +204,7 @@ mod tests {
     #[test]
     fn escape_clears_selection() {
         assert_eq!(
-            command_for_key(egui::Key::Escape, egui::Modifiers::default()),
+            command_for_key(egui::Key::Escape, egui::Modifiers::default(), false),
             Some(UiCommand::ClearSelection)
         );
     }
@@ -164,15 +213,15 @@ mod tests {
     fn transport_keys_map_to_transport_commands() {
         let none = egui::Modifiers::default();
         assert_eq!(
-            command_for_key(egui::Key::L, none),
+            command_for_key(egui::Key::L, none, false),
             Some(UiCommand::TransportLive)
         );
         assert_eq!(
-            command_for_key(egui::Key::R, none),
+            command_for_key(egui::Key::R, none, false),
             Some(UiCommand::TransportJumpBack10s)
         );
         assert_eq!(
-            command_for_key(egui::Key::P, none),
+            command_for_key(egui::Key::P, none, false),
             Some(UiCommand::TransportTogglePlay)
         );
     }
@@ -185,11 +234,11 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            command_for_key(egui::Key::S, none),
+            command_for_key(egui::Key::S, none, false),
             Some(UiCommand::ToggleSoloMode)
         );
         assert_eq!(
-            command_for_key(egui::Key::S, shift),
+            command_for_key(egui::Key::S, shift, false),
             Some(UiCommand::ClearAllSolos)
         );
     }
@@ -197,8 +246,47 @@ mod tests {
     #[test]
     fn unbound_key_returns_none() {
         assert_eq!(
-            command_for_key(egui::Key::A, egui::Modifiers::default()),
+            command_for_key(egui::Key::A, egui::Modifiers::default(), false),
             None
+        );
+    }
+
+    /// spec/05 §5.6's mic-check bindings: "arrows move focus, space =
+    /// check, `a` = attention" — active only while the mode is.
+    #[test]
+    fn mic_check_mode_remaps_space_a_and_escape() {
+        let none = egui::Modifiers::default();
+        assert_eq!(
+            command_for_key(egui::Key::Space, none, true),
+            Some(UiCommand::MicCheckCheckFocused)
+        );
+        assert_eq!(
+            command_for_key(egui::Key::A, none, true),
+            Some(UiCommand::MicCheckAttentionFocused)
+        );
+        assert_eq!(
+            command_for_key(egui::Key::Escape, none, true),
+            Some(UiCommand::CloseMicCheckMode)
+        );
+    }
+
+    /// "arrows move focus" (spec/05 §5.6) — the focus bindings pass through
+    /// unchanged in mic-check mode, and so does everything else the mode
+    /// doesn't redefine.
+    #[test]
+    fn mic_check_mode_leaves_focus_and_other_bindings_unchanged() {
+        let none = egui::Modifiers::default();
+        assert_eq!(
+            command_for_key(egui::Key::ArrowRight, none, true),
+            Some(UiCommand::FocusNext)
+        );
+        assert_eq!(
+            command_for_key(egui::Key::ArrowLeft, none, true),
+            Some(UiCommand::FocusPrev)
+        );
+        assert_eq!(
+            command_for_key(egui::Key::L, none, true),
+            Some(UiCommand::TransportLive)
         );
     }
 }

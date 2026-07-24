@@ -35,6 +35,16 @@
 //!   enforcement *decision*; the enforcement *point* is
 //!   `mictrace-desktop`'s `dispatch_command` chokepoint, outside this
 //!   crate.
+//! - [`telemetry_poller`] — [`telemetry_poller::spawn`] (TODO M5.4): the T3
+//!   task that polls every configured `mictrace_telemetry::ReceiverSource`,
+//!   resolves samples against the live receiver-binding table, and
+//!   broadcasts `Event::Telemetry`.
+//! - [`telemetry_commands`] — pure apply logic (TODO M5.4) for
+//!   `Command::SetReceiverBinding`/`UpsertTelemetrySource`/
+//!   `RemoveTelemetrySource`, the *apply* step of `dispatch_command`'s
+//!   validate -> apply -> broadcast pipeline for these three commands —
+//!   same "pure, reusable, unit-testable" shape [`permissions`]'s own doc
+//!   comment establishes for the *validate* step.
 //!
 //! ## M4.4 scope
 //! - The server registers an mDNS announce (spec/03 §3.1) when
@@ -85,18 +95,22 @@ pub mod client_session;
 pub mod clock_sync;
 pub mod connection;
 pub mod error;
+pub mod group_commands;
 pub(crate) mod history;
 pub mod identity;
 pub mod inbox;
 pub mod interfaces;
 pub mod jitter;
 pub mod mdns;
+pub mod mic_check_commands;
 pub mod pairing;
 pub(crate) mod peer_cert;
 pub mod permissions;
 pub(crate) mod persist;
 pub mod registry;
 pub mod snapshot;
+pub mod telemetry_commands;
+pub mod telemetry_poller;
 pub(crate) mod tls_identity;
 pub mod tofu;
 pub(crate) mod uni_stream;
@@ -511,6 +525,36 @@ impl NetworkServer {
             waveforms,
             self.clock.clone(),
         ));
+    }
+
+    /// Starts the telemetry-polling task (spec/04 §4.5, TODO M5.4) on this
+    /// server's own runtime — same "separate call rather than folded into
+    /// `spawn`" rationale as
+    /// [`spawn_meter_timeline_broadcast`](Self::spawn_meter_timeline_broadcast)'s
+    /// own doc comment: callers without a live project (this crate's own
+    /// loopback tests) don't have to construct a throwaway source list or
+    /// binding table just to satisfy `spawn`'s signature.
+    /// `mictrace-desktop`'s `poll_audio_start` calls this once per session,
+    /// passing the project's persisted `telemetry_sources`/`bindings`
+    /// (wrapped in the shared handle [`telemetry_poller::SharedBindingTable`]
+    /// command-apply also mutates). Returns a handle for pushing config
+    /// changes into the running task plus the
+    /// [`telemetry_poller::LatestTelemetry`] holder the server-mode desktop
+    /// UI snapshots for its own rendering.
+    pub fn spawn_telemetry_poller(
+        &self,
+        initial_sources: Vec<mictrace_core::telemetry_cfg::TelemetrySourceConfig>,
+        bindings: telemetry_poller::SharedBindingTable,
+    ) -> (
+        telemetry_poller::TelemetryPollerHandle,
+        telemetry_poller::LatestTelemetry,
+    ) {
+        telemetry_poller::spawn(
+            &self.runtime,
+            initial_sources,
+            bindings,
+            self.registry.clone(),
+        )
     }
 
     /// Spawns a T3 task (this server's own runtime, never the tick thread —
