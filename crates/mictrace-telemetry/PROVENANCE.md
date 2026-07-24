@@ -133,6 +133,40 @@ Use the template at the bottom.
   protocol facts enumerated above were used, per this file's "Copying protocol facts is
   fine; copying code pulls in its license" policy.
 
+### Shure device announce (discovery) — Shure (implemented X.14, hardware-validated)
+
+- **Module:** src/discovery/announce.rs
+- **Protocol:** periodic unsolicited device announcement, UDP multicast
+  `239.255.254.253:8427`, ~4.1 s interval (chargers ~4.24 s). Payload is an
+  ESTA/ACN-style datagram: a 20-byte binary header (`u16` big-endian total length at
+  `[3..5]`, ASCII language tag `"en"` at `[14..16]`, `u16` big-endian payload length at
+  `[18..20]`) followed by a NUL-terminated ASCII `(key=value),(key=value),…` list. Keys
+  consumed: `cid` (stable device id; its first 8 hex digits are octets 2–5 of the
+  device's control MAC), `acn-fctn` (device function — `ULXD4_RX`, `ULXD2_RX`,
+  `CH_SBRC`), `acn-uacn` (user/model string, e.g. `ULXD4Q G50 REV3`), and
+  `csl-esta.dmp` (self-reported IP).
+- **Source:** black-box packet capture on our own hardware, 2026-07-24 — a rig of 7×
+  ULXD4Q + 1× ULXD4D receivers and 4× SBRC chargers on a network we control and are
+  authorized to test. Capture was **passive**: the listener joined the multicast group
+  and recorded announcements the devices send unprompted. No probe, poll, or crafted
+  packet was needed or sent to elicit them, and no device setting was written. The
+  header field offsets above were derived by observing that the two length fields hold
+  self-consistent values across three device classes of differing payload length
+  (321 / 316 / 317 bytes); the `(k=v)` body is plain ASCII and needed no derivation.
+  The general ACN/ESTA framing convention this resembles is public
+  (ANSI E1.17 / EPI-19), and no manufacturer document was consulted.
+- **NDA / TPM:** none used — no confidential/NDA material, no circumvention of any
+  technical protection measure. Nothing was decrypted, unpacked, or defeated: the
+  announcements are broadcast in cleartext to any listener on the segment.
+- **Copied code:** none — reimplemented from facts in `src/discovery/announce.rs`.
+- **Known non-exhaustiveness:** the observed device set covers ULX-D receivers and SBRC
+  chargers only. `acn-fctn` values for Axient Digital, SLX-D, and Sennheiser gear are
+  unknown; unrecognized values are skipped rather than guessed at. The group is
+  explicitly **not** Shure-only — a Yamaha console on the same segment announces on it
+  too — so classification keys off `acn-fctn`, never off group membership. Channel count
+  is confirmed over TCP :2202 (`< GET 0 ALL >`) rather than inferred from `acn-fctn`,
+  which is only a family hint.
+
 ---
 
 ## Entry template
