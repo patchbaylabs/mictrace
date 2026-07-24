@@ -13,6 +13,7 @@ use mictrace_core::diagnostics::LogRing;
 use mictrace_core::marked_events::{FeatureSlice, MarkedEvent};
 use mictrace_core::patch::Patch;
 use mictrace_core::project::{ChannelEntry, Project};
+use mictrace_core::telemetry_cfg::{BindingTable, TelemetrySourceConfig};
 use mictrace_engine::decimate::{TimelinePoint, WaveformColumn};
 use mictrace_engine::ltc::LtcFrame;
 use mictrace_engine::mixbus::ListenSelection;
@@ -27,6 +28,7 @@ use mictrace_server::engine_thread::{
     TransportSnapshot, CARD_WAVEFORM_COLUMNS,
 };
 use mictrace_server::latency::{self, LatencyResult};
+use mictrace_server::net::telemetry_poller::{LatestTelemetry, TelemetryPollerHandle};
 
 use crate::alerts_panel::{self, AlertSoundSettings};
 use crate::cli::CliOptions;
@@ -38,6 +40,8 @@ use crate::network_settings::{self, ListenSettings};
 use crate::patch_editor;
 use crate::settings::{self, AudioSettings};
 use crate::show_file::{self, ShowFile};
+use crate::telemetry_history::{self, TelemetryHistory, TelemetrySample};
+use crate::telemetry_settings::{self, TelemetryAction, TelemetrySourceForm};
 use crate::timeline_window::{
     fault_class_label, fault_class_options, feature_samples_from_pcm, TimelineDragState,
 };
@@ -231,6 +235,22 @@ struct AudioSession {
     /// `HASH_BROADCAST_INTERVAL` every frame; the snapshot publish itself
     /// (feeding a freshly-`Welcome`d client) runs every frame regardless.
     last_hash_broadcast: Instant,
+    /// The T3 telemetry-polling task's config handle (spec/04 §4.5, TODO
+    /// M5.4) — `None` when `network` itself is `None` (the poller rides the
+    /// QUIC server's own tokio runtime, `NetworkServer::spawn_telemetry_
+    /// poller`'s own doc comment; no networking means no runtime to run it
+    /// on). `dispatch_command`'s `UpsertTelemetrySource`/
+    /// `RemoveTelemetrySource` handlers push a fresh source list here —
+    /// never for `SetReceiverBinding`, which the poller resolves live
+    /// through the shared `bindings` table instead (design note in
+    /// `MictraceApp::dispatch_set_receiver_binding`'s doc comment).
+    telemetry_poller: Option<TelemetryPollerHandle>,
+    /// Latest-wins resolved telemetry (spec/04 §4.5, TODO M5.4) — the
+    /// server-mode desktop UI's own source for card RF/battery rows, the
+    /// Timeline RF lane's history ring, and Settings→Telemetry's live probe.
+    /// Reads empty (never a fake reading) whenever `telemetry_poller` is
+    /// `None` or hasn't published a tick yet.
+    latest_telemetry: LatestTelemetry,
 }
 
 /// This session's per-channel replay ring handles (spec/01 §memory budget:
@@ -995,6 +1015,62 @@ pub struct MictraceApp {
     /// here the next frame without a `UiCommand` round trip.
     channels: Arc<Mutex<Vec<ChannelEntry>>>,
     patch: Arc<Mutex<Patch>>,
+    /// Configured wireless-receiver telemetry sources (spec/04 §4.5/§4.6,
+    /// TODO M5.4) — project-persisted, same `Arc<Mutex<>>`-shared-with-
+    /// deferred-viewport shape as `channels`/`patch`. Mutated only through
+    /// `dispatch_command`'s `UpsertTelemetrySource`/`RemoveTelemetrySource`
+    /// handlers (spec/04 §4.6's single command chokepoint) — unlike
+    /// `channels`/`patch`, Settings→Telemetry never writes here directly
+    /// (`telemetry_settings::show`'s own doc comment on why it returns
+    /// actions instead).
+    telemetry_sources: Arc<Mutex<Vec<TelemetrySourceConfig>>>,
+    /// The channel <-> receiver-channel binding table (spec/04 §4.5, TODO
+    /// M5.4) — the exact `SharedBindingTable` handle both `dispatch_
+    /// set_receiver_binding` and (once a session is running)
+    /// `NetworkServer::spawn_telemetry_poller`'s T3 task read/write live, so
+    /// a binding edit takes effect on the very next poll tick with no
+    /// `TelemetryPollerHandle::set_sources` round trip needed (`net::
+    /// telemetry_poller`'s own doc comment).
+    bindings: Arc<Mutex<BindingTable>>,
+    /// Settings→Telemetry's add/edit-source form draft state (spec/05 §5.9),
+    /// same `Arc<Mutex<>>`-for-the-deferred-viewport-closure reasoning as
+    /// `audio_settings`/`network_listen`.
+    telemetry_source_form: Arc<Mutex<TelemetrySourceForm>>,
+    /// Settings→Telemetry's queued add/remove-source/set-binding clicks
+    /// (`telemetry_settings::TelemetryAction`) — same "deferred viewport
+    /// can't call `&mut self`, so queue and apply next frame" shape as
+    /// `pending_network_actions`, but translated into the identical
+    /// `Command` chokepoint (`apply_pending_telemetry_actions`) rather than
+    /// applied directly, since telemetry config mutation must only ever
+    /// happen through `dispatch_command` (spec/04 §4.6).
+    pending_telemetry_actions: Arc<Mutex<Vec<TelemetryAction>>>,
+    /// In-app per-channel RF/quality history (spec/05 §5.3's Timeline RF
+    /// lane, TODO M5.4) — see `crate::telemetry_history`'s module doc
+    /// comment for why this has to be built UI-side rather than replayed
+    /// from a server-authoritative ring the way the level/FD lanes are. Fed
+    /// once per frame from whichever telemetry holder is active (server
+    /// mode's `AudioSession::latest_telemetry`, client mode's
+    /// `ClientSession::network_telemetry`) by `show_waveform_windows`/
+    /// `show_network_waveform_window`, regardless of which channel's
+    /// Timeline window (if any) is currently open — a plain field, not
+    /// `Arc<Mutex<>>`, since only `&mut self` code (never a deferred
+    /// viewport closure) ever writes it; the per-channel slice a Timeline
+    /// window's own closure paints is cloned out before entering it, same
+    /// as `waveforms`/`timeline`'s per-channel snapshots.
+    telemetry_history: HashMap<u32, TelemetryHistory>,
+    /// This frame's snapshot of whichever telemetry holder is currently
+    /// active (server mode's `AudioSession::latest_telemetry`, client mode's
+    /// `ClientSession::network_telemetry`) — taken exactly once per frame in
+    /// `ui()` right after `client_mode_active()` is known, and read by every
+    /// consumer that needs it that frame (the channel-grid cards, the
+    /// Timeline RF lane's history feed, Settings→Telemetry's live probe)
+    /// instead of each doing its own separate lock+clone (spec/05 §5.10's
+    /// snapshot-once discipline — `waveforms`/`timeline`'s per-frame
+    /// snapshots follow the identical rule). A plain field, not
+    /// `Arc<Mutex<>>`, same reasoning as `telemetry_history` just above:
+    /// only `&mut self` code ever writes it, and a deferred viewport that
+    /// needs a copy clones it out before entering the closure.
+    telemetry_now: Vec<mictrace_proto::TelemetryUpdate>,
     /// Show-file save/load (`show_file::ShowFile`, pulled forward from its
     /// later-milestone home — see `TODO.md`'s cross-cutting entry). `None`
     /// until the first Save/Save As/Open — plain "Save Show" then reuses
@@ -1471,6 +1547,239 @@ fn default_channels_and_patch(devices: &[DeviceInfo]) -> (Vec<ChannelEntry>, Pat
     (channels, patch)
 }
 
+/// spec/05 §5.2's card mock "RF A ▂▄▆  B ▂▃▁   Q ●●●●○" (TODO M5.4) — two
+/// mini bar meters scaled -120..-20 dBm (matching the Timeline RF lane's own
+/// scale, `paint_rf_lane`) plus a 5-dot quality readout, shared between
+/// `show_card` (server mode) and `show_network_card` (client mode) so the
+/// row grows both card paths by the same amount (design note: "keep card
+/// height changes minimal and consistent between server/client card
+/// paths"). Dot/bar shapes are `Painter`-drawn rather than text glyphs —
+/// this codebase's own established convention (see `show_card`'s "pk"
+/// comment): egui's bundled font subset doesn't cover geometric dingbats
+/// like ▲/● the spec mock itself uses, even though it covers common emoji.
+/// Absent telemetry (every field `None` — an unbound channel or no
+/// telemetry source configured, spec/05 §5.2 "unbound... reads as silence")
+/// paints a single dim placeholder rather than fake zero bars.
+fn paint_card_rf_row(ui: &mut egui::Ui, card: &ChannelCardVm, row_height: f32) {
+    ui.horizontal(|ui| {
+        ui.small("RF");
+        if card.rf_a_dbm.is_none() && card.rf_b_dbm.is_none() && card.quality.is_none() {
+            ui.weak("—");
+            return;
+        }
+        // Carrier absent (the bound receiver channel currently reports no
+        // RF carrier — e.g. transmitter powered off) dims the bars rather
+        // than hiding them: the last-known reading is still informative,
+        // just stale in a specific, nameable way.
+        let bar_color = if card.carrier == Some(false) {
+            egui::Color32::from_rgb(80, 110, 130)
+        } else {
+            egui::Color32::from_rgb(120, 200, 255)
+        };
+        let paint_bar = |ui: &mut egui::Ui, dbm: Option<i16>| {
+            let (rect, _resp) =
+                ui.allocate_exact_size(egui::vec2(18.0, row_height), egui::Sense::hover());
+            ui.painter()
+                .rect_filled(rect, 1.0, egui::Color32::from_gray(28));
+            if let Some(dbm) = dbm {
+                let frac = ((f32::from(dbm) + 120.0) / 100.0).clamp(0.0, 1.0);
+                let filled_height = rect.height() * frac;
+                let filled = egui::Rect::from_min_max(
+                    egui::pos2(rect.left(), rect.bottom() - filled_height),
+                    rect.right_bottom(),
+                );
+                ui.painter().rect_filled(filled, 1.0, bar_color);
+            }
+        };
+        paint_bar(ui, card.rf_a_dbm);
+        // B omitted when None (a single-antenna/non-diversity receiver
+        // channel, spec's own design note) rather than an empty bar.
+        if card.rf_b_dbm.is_some() {
+            ui.add_space(2.0);
+            paint_bar(ui, card.rf_b_dbm);
+        }
+        if let Some(quality) = card.quality {
+            ui.add_space(6.0);
+            let dot_r = 2.5_f32;
+            let step = dot_r * 2.0 + 2.0;
+            let (rect, _resp) =
+                ui.allocate_exact_size(egui::vec2(step * 5.0, row_height), egui::Sense::hover());
+            let filled_dots = quality.min(5);
+            for i in 0..5u8 {
+                let center = egui::pos2(rect.left() + dot_r + step * f32::from(i), rect.center().y);
+                if i < filled_dots {
+                    ui.painter().circle_filled(
+                        center,
+                        dot_r,
+                        egui::Color32::from_rgb(120, 220, 140),
+                    );
+                } else {
+                    ui.painter().circle_stroke(
+                        center,
+                        dot_r,
+                        egui::Stroke::new(1.0, egui::Color32::from_gray(90)),
+                    );
+                }
+            }
+        }
+    });
+}
+
+/// spec/05 §5.2's card mock "🔋 74%" (TODO M5.4) — percent text + a small
+/// color-stepped gauge (>=50 normal, 20-49 amber, <20 red). Same "shared
+/// between server/client card paths" and "`None` reads as an absent
+/// placeholder, never a fake `0%`" rules as [`paint_card_rf_row`].
+fn paint_card_battery_row(ui: &mut egui::Ui, card: &ChannelCardVm, row_height: f32) {
+    ui.horizontal(|ui| {
+        ui.small("BATT");
+        match card.battery {
+            Some(pct) => {
+                let color = if pct >= 50 {
+                    egui::Color32::from_rgb(120, 220, 140)
+                } else if pct >= 20 {
+                    egui::Color32::from_rgb(255, 179, 0)
+                } else {
+                    egui::Color32::from_rgb(220, 80, 80)
+                };
+                let (rect, _resp) =
+                    ui.allocate_exact_size(egui::vec2(40.0, row_height), egui::Sense::hover());
+                ui.painter()
+                    .rect_filled(rect, 1.0, egui::Color32::from_gray(28));
+                let mut filled = rect;
+                filled.set_width(rect.width() * (f32::from(pct.min(100)) / 100.0));
+                ui.painter().rect_filled(filled, 1.0, color);
+                ui.colored_label(color, format!("{pct}%"));
+            }
+            None => {
+                ui.weak("—");
+            }
+        }
+    });
+}
+
+/// The subslice of `rf_history` still inside `window` behind `now` — the
+/// pure "which samples are still on-screen" half of [`paint_rf_lane`], split
+/// out so it's unit-testable without an `egui::Painter`/`Context`.
+/// `rf_history` is oldest-first (`TelemetryHistory::samples`'s doc comment),
+/// and "behind now" only ever grows older going backward through it, so
+/// there's a single crossover point — a `partition_point` binary search
+/// rather than a linear filter. [`paint_rf_lane`]'s own doc comment covers
+/// why this has to be a hard cull (drop entirely) rather than the clamp its
+/// `x_for` used to do: the ring holds ~5 min but `window` can be much
+/// smaller, and clamping left every sample older than the window piled up
+/// at the left edge instead of just not being there.
+fn rf_samples_in_window(
+    rf_history: &[TelemetrySample],
+    now: Instant,
+    window: Duration,
+) -> &[TelemetrySample] {
+    let first_visible =
+        rf_history.partition_point(|s| now.saturating_duration_since(s.at) > window);
+    &rf_history[first_visible..]
+}
+
+/// One RF antenna's (A or B) polyline point-runs from `visible` (already
+/// [`rf_samples_in_window`]-culled) — `dbm_of` selects which field. Split
+/// into a new segment (a separate `Vec`, drawn as a separate `egui::Shape::
+/// line`) wherever a sample lacks that field, so a real telemetry gap (the
+/// receiver stopped reporting for a while) or a single-antenna receiver's
+/// permanently-absent B reading never bridges into a straight line that
+/// would read as continuous data — same "never a fake reading" rule
+/// [`paint_rf_lane`]'s own doc comment already applies to an unbound
+/// channel's whole lane, just at the per-sample level. A segment shorter
+/// than 2 points is dropped (nothing to draw a line between).
+fn rf_line_segments(
+    visible: &[TelemetrySample],
+    dbm_of: impl Fn(&TelemetrySample) -> Option<i16>,
+    x_for: impl Fn(Instant) -> f32,
+    dbm_to_y: impl Fn(i16) -> f32,
+) -> Vec<Vec<egui::Pos2>> {
+    let mut segments = Vec::new();
+    let mut current: Vec<egui::Pos2> = Vec::new();
+    for sample in visible {
+        match dbm_of(sample) {
+            Some(dbm) => current.push(egui::pos2(x_for(sample.at), dbm_to_y(dbm))),
+            None if current.len() >= 2 => segments.push(std::mem::take(&mut current)),
+            None => current.clear(),
+        }
+    }
+    if current.len() >= 2 {
+        segments.push(current);
+    }
+    segments
+}
+
+/// The Timeline window's RF lane (spec/05 §5.3 item 3: "RF A / RF B — two
+/// overlaid lines (dBm) + quality as a background heat strip", TODO M5.4),
+/// shared between `show_waveform_windows` (server mode) and
+/// `show_network_waveform_window` (client mode) so both render it
+/// identically (spec/05 §5.2's client-mode parity rule, extended to
+/// telemetry — `crate::telemetry_history`'s own doc comment). Empty
+/// `rf_history` (a channel with no bound telemetry) paints an empty lane,
+/// never a flatlined fake reading (spec/05 §5.2 "unbound... reads as
+/// silence").
+fn paint_rf_lane(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    rf_history: &[TelemetrySample],
+    window_secs: u64,
+) {
+    painter.rect_filled(rect, 2.0, egui::Color32::from_gray(18));
+    let now = Instant::now();
+    let window = Duration::from_secs(window_secs.max(1));
+    let visible = rf_samples_in_window(rf_history, now, window);
+    if !visible.is_empty() {
+        let x_for = |at: Instant| -> f32 {
+            let behind = now.saturating_duration_since(at);
+            let frac = 1.0 - (behind.as_secs_f32() / window.as_secs_f32()).clamp(0.0, 1.0);
+            rect.left() + frac * rect.width()
+        };
+        // Quality heat strip background (0..5 mapped dark->bright green),
+        // painted first so the A/B lines draw on top of it.
+        for sample in visible {
+            if let Some(quality) = sample.quality {
+                let x = x_for(sample.at);
+                let t = (f32::from(quality) / 5.0).clamp(0.0, 1.0);
+                let color = egui::Color32::from_rgba_unmultiplied(
+                    (30.0 + t * 40.0) as u8,
+                    (30.0 + t * 150.0) as u8,
+                    (30.0 + t * 40.0) as u8,
+                    150,
+                );
+                painter.line_segment(
+                    [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
+                    egui::Stroke::new(2.0, color),
+                );
+            }
+        }
+        // -120..-20 dBm scale, matching the card RF row's own bar scaling.
+        let dbm_to_y = |dbm: i16| -> f32 {
+            let frac = ((f32::from(dbm) + 120.0) / 100.0).clamp(0.0, 1.0);
+            rect.bottom() - frac * rect.height()
+        };
+        for segment in rf_line_segments(visible, |s| s.rf_a_dbm, x_for, dbm_to_y) {
+            painter.add(egui::Shape::line(
+                segment,
+                egui::Stroke::new(1.5, egui::Color32::from_rgb(120, 200, 255)),
+            ));
+        }
+        // B drawn dimmer, same hue as A (design note: "B same hue dimmer").
+        for segment in rf_line_segments(visible, |s| s.rf_b_dbm, x_for, dbm_to_y) {
+            painter.add(egui::Shape::line(
+                segment,
+                egui::Stroke::new(1.5, egui::Color32::from_rgb(70, 110, 150)),
+            ));
+        }
+    }
+    painter.text(
+        egui::pos2(rect.left() + 3.0, rect.top() + 2.0),
+        egui::Align2::LEFT_TOP,
+        "RF A/B (dBm) -120..-20",
+        egui::FontId::monospace(9.0),
+        egui::Color32::from_gray(150),
+    );
+}
+
 impl MictraceApp {
     pub fn new(devices: Vec<DeviceInfo>, log_ring: LogRing, options: CliOptions) -> Self {
         let (mut channels, mut patch) = default_channels_and_patch(&devices);
@@ -1478,6 +1787,8 @@ impl MictraceApp {
         let mut alert_thresholds = AlertThresholds::default();
         let mut alert_sound_settings = AlertSoundSettings::default();
         let mut network_listen = ListenSettings::default();
+        let mut telemetry_sources = Vec::new();
+        let mut bindings = BindingTable::default();
         // "open the previously opened show file when opening, if it doesn't
         // exist then start new" — the remembered path is only ever written
         // by a successful Save/Save As/Open (see `show_file::remember_last_show_path`),
@@ -1494,6 +1805,8 @@ impl MictraceApp {
                         alert_thresholds = show.alert_thresholds;
                         alert_sound_settings = show.alert_sound_settings;
                         network_listen = show.network_listen;
+                        telemetry_sources = show.project.telemetry_sources;
+                        bindings = show.project.bindings;
                         current_show_path = Some(last_path);
                     }
                     Err(e) => {
@@ -1590,6 +1903,12 @@ impl MictraceApp {
             process_ram_last_refresh: Instant::now(),
             channels: Arc::new(Mutex::new(channels)),
             patch: Arc::new(Mutex::new(patch)),
+            telemetry_sources: Arc::new(Mutex::new(telemetry_sources)),
+            bindings: Arc::new(Mutex::new(bindings)),
+            telemetry_source_form: Arc::new(Mutex::new(TelemetrySourceForm::default())),
+            pending_telemetry_actions: Arc::new(Mutex::new(Vec::new())),
+            telemetry_history: HashMap::new(),
+            telemetry_now: Vec::new(),
             current_show_path,
             show_file_error,
             #[cfg(target_os = "macos")]
@@ -1639,10 +1958,9 @@ impl MictraceApp {
     /// session. `marked_events` is left empty — it's session/replay-clock
     /// scoped (see `AudioSession::marked_events`'s doc comment) and has no
     /// stable meaning outside a running session yet. `telemetry_sources`/
-    /// `bindings` (TODO M5.4) are left at their defaults for the same
-    /// reason -- `MictraceApp` has no live fields for either yet; wiring
-    /// real telemetry-config persistence into the show file is the M5.4
-    /// desktop-UI follow-up's job, not this plumbing pass's.
+    /// `bindings` (spec/04 §4.5/§4.6, TODO M5.4) persist like `channels`/
+    /// `patch` — configured sources and the binding table are project-level
+    /// config, not session-scoped state.
     fn build_show_file(&self) -> ShowFile {
         ShowFile {
             project: Project {
@@ -1653,8 +1971,16 @@ impl MictraceApp {
                     .unwrap_or_else(|p| p.into_inner())
                     .clone(),
                 marked_events: Vec::new(),
-                telemetry_sources: Vec::new(),
-                bindings: Default::default(),
+                telemetry_sources: self
+                    .telemetry_sources
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone(),
+                bindings: self
+                    .bindings
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone(),
             },
             audio_settings: self
                 .audio_settings
@@ -1707,6 +2033,35 @@ impl MictraceApp {
             .network_listen
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = show.network_listen;
+        *self
+            .telemetry_sources
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = show.project.telemetry_sources;
+        *self.bindings.lock().unwrap_or_else(|p| p.into_inner()) = show.project.bindings;
+        // A running session's poller must rebuild its `ReceiverSource`s
+        // against the just-loaded show's sources, not whatever the previous
+        // one had configured (finding: File→Open didn't re-sync a running
+        // poller) — a no-op when no session (and therefore no poller) is
+        // running yet, same "only if a session/poller handle exists" guard
+        // `dispatch_upsert_telemetry_source`'s own poller push uses.
+        if let Some(poller) = self
+            .audio
+            .as_ref()
+            .and_then(|s| s.telemetry_poller.as_ref())
+        {
+            let updated_sources = self
+                .telemetry_sources
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            poller.set_sources(updated_sources);
+        }
+        // The in-app RF/quality history ring is keyed by channel id and
+        // accumulates whatever the *previous* show's telemetry looked like —
+        // a fresh show's channels/bindings mean entirely different receivers
+        // (or none at all), so stale RF from the old show must never survive
+        // into this one (spec/05 §5.2 "unbound... reads as silence").
+        self.telemetry_history.clear();
     }
 
     /// File menu "New": discards the current show in memory (back to a
@@ -1736,6 +2091,24 @@ impl MictraceApp {
             .network_listen
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = ListenSettings::default();
+        *self
+            .telemetry_sources
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Vec::new();
+        *self.bindings.lock().unwrap_or_else(|p| p.into_inner()) = BindingTable::default();
+        // Same re-sync as `apply_show_file` (this method's sibling on the
+        // File menu) — a running session's poller must drop back to no
+        // configured sources rather than keep polling the discarded show's
+        // receivers.
+        if let Some(poller) = self
+            .audio
+            .as_ref()
+            .and_then(|s| s.telemetry_poller.as_ref())
+        {
+            poller.set_sources(Vec::new());
+        }
+        // Same stale-RF-history guard as `apply_show_file`'s own doc comment.
+        self.telemetry_history.clear();
         self.current_show_path = None;
         self.show_file_error = None;
     }
@@ -2034,7 +2407,7 @@ impl MictraceApp {
         }
 
         self.network_error = None;
-        let network = if self.network_enabled {
+        let (network, telemetry_poller, latest_telemetry) = if self.network_enabled {
             match &self.network_identity {
                 Some(identity) => {
                     // Settings→Network's "Listen on" picker
@@ -2109,19 +2482,35 @@ impl MictraceApp {
                                 timeline.clone(),
                                 waveforms.clone(),
                             );
-                            Some(server)
+                            // Telemetry poller (spec/04 §4.5, TODO M5.4):
+                            // same "separate call, own runtime" shape as
+                            // the broadcast above — `spawn_telemetry_poller`'s
+                            // own doc comment. Fed the project's *current*
+                            // configured sources; bindings are the same
+                            // shared `self.bindings` handle `dispatch_
+                            // set_receiver_binding` edits live, so a
+                            // binding change never needs to reach the
+                            // poller through this handle at all.
+                            let initial_sources = self
+                                .telemetry_sources
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .clone();
+                            let (poller_handle, latest) = server
+                                .spawn_telemetry_poller(initial_sources, self.bindings.clone());
+                            (Some(server), Some(poller_handle), latest)
                         }
                         Err(err) => {
                             tracing::warn!(error = %err, "QUIC server failed to start; session continues without networking");
                             self.network_error = Some(err.to_string());
-                            None
+                            (None, None, LatestTelemetry::default())
                         }
                     }
                 }
-                None => None,
+                None => (None, None, LatestTelemetry::default()),
             }
         } else {
-            None
+            (None, None, LatestTelemetry::default())
         };
 
         self.audio = Some(AudioSession {
@@ -2145,6 +2534,8 @@ impl MictraceApp {
             next_marked_event_id: 1,
             network,
             last_hash_broadcast: Instant::now(),
+            telemetry_poller,
+            latest_telemetry,
         });
     }
 
@@ -2195,6 +2586,12 @@ impl MictraceApp {
         // stale "Ack all open alerts?" confirm doesn't survive into the next
         // session.
         self.alert_ack_all_confirm = false;
+        // The in-app RF/quality history ring is session-scoped like
+        // `alert_engine`/`marked_events` above (this method's own doc
+        // comments on those) — a fresh session's channels/bindings may
+        // resolve against entirely different receivers, so the old
+        // session's RF readings must never bleed into the next one's lanes.
+        self.telemetry_history.clear();
     }
 
     /// Recomputes Diagnostics' counters/tick-load at most once every
@@ -2356,6 +2753,29 @@ impl MictraceApp {
     /// still succeed, not only once it has.
     fn client_mode_active(&self) -> bool {
         self.client_session.is_some()
+    }
+
+    /// Snapshots whichever telemetry holder is currently active — server
+    /// mode's `AudioSession::latest_telemetry`, client mode's
+    /// `ClientSession::network_telemetry` — matching the same mode branch
+    /// every other per-frame telemetry consumer already switches on
+    /// (`client_mode_active`'s own doc comment: the two modes never run at
+    /// once, so this is never ambiguous). Called exactly once per frame,
+    /// into `self.telemetry_now` (that field's own doc comment on why:
+    /// spec/05 §5.10's snapshot-once discipline) rather than by each of the
+    /// cards/history-feed/live-probe consumers separately.
+    fn snapshot_active_telemetry(&self) -> Vec<mictrace_proto::TelemetryUpdate> {
+        if self.client_mode_active() {
+            self.client_session
+                .as_ref()
+                .map(|s| s.network_telemetry().snapshot())
+                .unwrap_or_default()
+        } else {
+            self.audio
+                .as_ref()
+                .map(|a| a.latest_telemetry.snapshot())
+                .unwrap_or_default()
+        }
     }
 
     /// Client mode's grid-card listen click handler (TODO M4.8, spec/05
@@ -2731,6 +3151,15 @@ impl MictraceApp {
             Command::RequestReplay { channel, range } => {
                 self.dispatch_request_replay(origin, channel, range)
             }
+            Command::SetReceiverBinding { channel, binding } => {
+                self.dispatch_set_receiver_binding(origin, channel, binding)
+            }
+            Command::UpsertTelemetrySource(entry) => {
+                self.dispatch_upsert_telemetry_source(origin, entry)
+            }
+            Command::RemoveTelemetrySource { source_id } => {
+                self.dispatch_remove_telemetry_source(origin, source_id)
+            }
             // `Hello`/`Ping`/`Pair` are handled earlier in the connection
             // lifecycle (handshake, pairing gate, clock ping) and should
             // never actually reach the inbox this drains from -- logged
@@ -2875,6 +3304,132 @@ impl MictraceApp {
                 "EditChannel: unknown channel id or no name given; ignoring"
             ),
         }
+    }
+
+    /// `Command::SetReceiverBinding` (spec/03 §3.3, spec/04 §4.5's binding
+    /// UI, TODO M5.4): applies to the project's live `BindingTable` and
+    /// broadcasts the whole (small) telemetry config — see
+    /// `net::telemetry_commands::apply_set_receiver_binding`'s "full-list-
+    /// replace, not worth per-entry diffing" doc comment. Deliberately never
+    /// touches `AudioSession::telemetry_poller` at all: the poller resolves
+    /// every sample against the exact same `self.bindings` handle live, on
+    /// its own poll tick (`net::telemetry_poller`'s own doc comment on
+    /// `SharedBindingTable`) — only a *source-set* change
+    /// (`dispatch_upsert_telemetry_source`/`dispatch_remove_telemetry_source`)
+    /// needs a `TelemetryPollerHandle::set_sources` push, since the running
+    /// `ReceiverSource` instances themselves have to be rebuilt for that.
+    /// Works whether or not a session is running — same "project-level
+    /// config edit, not session state" shape as `dispatch_edit_channel`.
+    fn dispatch_set_receiver_binding(
+        &mut self,
+        origin: CommandOrigin,
+        channel: mictrace_proto::ChannelId,
+        binding: Option<(String, u16)>,
+    ) {
+        tracing::debug!(?origin, channel, ?binding, "SetReceiverBinding applied");
+        let sources = self
+            .telemetry_sources
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let delta = {
+            let mut bindings = self.bindings.lock().unwrap_or_else(|p| p.into_inner());
+            mictrace_server::net::telemetry_commands::apply_set_receiver_binding(
+                &mut bindings,
+                &sources,
+                channel,
+                binding,
+            )
+        };
+        let network = self.audio.as_ref().and_then(|s| s.network.as_ref());
+        broadcast_delta_via_network(network, delta);
+    }
+
+    /// `Command::UpsertTelemetrySource` (spec/03 §3.3, spec/05 §5.9's
+    /// "add/edit receiver sources"): adds a new source, or replaces the
+    /// existing one with the same `source_id` in place
+    /// (`net::telemetry_commands::apply_upsert_telemetry_source`'s doc
+    /// comment). A source-*set* change, unlike a binding edit — pushes the
+    /// updated list into a running session's `TelemetryPollerHandle` (if
+    /// any) so the poller rebuilds its live `ReceiverSource` instances on
+    /// the next config tick, instead of talking to a receiver this project
+    /// no longer configures (or missing a newly-added one). `entry.kind` not
+    /// decoding (a future proto variant this build predates) is a logged
+    /// no-op — `apply_upsert_telemetry_source`'s own "skip rather than
+    /// guess" doc comment.
+    fn dispatch_upsert_telemetry_source(
+        &mut self,
+        origin: CommandOrigin,
+        entry: mictrace_proto::TelemetrySourceEntry,
+    ) {
+        let bindings = self
+            .bindings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let (delta, updated_sources) = {
+            let mut sources = self
+                .telemetry_sources
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let Some(delta) =
+                mictrace_server::net::telemetry_commands::apply_upsert_telemetry_source(
+                    &mut sources,
+                    &bindings,
+                    entry,
+                )
+            else {
+                tracing::debug!(
+                    ?origin,
+                    "UpsertTelemetrySource: entry kind didn't decode; ignoring"
+                );
+                return;
+            };
+            (delta, sources.clone())
+        };
+        if let Some(poller) = self
+            .audio
+            .as_ref()
+            .and_then(|s| s.telemetry_poller.as_ref())
+        {
+            poller.set_sources(updated_sources);
+        }
+        let network = self.audio.as_ref().and_then(|s| s.network.as_ref());
+        broadcast_delta_via_network(network, delta);
+    }
+
+    /// `Command::RemoveTelemetrySource` (spec/03 §3.3): removes the source
+    /// and every binding-table entry referencing it
+    /// (`net::telemetry_commands::apply_remove_telemetry_source`'s doc
+    /// comment). Same source-set-change poller push as
+    /// `dispatch_upsert_telemetry_source`; an unknown `source_id` is a
+    /// harmless no-op (that function's own doc comment), still broadcast
+    /// (the delta is the *current* full list either way, so a stray
+    /// duplicate broadcast is indistinguishable from a real one downstream).
+    fn dispatch_remove_telemetry_source(&mut self, origin: CommandOrigin, source_id: String) {
+        let (delta, updated_sources) = {
+            let mut sources = self
+                .telemetry_sources
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let mut bindings = self.bindings.lock().unwrap_or_else(|p| p.into_inner());
+            let delta = mictrace_server::net::telemetry_commands::apply_remove_telemetry_source(
+                &mut sources,
+                &mut bindings,
+                &source_id,
+            );
+            (delta, sources.clone())
+        };
+        tracing::debug!(?origin, source_id, "RemoveTelemetrySource applied");
+        if let Some(poller) = self
+            .audio
+            .as_ref()
+            .and_then(|s| s.telemetry_poller.as_ref())
+        {
+            poller.set_sources(updated_sources);
+        }
+        let network = self.audio.as_ref().and_then(|s| s.network.as_ref());
+        broadcast_delta_via_network(network, delta);
     }
 
     /// `Command::Listen` (spec/03 §3.3): stored per-client on that client's
@@ -3141,23 +3696,28 @@ impl MictraceApp {
         };
         let channels_guard = self.channels.lock().unwrap_or_else(|p| p.into_inner());
         let patch_guard = self.patch.lock().unwrap_or_else(|p| p.into_inner());
-        // `telemetry_sources`/`bindings` (TODO M5.4) read empty here --
-        // `MictraceApp` has no live fields for either yet (this function's
-        // own scope note on `marked_events`' identical treatment doesn't
-        // apply here since network state must still be a valid, if
-        // telemetry-empty, snapshot); wiring real config into this
-        // publish is the M5.4 desktop-UI follow-up's job, not this
-        // plumbing pass's.
+        // `telemetry_sources`/`bindings` (TODO M5.4) — real live config, same
+        // `Arc<Mutex<>>` fields `build_show_file`/`dispatch_*_telemetry_*`
+        // read/write, so a fresh client's `Welcome.snapshot` and every
+        // periodic `StateHash` both reflect the actual configured sources
+        // and binding table rather than an always-empty placeholder.
+        let telemetry_sources_guard = self
+            .telemetry_sources
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let bindings_guard = self.bindings.lock().unwrap_or_else(|p| p.into_inner());
         let snapshot = mictrace_core::wire::build_state_snapshot(
             &channels_guard,
             &patch_guard,
             session.alert_engine.open_events(),
             &session.marked_events,
-            &[],
-            &mictrace_core::telemetry_cfg::BindingTable::default(),
+            &telemetry_sources_guard,
+            &bindings_guard,
         );
         drop(channels_guard);
         drop(patch_guard);
+        drop(telemetry_sources_guard);
+        drop(bindings_guard);
         network.latest_snapshot().publish(snapshot.clone());
 
         let now = Instant::now();
@@ -3886,6 +4446,42 @@ impl MictraceApp {
         }
     }
 
+    /// Drains `pending_telemetry_actions` (Settings→Telemetry's add/edit/
+    /// remove-source and set-binding clicks, `telemetry_settings::show`'s
+    /// doc comment) and translates each 1:1 into the matching `Command`,
+    /// dispatched through the identical command path (spec/04 §4.6) —
+    /// unlike `apply_pending_network_actions` (which has no `Command` to
+    /// route through and mutates `paired_clients` directly), every telemetry
+    /// config mutation must go through `dispatch_command` so
+    /// `net::telemetry_commands::apply_*`/the `TelemetryPollerHandle::
+    /// set_sources` push happen exactly once, from exactly one place,
+    /// whether the edit came from this operator's own Settings window or a
+    /// remote client's identical `Command` (`dispatch_set_receiver_binding`'s
+    /// own doc comment). Same unconditional-every-frame-regardless-of-queue-
+    /// or-window-state shape as `apply_pending_network_actions`.
+    fn apply_pending_telemetry_actions(&mut self) {
+        let actions: Vec<TelemetryAction> = std::mem::take(
+            &mut *self
+                .pending_telemetry_actions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()),
+        );
+        for action in actions {
+            let command = match action {
+                TelemetryAction::UpsertSource(entry) => {
+                    mictrace_proto::Command::UpsertTelemetrySource(entry)
+                }
+                TelemetryAction::RemoveSource(source_id) => {
+                    mictrace_proto::Command::RemoveTelemetrySource { source_id }
+                }
+                TelemetryAction::SetBinding { channel, binding } => {
+                    mictrace_proto::Command::SetReceiverBinding { channel, binding }
+                }
+            };
+            self.dispatch_command(CommandOrigin::Server, command);
+        }
+    }
+
     /// Drains the Connect window's queued Connect/SubmitPairingCode/
     /// Disconnect clicks (`connect_window::show`'s doc comment) and applies
     /// each — same unconditional-every-frame-regardless-of-window-open
@@ -3922,6 +4518,12 @@ impl MictraceApp {
                     // own doc comment) — its `Drop` impl gracefully closes
                     // the connection and tears down its runtime.
                     self.client_session = None;
+                    // Same stale-RF-history guard as `stop_audio`'s own doc
+                    // comment — an operator-initiated disconnect is just as
+                    // much an epoch boundary as a fresh reconnect (below in
+                    // `start_client_connect`), so the old rig's RF readings
+                    // must not linger into whatever connects next.
+                    self.telemetry_history.clear();
                 }
             }
         }
@@ -4051,6 +4653,14 @@ impl MictraceApp {
                 // etc. on every `Welcome` (TODO M4.14).
                 self.client_transport = mictrace_engine::transport::Transport::new();
                 self.client_transport_last_tick = None;
+                // Same epoch-reset rationale for the in-app RF/quality
+                // history ring — `ClientSession::network_telemetry` resets
+                // on every `Welcome` (TODO M4.8's epoch handling), but this
+                // ring lives here on `MictraceApp`, one level up, so it
+                // needs its own clear: a fresh connect attempt may be a
+                // completely different show/rig, and old RF history must
+                // never render as this one's.
+                self.telemetry_history.clear();
             }
             Err(err) => {
                 *self.connect_error.lock().unwrap_or_else(|p| p.into_inner()) =
@@ -4230,6 +4840,13 @@ impl MictraceApp {
                     // height budget up front so both rows fit in the card's
                     // fixed square footprint.
                     let fd_sparkline_height: f32 = 12.0;
+                    // Reserved for the RF and battery rows painted below the
+                    // FD sparkline (spec/05 §5.2's "RF A ▂▄▆..." / "🔋 74%",
+                    // TODO M5.4) — same up-front-subtraction discipline as
+                    // `fd_sparkline_height`, so the card's fixed square
+                    // footprint holds regardless of whether this channel
+                    // actually has any telemetry.
+                    let telemetry_row_height: f32 = 12.0;
 
                     // Half-waveform (spec/05 §5.2): the last ~60 s as a unipolar
                     // envelope — baseline at the bottom, flat when silent,
@@ -4244,8 +4861,11 @@ impl MictraceApp {
                     // using. No more reserved button-row height (M3.16
                     // removed the card's 🎧/Scrub buttons) — the waveform
                     // just grows to fill what that row used to take.
-                    let waveform_height =
-                        (ui.available_height() - fd_sparkline_height - CARD_SPACING).max(16.0);
+                    let waveform_height = (ui.available_height()
+                        - fd_sparkline_height
+                        - CARD_SPACING
+                        - 2.0 * (telemetry_row_height + CARD_SPACING))
+                        .max(16.0);
                     let (rect, _resp) = ui.allocate_exact_size(
                         egui::vec2(content_size, waveform_height),
                         egui::Sense::hover(),
@@ -4293,10 +4913,7 @@ impl MictraceApp {
                     // above — just unipolar over the fixed 0-100 FD scale
                     // (`fd_amplitudes`) instead of dBFS, and amber to match
                     // the FD alert tint elsewhere on the card (spec/05
-                    // §5.2's "FD = amber"). Battery/RF (the rest of that
-                    // spec row) stay out — no telemetry entity exists yet in
-                    // this codebase (M5.1+), the same cut every other
-                    // telemetry-dependent card element has made so far.
+                    // §5.2's "FD = amber").
                     ui.horizontal(|ui| {
                         ui.small("FD");
                         let (rect, _resp) = ui.allocate_exact_size(
@@ -4330,6 +4947,16 @@ impl MictraceApp {
                             }
                         }
                     });
+
+                    // RF + battery rows (spec/05 §5.2's "RF A ▂▄▆  B ▂▃▁
+                    // Q ●●●●○" / "🔋 74%", TODO M5.4) — reserved space held
+                    // regardless of whether this channel has any telemetry
+                    // (`waveform_height`'s own comment), so the grid stays
+                    // uniformly scannable; the row itself paints an absent
+                    // placeholder when it doesn't (`paint_card_rf_row`/
+                    // `paint_card_battery_row`'s own doc comments).
+                    paint_card_rf_row(ui, card, telemetry_row_height);
+                    paint_card_battery_row(ui, card, telemetry_row_height);
                 });
             });
         });
@@ -4481,8 +5108,17 @@ impl MictraceApp {
                     // of the local session's `LatestWaveforms`, and dimmed
                     // like the meter bar above when `card.stale`.
                     let fd_sparkline_height: f32 = 12.0;
-                    let waveform_height =
-                        (ui.available_height() - fd_sparkline_height - CARD_SPACING).max(16.0);
+                    // Same reserved-regardless-of-telemetry rows as
+                    // `show_card`'s own `telemetry_row_height` (that
+                    // field's doc comment) — kept identical between both
+                    // card paths so the grid's card height never differs
+                    // by mode.
+                    let telemetry_row_height: f32 = 12.0;
+                    let waveform_height = (ui.available_height()
+                        - fd_sparkline_height
+                        - CARD_SPACING
+                        - 2.0 * (telemetry_row_height + CARD_SPACING))
+                        .max(16.0);
                     let (rect, _resp) = ui.allocate_exact_size(
                         egui::vec2(content_size, waveform_height),
                         egui::Sense::hover(),
@@ -4572,6 +5208,15 @@ impl MictraceApp {
                             }
                         }
                     });
+
+                    // RF + battery rows (TODO M5.4) — identical painting to
+                    // `show_card`'s own, fed from `card`'s telemetry fields
+                    // (already joined against `ClientSession::
+                    // network_telemetry` by `viewmodel::
+                    // build_network_channel_cards` before this closure ever
+                    // runs, spec/05 §5.2's client-mode card parity).
+                    paint_card_rf_row(ui, card, telemetry_row_height);
+                    paint_card_battery_row(ui, card, telemetry_row_height);
                 });
             });
         });
@@ -4679,6 +5324,19 @@ impl MictraceApp {
         let window_secs = self.replay_window_secs;
         let export_status = self.export_status.clone();
         let replay_store = session.replay.clone();
+        // Feeds the Timeline RF lane's in-app history ring (spec/05 §5.3
+        // item 3, TODO M5.4) once per frame regardless of which channel's
+        // window (if any) is currently open — see `telemetry_history`'s
+        // own module doc comment for why this can't just replay a
+        // server-authoritative series the way the level/FD lanes do.
+        // `self.telemetry_now` is this frame's already-snapshotted active
+        // holder (`ui()`'s own snapshot-once-per-frame comment), not a fresh
+        // `latest_telemetry.snapshot()` here.
+        telemetry_history::update_telemetry_history(
+            &mut self.telemetry_history,
+            &self.telemetry_now,
+            Instant::now(),
+        );
 
         // LIVE/REPLAY readout (spec/05 §5.4): one shared transport, so this
         // is computed once and shown identically in every open per-channel
@@ -4735,6 +5393,16 @@ impl MictraceApp {
             };
             let waveforms = waveforms.clone();
             let timeline = timeline.clone();
+            // This channel's RF/quality history ring (spec/05 §5.3 item 3,
+            // TODO M5.4) — cloned out into an owned `Vec` before entering
+            // the deferred viewport closure, same "closure can't hold a
+            // `&mut self` reference" reason `waveforms`/`timeline` are
+            // cloned rather than referenced.
+            let rf_history: Vec<TelemetrySample> = self
+                .telemetry_history
+                .get(&channel)
+                .map(|h| h.samples().to_vec())
+                .unwrap_or_default();
             let pending = self.pending_ui_commands.clone();
             let pending_channel_export = self.pending_channel_export.clone();
             let pending_range_export = self.pending_range_export.clone();
@@ -5081,8 +5749,13 @@ impl MictraceApp {
                         let mut fd_amps = Vec::new();
                         let total_size = ui.available_size().max(egui::vec2(200.0, 160.0));
                         let fd_lane_height: f32 = 60.0;
+                        let rf_lane_height: f32 = 50.0;
                         let lane_gap: f32 = 4.0;
-                        let level_height = (total_size.y - fd_lane_height - lane_gap).max(60.0);
+                        let level_height = (total_size.y
+                            - fd_lane_height
+                            - rf_lane_height
+                            - 2.0 * lane_gap)
+                            .max(60.0);
                         let (rect, response) = ui.allocate_exact_size(
                             egui::vec2(total_size.x, level_height),
                             egui::Sense::click_and_drag(),
@@ -5433,6 +6106,16 @@ impl MictraceApp {
                             );
                         }
 
+                        ui.add_space(lane_gap);
+
+                        // RF lane (spec/05 §5.3 item 3, TODO M5.4) — see
+                        // `paint_rf_lane`'s own doc comment.
+                        let (rf_rect, _rf_response) = ui.allocate_exact_size(
+                            egui::vec2(total_size.x, rf_lane_height),
+                            egui::Sense::hover(),
+                        );
+                        paint_rf_lane(ui.painter(), rf_rect, &rf_history, window_secs);
+
                         // Write this frame's state back — a brief re-lock,
                         // not held across everything above (see this fn's
                         // doc comment).
@@ -5474,6 +6157,28 @@ impl MictraceApp {
     /// `Command::RequestReplay` and written locally, TODO M4.15) — this is
     /// the doc-marked insertion point that button lands at.
     fn show_network_waveform_window(&mut self, ctx: &egui::Context) {
+        // Feeds the Timeline RF lane's in-app history ring every frame this
+        // is called, regardless of whether a Timeline window is even open —
+        // same "once per frame, independent of window-open state" lifecycle
+        // point server mode's `show_waveform_windows` feeds it from (that
+        // method's own doc comment), placed here (this whole method's own
+        // per-frame entry point in client mode) rather than after the
+        // `open_waveform_window`/`Connected`/`window_secs` early returns
+        // below: gating it on those would mean a channel's history only
+        // accumulates while its window happens to be open, so reopening it
+        // later would show a lane that just started, not the RF history
+        // that's actually been arriving in the background the whole time.
+        // `self.telemetry_now` is this frame's already-snapshotted active
+        // holder (`ui()`'s own snapshot-once-per-frame comment) — empty
+        // (a harmless no-op below) whenever no client session is actually
+        // connected yet, same "reads empty, never fake" contract every other
+        // telemetry consumer here already follows.
+        telemetry_history::update_telemetry_history(
+            &mut self.telemetry_history,
+            &self.telemetry_now,
+            Instant::now(),
+        );
+
         let Some(channel) = self.open_waveform_window else {
             return;
         };
@@ -5581,6 +6286,15 @@ impl MictraceApp {
 
         let waveforms = session.network_waveforms();
         let timeline = session.network_timeline();
+        // The history ring itself was already fed once per frame at the top
+        // of this method, regardless of whether this window-open branch is
+        // even reached (this method's own doc comment) — this just reads
+        // this channel's slice back out of it.
+        let rf_history: Vec<TelemetrySample> = self
+            .telemetry_history
+            .get(&channel)
+            .map(|h| h.samples().to_vec())
+            .unwrap_or_default();
         let pending = self.pending_ui_commands.clone();
         let pending_client_commands = self.pending_client_commands.clone();
         let pending_client_replay_export = self.pending_client_replay_export.clone();
@@ -5806,8 +6520,10 @@ impl MictraceApp {
                     let mut fd_amps = Vec::new();
                     let total_size = ui.available_size().max(egui::vec2(200.0, 160.0));
                     let fd_lane_height: f32 = 60.0;
+                    let rf_lane_height: f32 = 50.0;
                     let lane_gap: f32 = 4.0;
-                    let level_height = (total_size.y - fd_lane_height - lane_gap).max(60.0);
+                    let level_height =
+                        (total_size.y - fd_lane_height - rf_lane_height - 2.0 * lane_gap).max(60.0);
                     let (rect, response) = ui.allocate_exact_size(
                         egui::vec2(total_size.x, level_height),
                         egui::Sense::click_and_drag(),
@@ -6061,6 +6777,18 @@ impl MictraceApp {
                             egui::Color32::from_rgba_unmultiplied(120, 170, 255, 35),
                         );
                     }
+
+                    ui.add_space(lane_gap);
+
+                    // RF lane (TODO M5.4) — identical painting to server
+                    // mode's own, fed from `rf_history` (already sourced
+                    // from `ClientSession::network_telemetry` above,
+                    // spec/05 §5.2's client-mode parity).
+                    let (rf_rect, _rf_response) = ui.allocate_exact_size(
+                        egui::vec2(total_size.x, rf_lane_height),
+                        egui::Sense::hover(),
+                    );
+                    paint_rf_lane(ui.painter(), rf_rect, &rf_history, window_secs);
 
                     timeline_drag
                         .lock()
@@ -6373,6 +7101,9 @@ impl eframe::App for MictraceApp {
         // Settings→Network's Revoke/permission-edit/Cancel-pending clicks
         // (see `pending_network_actions`'s doc comment).
         self.apply_pending_network_actions();
+        // Settings→Telemetry's add/edit/remove-source and set-binding
+        // clicks (see `pending_telemetry_actions`'s doc comment).
+        self.apply_pending_telemetry_actions();
         // The Connect window's Connect/SubmitPairingCode/Disconnect clicks
         // (see `pending_connect_actions`'s doc comment).
         self.apply_pending_connect_actions();
@@ -6409,6 +7140,13 @@ impl eframe::App for MictraceApp {
         // this function (Settings/Diagnostics/Connect-window viewports,
         // keyboard handling) stays shared between both modes.
         let client_mode = self.client_mode_active();
+        // Snapshotted exactly once per frame here (`telemetry_now`'s own
+        // field doc comment on the snapshot-once discipline this restores)
+        // — the cards below, the Timeline RF history feed
+        // (`show_waveform_windows`/`show_network_waveform_window`), and
+        // Settings→Telemetry's live probe all read this same frame's value
+        // instead of each locking+cloning the active holder separately.
+        self.telemetry_now = self.snapshot_active_telemetry();
         // Docked before the central panel so it claims its slice of `ui`
         // first (spec/05 §5.1's sidebar is part of the Main Window, not a
         // separate viewport — see `render_alerts_panel`'s doc comment).
@@ -6445,6 +7183,14 @@ impl eframe::App for MictraceApp {
                     )
                 })
                 .unwrap_or((None, 48_000));
+            // Server mode's card telemetry rows come off `LatestTelemetry`
+            // (`AudioSession`'s own field); client mode joins the same wire
+            // `TelemetryUpdate` shape from `ClientSession::network_telemetry`
+            // (spec/05 §5.2's client-mode card parity, extended to
+            // telemetry — `viewmodel::join_channel_telemetry`'s doc
+            // comment). Both read `self.telemetry_now`, this frame's
+            // already-snapshotted active holder, rather than re-snapshotting
+            // it themselves.
             let cards = build_network_channel_cards(
                 &channels,
                 meters.as_ref(),
@@ -6452,6 +7198,7 @@ impl eframe::App for MictraceApp {
                 sample_rate,
                 &self.selection,
                 &alert_tints,
+                &self.telemetry_now,
             );
             (alert_badge, cards)
         } else {
@@ -6465,7 +7212,13 @@ impl eframe::App for MictraceApp {
             let alert_tints = alerts_panel::card_tints(open_alerts.iter());
             let cards = {
                 let channels_guard = self.channels.lock().unwrap_or_else(|p| p.into_inner());
-                build_channel_cards(&channels_guard, &meters, &self.selection, &alert_tints)
+                build_channel_cards(
+                    &channels_guard,
+                    &meters,
+                    &self.selection,
+                    &alert_tints,
+                    &self.telemetry_now,
+                )
             };
             (alert_badge, cards)
         };
@@ -6853,6 +7606,36 @@ impl eframe::App for MictraceApp {
             // while Settings is sitting open.
             let interfaces = mictrace_server::net::interfaces::enumerate_interfaces();
             let pending_network_actions = self.pending_network_actions.clone();
+            // Settings→Telemetry's data sources (spec/05 §5.9, TODO M5.4):
+            // sources/bindings/channels are project config, always
+            // available; the live probe reads `self.telemetry_now` — this
+            // frame's already-snapshotted active holder (server mode's
+            // `AudioSession::latest_telemetry`, client mode's
+            // `ClientSession::network_telemetry`, `snapshot_active_
+            // telemetry`'s own doc comment), same source the channel-grid
+            // cards and Timeline RF history feed read this frame — rather
+            // than only ever reading server mode's holder (which read empty
+            // — never fake data — in client mode, `LatestTelemetry::
+            // default()`'s own "reads empty" contract, just never the
+            // *right* holder there).
+            let telemetry_sources = self
+                .telemetry_sources
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            let telemetry_bindings = self
+                .bindings
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            let telemetry_channels = self
+                .channels
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            let telemetry_probe = self.telemetry_now.clone();
+            let telemetry_source_form = self.telemetry_source_form.clone();
+            let pending_telemetry_actions = self.pending_telemetry_actions.clone();
             let window_sizes = self.window_sizes.clone();
             let initial_size = window_sizes
                 .lock()
@@ -6933,6 +7716,30 @@ impl eframe::App for MictraceApp {
                                     // the main window, same convention as
                                     // every other deferred-viewport click
                                     // queued here.
+                                    ctx.request_repaint_of(egui::ViewportId::ROOT);
+                                }
+                                ui.separator();
+                                let mut form_guard = telemetry_source_form
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner());
+                                let telemetry_actions = telemetry_settings::show(
+                                    ui,
+                                    &telemetry_sources,
+                                    &telemetry_bindings,
+                                    &telemetry_channels,
+                                    &telemetry_probe,
+                                    &mut form_guard,
+                                );
+                                drop(form_guard);
+                                if !telemetry_actions.is_empty() {
+                                    pending_telemetry_actions
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .extend(telemetry_actions);
+                                    // Applied next `ui()` pass
+                                    // (`apply_pending_telemetry_actions`),
+                                    // same convention as the network
+                                    // actions above.
                                     ctx.request_repaint_of(egui::ViewportId::ROOT);
                                 }
                             });
@@ -7561,6 +8368,139 @@ mod tests {
     fn buffer_frames_label_distinguishes_known_from_device_default() {
         assert_eq!(buffer_frames_label(Some(240)), "240 frames");
         assert_eq!(buffer_frames_label(None), "device default");
+    }
+
+    // --- paint_rf_lane's window-cull + gap-segmented polyline ---------------
+
+    fn sample_at(at: Instant, rf_a_dbm: Option<i16>) -> TelemetrySample {
+        TelemetrySample {
+            at,
+            rf_a_dbm,
+            rf_b_dbm: None,
+            quality: None,
+        }
+    }
+
+    #[test]
+    fn rf_samples_in_window_culls_entries_older_than_the_window_entirely() {
+        let t0 = Instant::now();
+        let history = vec![
+            sample_at(t0, Some(-50)),
+            sample_at(t0 + Duration::from_secs(1), Some(-51)),
+            sample_at(t0 + Duration::from_secs(2), Some(-52)),
+            sample_at(t0 + Duration::from_secs(3), Some(-53)),
+        ];
+        // "now" lands exactly on the last sample; a 500 ms window keeps only
+        // that one (the others are 1-3 s old).
+        let now = t0 + Duration::from_secs(3);
+        let visible = rf_samples_in_window(&history, now, Duration::from_millis(500));
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].rf_a_dbm, Some(-53));
+    }
+
+    #[test]
+    fn rf_samples_in_window_keeps_everything_when_the_window_covers_all_of_it() {
+        let t0 = Instant::now();
+        let history = vec![sample_at(t0, Some(-50)), sample_at(t0, Some(-51))];
+        let visible = rf_samples_in_window(&history, t0, Duration::from_secs(300));
+        assert_eq!(visible.len(), 2);
+    }
+
+    #[test]
+    fn rf_line_segments_joins_a_contiguous_run_into_one_segment() {
+        let t0 = Instant::now();
+        let history = vec![
+            sample_at(t0, Some(-50)),
+            sample_at(t0, Some(-51)),
+            sample_at(t0, Some(-52)),
+        ];
+        let segments = rf_line_segments(&history, |s| s.rf_a_dbm, |_| 0.0, f32::from);
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].len(), 3);
+    }
+
+    #[test]
+    fn rf_line_segments_breaks_into_a_new_segment_across_a_missing_reading() {
+        let t0 = Instant::now();
+        let history = vec![
+            sample_at(t0, Some(-50)),
+            sample_at(t0, Some(-51)),
+            sample_at(t0, None), // a real gap: the receiver reported nothing this tick
+            sample_at(t0, Some(-52)),
+            sample_at(t0, Some(-53)),
+        ];
+        let segments = rf_line_segments(&history, |s| s.rf_a_dbm, |_| 0.0, f32::from);
+        assert_eq!(
+            segments.len(),
+            2,
+            "a missing reading must never bridge into one connected line"
+        );
+        assert_eq!(segments[0].len(), 2);
+        assert_eq!(segments[1].len(), 2);
+    }
+
+    #[test]
+    fn rf_line_segments_drops_a_lone_point_stranded_by_gaps_on_both_sides() {
+        let t0 = Instant::now();
+        let history = vec![
+            sample_at(t0, None),
+            sample_at(t0, Some(-50)),
+            sample_at(t0, None),
+        ];
+        let segments = rf_line_segments(&history, |s| s.rf_a_dbm, |_| 0.0, f32::from);
+        assert!(
+            segments.is_empty(),
+            "a single isolated point has nothing to draw a line between"
+        );
+    }
+
+    // --- telemetry_history must not survive a project/session swap ---------
+
+    fn stub_telemetry_history() -> HashMap<u32, TelemetryHistory> {
+        let mut history = HashMap::new();
+        let mut ring = TelemetryHistory::default();
+        ring.push_if_due(Instant::now(), Some(-45), Some(-48), Some(4));
+        history.insert(0, ring);
+        history
+    }
+
+    #[test]
+    fn new_show_clears_the_telemetry_history_ring() {
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        app.telemetry_history = stub_telemetry_history();
+        app.new_show();
+        assert!(
+            app.telemetry_history.is_empty(),
+            "File > New must not let a previous show's RF history bleed into the new one"
+        );
+    }
+
+    #[test]
+    fn apply_show_file_clears_the_telemetry_history_ring() {
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        app.telemetry_history = stub_telemetry_history();
+        app.apply_show_file(app.build_show_file());
+        assert!(
+            app.telemetry_history.is_empty(),
+            "File > Open must not let the previously-loaded show's RF history bleed into the \
+             newly-opened one"
+        );
+    }
+
+    #[test]
+    fn disconnect_action_clears_the_telemetry_history_ring() {
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        app.telemetry_history = stub_telemetry_history();
+        app.pending_connect_actions
+            .lock()
+            .unwrap()
+            .push(crate::connect_window::ConnectAction::Disconnect);
+        app.apply_pending_connect_actions();
+        assert!(
+            app.telemetry_history.is_empty(),
+            "an operator disconnect must not let the old rig's RF history bleed into whatever \
+             connects next"
+        );
     }
 
     // --- TODO M4.15: client-mode replay-export WAV bytes -------------------

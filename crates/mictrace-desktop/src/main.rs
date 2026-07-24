@@ -19,6 +19,8 @@ mod network_settings;
 mod patch_editor;
 mod settings;
 mod show_file;
+mod telemetry_history;
+mod telemetry_settings;
 mod timeline_window;
 mod version;
 mod viewmodel;
