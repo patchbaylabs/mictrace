@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use mictrace_core::alerts::{
-    AlertConfig, AlertEngine, AlertEvent, AlertKind, AlertThresholds, ChannelReading,
+    AlertConfig, AlertEngine, AlertEvent, AlertKind, AlertThresholds, ChannelId, ChannelReading,
     TelemetryReading,
 };
 use mictrace_core::diagnostics::LogRing;
@@ -42,6 +42,7 @@ use crate::alerts_panel::{self, AlertSoundSettings};
 use crate::card_photo::{self, AppearanceSettings, PhotoTextureCache};
 use crate::cli::CliOptions;
 use crate::connect_window;
+use crate::contribute_dialog;
 use crate::deny_toast::DenyToast;
 use crate::groups_panel::{self, GroupAction, GroupsPanelState};
 use crate::keymap::{command_for_key, UiCommand};
@@ -1491,6 +1492,12 @@ pub struct MictraceApp {
     /// (plain `&mut self` access, no `Arc<Mutex<>>` cross-closure relay
     /// needed) and toggled the same way those are.
     show_alerts_panel: bool,
+    /// The consent-gated `*.mtfixture` export dialog (spec/08 §8.6, spec/05
+    /// §5.8/§5.3, TODO M5.14), opened by `[Contribute…]` on an alert or
+    /// mark row. Same "rendered inline, plain `&mut self`, no `Arc<Mutex<>>`
+    /// cross-closure relay" shape as `show_alerts_panel` just above — a
+    /// small modal `egui::Window`, not a deferred OS viewport.
+    contribute_dialog: contribute_dialog::ContributeDialogState,
     /// Per-kind sound preference (spec/05 §5.8), edited from Settings→Alerts
     /// (`settings::show_alerts`). `Arc<Mutex<>>` for the same reason
     /// `audio_settings` is: the Settings deferred viewport's closure can't
@@ -2324,6 +2331,7 @@ impl MictraceApp {
             pending_patch_broadcast: Arc::new(Mutex::new(false)),
             window_sizes: Arc::new(Mutex::new(WindowSizes::default())),
             show_alerts_panel: false,
+            contribute_dialog: contribute_dialog::ContributeDialogState::default(),
             alert_sound_settings: Arc::new(Mutex::new(alert_sound_settings)),
             alert_thresholds: Arc::new(Mutex::new(alert_thresholds)),
             alert_ack_all_confirm: false,
@@ -5508,6 +5516,18 @@ impl MictraceApp {
                 session.transport_view.snapshot().live_edge,
                 session.capture.sample_rate(),
                 &fd_captures,
+                true, // spec/08 §8.6, TODO M5.14: server-mode-only [Contribute…]
+            )
+        });
+        // spec/08 §8.6, spec/05 §5.3, TODO M5.14: the alerts panel's
+        // "Marks" section — server-mode-only, same as `rows` above (marks
+        // contribution needs the local `ReplayStore`/`marked_events`).
+        let mark_rows = self.audio.as_ref().map_or_else(Vec::new, |session| {
+            alerts_panel::build_mark_rows(
+                &session.marked_events,
+                &channels_guard,
+                session.transport_view.snapshot().live_edge,
+                session.capture.sample_rate(),
             )
         });
         drop(channels_guard);
@@ -5531,8 +5551,13 @@ impl MictraceApp {
             .resizable(true)
             .default_size(340.0)
             .show(ui, |ui| {
-                actions =
-                    alerts_panel::show(ui, &rows, &suggestions, &mut self.alert_ack_all_confirm);
+                actions = alerts_panel::show(
+                    ui,
+                    &rows,
+                    &mark_rows,
+                    &suggestions,
+                    &mut self.alert_ack_all_confirm,
+                );
             });
         for action in actions {
             self.apply_alert_action(action);
@@ -5627,8 +5652,11 @@ impl MictraceApp {
             .show(ui, |ui| {
                 // TODO M5.13: no suggestions in client mode -- see
                 // `apply_network_alert_action`'s `ApplySuggestion`/
-                // `DismissSuggestion` doc comment.
-                actions = alerts_panel::show(ui, &rows, &[], &mut self.alert_ack_all_confirm);
+                // `DismissSuggestion` doc comment. Likewise no "Marks"
+                // section (TODO M5.14): contribution needs the local
+                // `ReplayStore`, a server-mode-only concept (see
+                // `build_mark_rows`'s own doc comment).
+                actions = alerts_panel::show(ui, &rows, &[], &[], &mut self.alert_ack_all_confirm);
             });
         for action in actions {
             self.apply_network_alert_action(action);
@@ -5696,6 +5724,16 @@ impl MictraceApp {
             // precedent as `ExportFdCapture`/`FreeCapture` just above.
             alerts_panel::AlertAction::ApplySuggestion(_)
             | alerts_panel::AlertAction::DismissSuggestion { .. } => {}
+            // TODO M5.14, spec/08 §8.6: [Contribute…] is server-mode-only
+            // (Stream A needs the local `ReplayStore`; keeping the whole
+            // dialog server-only is the simplest reading of the same
+            // precedent `ExportFdCapture`/`FreeCapture` set above) --
+            // `alerts_panel::show` never emits these here in practice since
+            // `build_network_alert_rows`/the empty `mark_rows` slice never
+            // set `contribute_allowed`/populate marks, same structural-
+            // gating precedent as those two.
+            alerts_panel::AlertAction::Contribute(_)
+            | alerts_panel::AlertAction::ContributeMark(_) => {}
         }
     }
 
@@ -5776,6 +5814,12 @@ impl MictraceApp {
                     session.alert_engine.acknowledge_suggestion(channel, kind);
                 }
             }
+            alerts_panel::AlertAction::Contribute(id) => {
+                self.open_contribute_for_alert(id);
+            }
+            alerts_panel::AlertAction::ContributeMark(id) => {
+                self.open_contribute_for_mark(id);
+            }
         }
     }
 
@@ -5813,6 +5857,279 @@ impl MictraceApp {
         let status = self.export_status.clone();
         std::thread::spawn(move || {
             let message = match capture.export_wav(&path) {
+                Ok(()) => format!("Exported to {}", path.display()),
+                Err(err) => format!("Export failed: {err}"),
+            };
+            *status.lock().unwrap_or_else(|p| p.into_inner()) = Some(message);
+        });
+    }
+
+    /// PII-strips a channel's live session state down to just its mic model
+    /// (spec/08 §8.6: "channel names, actor names/photos, and notebook text
+    /// are stripped automatically") — the one place `[Contribute…]`'s
+    /// prefill gathering is allowed to read a channel's name/actor before
+    /// handing the result to `mictrace_core::mtfixture::sanitize_mic`.
+    fn contribute_mic_for_channel(&self, channel: ChannelId) -> String {
+        let channels_guard = self.channels.lock().unwrap_or_else(|p| p.into_inner());
+        let entry = channels_guard.iter().find(|c| c.id == channel).cloned();
+        drop(channels_guard);
+        let mic_model = entry.as_ref().and_then(|c| c.mic_link).and_then(|mic_id| {
+            self.mic_inventory
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(mic_id)
+                .map(|asset| asset.kind.clone())
+        });
+        mictrace_core::mtfixture::sanitize_mic(&mictrace_core::mtfixture::ChannelContext {
+            channel_name: entry.as_ref().map_or("", |c| c.name.as_str()),
+            actor_name: entry
+                .as_ref()
+                .and_then(|c| c.actor.as_ref())
+                .map(|a| a.name.as_str()),
+            note_text: None,
+            mic_model: mic_model.as_deref(),
+        })
+    }
+
+    /// This channel's single "current reading" telemetry entry (spec/08
+    /// §8.6's `telemetry.json`, "if bound") — see `mictrace_core::mtfixture`'s
+    /// module doc comment for why this is one best-effort snapshot rather
+    /// than a real sample-time-correlated series (documented scope cut, not
+    /// an oversight).
+    fn contribute_telemetry_for_channel(
+        &self,
+        channel: ChannelId,
+    ) -> Vec<mictrace_core::mtfixture::TelemetryEntry> {
+        self.telemetry_now
+            .iter()
+            .find(|t| t.channel == Some(channel))
+            .map(|t| {
+                vec![mictrace_core::mtfixture::TelemetryEntry {
+                    t_s: 0.0,
+                    rf_a_dbm: t.rf_a_dbm,
+                    rf_b_dbm: t.rf_b_dbm,
+                    quality: t.quality,
+                    battery: t.battery,
+                    carrier: t.carrier,
+                }]
+            })
+            .unwrap_or_default()
+    }
+
+    /// Opens the `[Contribute…]` dialog for an alert row (spec/08 §8.6,
+    /// spec/05 §5.8, TODO M5.14). An alert carries no embedded
+    /// `FeatureSlice` of its own (unlike `MarkedEvent`, spec/04 §4.8) — its
+    /// `features.json` is sampled fresh off the replay ring over the same
+    /// `at-10s..at+5s` auto-linked range `export_fd_capture`/the "▶ replay"
+    /// action already use, via the same `sample_feature_slice` helper the
+    /// Timeline's own mark-creation flow uses. If that range has already
+    /// aged out of the replay ring, there is nothing left to contribute for
+    /// this alert (neither stream — nothing else preserves its feature
+    /// series), so this reports why instead of opening an empty dialog.
+    fn open_contribute_for_alert(&mut self, id: u64) {
+        let Some(session) = &self.audio else {
+            return;
+        };
+        let Some(event) = session.alert_engine.event(id).cloned() else {
+            self.set_export_status("That alert is no longer open");
+            return;
+        };
+        let channel = u32::from(event.channel);
+        let range = event.replay_range.clone();
+        let features = match sample_feature_slice(&session.replay, channel, &range) {
+            Ok(slice) => slice.samples,
+            Err(err) => {
+                self.set_export_status(&format!(
+                    "Nothing left to contribute for that alert: {err}"
+                ));
+                return;
+            }
+        };
+        let sample_rate = session.capture.sample_rate();
+
+        self.contribute_dialog.open(
+            contribute_dialog::ContributeSubject::Alert(id),
+            contribute_dialog::ContributePrefill {
+                channel,
+                channel_display: format!("Ch {}", channel + 1),
+                mic: self.contribute_mic_for_channel(event.channel),
+                fault_class: None,
+                source: mictrace_core::mtfixture::source_from_alert(event.kind, &event.status),
+                sample_rate,
+                features,
+                telemetry: self.contribute_telemetry_for_channel(event.channel),
+                range,
+            },
+        );
+    }
+
+    /// Opens the `[Contribute…]` dialog for a "Marks" section row. Unlike
+    /// an alert, a `MarkedEvent` already embeds its own `FeatureSlice`
+    /// (spec/04 §4.8: "replay rings are transient, marks are not") — reused
+    /// verbatim rather than resampled, so a mark stays contributable
+    /// (Stream B, at least) long after its replay range itself has aged out.
+    fn open_contribute_for_mark(&mut self, id: mictrace_core::marked_events::MarkedEventId) {
+        let Some(session) = &self.audio else {
+            return;
+        };
+        let Some(mark) = session.marked_events.iter().find(|m| m.id == id).cloned() else {
+            self.set_export_status("That mark no longer exists");
+            return;
+        };
+        let channel = u32::from(mark.channel);
+        let sample_rate = session.capture.sample_rate();
+
+        self.contribute_dialog.open(
+            contribute_dialog::ContributeSubject::Mark(id),
+            contribute_dialog::ContributePrefill {
+                channel,
+                channel_display: format!("Ch {}", channel + 1),
+                mic: self.contribute_mic_for_channel(mark.channel),
+                fault_class: mark.class.map(|c| c.slug().to_string()),
+                source: mictrace_core::mtfixture::source_from_mark(),
+                sample_rate,
+                features: mark.features.samples.clone(),
+                telemetry: self.contribute_telemetry_for_channel(mark.channel),
+                range: mark.range.clone(),
+            },
+        );
+    }
+
+    /// Renders the `[Contribute…]` dialog (if open) and applies whatever it
+    /// produced this frame — called once per frame from `ui()`, same shape
+    /// `render_alerts_panel` follows for its own action list.
+    fn render_contribute_dialog(&mut self, ctx: &egui::Context) {
+        if !self.contribute_dialog.is_open() {
+            return;
+        }
+        let actions = contribute_dialog::show(ctx, &mut self.contribute_dialog);
+        for action in actions {
+            match action {
+                contribute_dialog::ContributeDialogAction::PlayExactClip => {
+                    if let Some(prefill) = &self.contribute_dialog.prefill {
+                        let channel = prefill.channel;
+                        let start = prefill.range.start;
+                        // Same solo-then-seek pairing the alerts panel's own
+                        // "▶ replay" action uses — a seek away from Live
+                        // starts playback immediately
+                        // (`mictrace_engine::transport`'s documented
+                        // behavior), which is what satisfies the
+                        // listen-through gate here (see
+                        // `contribute_dialog`'s own module doc comment).
+                        self.handle_command(UiCommand::SoloChannel(channel));
+                        self.handle_command(UiCommand::TransportSeek(start));
+                    }
+                    self.contribute_dialog.consent.mark_listened();
+                }
+                contribute_dialog::ContributeDialogAction::Export => {
+                    self.export_contribution();
+                }
+                contribute_dialog::ContributeDialogAction::Cancel => {
+                    self.contribute_dialog.close();
+                }
+            }
+        }
+    }
+
+    /// "Export…" in the `[Contribute…]` dialog: builds the `.mtfixture`
+    /// bundle from the dialog's current prefill/consent state, pops a
+    /// Save-As dialog, and writes it on a background thread — same shape
+    /// `export_fd_capture` established. Re-checks `can_export()` (defense
+    /// in depth: the button is already disabled otherwise) and pulls Stream
+    /// A audio fresh off the replay ring only now, not at dialog-open time,
+    /// so a ring that aged out between opening the dialog and clicking
+    /// Export is caught here rather than silently exporting stale/short
+    /// audio.
+    fn export_contribution(&mut self) {
+        let Some(prefill) = self.contribute_dialog.prefill.clone() else {
+            return;
+        };
+        if !self.contribute_dialog.consent.can_export() {
+            return;
+        }
+        let include_audio = self.contribute_dialog.consent.include_audio();
+
+        let audio_i16 = if include_audio {
+            let Some(session) = &self.audio else {
+                self.set_export_status("Export failed: no session running");
+                return;
+            };
+            let Ok(reader) = session.replay.open_reader(prefill.channel) else {
+                self.set_export_status("Export failed: no replay ring for this channel");
+                return;
+            };
+            let valid = reader.valid_range();
+            let clamped = prefill.range.start.max(valid.start)..prefill.range.end.min(valid.end);
+            if clamped.start >= clamped.end {
+                self.set_export_status(
+                    "Export failed: the exact clip has aged out of the replay window",
+                );
+                return;
+            }
+            let mut buf = vec![0i16; (clamped.end - clamped.start) as usize];
+            let read = reader.read_at(clamped.start, &mut buf);
+            buf.truncate(read);
+            if buf.is_empty() {
+                self.set_export_status("Export failed: nothing left to read for that range");
+                return;
+            }
+            Some(buf)
+        } else {
+            None
+        };
+
+        let stream = self.contribute_dialog.consent.stream();
+        let license = self.contribute_dialog.license.clone();
+        let contributor = if self.contribute_dialog.contributor.trim().is_empty() {
+            None
+        } else {
+            Some(self.contribute_dialog.contributor.trim().to_string())
+        };
+        let bundle =
+            mictrace_core::mtfixture::Bundle::build(mictrace_core::mtfixture::BuildParams {
+                stream,
+                source: prefill.source,
+                fault_class: prefill.fault_class,
+                mic: prefill.mic,
+                sample_rate: prefill.sample_rate,
+                license,
+                contributor,
+                app_ver: crate::version::VERSION.to_string(),
+                features: prefill.features,
+                telemetry: prefill.telemetry,
+                audio_i16,
+            });
+        let bundle = match bundle {
+            Ok(bundle) => bundle,
+            Err(err) => {
+                self.set_export_status(&format!("Export failed: {err}"));
+                return;
+            }
+        };
+
+        let default_name = format!(
+            "mictrace-ch{:03}-{}.mtfixture",
+            prefill.channel + 1,
+            match stream {
+                mictrace_core::mtfixture::Stream::A => "stream-a",
+                mictrace_core::mtfixture::Stream::B => "stream-b",
+            }
+        );
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Export fixture contribution")
+            .set_directory(export_output_dir())
+            .set_file_name(default_name)
+            .add_filter("mictrace fixture", &["mtfixture"])
+            .save_file()
+        else {
+            return;
+        };
+        self.contribute_dialog.close();
+        self.set_export_status("Exporting fixture…");
+        let status = self.export_status.clone();
+        std::thread::spawn(move || {
+            let bytes = bundle.to_bytes();
+            let message = match std::fs::write(&path, bytes) {
                 Ok(()) => format!("Exported to {}", path.display()),
                 Err(err) => format!("Export failed: {err}"),
             };
@@ -9081,6 +9398,15 @@ impl eframe::App for MictraceApp {
         // Settings→Telemetry's live probe all read this same frame's value
         // instead of each locking+cloning the active holder separately.
         self.telemetry_now = self.snapshot_active_telemetry();
+        // spec/08 §8.6, spec/05 §5.8/§5.3, TODO M5.14: the `[Contribute…]`
+        // dialog is a plain `egui::Window`, not docked into `ui` like the
+        // alerts panel's `egui::Panel` below — rendered once per frame
+        // regardless of client/server mode (`render_contribute_dialog`
+        // itself is a no-op unless a session actually opened it, and
+        // opening it is server-mode-only, see `alerts_panel::AlertRowVm::
+        // contribute_allowed`'s doc comment).
+        let contribute_dialog_ctx = ui.ctx().clone();
+        self.render_contribute_dialog(&contribute_dialog_ctx);
         // Docked before the central panel so it claims its slice of `ui`
         // first (spec/05 §5.1's sidebar is part of the Main Window, not a
         // separate viewport — see `render_alerts_panel`'s doc comment).
