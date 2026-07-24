@@ -5512,12 +5512,27 @@ impl MictraceApp {
         });
         drop(channels_guard);
 
+        // TODO M5.13, spec/08 §8.5: server-mode-only local state (see
+        // `apply_alert_action`'s `ApplySuggestion`/`DismissSuggestion` doc
+        // comment) — `group_for_channel` resolves each suggestion's
+        // channel's group the same way `evaluate_alerts` already does for
+        // live evaluation, against the same `self.groups`.
+        let groups_guard = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+        let suggestions = self.audio.as_ref().map_or_else(Vec::new, |session| {
+            session.alert_engine.threshold_suggestions(
+                mictrace_core::alerts::SuggestionRule::default(),
+                |channel| groups::group_for_channel(&groups_guard, channel),
+            )
+        });
+        drop(groups_guard);
+
         let mut actions = Vec::new();
         egui::Panel::right("alerts-panel")
             .resizable(true)
             .default_size(340.0)
             .show(ui, |ui| {
-                actions = alerts_panel::show(ui, &rows, &mut self.alert_ack_all_confirm);
+                actions =
+                    alerts_panel::show(ui, &rows, &suggestions, &mut self.alert_ack_all_confirm);
             });
         for action in actions {
             self.apply_alert_action(action);
@@ -5610,7 +5625,10 @@ impl MictraceApp {
             .resizable(true)
             .default_size(340.0)
             .show(ui, |ui| {
-                actions = alerts_panel::show(ui, &rows, &mut self.alert_ack_all_confirm);
+                // TODO M5.13: no suggestions in client mode -- see
+                // `apply_network_alert_action`'s `ApplySuggestion`/
+                // `DismissSuggestion` doc comment.
+                actions = alerts_panel::show(ui, &rows, &[], &mut self.alert_ack_all_confirm);
             });
         for action in actions {
             self.apply_network_alert_action(action);
@@ -5669,6 +5687,15 @@ impl MictraceApp {
             }
             alerts_panel::AlertAction::ExportFdCapture(_)
             | alerts_panel::AlertAction::FreeCapture(_) => {}
+            // TODO M5.13: client mode is never fed any suggestions (the
+            // network alert panel below always passes an empty slice --
+            // dismissal counts and `AlertConfig::channel_overrides` are
+            // server-machine-local state, spec/08 §8.5's own "local"), so
+            // `alerts_panel::show` never emits these two actions here in
+            // practice -- handled as harmless no-ops for completeness, same
+            // precedent as `ExportFdCapture`/`FreeCapture` just above.
+            alerts_panel::AlertAction::ApplySuggestion(_)
+            | alerts_panel::AlertAction::DismissSuggestion { .. } => {}
         }
     }
 
@@ -5729,6 +5756,24 @@ impl MictraceApp {
             alerts_panel::AlertAction::FreeCapture(id) => {
                 if let Some(session) = &mut self.audio {
                     session.fd_captures.remove(id);
+                }
+            }
+            // TODO M5.13, spec/08 §8.5: applied/dismissed directly against
+            // the live `AlertEngine` — unlike Ack/Dismiss above, this never
+            // goes through `dispatch_command`/the wire (see
+            // `ThresholdSuggestion`'s own "local" doc note: counts and
+            // suggestions are server-machine-local, session-scoped state,
+            // exactly like `session.alert_engine`'s own lifecycle). Both are
+            // silent no-ops with no session running -- same "nothing to
+            // apply this against" treatment `FreeCapture` above gets.
+            alerts_panel::AlertAction::ApplySuggestion(suggestion) => {
+                if let Some(session) = &mut self.audio {
+                    session.alert_engine.apply_threshold_suggestion(&suggestion);
+                }
+            }
+            alerts_panel::AlertAction::DismissSuggestion { channel, kind } => {
+                if let Some(session) = &mut self.audio {
+                    session.alert_engine.acknowledge_suggestion(channel, kind);
                 }
             }
         }

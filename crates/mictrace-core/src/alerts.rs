@@ -431,6 +431,10 @@ pub struct AlertEngine {
     /// Events whose `likely_cause` was just revised, awaiting
     /// [`AlertEngine::drain_cause_revisions`].
     revisions: Vec<AlertEvent>,
+    /// Per-`(channel, kind)` dismissal tally (TODO M5.13, spec/08 §8.5) —
+    /// see this file's "Threshold suggestions" section below for the full
+    /// design.
+    dismissal_counts: HashMap<(ChannelId, AlertKind), u32>,
 }
 
 impl AlertEngine {
@@ -444,6 +448,7 @@ impl AlertEngine {
             telemetry_ring: HashMap::new(),
             pending_fusion: Vec::new(),
             revisions: Vec::new(),
+            dismissal_counts: HashMap::new(),
         }
     }
 
@@ -808,9 +813,20 @@ impl AlertEngine {
     }
 
     /// `Active -> Dismissed { by }`. Errors if the alert doesn't exist or
-    /// isn't currently `Active`.
+    /// isn't currently `Active`. Also ticks this `(channel, kind)`'s
+    /// dismissal tally (TODO M5.13, spec/08 §8.5) — *only* on a dismiss that
+    /// actually took effect (the `?` below), so a stale double-click on an
+    /// already-resolved alert (`AlertError::NotActive`) never inflates the
+    /// count.
     pub fn dismiss(&mut self, id: u64, by: impl Into<String>) -> Result<(), AlertError> {
-        self.transition(id, AlertStatus::Dismissed { by: by.into() })
+        self.transition(id, AlertStatus::Dismissed { by: by.into() })?;
+        if let Some(event) = self.events.get(id as usize) {
+            *self
+                .dismissal_counts
+                .entry((event.channel, event.kind))
+                .or_insert(0) += 1;
+        }
+        Ok(())
     }
 
     fn transition(&mut self, id: u64, new_status: AlertStatus) -> Result<(), AlertError> {
@@ -824,6 +840,193 @@ impl AlertEngine {
         event.status = new_status;
         Ok(())
     }
+
+    // --- Threshold suggestions from dismissal counts (TODO M5.13, spec/08
+    // §8.5) ------------------------------------------------------------
+
+    /// Every `(channel, kind)` whose dismissal tally has reached
+    /// `rule.dismiss_threshold` (spec/08 §8.5), sorted by channel then kind
+    /// for a stable render order (the backing `HashMap` iterates in
+    /// arbitrary order). `group_for_channel` resolves each channel's group
+    /// the same way `evaluate`'s own caller already does for
+    /// `ChannelReading::group` (`mictrace_core::groups::group_for_channel`
+    /// against the live group list) — passed in rather than assumed, since
+    /// this crate has no channel/group topology of its own.
+    pub fn threshold_suggestions(
+        &self,
+        rule: SuggestionRule,
+        group_for_channel: impl Fn(ChannelId) -> Option<GroupId>,
+    ) -> Vec<ThresholdSuggestion> {
+        let mut out: Vec<ThresholdSuggestion> = self
+            .dismissal_counts
+            .iter()
+            .filter(|(_, &count)| count >= rule.dismiss_threshold)
+            .map(|(&(channel, kind), &dismiss_count)| {
+                let current = self
+                    .config
+                    .thresholds_for(channel, group_for_channel(channel));
+                ThresholdSuggestion {
+                    channel,
+                    kind,
+                    dismiss_count,
+                    suggested: raise_threshold(current, kind),
+                }
+            })
+            .collect();
+        out.sort_by_key(|s| (s.channel, kind_sort_key(s.kind)));
+        out
+    }
+
+    /// Applies `suggestion`: writes its `suggested` thresholds into
+    /// `AlertConfig::channel_overrides` for `suggestion.channel` — the
+    /// existing per-channel override plumbing (spec/04 §4.1's
+    /// `alert_overrides: AlertThresholds?`), no new threshold system — then
+    /// [`Self::acknowledge_suggestion`]s it so the same `(channel, kind)`
+    /// doesn't immediately re-suggest off the tally that just triggered it.
+    pub fn apply_threshold_suggestion(&mut self, suggestion: &ThresholdSuggestion) {
+        self.config
+            .channel_overrides
+            .insert(suggestion.channel, suggestion.suggested);
+        self.acknowledge_suggestion(suggestion.channel, suggestion.kind);
+    }
+
+    /// Clears one `(channel, kind)`'s dismissal tally without applying
+    /// anything — the suggestion banner's "not now" affordance. Either way
+    /// (applied or waved off), a fresh `rule.dismiss_threshold` count of
+    /// *new* dismissals is required before this key suggests again, so a
+    /// tech isn't re-prompted on every subsequent dismissal once they've
+    /// already answered once.
+    pub fn acknowledge_suggestion(&mut self, channel: ChannelId, kind: AlertKind) {
+        self.dismissal_counts.remove(&(channel, kind));
+    }
+
+    /// Raw dismissal tally for one `(channel, kind)`, for callers/tests that
+    /// want the count without waiting for it to cross `rule.dismiss_threshold`.
+    pub fn dismissal_count(&self, channel: ChannelId, kind: AlertKind) -> u32 {
+        self.dismissal_counts
+            .get(&(channel, kind))
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+/// spec/08 §8.5: "Dismissal counts also drive local per-channel/per-venue
+/// threshold suggestions ('12 silence alerts dismissed on ch 40-48 — raise
+/// the threshold?')." Spec gives a worked example but — unlike spec/04
+/// §4.7's marked-incident `IncidentRule` (3 within 14 days) — no numeric
+/// trigger rule, so `dismiss_threshold` is a free, documented constant, same
+/// precedent as the hysteresis clear-margins above. Dismissal counts are
+/// cumulative for the life of the engine rather than windowed/decayed:
+/// nothing in §8.5 mentions a window the way §4.7 does, so there's no spec'd
+/// decay rule to implement.
+///
+/// "local" (spec/08 §8.5's own word, elaborated by §8.6's no-WAN/
+/// no-telemetry principle): counts and suggestions never leave this
+/// `AlertEngine`. They're not part of `AlertEvent` (never broadcast to
+/// clients as a `StateDelta`) and never written to the project file —
+/// exactly the "session-scoped, starts fresh each session" lifecycle
+/// `mictrace-desktop`'s `Session::alert_engine` field itself already
+/// documents for the rest of this engine's state.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SuggestionRule {
+    pub dismiss_threshold: u32,
+}
+
+impl Default for SuggestionRule {
+    fn default() -> Self {
+        Self {
+            dismiss_threshold: 5,
+        }
+    }
+}
+
+/// One `(channel, kind)`'s raised-threshold suggestion (spec/08 §8.5),
+/// ready to render or apply ([`AlertEngine::apply_threshold_suggestion`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ThresholdSuggestion {
+    pub channel: ChannelId,
+    pub kind: AlertKind,
+    pub dismiss_count: u32,
+    /// The channel's currently *effective* thresholds
+    /// (`AlertConfig::thresholds_for`: channel override, else group, else
+    /// global) with `kind`'s own field raised one step
+    /// ([`raise_threshold`]) — every other field is left exactly as it
+    /// resolved, so applying this doesn't silently reset thresholds the
+    /// channel had no complaints about.
+    pub suggested: AlertThresholds,
+}
+
+impl ThresholdSuggestion {
+    /// Rendered text in spec/08 §8.5's own worked-example style: "12
+    /// silence alerts dismissed on ch 41 — raise the threshold to -63.0
+    /// dBFS?" (`channel` is spec's 1-indexed display convention, matching
+    /// every other channel label in this codebase).
+    pub fn message(&self) -> String {
+        format!(
+            "{count} {kind} alert{plural} dismissed on ch {channel} — raise the threshold to {value}?",
+            count = self.dismiss_count,
+            kind = kind_message_label(self.kind),
+            plural = if self.dismiss_count == 1 { "" } else { "s" },
+            channel = self.channel + 1,
+            value = suggested_value_label(self.kind, self.suggested),
+        )
+    }
+}
+
+/// Sort key matching `AlertKind`'s own declaration order — the enum isn't
+/// `Ord` (nothing else needs it to be), so [`AlertEngine::threshold_
+/// suggestions`] maps through this rather than deriving `Ord` just for one
+/// caller.
+fn kind_sort_key(kind: AlertKind) -> u8 {
+    match kind {
+        AlertKind::Peak => 0,
+        AlertKind::Fd => 1,
+        AlertKind::Silence => 2,
+        AlertKind::Battery => 3,
+        AlertKind::LowRf => 4,
+    }
+}
+
+fn kind_message_label(kind: AlertKind) -> &'static str {
+    match kind {
+        AlertKind::Peak => "peak",
+        AlertKind::Fd => "FD",
+        AlertKind::Silence => "silence",
+        AlertKind::Battery => "battery",
+        AlertKind::LowRf => "RF",
+    }
+}
+
+fn suggested_value_label(kind: AlertKind, thresholds: AlertThresholds) -> String {
+    match kind {
+        AlertKind::Peak => format!("{:.1} dBFS", thresholds.peak_dbfs),
+        AlertKind::Silence => format!("{:.1} dBFS", thresholds.silence_dbfs),
+        AlertKind::Fd => format!("{}", thresholds.fd_score),
+        AlertKind::Battery => format!("{}%", thresholds.battery_min),
+        AlertKind::LowRf => format!("{} dBm", thresholds.rf_min_dbm),
+    }
+}
+
+/// spec/08 §8.5's "raise the threshold": makes `kind`'s evaluation less
+/// sensitive by one step, in whichever direction moves its firing boundary
+/// away from the alarm condition (spec never gives a step size). Reuses
+/// this module's own hysteresis clear-margin constants
+/// (`PEAK_CLEAR_MARGIN_DB` etc.) as that step — each already represents
+/// "one meaningful step" for its kind (the margin an alert must recover
+/// past before it clears), so this borrows that magnitude rather than
+/// inventing a second, unrelated free constant per kind.
+fn raise_threshold(current: AlertThresholds, kind: AlertKind) -> AlertThresholds {
+    let mut t = current;
+    match kind {
+        AlertKind::Peak => t.peak_dbfs += PEAK_CLEAR_MARGIN_DB,
+        AlertKind::Silence => t.silence_dbfs -= SILENCE_CLEAR_MARGIN_DB,
+        AlertKind::Fd => t.fd_score = t.fd_score.saturating_add(FD_CLEAR_MARGIN as u8),
+        AlertKind::Battery => {
+            t.battery_min = t.battery_min.saturating_sub(BATTERY_CLEAR_MARGIN_PCT)
+        }
+        AlertKind::LowRf => t.rf_min_dbm = t.rf_min_dbm.saturating_sub(RF_CLEAR_MARGIN_DBM),
+    }
+    t
 }
 
 #[cfg(test)]
@@ -1564,5 +1767,244 @@ mod tests {
                 event.kind
             );
         }
+    }
+
+    // --- TODO M5.13: threshold suggestions from dismissal counts (spec/08
+    // §8.5) ---------------------------------------------------------------
+
+    /// Fires a fresh Peak alert on `channel` at `start_at` (`peak_db` must
+    /// cross whatever `peak_dbfs` is *currently* in effect for `channel` —
+    /// a caller that just raised it via a suggestion needs a louder value
+    /// than the pre-raise default), dismisses it, then feeds enough
+    /// recovered readings to clear it (mirrors
+    /// `dismissed_alert_still_clears_when_condition_resolves`'s exact
+    /// timing) so the same channel can fire again — returns the next
+    /// collision-free `at` a caller can reuse.
+    fn fire_and_dismiss_peak(
+        engine: &mut AlertEngine,
+        channel: ChannelId,
+        start_at: SampleTime,
+        peak_db: f32,
+    ) -> SampleTime {
+        let id = engine.evaluate(&reading(channel, start_at, 0.1, meter(peak_db, -10.0)))[0].id;
+        engine.dismiss(id, "Cole").unwrap();
+        engine.evaluate(&reading(
+            channel,
+            start_at + 48_000,
+            1.0,
+            meter(-10.0, -10.0),
+        ));
+        engine.evaluate(&reading(
+            channel,
+            start_at + 96_000,
+            1.5,
+            meter(-10.0, -10.0),
+        ));
+        start_at + 96_000 + 48_000
+    }
+
+    #[test]
+    fn dismissal_count_ticks_only_on_dismiss_not_ack() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        let id = engine.evaluate(&reading(1, 0, 0.1, meter(-0.5, -10.0)))[0].id;
+        engine.ack(id, "Cole").unwrap();
+        assert_eq!(engine.dismissal_count(1, AlertKind::Peak), 0);
+        // Clear the acked alert first (same timing as
+        // `dismissed_alert_still_clears_when_condition_resolves`) so
+        // channel 1's hysteresis is fresh again -- otherwise the very next
+        // `evaluate` below sees no rising edge (it's already `condition ==
+        // true`) and fires nothing.
+        engine.evaluate(&reading(1, 48_000, 1.0, meter(-10.0, -10.0)));
+        engine.evaluate(&reading(1, 96_000, 1.5, meter(-10.0, -10.0)));
+        assert_eq!(engine.event(id).unwrap().status, AlertStatus::Cleared);
+
+        let mut at = 144_000u64;
+        at = fire_and_dismiss_peak(&mut engine, 1, at, -0.5);
+        assert_eq!(engine.dismissal_count(1, AlertKind::Peak), 1);
+        fire_and_dismiss_peak(&mut engine, 1, at, -0.5);
+        assert_eq!(engine.dismissal_count(1, AlertKind::Peak), 2);
+    }
+
+    #[test]
+    fn dismissal_count_is_independent_per_channel_and_kind() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        fire_and_dismiss_peak(&mut engine, 1, 0, -0.5);
+        fire_and_dismiss_peak(&mut engine, 2, 500_000, -0.5);
+        assert_eq!(engine.dismissal_count(1, AlertKind::Peak), 1);
+        assert_eq!(engine.dismissal_count(2, AlertKind::Peak), 1);
+        assert_eq!(engine.dismissal_count(1, AlertKind::Silence), 0);
+    }
+
+    #[test]
+    fn no_suggestion_below_the_dismiss_threshold() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        let mut at = 0u64;
+        for _ in 0..(SuggestionRule::default().dismiss_threshold - 1) {
+            at = fire_and_dismiss_peak(&mut engine, 1, at, -0.5);
+        }
+        assert!(engine
+            .threshold_suggestions(SuggestionRule::default(), |_| None)
+            .is_empty());
+    }
+
+    #[test]
+    fn suggestion_appears_exactly_at_the_dismiss_threshold_boundary() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        let mut at = 0u64;
+        for _ in 0..SuggestionRule::default().dismiss_threshold {
+            at = fire_and_dismiss_peak(&mut engine, 1, at, -0.5);
+        }
+        let suggestions = engine.threshold_suggestions(SuggestionRule::default(), |_| None);
+        assert_eq!(suggestions.len(), 1);
+        assert_eq!(suggestions[0].channel, 1);
+        assert_eq!(suggestions[0].kind, AlertKind::Peak);
+        assert_eq!(
+            suggestions[0].dismiss_count,
+            SuggestionRule::default().dismiss_threshold
+        );
+        // "raise the threshold" for Peak (fires when `peak_db >=
+        // peak_dbfs`) means less sensitive = a *higher* peak_dbfs.
+        assert_eq!(
+            suggestions[0].suggested.peak_dbfs,
+            AlertThresholds::default().peak_dbfs + PEAK_CLEAR_MARGIN_DB
+        );
+        // Every other field of the suggested override is untouched.
+        assert_eq!(
+            suggestions[0].suggested.silence_dbfs,
+            AlertThresholds::default().silence_dbfs
+        );
+    }
+
+    #[test]
+    fn raise_threshold_direction_matches_each_kinds_less_sensitive_side() {
+        let base = AlertThresholds::default();
+        assert_eq!(
+            raise_threshold(base, AlertKind::Peak).peak_dbfs,
+            base.peak_dbfs + PEAK_CLEAR_MARGIN_DB
+        );
+        // Silence fires when `rms_db <= silence_dbfs` -- less sensitive
+        // means a *lower* (more negative) silence_dbfs.
+        assert_eq!(
+            raise_threshold(base, AlertKind::Silence).silence_dbfs,
+            base.silence_dbfs - SILENCE_CLEAR_MARGIN_DB
+        );
+        // Fd fires when `score >= fd_score` -- less sensitive means higher.
+        assert_eq!(
+            raise_threshold(base, AlertKind::Fd).fd_score,
+            base.fd_score + FD_CLEAR_MARGIN as u8
+        );
+        // Battery fires when `battery < battery_min` -- less sensitive
+        // means a lower battery_min.
+        assert_eq!(
+            raise_threshold(base, AlertKind::Battery).battery_min,
+            base.battery_min - BATTERY_CLEAR_MARGIN_PCT
+        );
+        // LowRf fires when `dbm < rf_min_dbm` -- less sensitive means a
+        // lower rf_min_dbm.
+        assert_eq!(
+            raise_threshold(base, AlertKind::LowRf).rf_min_dbm,
+            base.rf_min_dbm - RF_CLEAR_MARGIN_DBM
+        );
+    }
+
+    #[test]
+    fn apply_threshold_suggestion_writes_channel_override_and_clears_the_tally() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        let mut at = 0u64;
+        for _ in 0..SuggestionRule::default().dismiss_threshold {
+            at = fire_and_dismiss_peak(&mut engine, 1, at, -0.5);
+        }
+        let suggestion = engine.threshold_suggestions(SuggestionRule::default(), |_| None)[0];
+
+        engine.apply_threshold_suggestion(&suggestion);
+
+        // The channel now has an explicit override reflecting the raise.
+        let raised_peak_dbfs = AlertThresholds::default().peak_dbfs + PEAK_CLEAR_MARGIN_DB;
+        assert_eq!(
+            engine.config().thresholds_for(1, None).peak_dbfs,
+            raised_peak_dbfs
+        );
+        // A channel with no dismissals is untouched.
+        assert_eq!(
+            engine.config().thresholds_for(2, None).peak_dbfs,
+            AlertThresholds::default().peak_dbfs
+        );
+        // The tally is gone, so the same key doesn't immediately re-suggest.
+        assert_eq!(engine.dismissal_count(1, AlertKind::Peak), 0);
+        assert!(engine
+            .threshold_suggestions(SuggestionRule::default(), |_| None)
+            .is_empty());
+
+        // A fresh threshold-worth of *new* dismissals suggests again --
+        // note the louder `peak_db` (0.5, not -0.5): the channel's
+        // effective threshold was just raised to `raised_peak_dbfs` (0.0),
+        // so the old -0.5 test value would no longer cross it at all.
+        for _ in 0..SuggestionRule::default().dismiss_threshold {
+            at = fire_and_dismiss_peak(&mut engine, 1, at, raised_peak_dbfs + 0.5);
+        }
+        assert_eq!(
+            engine
+                .threshold_suggestions(SuggestionRule::default(), |_| None)
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn acknowledge_suggestion_clears_the_tally_without_touching_config() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        let mut at = 0u64;
+        for _ in 0..SuggestionRule::default().dismiss_threshold {
+            at = fire_and_dismiss_peak(&mut engine, 1, at, -0.5);
+        }
+        assert_eq!(
+            engine
+                .threshold_suggestions(SuggestionRule::default(), |_| None)
+                .len(),
+            1
+        );
+
+        engine.acknowledge_suggestion(1, AlertKind::Peak);
+
+        assert_eq!(engine.dismissal_count(1, AlertKind::Peak), 0);
+        assert!(engine
+            .threshold_suggestions(SuggestionRule::default(), |_| None)
+            .is_empty());
+        // Unlike `apply_threshold_suggestion`, no override was written.
+        assert!(engine.config().channel_overrides.is_empty());
+        let _ = at;
+    }
+
+    #[test]
+    fn threshold_suggestion_message_matches_spec_08_8_5s_worked_example_style() {
+        let suggestion = ThresholdSuggestion {
+            channel: 40,
+            kind: AlertKind::Silence,
+            dismiss_count: 12,
+            suggested: AlertThresholds {
+                silence_dbfs: -63.0,
+                ..AlertThresholds::default()
+            },
+        };
+        assert_eq!(
+            suggestion.message(),
+            "12 silence alerts dismissed on ch 41 — raise the threshold to -63.0 dBFS?"
+        );
+    }
+
+    #[test]
+    fn threshold_suggestions_are_sorted_by_channel_then_kind() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        let mut at = 0u64;
+        for _ in 0..SuggestionRule::default().dismiss_threshold {
+            at = fire_and_dismiss_peak(&mut engine, 2, at, -0.5);
+        }
+        for _ in 0..SuggestionRule::default().dismiss_threshold {
+            at = fire_and_dismiss_peak(&mut engine, 1, at, -0.5);
+        }
+        let suggestions = engine.threshold_suggestions(SuggestionRule::default(), |_| None);
+        assert_eq!(suggestions.len(), 2);
+        assert_eq!(suggestions[0].channel, 1);
+        assert_eq!(suggestions[1].channel, 2);
     }
 }
