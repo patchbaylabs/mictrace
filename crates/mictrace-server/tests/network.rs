@@ -3371,6 +3371,7 @@ async fn mic_check_by_two_clients_simultaneously_stays_consistent() {
             name: format!("Ch {}", i + 1),
             mic_link: None,
             mic_check: Default::default(),
+            actor: None,
         })
         .collect();
     let groups = vec![Group {
@@ -3390,6 +3391,7 @@ async fn mic_check_by_two_clients_simultaneously_stays_consistent() {
             &[],
             &bindings,
             groups,
+            &[],
         )
     };
     // Seed the Welcome snapshot *before* either client connects, so both

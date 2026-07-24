@@ -1671,9 +1671,24 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       Reset policy landed on Snapshot::MemberState per spec 04 §4.4 (the
       brief suggested Group — spec wins); completion note is a tracing hook
       until M5.11, UTC-stamped.)_
-- [ ] **M5.11** Notebook: entries/tags/filters/search, auto-entries muted style
+- [x] (2026-07-24) **M5.11** Notebook: entries/tags/filters/search, auto-entries muted style
       (05 §5.7); actor profile editing — name/role/headshot upload from card context
       menu (05 §5.2)
+      _(`core::notebook` + `core::actor` per 04 §4.1; Notebook persisted on
+      Project, entries sync via reused `Command::AddNote` + additive
+      `NOTEBOOK_ENTRY_ADDED=9` delta (mirror arm dedups by id + canonically
+      sorts, hash-sensitivity tested); actor name/role/pronouns/photo-path
+      sync via EditChannel patches. Headshot BYTES never ride the wire —
+      spec is silent on transfer, so client-mode cards show the initials
+      placeholder (documented scope cut); files copy collision-safe into
+      `<project>/actors/`. UI: notebook sidebar (search, tag chips, muted
+      auto rows, Add note), Timeline-header latest-note + Add note, card
+      right-click → Edit actor modal. All four auto-note tracing hooks
+      converted (mic swap / snapshot recall / mic-check complete /
+      maintenance advisories — the last also appends to `MicAsset.notes`).
+      Known hole ridden along with the existing "mic_link not wire-synced"
+      cut: the mic-swap note's call site can't broadcast, so connected
+      clients see it only on next snapshot.)_
 - [ ] **M5.12** Card photo styles: thumbnail default + full-bleed with global opacity,
       scrim, alert-tint-above-photo; Settings→Appearance (05 §5.2, §5.9)
 - [ ] **M5.13** Threshold suggestions from dismissal counts (local, 08 §8.5)

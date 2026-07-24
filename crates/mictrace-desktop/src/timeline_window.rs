@@ -82,6 +82,10 @@ pub struct TimelineDragState {
     /// comment for why it rides along on this per-channel state rather than
     /// its own map.
     pub mic_link_form: MicLinkForm,
+    /// The header's `[Add note]` composer's draft text (spec/05 §5.3, TODO
+    /// M5.11) — same "rides along on this per-channel state rather than its
+    /// own map" shape as `mic_link_form`.
+    pub note_draft: String,
 }
 
 /// The drag-select toolbar's "Mark as fault" sub-form (spec/05 §5.3: "pops a

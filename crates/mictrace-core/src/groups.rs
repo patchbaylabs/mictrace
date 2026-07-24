@@ -468,6 +468,7 @@ mod tests {
             name: name.to_string(),
             mic_link: None,
             mic_check: Default::default(),
+            actor: None,
         }
     }
 

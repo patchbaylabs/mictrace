@@ -265,6 +265,34 @@ pub fn mic_check_state_from_proto(state: &proto::CheckState) -> mic_check::Check
     }
 }
 
+/// `mictrace_core::actor::ActorProfile` -> its wire mirror.
+pub fn actor_profile_to_proto(actor: &crate::actor::ActorProfile) -> proto::ActorProfileEntry {
+    proto::ActorProfileEntry::new(
+        actor.name.clone(),
+        actor.role.clone(),
+        actor.pronouns.clone(),
+        actor.photo.clone(),
+    )
+}
+
+/// The inverse of [`actor_profile_to_proto`] — infallible, same "no
+/// fallible sub-conversions" shape as `binding_entry_from_proto`. `notes`
+/// isn't part of the wire shape (spec/04 §4.6's headshot-bytes scope cut
+/// doesn't apply to it, but a client mirror has no `Notebook` of its own to
+/// resolve ids against yet either) so it always comes back empty; the
+/// `photo` path round-trips as plain metadata even though a client can't
+/// resolve it into pixels — see `proto::ChannelSnapshot::actor`'s doc
+/// comment.
+pub fn actor_profile_from_proto(entry: &proto::ActorProfileEntry) -> crate::actor::ActorProfile {
+    crate::actor::ActorProfile {
+        name: entry.name.clone(),
+        role: entry.role.clone(),
+        photo: entry.photo.clone(),
+        pronouns: entry.pronouns.clone(),
+        notes: Vec::new(),
+    }
+}
+
 /// `mictrace_core::project::ChannelEntry` -> its wire mirror.
 pub fn channel_snapshot(entry: &project::ChannelEntry) -> proto::ChannelSnapshot {
     proto::ChannelSnapshot::new(
@@ -272,6 +300,7 @@ pub fn channel_snapshot(entry: &project::ChannelEntry) -> proto::ChannelSnapshot
         entry.name.clone(),
         mic_check_state_to_proto(&entry.mic_check),
     )
+    .with_actor(entry.actor.as_ref().map(actor_profile_to_proto))
 }
 
 pub fn patch_entry_to_proto(entry: patch::PatchEntry) -> proto::PatchEntry {
@@ -294,6 +323,7 @@ pub fn channel_entry_from_proto(snapshot: &proto::ChannelSnapshot) -> project::C
         name: snapshot.name.clone(),
         mic_link: None,
         mic_check: mic_check_state_from_proto(&snapshot.mic_check),
+        actor: snapshot.actor.as_ref().map(actor_profile_from_proto),
     }
 }
 
@@ -496,6 +526,70 @@ pub fn group_from_proto(entry: &proto::GroupEntry) -> groups::Group {
     }
 }
 
+// --- Notebook (spec/04 §4.1, spec/05 §5.7, TODO M5.11) ----------------------
+
+pub fn note_target_to_proto(target: crate::notebook::NoteTarget) -> proto::NoteTarget {
+    match target {
+        crate::notebook::NoteTarget::Show => proto::NoteTarget::Show,
+        crate::notebook::NoteTarget::Channel(id) => proto::NoteTarget::Channel(id),
+        // `mictrace_core::notebook::ActorId` is `ChannelId` (`u16`, today
+        // always a channel's own id — that module's doc comment); the wire
+        // `ActorId` placeholder is a wider `u32` for future headroom, so
+        // this widening is always exact.
+        crate::notebook::NoteTarget::Actor(id) => proto::NoteTarget::Actor(id.into()),
+    }
+}
+
+/// The inverse of [`note_target_to_proto`]. `None` for a wire variant this
+/// build doesn't recognize (`proto::NoteTarget` is `#[non_exhaustive]`) or
+/// an `Actor` id too wide to fit `mictrace_core::notebook::ActorId`'s
+/// narrower `u16` (never produced by [`note_target_to_proto`] itself, but a
+/// peer running a future build could send one) — same "skip rather than
+/// guess" convention [`fault_class_from_proto`] already follows.
+pub fn note_target_from_proto(target: proto::NoteTarget) -> Option<crate::notebook::NoteTarget> {
+    Some(match target {
+        proto::NoteTarget::Show => crate::notebook::NoteTarget::Show,
+        proto::NoteTarget::Channel(id) => crate::notebook::NoteTarget::Channel(id),
+        proto::NoteTarget::Actor(id) => crate::notebook::NoteTarget::Actor(u16::try_from(id).ok()?),
+        _ => return None,
+    })
+}
+
+/// `mictrace_core::notebook::NotebookEntry` -> its wire mirror.
+pub fn notebook_entry_to_proto(entry: &crate::notebook::NotebookEntry) -> proto::NotebookEntry {
+    proto::NotebookEntry::new(
+        entry.id,
+        entry.at,
+        entry.author.clone(),
+        entry.text.clone(),
+        entry.tags.clone(),
+        entry.auto,
+        note_target_to_proto(entry.target),
+        entry.mic_asset,
+    )
+}
+
+/// The inverse of [`notebook_entry_to_proto`] — needed by a connected
+/// client's `ClientMirror` (`mictrace_server::net::client_session`) to
+/// render the Notebook window from `DeltaPayload::NotebookEntryAdded`/
+/// `StateSnapshot::notebook_entries`. `None` (skip the entry entirely,
+/// never guess) when `target` doesn't decode, same convention
+/// [`alert_event_from_proto`] already follows.
+pub fn notebook_entry_from_proto(
+    entry: &proto::NotebookEntry,
+) -> Option<crate::notebook::NotebookEntry> {
+    Some(crate::notebook::NotebookEntry {
+        id: entry.id,
+        at: entry.at,
+        author: entry.author.clone(),
+        text: entry.text.clone(),
+        tags: entry.tags.clone(),
+        auto: entry.auto,
+        target: note_target_from_proto(entry.target)?,
+        mic_asset: entry.mic_asset,
+    })
+}
+
 // --- StateSnapshot -----------------------------------------------------------
 
 /// Assembles a wire [`proto::StateSnapshot`] from the live state, in
@@ -508,7 +602,13 @@ pub fn group_from_proto(entry: &proto::GroupEntry) -> groups::Group {
 /// "shuffled input, byte-identical output" guarantee every other list here
 /// gets, and folded into [`state_hash`] like everything else this function
 /// assembles. `groups` is `Project::groups` (spec/04 §4.1, TODO M5.9),
-/// canonically sorted by id, same treatment.
+/// canonically sorted by id, same treatment. `notebook` is
+/// `Project::notebook`'s entries (spec/04 §4.1, TODO M5.11), canonically
+/// sorted by id (creation order — entries are never reordered/edited after
+/// the fact, so id order and reverse-chronological-by-`at` order usually
+/// coincide, but sorting by id here is what makes the *canonical wire
+/// encoding* deterministic regardless of the caller's storage order, same
+/// reasoning every other list here gets).
 #[allow(clippy::too_many_arguments)]
 pub fn build_state_snapshot<'a>(
     channels: &[project::ChannelEntry],
@@ -518,6 +618,7 @@ pub fn build_state_snapshot<'a>(
     telemetry_sources: &[telemetry_cfg::TelemetrySourceConfig],
     bindings: &telemetry_cfg::BindingTable,
     groups: &[groups::Group],
+    notebook: &[crate::notebook::NotebookEntry],
 ) -> proto::StateSnapshot {
     let mut channel_snapshots: Vec<proto::ChannelSnapshot> =
         channels.iter().map(channel_snapshot).collect();
@@ -554,6 +655,10 @@ pub fn build_state_snapshot<'a>(
     let mut group_entries: Vec<proto::GroupEntry> = groups.iter().map(group_to_proto).collect();
     group_entries.sort_by_key(|g| g.id);
 
+    let mut notebook_entries: Vec<proto::NotebookEntry> =
+        notebook.iter().map(notebook_entry_to_proto).collect();
+    notebook_entries.sort_by_key(|e| e.id);
+
     proto::StateSnapshot::new(
         channel_snapshots,
         patch_entries,
@@ -563,6 +668,7 @@ pub fn build_state_snapshot<'a>(
         binding_entries,
         group_entries,
     )
+    .with_notebook_entries(notebook_entries)
 }
 
 /// SHA-256 over the postcard encoding of a canonically-ordered
@@ -602,6 +708,7 @@ mod tests {
             name: name.to_string(),
             mic_link: None,
             mic_check: Default::default(),
+            actor: None,
         }
     }
 
@@ -900,6 +1007,7 @@ mod tests {
             &sources,
             &bindings,
             &groups,
+            &[],
         );
         let ids: Vec<u32> = snapshot.groups.iter().map(|g| g.id).collect();
         assert_eq!(ids, vec![1, 2]);
@@ -927,6 +1035,7 @@ mod tests {
             &sources,
             &bindings,
             &no_groups,
+            &[],
         );
         let snap_b = build_state_snapshot(
             &[],
@@ -936,8 +1045,168 @@ mod tests {
             &sources,
             &bindings,
             &with_group,
+            &[],
         );
         assert_ne!(state_hash(&snap_a), state_hash(&snap_b));
+    }
+
+    /// Locks in the spec/03 "hash must cover them so reconnect divergence is
+    /// caught" requirement for M5.11's notebook entries, same shape as
+    /// `state_hash_changes_when_a_group_changes`'s identical M5.9 lock-in.
+    #[test]
+    fn state_hash_changes_when_a_notebook_entry_is_added() {
+        let patch = patch::Patch::new();
+        let (sources, bindings) = no_telemetry();
+        let mut notebook = crate::notebook::Notebook::default();
+        let empty = build_state_snapshot(
+            &[],
+            &patch,
+            std::iter::empty(),
+            &[],
+            &sources,
+            &bindings,
+            &[],
+            notebook.entries(),
+        );
+        notebook.add_auto(
+            0,
+            "Mic check complete 1/1",
+            crate::notebook::NoteTarget::Show,
+            None,
+        );
+        let with_entry = build_state_snapshot(
+            &[],
+            &patch,
+            std::iter::empty(),
+            &[],
+            &sources,
+            &bindings,
+            &[],
+            notebook.entries(),
+        );
+        assert_ne!(state_hash(&empty), state_hash(&with_entry));
+    }
+
+    /// Same lock-in as the notebook test above, for a channel's bound
+    /// `ActorProfile` (spec/04 §4.1, TODO M5.11) — an actor edit with every
+    /// other field held constant must still flip the hash.
+    #[test]
+    fn state_hash_changes_when_a_channels_actor_changes() {
+        let patch = patch::Patch::new();
+        let (sources, bindings) = no_telemetry();
+        let mut with_actor = sample_channel(1, "Lav 12");
+        with_actor.actor = Some(crate::actor::ActorProfile::new("Anna", "Lead"));
+        let snap_a = build_state_snapshot(
+            &[sample_channel(1, "Lav 12")],
+            &patch,
+            std::iter::empty(),
+            &[],
+            &sources,
+            &bindings,
+            &[],
+            &[],
+        );
+        let snap_b = build_state_snapshot(
+            &[with_actor],
+            &patch,
+            std::iter::empty(),
+            &[],
+            &sources,
+            &bindings,
+            &[],
+            &[],
+        );
+        assert_ne!(state_hash(&snap_a), state_hash(&snap_b));
+    }
+
+    #[test]
+    fn build_state_snapshot_sorts_notebook_entries_by_id() {
+        let patch = patch::Patch::new();
+        let (sources, bindings) = no_telemetry();
+        let mut notebook = crate::notebook::Notebook::default();
+        notebook.add_manual(
+            0,
+            "Cole",
+            "first",
+            crate::notebook::NoteTarget::Show,
+            vec![],
+        );
+        notebook.add_manual(
+            0,
+            "Cole",
+            "second",
+            crate::notebook::NoteTarget::Show,
+            vec![],
+        );
+        // Reversed input order -- the canonical output must still be sorted
+        // by id, same "shuffled input, byte-identical output" guarantee
+        // every other list `build_state_snapshot` assembles gets.
+        let mut entries = notebook.entries().to_vec();
+        entries.reverse();
+        let snapshot = build_state_snapshot(
+            &[],
+            &patch,
+            std::iter::empty(),
+            &[],
+            &sources,
+            &bindings,
+            &[],
+            &entries,
+        );
+        let ids: Vec<u64> = snapshot.notebook_entries.iter().map(|e| e.id).collect();
+        assert_eq!(ids, vec![0, 1]);
+    }
+
+    #[test]
+    fn actor_profile_round_trips_through_proto_and_back() {
+        let actor = crate::actor::ActorProfile {
+            name: "Anna".into(),
+            role: "Lead".into(),
+            photo: Some("actors/anna.jpg".into()),
+            pronouns: Some("she/her".into()),
+            notes: vec![1, 2],
+        };
+        let wire = actor_profile_to_proto(&actor);
+        assert_eq!(wire.name, "Anna");
+        assert_eq!(wire.role, "Lead");
+        assert_eq!(wire.photo, Some("actors/anna.jpg".to_string()));
+        assert_eq!(wire.pronouns, Some("she/her".to_string()));
+        let back = actor_profile_from_proto(&wire);
+        // `notes` doesn't ride the wire (this fn's own doc comment) -- every
+        // other field must survive the round trip exactly.
+        assert_eq!(back.name, actor.name);
+        assert_eq!(back.role, actor.role);
+        assert_eq!(back.photo, actor.photo);
+        assert_eq!(back.pronouns, actor.pronouns);
+        assert!(back.notes.is_empty());
+    }
+
+    #[test]
+    fn channel_snapshot_carries_the_channels_actor() {
+        let mut entry = sample_channel(4, "Lav 12");
+        entry.actor = Some(crate::actor::ActorProfile::new("Anna", "Lead"));
+        let wire = channel_snapshot(&entry);
+        assert_eq!(wire.actor.as_ref().unwrap().name, "Anna");
+        let back = channel_entry_from_proto(&wire);
+        assert_eq!(back.actor.unwrap().name, "Anna");
+    }
+
+    #[test]
+    fn notebook_entry_round_trips_through_proto_and_back() {
+        let mut notebook = crate::notebook::Notebook::default();
+        notebook.add_manual(
+            480_000,
+            "Cole",
+            "buzzing on cue 12",
+            crate::notebook::NoteTarget::Channel(4),
+            vec!["rf".into()],
+        );
+        let entry = &notebook.entries()[0];
+        let wire = notebook_entry_to_proto(entry);
+        assert_eq!(wire.text, "buzzing on cue 12");
+        assert_eq!(wire.target, proto::NoteTarget::Channel(4));
+        let back = notebook_entry_from_proto(&wire).expect("decodes");
+        assert_eq!(&back, entry);
     }
 
     #[test]
@@ -956,6 +1225,7 @@ mod tests {
             &[],
             &sources,
             &bindings,
+            &[],
             &[],
         );
         let ids: Vec<u16> = snapshot.channels.iter().map(|c| c.id).collect();
@@ -976,6 +1246,7 @@ mod tests {
             &[],
             &sources,
             &bindings,
+            &[],
             &[],
         );
         let inputs: Vec<u16> = snapshot.patch.iter().map(|e| e.device_input).collect();
@@ -1005,6 +1276,7 @@ mod tests {
             &[],
             &sources,
             &bindings,
+            &[],
             &[],
         );
         let ids: Vec<u64> = snapshot.alerts.iter().map(|e| e.id).collect();
@@ -1038,6 +1310,7 @@ mod tests {
             &sources,
             &bindings,
             &[],
+            &[],
         );
         let ids: Vec<u64> = snapshot.marked_events.iter().map(|e| e.id).collect();
         assert_eq!(ids, vec![2, 9]);
@@ -1069,6 +1342,7 @@ mod tests {
             &sources,
             &bindings,
             &[],
+            &[],
         );
         let source_ids: Vec<&str> = snapshot
             .telemetry_sources
@@ -1094,6 +1368,7 @@ mod tests {
             &sources,
             &bindings,
             &[],
+            &[],
         );
         let snap_b = build_state_snapshot(
             &b_channels,
@@ -1102,6 +1377,7 @@ mod tests {
             &[],
             &sources,
             &bindings,
+            &[],
             &[],
         );
         assert_eq!(
@@ -1124,6 +1400,7 @@ mod tests {
             &sources,
             &bindings,
             &[],
+            &[],
         );
         assert_eq!(state_hash(&snapshot), state_hash(&snapshot));
     }
@@ -1140,6 +1417,7 @@ mod tests {
             &sources,
             &bindings,
             &[],
+            &[],
         );
         let b = build_state_snapshot(
             &[sample_channel(1, "A-renamed")],
@@ -1148,6 +1426,7 @@ mod tests {
             &[],
             &sources,
             &bindings,
+            &[],
             &[],
         );
         assert_ne!(state_hash(&a), state_hash(&b));
@@ -1174,6 +1453,7 @@ mod tests {
             &sources,
             &bindings,
             &[],
+            &[],
         );
         let b = build_state_snapshot(
             &[checked],
@@ -1182,6 +1462,7 @@ mod tests {
             &[],
             &sources,
             &bindings,
+            &[],
             &[],
         );
         assert_ne!(state_hash(&a), state_hash(&b));
@@ -1211,6 +1492,7 @@ mod tests {
             &sources,
             &bindings,
             &[],
+            &[],
         );
         let snap_acked = build_state_snapshot(
             &[],
@@ -1219,6 +1501,7 @@ mod tests {
             &[],
             &sources,
             &bindings,
+            &[],
             &[],
         );
         assert_ne!(state_hash(&snap_active), state_hash(&snap_acked));
@@ -1249,9 +1532,18 @@ mod tests {
             &sources,
             &unbound,
             &[],
+            &[],
         );
-        let snap_bound =
-            build_state_snapshot(&[], &patch, std::iter::empty(), &[], &sources, &bound, &[]);
+        let snap_bound = build_state_snapshot(
+            &[],
+            &patch,
+            std::iter::empty(),
+            &[],
+            &sources,
+            &bound,
+            &[],
+            &[],
+        );
         assert_ne!(state_hash(&snap_unbound), state_hash(&snap_bound));
 
         // A no-op mutation (unbinding an already-unbound channel) must
@@ -1266,6 +1558,7 @@ mod tests {
             &sources,
             &unbound,
             &[],
+            &[],
         );
         assert_eq!(state_hash(&snap_unbound), state_hash(&snap_unbound_again));
     }
@@ -1273,10 +1566,12 @@ mod tests {
     /// Golden value for a fixed tiny snapshot — changing [`state_hash`]'s
     /// truncation/byte-order is a wire-visible break (this module's doc
     /// comment); a diff here means that happened, deliberately or not. This
-    /// value was recomputed for M5.9: adding `StateSnapshot::groups` changed
-    /// every snapshot's postcard encoding (one new, always-present field),
-    /// same kind of deliberate wire-shape change M5.4's own recomputation
-    /// note above already covers.
+    /// value was recomputed for M5.9 (adding `StateSnapshot::groups`) and
+    /// again for M5.11: adding `ChannelSnapshot::actor` and
+    /// `StateSnapshot::notebook_entries` changed every snapshot's postcard
+    /// encoding (two new, always-present fields), same kind of deliberate
+    /// wire-shape change M5.4's/M5.9's own recomputation notes already
+    /// cover.
     #[test]
     fn state_hash_golden_value_for_a_fixed_tiny_snapshot() {
         let patch = patch::Patch::new();
@@ -1289,7 +1584,8 @@ mod tests {
             &sources,
             &bindings,
             &[],
+            &[],
         );
-        assert_eq!(state_hash(&snapshot), 0x28b080159032f735_u64);
+        assert_eq!(state_hash(&snapshot), 0x8bf261210e5d8425_u64);
     }
 }

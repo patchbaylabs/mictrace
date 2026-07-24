@@ -242,6 +242,7 @@ mod tests {
             name: name.to_string(),
             mic_link: None,
             mic_check: state,
+            actor: None,
         }
     }
 

@@ -14,6 +14,7 @@ use crate::groups::{Group, Snapshot};
 use crate::marked_events::MarkedEvent;
 use crate::mic_check::CheckState;
 use crate::mic_inventory::{MicAssetId, MicInventory};
+use crate::notebook::Notebook;
 use crate::patch::Patch;
 use crate::telemetry_cfg::{BindingTable, TelemetrySourceConfig};
 
@@ -41,6 +42,15 @@ pub struct ChannelEntry {
     /// convention `mic_link` above already established at M5.7.
     #[serde(default)]
     pub mic_check: CheckState,
+    /// spec/04 §4.1's `actor: ActorProfile?` — this channel's bound
+    /// actor/performer, edited via the card context menu's "Edit actor…"
+    /// (spec/05 §5.2, TODO M5.11). `#[serde(default)]` so projects saved
+    /// before this task (no `actor` key at all) still load, every channel
+    /// defaulting to unbound — same "legacy save loads as if the field had
+    /// always held its default" convention `mic_link`/`mic_check` above
+    /// already established.
+    #[serde(default)]
+    pub actor: Option<crate::actor::ActorProfile>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -78,6 +88,14 @@ pub struct Project {
     /// mic inventory's own UI.
     #[serde(default)]
     pub snapshots: Vec<Snapshot>,
+    /// Entries: tagged to Show/Channel/Actor, auto vs. manual (spec/04
+    /// §4.1, spec/05 §5.7, TODO M5.11) — persisted like everything else in
+    /// the project file; wire-synced to clients (`crate::wire::
+    /// build_state_snapshot`) per spec/03 §3.3's `Command::AddNote` and
+    /// TODO.md's M6 note that "iOS mic check + notebook + alert list" ride
+    /// the same command path.
+    #[serde(default)]
+    pub notebook: Notebook,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -193,6 +211,7 @@ mod tests {
             name: "Lav 12".into(),
             mic_link: None,
             mic_check: Default::default(),
+            actor: None,
         });
         project.save(&path).expect("save");
         let loaded = Project::load(&path).expect("load");
@@ -215,6 +234,7 @@ mod tests {
             name: "Lav 12".into(),
             mic_link: None,
             mic_check: Default::default(),
+            actor: None,
         });
         project.marked_events.push(MarkedEvent::create(
             1,
@@ -253,11 +273,12 @@ mod tests {
 
     /// A project file saved before M3.10 (no `marked_events` key) — and, as
     /// of M5.4, before `telemetry_sources`/`bindings` existed either, as of
-    /// M5.7, before `mic_inventory` existed either, and as of M5.9, before
-    /// `groups`/`snapshots` existed either — must still load: every field
-    /// added since v1's original JSON shape is `#[serde(default)]`, so an
-    /// old save with none of them present still loads with empty/default
-    /// values rather than failing to parse.
+    /// M5.7, before `mic_inventory` existed either, as of M5.9, before
+    /// `groups`/`snapshots` existed either, and as of M5.11, before
+    /// `notebook` existed either — must still load: every field added since
+    /// v1's original JSON shape is `#[serde(default)]`, so an old save with
+    /// none of them present still loads with empty/default values rather
+    /// than failing to parse.
     #[test]
     fn project_file_without_marked_events_field_loads_with_empty_vec() {
         let path = temp_path("legacy-no-marked-events.mictrace");
@@ -275,6 +296,89 @@ mod tests {
         );
         assert_eq!(loaded.groups, Vec::new());
         assert_eq!(loaded.snapshots, Vec::new());
+        assert_eq!(loaded.notebook, Notebook::default());
+        let _ = fs::remove_file(&path);
+    }
+
+    /// Notebook entries (spec/04 §4.1, TODO M5.11) round-trip through
+    /// save/load exactly like every other project field.
+    #[test]
+    fn notebook_persists_in_project_file() {
+        use crate::notebook::NoteTarget;
+
+        let path = temp_path("notebook-round-trip.mictrace");
+        let mut project = Project::default();
+        project.channels.push(ChannelEntry {
+            id: 1,
+            name: "Lav 12".into(),
+            mic_link: None,
+            mic_check: Default::default(),
+            actor: None,
+        });
+        project.notebook.add_manual(
+            480_000,
+            "Cole",
+            "buzzing on cue 12",
+            NoteTarget::Channel(1),
+            vec!["rf".into()],
+        );
+        project
+            .notebook
+            .add_auto(500_000, "Mic check complete 1/1", NoteTarget::Show, None);
+
+        project.save(&path).expect("save");
+        let loaded = Project::load(&path).expect("load");
+        assert_eq!(project, loaded);
+        assert_eq!(loaded.notebook.entries().len(), 2);
+        assert!(!loaded.notebook.entries()[0].auto);
+        assert!(loaded.notebook.entries()[1].auto);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(backup_path(&path));
+    }
+
+    /// A channel's bound `ActorProfile` (spec/04 §4.1, TODO M5.11) round-
+    /// trips through save/load exactly like every other channel field.
+    #[test]
+    fn actor_profile_persists_in_project_file() {
+        use crate::actor::ActorProfile;
+
+        let path = temp_path("actor-round-trip.mictrace");
+        let mut project = Project::default();
+        project.channels.push(ChannelEntry {
+            id: 1,
+            name: "Lav 12".into(),
+            mic_link: None,
+            mic_check: Default::default(),
+            actor: Some(ActorProfile {
+                name: "Anna".into(),
+                role: "Lead".into(),
+                photo: Some("actors/anna.jpg".into()),
+                pronouns: Some("she/her".into()),
+                notes: vec![],
+            }),
+        });
+
+        project.save(&path).expect("save");
+        let loaded = Project::load(&path).expect("load");
+        assert_eq!(project, loaded);
+        assert_eq!(loaded.channels[0].actor.as_ref().unwrap().name, "Anna");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(backup_path(&path));
+    }
+
+    /// A channel entry saved before this task (no `actor` key at all) must
+    /// still load, defaulting to unbound — same legacy-load convention as
+    /// [`channel_entry_without_mic_link_field_loads_as_unlinked`].
+    #[test]
+    fn channel_entry_without_actor_field_loads_as_unbound() {
+        let path = temp_path("legacy-no-actor.mictrace");
+        fs::write(
+            &path,
+            r#"{"patch":{"entries":[]},"channels":[{"id":1,"name":"Lav 12"}]}"#,
+        )
+        .expect("write legacy json");
+        let loaded = Project::load(&path).expect("load");
+        assert_eq!(loaded.channels[0].actor, None);
         let _ = fs::remove_file(&path);
     }
 
@@ -291,6 +395,7 @@ mod tests {
             name: "Lav 12".into(),
             mic_link: None,
             mic_check: Default::default(),
+            actor: None,
         });
         project.groups.push(Group {
             id: 0,
@@ -367,6 +472,7 @@ mod tests {
                 by: "Cole".into(),
                 at: 480_000,
             },
+            actor: None,
         });
         project.save(&path).expect("save");
         let loaded = Project::load(&path).expect("load");
@@ -409,6 +515,7 @@ mod tests {
             name: "Lav 12".into(),
             mic_link: Some(mic_id),
             mic_check: Default::default(),
+            actor: None,
         });
 
         project.save(&path).expect("save");
@@ -430,6 +537,7 @@ mod tests {
             name: "First".into(),
             mic_link: None,
             mic_check: Default::default(),
+            actor: None,
         });
         first.save(&path).expect("first save");
 

@@ -452,6 +452,25 @@ impl ClientMirror {
                 groups.sort_by_key(|g| g.id);
                 self.snapshot.groups = groups;
             }
+            // spec/04 §4.1, spec/05 §5.7, TODO M5.11: an append, same
+            // dedup-by-id-then-re-sort handling `DeltaPayload::
+            // MarkedEventAdded` above already uses (a Notebook entry is
+            // likewise never edited/removed once created). Required, not
+            // optional, for the identical `state_hash` reason
+            // `GroupsChanged`'s own comment gives — every connected
+            // client's Notebook window would silently miss new entries
+            // (and desync on the next `StateHash` broadcast) without this.
+            DeltaPayload::NotebookEntryAdded(entry) => {
+                if !self
+                    .snapshot
+                    .notebook_entries
+                    .iter()
+                    .any(|e| e.id == entry.id)
+                {
+                    self.snapshot.notebook_entries.push(entry);
+                    self.snapshot.notebook_entries.sort_by_key(|e| e.id);
+                }
+            }
             DeltaPayload::StateHash(server_hash) => {
                 let mine = mictrace_core::wire::state_hash(&self.snapshot);
                 if mine != server_hash {
@@ -1992,6 +2011,100 @@ mod tests {
                 at: 480_000
             }
         );
+    }
+
+    fn sample_notebook_entry(id: u64, text: &str) -> mictrace_proto::NotebookEntry {
+        mictrace_proto::NotebookEntry::new(
+            id,
+            480_000,
+            "Cole".into(),
+            text.into(),
+            vec!["rf".into()],
+            false,
+            mictrace_proto::NoteTarget::Channel(4),
+            Some(7),
+        )
+    }
+
+    /// spec/04 §4.1, spec/05 §5.7, TODO M5.11: a `NotebookEntryAdded` delta
+    /// must append to the mirror's `notebook_entries`, canonically sorted by
+    /// id (same "`state_hash` is computed over the canonical encoding"
+    /// requirement every other list-carrying arm here documents).
+    #[test]
+    fn apply_delta_notebook_entry_added_appends_in_canonical_order() {
+        let mut mirror = ClientMirror::seed(mictrace_proto::StateSnapshot::new(
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        ));
+        mirror.apply_delta(DeltaPayload::NotebookEntryAdded(sample_notebook_entry(
+            5, "second",
+        )));
+        mirror.apply_delta(DeltaPayload::NotebookEntryAdded(sample_notebook_entry(
+            1, "first",
+        )));
+        let ids: Vec<u64> = mirror
+            .snapshot
+            .notebook_entries
+            .iter()
+            .map(|e| e.id)
+            .collect();
+        assert_eq!(ids, vec![1, 5], "must stay canonically sorted by id");
+    }
+
+    /// A duplicate `NotebookEntryAdded` (e.g. a redelivered broadcast) must
+    /// not double-insert — same "entries are never edited/removed once
+    /// created, so a repeat is always the exact same entry" reasoning
+    /// `DeltaPayload::MarkedEventAdded`'s own dedup-by-id handling follows.
+    #[test]
+    fn apply_delta_notebook_entry_added_is_idempotent_on_a_duplicate_id() {
+        let mut mirror = ClientMirror::seed(mictrace_proto::StateSnapshot::new(
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        ));
+        mirror.apply_delta(DeltaPayload::NotebookEntryAdded(sample_notebook_entry(
+            1, "first",
+        )));
+        mirror.apply_delta(DeltaPayload::NotebookEntryAdded(sample_notebook_entry(
+            1, "first",
+        )));
+        assert_eq!(mirror.snapshot.notebook_entries.len(), 1);
+    }
+
+    /// A `NotebookEntryAdded` delta must move the mirror's computed hash —
+    /// `notebook_entries` is inside `state_hash`'s coverage (`mictrace_core
+    /// ::wire::build_state_snapshot`'s own doc comment), so a dropped/
+    /// ignored entry here would silently desync every connected mirror the
+    /// moment anyone added a note, same class of bug
+    /// `apply_delta_channel_updated_mic_check_is_reflected_in_the_mirrors_
+    /// state_hash` guards against for mic-check.
+    #[test]
+    fn apply_delta_notebook_entry_added_is_reflected_in_the_mirrors_state_hash() {
+        let mut mirror = ClientMirror::seed(mictrace_proto::StateSnapshot::new(
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        ));
+        let before = mictrace_core::wire::state_hash(&mirror.snapshot);
+        mirror.apply_delta(DeltaPayload::NotebookEntryAdded(sample_notebook_entry(
+            1,
+            "buzzing on cue 12",
+        )));
+        let after = mictrace_core::wire::state_hash(&mirror.snapshot);
+        assert_ne!(before, after);
     }
 
     #[test]

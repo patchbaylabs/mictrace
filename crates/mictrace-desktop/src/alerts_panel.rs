@@ -839,12 +839,14 @@ mod tests {
                 name: "Anna".into(),
                 mic_link: None,
                 mic_check: Default::default(),
+                actor: None,
             },
             ChannelEntry {
                 id: 2,
                 name: "Ben".into(),
                 mic_link: None,
                 mic_check: Default::default(),
+                actor: None,
             },
         ]
     }

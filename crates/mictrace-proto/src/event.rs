@@ -126,6 +126,7 @@ mod tests {
                 id: 1,
                 name: "Host".into(),
                 mic_check: CheckState::Unchecked,
+                actor: None,
             }],
             patch: vec![PatchEntry {
                 device_input: 0,
@@ -136,6 +137,7 @@ mod tests {
             telemetry_sources: Vec::new(),
             bindings: Vec::new(),
             groups: Vec::new(),
+            notebook_entries: Vec::new(),
         }
     }
 
