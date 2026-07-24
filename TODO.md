@@ -1704,7 +1704,18 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       `image` crate gained jpeg/gif/bmp features matching the upload
       dialog's filter. Client cards inherit styles over the initials
       placeholder (headshot bytes still don't ride the wire).)_
-- [ ] **M5.13** Threshold suggestions from dismissal counts (local, 08 §8.5)
+- [x] (2026-07-24) **M5.13** Threshold suggestions from dismissal counts (local, 08 §8.5)
+      _(In `AlertEngine`: per-(channel, kind) dismissal tallies (only real
+      Active→Dismissed transitions count), suggestion at 5 dismissals
+      (documented free constant — spec gives a worked example, no numbers),
+      "raise" = one existing hysteresis clear-margin step per kind, Apply
+      writes the existing per-channel override then clears the tally,
+      "Not now" clears without applying. "Local" read as machine-local
+      session state matching the alert engine's existing ephemerality —
+      never rides the wire or the project file (08 §8.6's no-WAN principle).
+      Surfaces as a Suggestions section atop the alerts panel, server mode
+      only. 12 tests. Noted future extension: spec's "per-venue" aggregate
+      granularity.)_
 - [ ] **M5.14** `*.mtfixture` export: consent-gated dialog (Stream B default,
       listen-through + rights affirmation for audio, PII strip) + [Contribute…] on
       alerts and marks (08 §8.6, 05 §5.8); `cargo xtask fixture import`

@@ -26,7 +26,9 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use mictrace_core::alerts::{AlertEvent, AlertKind, AlertStatus, LikelyCause, SampleTime};
+use mictrace_core::alerts::{
+    AlertEvent, AlertKind, AlertStatus, ChannelId, LikelyCause, SampleTime, ThresholdSuggestion,
+};
 use mictrace_core::project::ChannelEntry;
 use serde::{Deserialize, Serialize};
 
@@ -550,6 +552,17 @@ pub enum AlertAction {
     /// with. Wired straight to `FdCaptureStore::remove`, not through
     /// `AlertEngine`.
     FreeCapture(u64),
+    /// "Apply" on a threshold-suggestion banner row (TODO M5.13, spec/08
+    /// §8.5) — `app.rs` calls `AlertEngine::apply_threshold_suggestion`
+    /// directly (server-mode local state, no `Command`/wire round-trip;
+    /// see [`ThresholdSuggestion`]'s own "local" doc note).
+    ApplySuggestion(ThresholdSuggestion),
+    /// "Not now" on a threshold-suggestion banner row — clears the tally
+    /// without applying anything (`AlertEngine::acknowledge_suggestion`).
+    DismissSuggestion {
+        channel: ChannelId,
+        kind: AlertKind,
+    },
 }
 
 fn tint_color(tint: Option<AlertTint>) -> egui::Color32 {
@@ -562,16 +575,18 @@ fn tint_color(tint: Option<AlertTint>) -> egui::Color32 {
     }
 }
 
-/// Renders the alerts panel body (spec/05 §5.8) into `ui`: "Ack all" (with
-/// an inline confirm, `ack_all_confirm` tracks whether that confirm is
-/// currently showing) and one row per open alert. Per-kind sound is
-/// configured from Settings→Alerts (`settings::show_alerts`) instead of here
-/// — see that function's doc comment for why it moved. Returns whatever
-/// actions were clicked this frame; never mutates `rows` or the engine
+/// Renders the alerts panel body (spec/05 §5.8) into `ui`: threshold
+/// suggestions (TODO M5.13, spec/08 §8.5), "Ack all" (with an inline
+/// confirm, `ack_all_confirm` tracks whether that confirm is currently
+/// showing), and one row per open alert. Per-kind sound is configured from
+/// Settings→Alerts (`settings::show_alerts`) instead of here — see that
+/// function's doc comment for why it moved. Returns whatever actions were
+/// clicked this frame; never mutates `rows`/`suggestions` or the engine
 /// directly.
 pub fn show(
     ui: &mut egui::Ui,
     rows: &[AlertRowVm],
+    suggestions: &[ThresholdSuggestion],
     ack_all_confirm: &mut bool,
 ) -> Vec<AlertAction> {
     let mut actions = Vec::new();
@@ -581,6 +596,33 @@ pub fn show(
             actions.push(AlertAction::Close);
         }
     });
+
+    // Rendered ahead of the empty-alerts early return below: a suggestion is
+    // driven by *historical* dismissal counts (`mictrace_core::alerts::
+    // AlertEngine::threshold_suggestions`), independent of whether any
+    // alert happens to be open right now — every alert that fed the tally
+    // may well have already cleared.
+    if !suggestions.is_empty() {
+        ui.separator();
+        ui.label("Suggestions");
+        for suggestion in suggestions {
+            ui.group(|ui| {
+                ui.small(suggestion.message());
+                ui.horizontal(|ui| {
+                    if ui.button("Apply").clicked() {
+                        actions.push(AlertAction::ApplySuggestion(*suggestion));
+                    }
+                    if ui.button("Not now").clicked() {
+                        actions.push(AlertAction::DismissSuggestion {
+                            channel: suggestion.channel,
+                            kind: suggestion.kind,
+                        });
+                    }
+                });
+            });
+        }
+        ui.separator();
+    }
 
     if rows.is_empty() {
         ui.label("No alerts.");
