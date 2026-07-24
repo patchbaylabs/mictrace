@@ -10,20 +10,26 @@
 //! (`Vec`/`HashMap`) freely; the `mictrace-engine` no-alloc/no-unwrap rules
 //! are specific to the audio callback path and don't apply to this crate.
 //!
-//! Scope cuts (spec is normative; TODO M3.9 covers "peak/FD/silence kinds"
-//! specifically):
-//! - `AlertKind` includes `Battery`/`LowRf` per spec/04 §4.3's enum, but this
-//!   module only *evaluates* Peak/Fd/Silence — Battery/LowRf need
-//!   `TelemetrySample` (spec/04 §4.5), which doesn't land until M5.1. The
-//!   variants exist now so `AlertThresholds`/wire shapes don't need a
-//!   breaking change later, matching the "don't need a release to accept a
-//!   new class" spirit already used elsewhere in this codebase (e.g.
-//!   `mictrace_engine::fixture::Fixture::class`).
+//! `Battery`/`LowRf` (TODO M5.5, spec/04 §4.3) are evaluated the same way,
+//! fed from a [`TelemetryReading`] (spec/04 §4.5's `TelemetrySample`,
+//! resolved to a channel by the server's telemetry poller) alongside each
+//! [`ChannelReading`] — see [`AlertEngine::evaluate`]'s Battery/LowRf blocks
+//! for the exact rules and the spec lines they cite. Unbound channels simply
+//! never get a `ChannelReading::telemetry` reading at all (spec/04 §4.5:
+//! "Unbound channels simply have no RF/battery/quality series or alerts"),
+//! so they never evaluate these two kinds — no separate "is this channel
+//! bound" check needed here.
+//!
+//! Scope cuts (spec is normative):
 //! - `likely_cause` is present on every `AlertEvent` (spec/04 §4.3) but is
-//!   always `Unknown` here: RF-correlation fusion (spec/08 §8.3) is
-//!   explicitly scoped as "the M3/M5 boundary" and needs telemetry types
-//!   that don't exist yet. "No telemetry bound -> `Unknown`" is spec's own
-//!   v1 default, so this is a real (if temporary) value, not a stub.
+//!   always `Unknown` here: RF-correlation fusion (spec/08 §8.3) — an FD
+//!   event's `likely_cause` set from a coincident RF dip — is its own task
+//!   (TODO M5.6), separate from M5.5's plain threshold evaluation. "No
+//!   telemetry bound -> `Unknown`" is spec's own v1 default, so this is a
+//!   real (if temporary) value, not a stub. `Battery`/`LowRf` events
+//!   themselves also always carry `Unknown` for the same reason — fusion
+//!   classifies *other* kinds' events by correlating them with RF/battery,
+//!   it doesn't classify RF/battery events themselves.
 //! - Per-group overrides are keyed by a placeholder [`GroupId`] the caller
 //!   supplies — the real `Group` entity lands in M5.9. `AlertConfig`'s
 //!   resolution order (channel override, then group override, then global)
@@ -175,10 +181,36 @@ pub enum AlertError {
     NotActive(u64),
 }
 
+/// One channel's freshly resolved receiver telemetry for this evaluation
+/// call — the subset of spec/04 §4.5's `TelemetrySample` that Battery/LowRf
+/// evaluation needs (`quality`/`source_id`/`rx_channel` aren't consulted by
+/// any `AlertThresholds` field, so they stay out of this type; a caller
+/// already has the full `TelemetryUpdate` for anything else it needs). A
+/// per-field `None` means "this receiver protocol/reading doesn't report
+/// that metric this tick", not "channel unbound" — an unbound channel
+/// instead passes `ChannelReading::telemetry = None` entirely (spec/04
+/// §4.5's "Unbound channels simply have no RF/battery/quality series or
+/// alerts").
+#[derive(Debug, Clone, Copy)]
+pub struct TelemetryReading {
+    /// Percent, 0-100, normalized across protocols (spec/04 §4.5).
+    pub battery: Option<u8>,
+    /// RF antenna A signal strength, dBm (spec/04 §4.5).
+    pub rf_a_dbm: Option<i16>,
+    /// RF antenna B signal strength, dBm (spec/04 §4.5).
+    pub rf_b_dbm: Option<i16>,
+    /// Whether the receiver currently sees a carrier at all (spec/04 §4.5)
+    /// — unlike the two fields above this is never `Option`; every
+    /// `TelemetrySample`/`TelemetryUpdate` carries a real `bool` here.
+    pub carrier: bool,
+}
+
 /// One evaluation cycle's input for one channel: whatever the host has
-/// freshly computed this call (a live `MeterFrame`, an FD score, or both —
-/// either may be `None` if that signal isn't available for this channel,
-/// e.g. no FD fusion running yet, per M3.6's own scope cut).
+/// freshly computed this call (a live `MeterFrame`, an FD score, resolved
+/// telemetry, or any subset of the three — each may be `None` if that
+/// signal isn't available for this channel, e.g. no FD fusion running yet
+/// (M3.6's own scope cut) or no receiver bound to this channel (spec/04
+/// §4.5)).
 #[derive(Debug, Clone, Copy)]
 pub struct ChannelReading {
     pub channel: ChannelId,
@@ -192,6 +224,9 @@ pub struct ChannelReading {
     pub meter: Option<MeterFrame>,
     /// FD fused score, `0.0..=100.0` (`mictrace_engine::fd::FdScore::score`).
     pub fd_score: Option<f32>,
+    /// This channel's resolved receiver telemetry this tick, if any is
+    /// bound (spec/04 §4.5) — drives `AlertKind::Battery`/`AlertKind::LowRf`.
+    pub telemetry: Option<TelemetryReading>,
 }
 
 /// `at - 10s .. at + 5s` (spec/04 §4.3), clamped to `0` so an alert in the
@@ -265,6 +300,15 @@ const FD_CLEAR_MARGIN: f32 = 5.0;
 const FD_CLEAR_HOLD_S: f32 = 2.0;
 const SILENCE_CLEAR_MARGIN_DB: f32 = 3.0;
 const SILENCE_CLEAR_HOLD_S: f32 = 1.0;
+// Telemetry-driven kinds poll at 500ms-1-4Hz (spec/04 §4.5), an order of
+// magnitude coarser than the audio-domain kinds above, so a slightly wider
+// clear margin/hold matters more here to avoid flapping on ordinary receiver
+// jitter -- still free constants pending calibration, same precedent as the
+// margins/holds above.
+const BATTERY_CLEAR_MARGIN_PCT: u8 = 5;
+const BATTERY_CLEAR_HOLD_S: f32 = 2.0;
+const RF_CLEAR_MARGIN_DBM: i16 = 5;
+const RF_CLEAR_HOLD_S: f32 = 2.0;
 
 /// Per-channel/per-kind threshold evaluation, hysteresis, and the
 /// `Active -> Acked|Dismissed -> Cleared` lifecycle (spec/04 §4.3).
@@ -373,6 +417,82 @@ impl AlertEngine {
             }
         }
 
+        if let Some(telemetry) = reading.telemetry {
+            // `AlertKind::Battery`, spec/04 §4.3: `battery_min: u8 // default
+            // 20% (or bars, per receiver scale)`. A `None` reading (this
+            // protocol/tick didn't report battery) is skipped entirely
+            // rather than treated as bad or good -- "battery unknown never
+            // alerts", and it also leaves the hysteresis dwell exactly
+            // where it was rather than resetting it on a momentary gap.
+            if let Some(battery) = telemetry.battery {
+                if let Some(e) = self.step_kind(
+                    reading.channel,
+                    AlertKind::Battery,
+                    reading.at,
+                    reading.dt_s,
+                    f32::from(battery),
+                    battery < thresholds.battery_min,
+                    battery
+                        >= thresholds
+                            .battery_min
+                            .saturating_add(BATTERY_CLEAR_MARGIN_PCT),
+                    0.0,
+                    BATTERY_CLEAR_HOLD_S,
+                ) {
+                    fired.push(e);
+                }
+            }
+
+            // `AlertKind::LowRf`, spec/04 §4.3: `rf_min_dbm: i16 // default
+            // -85`. spec/08 §8.3's RF-correlation-fusion rule reads "**RF
+            // dip coincident** (either antenna below `rf_min_dbm` or
+            // quality drop)" -- reused here as the direct threshold test:
+            // "either" is worst-antenna-below-threshold, not
+            // best-antenna (a diversity receiver picking its stronger
+            // antenna doesn't mean a weak one isn't itself a real problem
+            // worth surfacing). `quality` isn't part of `AlertThresholds`
+            // (no spec'd threshold field for it), so it isn't consulted
+            // here.
+            //
+            // Carrier loss: neither spec/04 §4.3 nor spec/08 §8.3 assigns
+            // `carrier: false` to a specific `AlertKind` -- per this task's
+            // design brief, it contributes to `LowRf`: a lost carrier is a
+            // strictly worse condition than a merely-weak one, and RF is
+            // the only kind spec's telemetry model connects to a carrier
+            // signal at all.
+            let worst_rf_dbm: Option<i16> = [telemetry.rf_a_dbm, telemetry.rf_b_dbm]
+                .into_iter()
+                .flatten()
+                .min();
+            // Only evaluate when there's actually a signal to evaluate:
+            // either an antenna reading, or an explicit carrier-loss flag.
+            // A channel whose protocol reports neither (carrier `true` with
+            // both antennas `None`) has nothing to test, same "skip rather
+            // than guess" rule the battery branch above follows.
+            if !telemetry.carrier || worst_rf_dbm.is_some() {
+                let raw_bad = !telemetry.carrier
+                    || worst_rf_dbm.is_some_and(|dbm| dbm < thresholds.rf_min_dbm);
+                let raw_fine = telemetry.carrier
+                    && worst_rf_dbm.is_none_or(|dbm| {
+                        dbm >= thresholds.rf_min_dbm.saturating_add(RF_CLEAR_MARGIN_DBM)
+                    });
+                let value = worst_rf_dbm.map_or(f32::NEG_INFINITY, f32::from);
+                if let Some(e) = self.step_kind(
+                    reading.channel,
+                    AlertKind::LowRf,
+                    reading.at,
+                    reading.dt_s,
+                    value,
+                    raw_bad,
+                    raw_fine,
+                    0.0,
+                    RF_CLEAR_HOLD_S,
+                ) {
+                    fired.push(e);
+                }
+            }
+        }
+
         fired
     }
 
@@ -469,6 +589,38 @@ mod tests {
             dt_s,
             meter: Some(meter),
             fd_score: None,
+            telemetry: None,
+        }
+    }
+
+    fn telemetry(
+        battery: Option<u8>,
+        rf_a_dbm: Option<i16>,
+        rf_b_dbm: Option<i16>,
+        carrier: bool,
+    ) -> TelemetryReading {
+        TelemetryReading {
+            battery,
+            rf_a_dbm,
+            rf_b_dbm,
+            carrier,
+        }
+    }
+
+    fn telemetry_reading(
+        channel: ChannelId,
+        at: SampleTime,
+        dt_s: f32,
+        telemetry: TelemetryReading,
+    ) -> ChannelReading {
+        ChannelReading {
+            channel,
+            group: None,
+            at,
+            dt_s,
+            meter: None,
+            fd_score: None,
+            telemetry: Some(telemetry),
         }
     }
 
@@ -661,8 +813,196 @@ mod tests {
             dt_s: 0.1,
             meter: None,
             fd_score: None,
+            telemetry: None,
         };
         assert!(engine.evaluate(&r).is_empty());
+    }
+
+    #[test]
+    fn battery_alert_fires_immediately_on_threshold_cross() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        let r = telemetry_reading(1, 0, 0.1, telemetry(Some(15), None, None, true));
+        let fired = engine.evaluate(&r);
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].kind, AlertKind::Battery);
+        assert_eq!(fired[0].status, AlertStatus::Active);
+        assert_eq!(fired[0].value, 15.0);
+        assert_eq!(fired[0].likely_cause, LikelyCause::Unknown);
+    }
+
+    #[test]
+    fn battery_alert_does_not_flap_while_recovered_reading_is_still_in_the_dead_band() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        let fired = engine.evaluate(&telemetry_reading(
+            1,
+            0,
+            0.1,
+            telemetry(Some(15), None, None, true),
+        ));
+        let id = fired[0].id;
+
+        // 22% is back above the 20% trigger threshold but still short of the
+        // clear margin (20 + 5 = 25) -- must not clear.
+        let fired = engine.evaluate(&telemetry_reading(
+            1,
+            48_000,
+            1.0,
+            telemetry(Some(22), None, None, true),
+        ));
+        assert!(fired.is_empty());
+        assert_eq!(engine.event(id).unwrap().status, AlertStatus::Active);
+    }
+
+    #[test]
+    fn battery_alert_clears_after_sustained_recovery_past_the_margin() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        let fired = engine.evaluate(&telemetry_reading(
+            1,
+            0,
+            0.1,
+            telemetry(Some(15), None, None, true),
+        ));
+        let id = fired[0].id;
+
+        // Past the clear margin (25%), but needs to hold for
+        // BATTERY_CLEAR_HOLD_S (2s) first.
+        engine.evaluate(&telemetry_reading(
+            1,
+            48_000,
+            1.0,
+            telemetry(Some(90), None, None, true),
+        ));
+        assert_eq!(engine.event(id).unwrap().status, AlertStatus::Active);
+
+        engine.evaluate(&telemetry_reading(
+            1,
+            96_000,
+            1.5,
+            telemetry(Some(90), None, None, true),
+        ));
+        assert_eq!(engine.event(id).unwrap().status, AlertStatus::Cleared);
+    }
+
+    #[test]
+    fn battery_unknown_never_alerts() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        // `battery: None` (this protocol/tick didn't report it) alongside an
+        // otherwise-healthy RF reading -- must not raise `Battery`, and must
+        // not synthesize a fake 0%.
+        let r = telemetry_reading(1, 0, 0.1, telemetry(None, Some(-40), Some(-40), true));
+        assert!(engine.evaluate(&r).is_empty());
+    }
+
+    #[test]
+    fn lowrf_alert_fires_when_either_antenna_dips_below_threshold() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        // Antenna A is well below -85 dBm even though B is strong -- "either
+        // antenna below rf_min_dbm" (spec/08 §8.3) fires on the worse one.
+        let r = telemetry_reading(1, 0, 0.1, telemetry(None, Some(-95), Some(-40), true));
+        let fired = engine.evaluate(&r);
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].kind, AlertKind::LowRf);
+        assert_eq!(fired[0].value, -95.0);
+    }
+
+    #[test]
+    fn lowrf_alert_clears_once_both_antennas_recover_past_the_margin_and_hold() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        let fired = engine.evaluate(&telemetry_reading(
+            1,
+            0,
+            0.1,
+            telemetry(None, Some(-95), Some(-40), true),
+        ));
+        let id = fired[0].id;
+
+        // -80 is still inside the dead band (threshold -85, margin 5 -> -80
+        // is the boundary, not past it) -- must not clear yet.
+        engine.evaluate(&telemetry_reading(
+            1,
+            48_000,
+            1.0,
+            telemetry(None, Some(-79), Some(-40), true),
+        ));
+        assert_eq!(engine.event(id).unwrap().status, AlertStatus::Active);
+
+        engine.evaluate(&telemetry_reading(
+            1,
+            96_000,
+            1.5,
+            telemetry(None, Some(-70), Some(-40), true),
+        ));
+        assert_eq!(engine.event(id).unwrap().status, AlertStatus::Cleared);
+    }
+
+    #[test]
+    fn lowrf_alert_fires_on_carrier_loss_even_with_strong_antenna_readings() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        let r = telemetry_reading(1, 0, 0.1, telemetry(None, Some(-40), Some(-40), false));
+        let fired = engine.evaluate(&r);
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].kind, AlertKind::LowRf);
+
+        // Carrier returns and antennas stay strong, held past
+        // RF_CLEAR_HOLD_S -- clears.
+        let id = fired[0].id;
+        engine.evaluate(&telemetry_reading(
+            1,
+            48_000,
+            1.0,
+            telemetry(None, Some(-40), Some(-40), true),
+        ));
+        engine.evaluate(&telemetry_reading(
+            1,
+            96_000,
+            1.5,
+            telemetry(None, Some(-40), Some(-40), true),
+        ));
+        assert_eq!(engine.event(id).unwrap().status, AlertStatus::Cleared);
+    }
+
+    #[test]
+    fn lowrf_produces_no_alert_when_carrier_present_and_no_antenna_reading_at_all() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        // Carrier true, no rf_a/rf_b reported by this protocol -- nothing to
+        // evaluate, must not fire (and must not fabricate a value).
+        let r = telemetry_reading(1, 0, 0.1, telemetry(Some(80), None, None, true));
+        assert!(engine.evaluate(&r).is_empty());
+    }
+
+    #[test]
+    fn telemetry_alerts_respect_per_channel_threshold_overrides() {
+        let mut config = AlertConfig::default();
+        config.channel_overrides.insert(
+            2,
+            AlertThresholds {
+                battery_min: 50,
+                rf_min_dbm: -60,
+                ..AlertThresholds::default()
+            },
+        );
+        let mut engine = AlertEngine::new(48_000, config);
+
+        // Channel 2's override (battery_min 50) fires at 40%, which is
+        // above the global default (20%).
+        let fired = engine.evaluate(&telemetry_reading(
+            2,
+            0,
+            0.1,
+            telemetry(Some(40), None, None, true),
+        ));
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].kind, AlertKind::Battery);
+
+        // Channel 3 has no override -- same 40% reading is fine against the
+        // global 20% default.
+        let fired = engine.evaluate(&telemetry_reading(
+            3,
+            0,
+            0.1,
+            telemetry(Some(40), None, None, true),
+        ));
+        assert!(fired.is_empty());
     }
 
     #[test]
