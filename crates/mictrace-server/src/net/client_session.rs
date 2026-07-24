@@ -625,6 +625,47 @@ async fn close_and_wait(connection: &quinn::Connection, code: u32, reason: &[u8]
     let _ = tokio::time::timeout(CLOSE_FLUSH_GRACE, connection.closed()).await;
 }
 
+/// Latest-wins received telemetry (spec/04 §4.5, TODO M5.4) — the
+/// client-side mirror of `mictrace_server::net::telemetry_poller::
+/// LatestTelemetry`'s identical shape, one level removed the same way
+/// `NetworkMeters` mirrors `engine_thread::LatestMeters`. Unlike
+/// `NetworkMeters`/`NetworkTimeline`/`NetworkWaveforms` (`net::client_audio`,
+/// fed off the *datagram* loop), telemetry arrives over the **reliable
+/// control stream** as `Event::Telemetry` (matching `Event::Alert`'s own
+/// transport choice, `mictrace_proto::Event::Telemetry`'s doc comment), so
+/// this lives here rather than in `client_audio` and is populated straight
+/// from `connected_loop`'s own event match, not a second task. Cheap to
+/// clone (`Arc` inside); `mictrace-desktop`'s client-mode card/Timeline RF
+/// lane is the eventual consumer, via the exact same `join_channel_telemetry`/
+/// `telemetry_history` pure helpers server mode's `LatestTelemetry` feeds
+/// (spec/05 §5.2's client-mode parity rule, extended to telemetry).
+#[derive(Clone, Default)]
+pub struct NetworkTelemetry(Arc<Mutex<Vec<mictrace_proto::TelemetryUpdate>>>);
+
+impl NetworkTelemetry {
+    fn publish(&self, updates: Vec<mictrace_proto::TelemetryUpdate>) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = updates;
+    }
+
+    /// Snapshot for the UI's `ViewModel` layer — never blocks on core locks
+    /// held across painting, same convention as `NetworkMeters::snapshot`.
+    /// Empty (not `None`) both before the first `Event::Telemetry` has ever
+    /// arrived and once a poll tick reports no readings at all — both read
+    /// as "nothing to join," matching `join_channel_telemetry`'s "unmatched
+    /// channel reads every field `None`" contract either way.
+    pub fn snapshot(&self) -> Vec<mictrace_proto::TelemetryUpdate> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// Clears back to empty (TODO M4.8's epoch reset on every fresh
+    /// `Welcome`, same rationale as `NetworkMeters::reset`'s doc comment) —
+    /// a stale pre-reconnect telemetry reading must never be mistaken for
+    /// current data.
+    pub fn reset(&self) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = Vec::new();
+    }
+}
+
 /// A running (or in-progress) client connection. Owns its dedicated tokio
 /// runtime end to end, so `mictrace-desktop`'s plain (non-async) UI thread
 /// can hold it as an opaque handle exactly like `net::NetworkServer` —
@@ -685,6 +726,11 @@ pub struct ClientSession {
     /// every reconnect — same eager-allocation, "empty until the pipeline
     /// starts" shape as `network_meters`/`network_timeline`.
     network_waveforms: NetworkWaveforms,
+    /// Latest-wins received telemetry (spec/04 §4.5, TODO M5.4), reset on
+    /// every reconnect — same eager-allocation shape as `network_meters`,
+    /// just populated from the control stream instead of a datagram (see
+    /// [`NetworkTelemetry`]'s own doc comment).
+    network_telemetry: NetworkTelemetry,
     /// Per-channel pending/completed `ReplayAudio` uni-stream replies
     /// (spec/03 §3.2, TODO M4.15) — same eager-allocation shape as
     /// `network_waveforms`, reset on every reconnect (a previous
@@ -757,6 +803,7 @@ impl ClientSession {
             network_waveforms,
             replay_exports,
         ) = client_audio::new_handles();
+        let network_telemetry = NetworkTelemetry::default();
         let clock_sync = ClockSync::default();
         let denial = DenialTracker::default();
         let replay_window = ReplayWindow::default();
@@ -771,6 +818,7 @@ impl ClientSession {
         let network_meters_for_task = network_meters.clone();
         let network_timeline_for_task = network_timeline.clone();
         let network_waveforms_for_task = network_waveforms.clone();
+        let network_telemetry_for_task = network_telemetry.clone();
         let replay_exports_for_task = replay_exports.clone();
         let clock_sync_for_task = clock_sync.clone();
         let denial_for_task = denial.clone();
@@ -790,6 +838,7 @@ impl ClientSession {
             network_meters_for_task,
             network_timeline_for_task,
             network_waveforms_for_task,
+            network_telemetry_for_task,
             replay_exports_for_task,
             clock_sync_for_task,
             denial_for_task,
@@ -812,6 +861,7 @@ impl ClientSession {
             network_meters,
             network_timeline,
             network_waveforms,
+            network_telemetry,
             replay_exports,
             clock_sync,
             denial,
@@ -870,6 +920,14 @@ impl ClientSession {
     /// "client-mode card parity").
     pub fn network_waveforms(&self) -> NetworkWaveforms {
         self.network_waveforms.clone()
+    }
+
+    /// This connection's latest received telemetry (spec/04 §4.5, TODO
+    /// M5.4) — empty until `Event::Telemetry` has ever arrived.
+    /// `mictrace-desktop`'s client-mode card/Timeline RF lane is the
+    /// eventual consumer.
+    pub fn network_telemetry(&self) -> NetworkTelemetry {
+        self.network_telemetry.clone()
     }
 
     /// This connection's per-channel pending/completed `ReplayAudio`
@@ -1178,6 +1236,7 @@ async fn connected_loop(
     denial: &DenialTracker,
     network_timeline: &NetworkTimeline,
     network_waveforms: &NetworkWaveforms,
+    network_telemetry: &NetworkTelemetry,
     replay_window: &ReplayWindow,
     sample_rate: u32,
     started: Instant,
@@ -1292,6 +1351,13 @@ async fn connected_loop(
                         network_waveforms
                             .resize((window_secs as usize) * (WAVEFORM_COLUMNS_PER_SEC as usize));
                     }
+                    Ok(Some(Event::Telemetry(updates))) => {
+                        // Latest-wins, over the reliable control stream
+                        // (spec/04 §4.5, TODO M5.4) — see `NetworkTelemetry`'s
+                        // own doc comment for why this lands here rather
+                        // than in `client_audio`'s datagram loop.
+                        network_telemetry.publish(updates);
+                    }
                     Ok(Some(event)) => {
                         tracing::debug!(?event, "received event (consumption not yet wired, TODO M4.8)");
                     }
@@ -1336,6 +1402,7 @@ async fn run_once(
     network_meters: &NetworkMeters,
     network_timeline: &NetworkTimeline,
     network_waveforms: &NetworkWaveforms,
+    network_telemetry: &NetworkTelemetry,
     replay_exports: &ReplayExports,
     clock_sync: &ClockSync,
     denial: &DenialTracker,
@@ -1432,6 +1499,7 @@ async fn run_once(
             network_meters.reset();
             network_timeline.reset();
             network_waveforms.reset();
+            network_telemetry.reset();
             replay_exports.reset();
             audio_stats.reset();
             clock_sync.reset();
@@ -1527,6 +1595,7 @@ async fn run_once(
         denial,
         network_timeline,
         network_waveforms,
+        network_telemetry,
         replay_window,
         sample_rate,
         started,
@@ -1584,6 +1653,7 @@ async fn supervise(
     network_meters: NetworkMeters,
     network_timeline: NetworkTimeline,
     network_waveforms: NetworkWaveforms,
+    network_telemetry: NetworkTelemetry,
     replay_exports: ReplayExports,
     clock_sync: ClockSync,
     denial: DenialTracker,
@@ -1612,6 +1682,7 @@ async fn supervise(
             &network_meters,
             &network_timeline,
             &network_waveforms,
+            &network_telemetry,
             &replay_exports,
             &clock_sync,
             &denial,
@@ -1625,6 +1696,21 @@ async fn supervise(
         if reached_connected {
             ever_connected = true;
         }
+
+        // The connection just dropped — every arm below reflects that,
+        // whether it's the operator disconnecting, a terminal refusal, or a
+        // retryable failure about to enter `Reconnecting`. Without this,
+        // `NetworkTelemetry` only ever reset on the *next* `Welcome`
+        // (`connected_loop`'s existing per-Welcome reset, this struct's own
+        // `reset` doc comment) — so during the gap in between (the
+        // reconnect backoff, or simply sitting in `Failed`/`Closed` until
+        // the operator acts), `mictrace-desktop`'s cards/Timeline RF lane
+        // kept rendering whatever `TelemetryUpdate`s the last poll tick
+        // published before the drop, with nothing to mark them stale. A
+        // fresh `Welcome` (if a reconnect succeeds) reseeds this from
+        // scratch regardless, so resetting here can only ever matter for
+        // this gap.
+        network_telemetry.reset();
 
         match outcome {
             AttemptOutcome::Connected { .. } => {
@@ -1792,6 +1878,28 @@ mod tests {
         });
         let after = mictrace_core::wire::state_hash(&mirror.snapshot);
         assert_ne!(before, after);
+    }
+
+    #[test]
+    fn network_telemetry_starts_empty_and_publishes_and_resets() {
+        let telemetry = NetworkTelemetry::default();
+        assert!(telemetry.snapshot().is_empty());
+
+        let updates = vec![mictrace_proto::TelemetryUpdate::new(
+            "mock:demo".into(),
+            0,
+            Some(1),
+            Some(80),
+            Some(-45),
+            Some(-48),
+            Some(5),
+            true,
+        )];
+        telemetry.publish(updates.clone());
+        assert_eq!(telemetry.snapshot(), updates);
+
+        telemetry.reset();
+        assert!(telemetry.snapshot().is_empty());
     }
 
     #[test]

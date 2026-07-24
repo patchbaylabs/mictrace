@@ -46,6 +46,61 @@ pub struct ChannelCardVm {
     /// (`build_channel_cards`), where meters come straight off the live
     /// engine tick with nothing in between to go stale.
     pub stale: bool,
+    /// RF antenna A signal strength, dBm (spec/05 §5.2's card mock "RF A
+    /// ▂▄▆", TODO M5.4) — `None` when this channel is unbound or no
+    /// telemetry has ever arrived for it. Joined from the latest
+    /// `mictrace_proto::TelemetryUpdate` whose `channel` matches this card
+    /// ([`join_channel_telemetry`]) — never a fake `0`, per spec/05 §5.2's
+    /// "unbound... reads as silence" rule extended to telemetry.
+    pub rf_a_dbm: Option<i16>,
+    /// RF antenna B signal strength, dBm — `None` both when unbound and
+    /// when the bound receiver only reports a single antenna (diversity-less
+    /// hardware) — see `mictrace_proto::TelemetryUpdate::rf_b_dbm`.
+    pub rf_b_dbm: Option<i16>,
+    /// Audio/RF quality, normalized 0-5 across protocols (spec/05 §5.2's "Q
+    /// ●●●●○").
+    pub quality: Option<u8>,
+    /// Battery level, percent (spec/05 §5.2's "🔋 74%").
+    pub battery: Option<u8>,
+    /// Whether the bound receiver channel currently reports an RF carrier
+    /// present — `None` when unbound (there is no receiver channel to ask).
+    pub carrier: Option<bool>,
+}
+
+/// One channel's telemetry fields (spec/05 §5.2/§5.3, TODO M5.4), joined
+/// against the active telemetry holder's latest snapshot — the single pure
+/// join both [`build_channel_cards`] (server mode, `LatestTelemetry::
+/// snapshot`) and [`build_network_channel_cards`] (client mode,
+/// `NetworkTelemetry::snapshot`) run through, so a card's RF/battery/quality
+/// row reads identically in both modes (spec/05 §5.2's client-mode card
+/// parity, extended to telemetry the same way the rest of this module's
+/// helpers already are). A `channel` unmatched by any update (unbound, or no
+/// telemetry has ever arrived) reads as every field `None` — never a fake
+/// zero (spec/05 §5.2 "unbound... reads as silence").
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ChannelTelemetryVm {
+    pub rf_a_dbm: Option<i16>,
+    pub rf_b_dbm: Option<i16>,
+    pub quality: Option<u8>,
+    pub battery: Option<u8>,
+    pub carrier: Option<bool>,
+}
+
+pub fn join_channel_telemetry(
+    channel: u32,
+    telemetry: &[mictrace_proto::TelemetryUpdate],
+) -> ChannelTelemetryVm {
+    let channel_id = channel as mictrace_proto::ChannelId;
+    match telemetry.iter().find(|u| u.channel == Some(channel_id)) {
+        Some(update) => ChannelTelemetryVm {
+            rf_a_dbm: update.rf_a_dbm,
+            rf_b_dbm: update.rf_b_dbm,
+            quality: update.quality,
+            battery: update.battery,
+            carrier: Some(update.carrier),
+        },
+        None => ChannelTelemetryVm::default(),
+    }
 }
 
 /// Snapshots the channel grid: one card per configured channel, joined
@@ -57,6 +112,7 @@ pub fn build_channel_cards(
     meters: &[MeterFrame],
     selection: &ListenSelection,
     alert_tints: &HashMap<u32, AlertTint>,
+    telemetry: &[mictrace_proto::TelemetryUpdate],
 ) -> Vec<ChannelCardVm> {
     channels
         .iter()
@@ -69,6 +125,7 @@ pub fn build_channel_cards(
                 }
                 _ => ListenState::None,
             };
+            let tele = join_channel_telemetry(u32::from(ch.id), telemetry);
             ChannelCardVm {
                 channel: u32::from(ch.id),
                 name: ch.name.clone(),
@@ -78,6 +135,11 @@ pub fn build_channel_cards(
                 listen,
                 alert_tint: alert_tints.get(&u32::from(ch.id)).copied(),
                 stale: false,
+                rf_a_dbm: tele.rf_a_dbm,
+                rf_b_dbm: tele.rf_b_dbm,
+                quality: tele.quality,
+                battery: tele.battery,
+                carrier: tele.carrier,
             }
         })
         .collect()
@@ -133,6 +195,7 @@ pub fn build_network_channel_cards(
     sample_rate: u32,
     selection: &ListenSelection,
     alert_tints: &HashMap<u32, AlertTint>,
+    telemetry: &[mictrace_proto::TelemetryUpdate],
 ) -> Vec<ChannelCardVm> {
     channels
         .iter()
@@ -151,6 +214,7 @@ pub fn build_network_channel_cards(
                 }
                 None => true,
             };
+            let tele = join_channel_telemetry(channel, telemetry);
             ChannelCardVm {
                 channel,
                 name: ch.name.clone(),
@@ -160,6 +224,11 @@ pub fn build_network_channel_cards(
                 listen,
                 alert_tint: alert_tints.get(&channel).copied(),
                 stale,
+                rf_a_dbm: tele.rf_a_dbm,
+                rf_b_dbm: tele.rf_b_dbm,
+                quality: tele.quality,
+                battery: tele.battery,
+                carrier: tele.carrier,
             }
         })
         .collect()
@@ -730,7 +799,7 @@ mod tests {
 
     #[test]
     fn card_reads_silence_when_no_meter_frame_present() {
-        let cards = build_channel_cards(&channels(), &[], &ListenSelection::None, &no_tints());
+        let cards = build_channel_cards(&channels(), &[], &ListenSelection::None, &no_tints(), &[]);
         assert_eq!(cards.len(), 2);
         assert_eq!(cards[0].rms_db, FLOOR_DB);
         assert_eq!(cards[0].listen, ListenState::None);
@@ -745,7 +814,13 @@ mod tests {
             peak_db: -6.1,
             clip: true,
         }];
-        let cards = build_channel_cards(&channels(), &meters, &ListenSelection::None, &no_tints());
+        let cards = build_channel_cards(
+            &channels(),
+            &meters,
+            &ListenSelection::None,
+            &no_tints(),
+            &[],
+        );
         assert_eq!(cards[1].rms_db, -18.2);
         assert_eq!(cards[1].peak_db, -6.1);
         assert!(cards[1].clip);
@@ -755,12 +830,18 @@ mod tests {
 
     #[test]
     fn card_listen_state_reflects_selection() {
-        let cards = build_channel_cards(&channels(), &[], &ListenSelection::solo(2), &no_tints());
+        let cards = build_channel_cards(
+            &channels(),
+            &[],
+            &ListenSelection::solo(2),
+            &no_tints(),
+            &[],
+        );
         assert_eq!(cards[0].listen, ListenState::None);
         assert_eq!(cards[1].listen, ListenState::Soloed);
 
         let multi = ListenSelection::multi([(1, 1.0)]);
-        let cards = build_channel_cards(&channels(), &[], &multi, &no_tints());
+        let cards = build_channel_cards(&channels(), &[], &multi, &no_tints(), &[]);
         assert_eq!(cards[0].listen, ListenState::Multi);
         assert_eq!(cards[1].listen, ListenState::None);
     }
@@ -769,9 +850,95 @@ mod tests {
     fn card_carries_its_channels_alert_tint() {
         let mut tints = HashMap::new();
         tints.insert(2, AlertTint::Fd);
-        let cards = build_channel_cards(&channels(), &[], &ListenSelection::None, &tints);
+        let cards = build_channel_cards(&channels(), &[], &ListenSelection::None, &tints, &[]);
         assert_eq!(cards[0].alert_tint, None);
         assert_eq!(cards[1].alert_tint, Some(AlertTint::Fd));
+    }
+
+    #[test]
+    fn card_joins_matching_telemetry_by_channel() {
+        let telemetry = vec![mictrace_proto::TelemetryUpdate::new(
+            "mock:demo".into(),
+            0,
+            Some(2),
+            Some(74),
+            Some(-45),
+            Some(-48),
+            Some(4),
+            true,
+        )];
+        let cards = build_channel_cards(
+            &channels(),
+            &[],
+            &ListenSelection::None,
+            &no_tints(),
+            &telemetry,
+        );
+        // Unbound channel 1 reads every telemetry field as absent, never a
+        // fake zero (spec/05 §5.2 "unbound... reads as silence").
+        assert_eq!(cards[0].rf_a_dbm, None);
+        assert_eq!(cards[0].rf_b_dbm, None);
+        assert_eq!(cards[0].quality, None);
+        assert_eq!(cards[0].battery, None);
+        assert_eq!(cards[0].carrier, None);
+        // The bound channel 2 picks up the matching update's fields.
+        assert_eq!(cards[1].rf_a_dbm, Some(-45));
+        assert_eq!(cards[1].rf_b_dbm, Some(-48));
+        assert_eq!(cards[1].quality, Some(4));
+        assert_eq!(cards[1].battery, Some(74));
+        assert_eq!(cards[1].carrier, Some(true));
+    }
+
+    #[test]
+    fn card_telemetry_is_absent_with_an_empty_telemetry_snapshot() {
+        let cards = build_channel_cards(&channels(), &[], &ListenSelection::None, &no_tints(), &[]);
+        for card in &cards {
+            assert_eq!(card.rf_a_dbm, None);
+            assert_eq!(card.rf_b_dbm, None);
+            assert_eq!(card.quality, None);
+            assert_eq!(card.battery, None);
+            assert_eq!(card.carrier, None);
+        }
+    }
+
+    #[test]
+    fn join_channel_telemetry_matches_only_the_bound_channel() {
+        let telemetry = vec![
+            mictrace_proto::TelemetryUpdate::new(
+                "mock:demo".into(),
+                0,
+                Some(4),
+                Some(90),
+                Some(-40),
+                Some(-42),
+                Some(5),
+                true,
+            ),
+            // A second, still-unbound receiver channel from the same source
+            // must never be confused with the bound one above.
+            mictrace_proto::TelemetryUpdate::new(
+                "mock:demo".into(),
+                1,
+                None,
+                Some(10),
+                Some(-90),
+                None,
+                Some(1),
+                false,
+            ),
+        ];
+        let bound = join_channel_telemetry(4, &telemetry);
+        assert_eq!(bound.rf_a_dbm, Some(-40));
+        assert_eq!(bound.rf_b_dbm, Some(-42));
+        assert_eq!(bound.quality, Some(5));
+        assert_eq!(bound.battery, Some(90));
+        assert_eq!(bound.carrier, Some(true));
+
+        let unbound = join_channel_telemetry(7, &telemetry);
+        assert_eq!(unbound, ChannelTelemetryVm::default());
+
+        let empty = join_channel_telemetry(4, &[]);
+        assert_eq!(empty, ChannelTelemetryVm::default());
     }
 
     #[test]
@@ -1505,6 +1672,7 @@ mod tests {
             48_000,
             &ListenSelection::None,
             &no_tints(),
+            &[],
         );
         assert_eq!(cards.len(), 2);
         assert_eq!(cards[0].rms_db, FLOOR_DB);
@@ -1527,6 +1695,7 @@ mod tests {
             48_000,
             &ListenSelection::None,
             &no_tints(),
+            &[],
         );
         assert_eq!(cards[1].rms_db, -18.2);
         assert_eq!(cards[1].peak_db, -6.1);
@@ -1546,6 +1715,7 @@ mod tests {
             48_000,
             &ListenSelection::None,
             &no_tints(),
+            &[],
         );
         // clock=0, estimated now = 10_000_000 samples (~208s) later --
         // comfortably past the 1s threshold.
@@ -1561,6 +1731,7 @@ mod tests {
             48_000,
             &ListenSelection::solo(2),
             &no_tints(),
+            &[],
         );
         assert_eq!(cards[0].listen, ListenState::None);
         assert_eq!(cards[1].listen, ListenState::Soloed);
@@ -1577,9 +1748,40 @@ mod tests {
             48_000,
             &ListenSelection::None,
             &tints,
+            &[],
         );
         assert_eq!(cards[0].alert_tint, None);
         assert_eq!(cards[1].alert_tint, Some(AlertTint::Peak));
+    }
+
+    #[test]
+    fn network_card_joins_matching_telemetry_by_channel() {
+        let telemetry = vec![mictrace_proto::TelemetryUpdate::new(
+            "mock:demo".into(),
+            0,
+            Some(2),
+            Some(60),
+            Some(-50),
+            None,
+            Some(3),
+            true,
+        )];
+        let cards = build_network_channel_cards(
+            &wire_channels(),
+            None,
+            None,
+            48_000,
+            &ListenSelection::None,
+            &no_tints(),
+            &telemetry,
+        );
+        assert_eq!(cards[0].rf_a_dbm, None);
+        assert_eq!(cards[0].battery, None);
+        assert_eq!(cards[1].rf_a_dbm, Some(-50));
+        assert_eq!(cards[1].rf_b_dbm, None);
+        assert_eq!(cards[1].quality, Some(3));
+        assert_eq!(cards[1].battery, Some(60));
+        assert_eq!(cards[1].carrier, Some(true));
     }
 
     #[test]

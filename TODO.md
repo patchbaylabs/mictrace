@@ -1559,8 +1559,27 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       validation still outstanding** (no Sennheiser hardware available);
       five documented interpretation choices flagged in PROVENANCE.md, probe
       via `cargo run -p mictrace-telemetry --example ssc_probe -- <rx-ip>`.)_
-- [ ] **M5.4** Binding UI: `ReceiverRef → ChannelId` table + live probe (05 §5.9);
+- [x] (2026-07-23) **M5.4** Binding UI: `ReceiverRef → ChannelId` table + live probe (05 §5.9);
       RF A/B + quality + battery on cards and as Timeline RF lanes (05 §5.2–5.3)
+      _(Two commits. Plumbing: proto gains `TelemetryUpdate` + `Event::Telemetry`
+      (reliable control stream, like Alert — 1–4 Hz doesn't need datagram
+      semantics), source/binding wire types on StateSnapshot + additive delta
+      kind `TELEMETRY_CONFIG=7`, three appended Commands; core gains
+      `telemetry_cfg::BindingTable` (Patch-shaped) + `TelemetrySourceConfig`
+      persisted behind `#[serde(default)]`, canonically sorted into
+      `state_hash`; server gains the T3 poller (500 ms, `spawn_blocking`,
+      watch-channel config rebuilds with off-worker drops) + `LatestTelemetry`.
+      UI: RF A/B bars + quality dots + battery rows on cards (server & client
+      parity), Timeline RF lane (dBm polylines + quality heat strip, UI-side
+      600-sample history ring), Settings→Telemetry (source add/edit form,
+      binding grid per patch-editor pattern, live probe), client-side
+      `NetworkTelemetry` pipeline, dispatch wiring. Both halves passed a
+      multi-agent adversarial review; 14 confirmed findings fixed pre-commit
+      (worst: state snapshots published with empty telemetry config would
+      have force-reconnected every client on any telemetry edit).
+      Follow-up flagged: desktop has no autosave-dirty subsystem for ANY
+      dispatch handler (manual Save captures everything; spec 04 §4.6's 2 s
+      debounced autosave remains unimplemented app-wide, predating M5.4).)_
 - [ ] **M5.5** Battery/LowRf alerts with thresholds (04 §4.3)
 - [ ] **M5.6** RF-correlation fusion in the alert engine: `likely_cause`
       Unknown|RfLink|Hardware from ±2 s telemetry window; badge in alerts panel +
