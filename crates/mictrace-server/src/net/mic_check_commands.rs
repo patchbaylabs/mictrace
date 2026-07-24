@@ -178,6 +178,7 @@ mod tests {
             name: format!("Ch {id}"),
             mic_link: None,
             mic_check,
+            actor: None,
         }
     }
 

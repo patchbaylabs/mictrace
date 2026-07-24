@@ -5,6 +5,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod about_window;
+mod actor_photo;
 mod alerts_panel;
 mod app;
 mod cli;
@@ -19,6 +20,7 @@ mod mic_check_view;
 #[cfg(target_os = "macos")]
 mod native_menu;
 mod network_settings;
+mod notebook_panel;
 mod patch_editor;
 mod settings;
 mod show_file;

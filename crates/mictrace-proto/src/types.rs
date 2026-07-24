@@ -156,9 +156,8 @@ pub enum DeniedPermission {
     Edit,
 }
 
-/// spec/04 §4.1's Notebook entry `target: Channel | Actor | Show`. `Notebook`
-/// itself doesn't exist in `mictrace-core` yet (lands M5.11) — see this
-/// module's doc comment.
+/// spec/04 §4.1's Notebook entry `target: Channel | Actor | Show` — mirrors
+/// `mictrace_core::notebook::NoteTarget` (landed M5.11) variant-for-variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum NoteTarget {
@@ -328,21 +327,66 @@ pub struct PatchEntry {
     pub channel: ChannelId,
 }
 
+/// One channel's actor/performer binding (spec/04 §4.1's `ActorProfile`,
+/// TODO M5.11) — the wire mirror of `mictrace_core::actor::ActorProfile`.
+/// `photo` is a project-directory-relative path (spec/04 §4.6); photo
+/// **bytes** never ride the wire — see [`ChannelSnapshot::actor`]'s doc
+/// comment for the client-mode scope cut this implies.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ActorProfileEntry {
+    pub name: String,
+    pub role: String,
+    pub pronouns: Option<String>,
+    pub photo: Option<String>,
+}
+
+impl ActorProfileEntry {
+    pub fn new(
+        name: String,
+        role: String,
+        pronouns: Option<String>,
+        photo: Option<String>,
+    ) -> Self {
+        Self {
+            name,
+            role,
+            pronouns,
+            photo,
+        }
+    }
+}
+
 /// `Command::EditChannel`'s payload. `mictrace_core::project::ChannelEntry`
-/// only has `{ id, name }` today — the full `Channel` entity (actor,
-/// receiver_link, mic_link, ltc_source, alert_overrides, color; spec/04
-/// §4.1) lands with later M5.x tasks. Only `name` is edit-able over the
-/// wire for now; every field here is `Option` so new ones can be added
-/// without a breaking change once the entity grows.
+/// only has `{ id, name, actor }` today — the full `Channel` entity
+/// (receiver_link, mic_link, ltc_source, alert_overrides, color; spec/04
+/// §4.1) lands with later M5.x tasks. `name`/`actor` are edit-able over the
+/// wire; every field here is `Option` so new ones can be added without a
+/// breaking change once the entity grows.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct ChannelPatch {
     pub name: Option<String>,
+    /// spec/05 §5.2's card context menu "Edit actor…" (name/role/headshot),
+    /// TODO M5.11. The edit dialog always submits the complete profile, so
+    /// this is a whole-value replace, not a per-field patch:
+    /// `Some(None)` clears the channel's actor entirely; `Some(Some(_))`
+    /// replaces it wholesale; `None` (the default, matching `name` above)
+    /// leaves it untouched. Set via [`Self::with_actor`] rather than a
+    /// constructor argument so `ChannelPatch::new(name)`'s many existing
+    /// call sites (a plain rename, `actor` untouched) don't all need
+    /// updating for a field only the new actor-edit path uses.
+    pub actor: Option<Option<ActorProfileEntry>>,
 }
 
 impl ChannelPatch {
     pub fn new(name: Option<String>) -> Self {
-        Self { name }
+        Self { name, actor: None }
+    }
+
+    pub fn with_actor(mut self, actor: Option<ActorProfileEntry>) -> Self {
+        self.actor = Some(actor);
+        self
     }
 }
 
@@ -356,6 +400,18 @@ pub struct ChannelSnapshot {
     pub id: ChannelId,
     pub name: String,
     pub mic_check: CheckState,
+    /// spec/04 §4.1's `actor: ActorProfile?` (TODO M5.11). Carried so a
+    /// client's card grid can render the actor name/role/initials — but
+    /// **not** the headshot itself: a client has no access to the server's
+    /// project directory to resolve `ActorProfileEntry::photo` into pixels
+    /// (spec/04 §4.6: "actor photos live beside [the project file]", a
+    /// server-local filesystem concern), so a client-mode card always shows
+    /// the initials placeholder regardless of whether this carries a photo
+    /// path — a documented v1 scope cut, not a bug; see
+    /// `ActorProfileEntry::photo`'s doc comment. Set via [`Self::with_actor`]
+    /// so `ChannelSnapshot::new`'s many existing call sites don't need
+    /// updating.
+    pub actor: Option<ActorProfileEntry>,
 }
 
 impl ChannelSnapshot {
@@ -364,7 +420,13 @@ impl ChannelSnapshot {
             id,
             name,
             mic_check,
+            actor: None,
         }
+    }
+
+    pub fn with_actor(mut self, actor: Option<ActorProfileEntry>) -> Self {
+        self.actor = actor;
+        self
     }
 }
 
@@ -901,16 +963,56 @@ impl GroupEntry {
     }
 }
 
+/// One Notebook entry (spec/04 §4.1, spec/05 §5.7, TODO M5.11) — the wire
+/// mirror of `mictrace_core::notebook::NotebookEntry`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct NotebookEntry {
+    pub id: NotebookEntryId,
+    pub at: SampleTime,
+    pub author: ClientName,
+    pub text: String,
+    pub tags: Vec<String>,
+    pub auto: bool,
+    pub target: NoteTarget,
+    pub mic_asset: Option<MicAssetId>,
+}
+
+impl NotebookEntry {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        id: NotebookEntryId,
+        at: SampleTime,
+        author: ClientName,
+        text: String,
+        tags: Vec<String>,
+        auto: bool,
+        target: NoteTarget,
+        mic_asset: Option<MicAssetId>,
+    ) -> Self {
+        Self {
+            id,
+            at,
+            author,
+            text,
+            tags,
+            auto,
+            target,
+            mic_asset,
+        }
+    }
+}
+
 /// `Event::Welcome`'s payload — the v1 slice of spec/04's `Project` a
 /// client can actually render today. Scoped to what exists in
 /// `mictrace-core` right now (channels/patch entries, alerts, marked
-/// events, telemetry config, groups); `Snapshot`, `MicInventory`, and
-/// `Notebook` (spec/04 §4.1) aren't in this snapshot — `Snapshot` is a
+/// events, telemetry config, groups, notebook entries); `Snapshot` and
+/// `MicInventory` (spec/04 §4.1) aren't in this snapshot — `Snapshot` is a
 /// deliberate scope cut (spec/04 §4.4's saved presets stay server-side/
 /// project-only, `mictrace_core::project::Project::snapshots`'s own doc
-/// comment covers why), and the other two aren't `mictrace-core` entities
-/// yet — each lands with its own later M5.x task and joins this struct
-/// non-breaking (it's `#[non_exhaustive]`) when it does.
+/// comment covers why), and `MicInventory` isn't wire-synced yet (M5.7's own
+/// scope cut) — each joins this struct non-breaking (it's
+/// `#[non_exhaustive]`) when it does.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct StateSnapshot {
@@ -932,6 +1034,14 @@ pub struct StateSnapshot {
     /// card grid renders group colors/membership immediately, same "ships
     /// in the snapshot too" reasoning as `telemetry_sources`/`bindings`.
     pub groups: Vec<GroupEntry>,
+    /// Every Notebook entry (spec/04 §4.1, spec/05 §5.7, TODO M5.11) — so a
+    /// late-joining client's Notebook window renders full history
+    /// immediately, same "ships in the snapshot too" reasoning as
+    /// `groups`/`telemetry_sources`. Set via [`Self::with_notebook_entries`]
+    /// rather than a `new()` argument so that constructor's many existing
+    /// call sites don't need updating for a field most of them don't
+    /// exercise.
+    pub notebook_entries: Vec<NotebookEntry>,
 }
 
 impl StateSnapshot {
@@ -953,7 +1063,13 @@ impl StateSnapshot {
             telemetry_sources,
             bindings,
             groups,
+            notebook_entries: Vec::new(),
         }
+    }
+
+    pub fn with_notebook_entries(mut self, notebook_entries: Vec<NotebookEntry>) -> Self {
+        self.notebook_entries = notebook_entries;
+        self
     }
 }
 
@@ -1136,6 +1252,12 @@ mod tests {
                     by: "Cole".into(),
                     at: 480_000,
                 },
+                actor: Some(ActorProfileEntry::new(
+                    "Anna".into(),
+                    "Lead".into(),
+                    Some("she/her".into()),
+                    Some("actors/anna.jpg".into()),
+                )),
             }],
             patch: vec![PatchEntry {
                 device_input: 37,
@@ -1192,6 +1314,16 @@ mod tests {
                 "Act 1".into(),
                 GroupColor::new(200, 0, 0, 255),
                 vec![3],
+            )],
+            notebook_entries: vec![NotebookEntry::new(
+                1,
+                480_000,
+                "Cole".into(),
+                "buzzing on cue 12".into(),
+                vec!["rf".into()],
+                false,
+                NoteTarget::Channel(3),
+                Some(7),
             )],
         };
         assert_eq!(round_trip(&snapshot), snapshot);

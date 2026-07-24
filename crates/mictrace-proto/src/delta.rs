@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::ProtoError;
 use crate::types::{
-    AlertEvent, ChannelSnapshot, GroupEntry, GroupId, MarkedEvent, PatchEntry,
+    AlertEvent, ChannelSnapshot, GroupEntry, GroupId, MarkedEvent, NotebookEntry, PatchEntry,
     ReceiverBindingEntry, TelemetrySourceEntry,
 };
 
@@ -68,6 +68,12 @@ pub mod delta_kind {
     /// Purely additive, same reasoning as every constant above — no
     /// `PROTO_VER` bump needed.
     pub const GROUPS_CHANGED: u16 = 8;
+    /// spec/04 §4.1's `Notebook` entries (spec/05 §5.7, TODO M5.11): one new
+    /// entry per broadcast, matching [`MARKED_EVENT_ADDED`]'s own "append,
+    /// don't replace" shape — a notebook only ever grows, entries are never
+    /// edited or removed once created. Purely additive, same reasoning as
+    /// every constant above — no `PROTO_VER` bump needed.
+    pub const NOTEBOOK_ENTRY_ADDED: u16 = 9;
 }
 
 /// spec/04 §4.2: "Start mic check" resets channels to `Unchecked`, scoped
@@ -124,6 +130,12 @@ pub enum DeltaPayload {
     /// [`delta_kind::GROUPS_CHANGED`] "not worth per-entry diffing"
     /// reasoning [`TelemetryConfigChanged`] already established.
     GroupsChanged(Vec<GroupEntry>),
+    /// A new Notebook entry (spec/04 §4.1, spec/05 §5.7, TODO M5.11) —
+    /// `Command::AddNote`'s broadcast, plus every auto-note call site
+    /// (`mictrace_core::notebook`'s own doc comment lists all four). An
+    /// append, matching [`MARKED_EVENT_ADDED`](delta_kind::MARKED_EVENT_ADDED)'s
+    /// own "entries are never edited or removed once created" shape.
+    NotebookEntryAdded(NotebookEntry),
     /// A delta kind this build doesn't recognize — skippable, see this
     /// module's doc comment.
     Unknown { kind: u16, payload: Vec<u8> },
@@ -162,6 +174,10 @@ impl StateDelta {
             DeltaPayload::GroupsChanged(groups) => {
                 (delta_kind::GROUPS_CHANGED, postcard::to_allocvec(groups)?)
             }
+            DeltaPayload::NotebookEntryAdded(entry) => (
+                delta_kind::NOTEBOOK_ENTRY_ADDED,
+                postcard::to_allocvec(entry)?,
+            ),
             DeltaPayload::Unknown { kind, payload } => (*kind, payload.clone()),
         };
         Ok(Self {
@@ -200,6 +216,9 @@ impl StateDelta {
             delta_kind::GROUPS_CHANGED => {
                 DeltaPayload::GroupsChanged(postcard::from_bytes(&self.payload)?)
             }
+            delta_kind::NOTEBOOK_ENTRY_ADDED => {
+                DeltaPayload::NotebookEntryAdded(postcard::from_bytes(&self.payload)?)
+            }
             kind => DeltaPayload::Unknown {
                 kind,
                 payload: self.payload.clone(),
@@ -218,6 +237,7 @@ mod tests {
             id: 5,
             name: "Host Mic".into(),
             mic_check: CheckState::Unchecked,
+            actor: None,
         }
     }
 
@@ -319,6 +339,43 @@ mod tests {
         )]);
         let envelope = StateDelta::encode(&payload).expect("encode");
         assert_eq!(envelope.kind, delta_kind::GROUPS_CHANGED);
+        assert_eq!(envelope.decode().expect("decode"), payload);
+    }
+
+    #[test]
+    fn notebook_entry_added_round_trips() {
+        use crate::types::NoteTarget;
+
+        let payload = DeltaPayload::NotebookEntryAdded(NotebookEntry::new(
+            1,
+            480_000,
+            "Cole".into(),
+            "buzzing on cue 12".into(),
+            vec!["rf".into()],
+            false,
+            NoteTarget::Channel(4),
+            Some(7),
+        ));
+        let envelope = StateDelta::encode(&payload).expect("encode");
+        assert_eq!(envelope.kind, delta_kind::NOTEBOOK_ENTRY_ADDED);
+        assert_eq!(envelope.decode().expect("decode"), payload);
+    }
+
+    #[test]
+    fn notebook_entry_added_round_trips_an_auto_entry() {
+        use crate::types::NoteTarget;
+
+        let payload = DeltaPayload::NotebookEntryAdded(NotebookEntry::new(
+            2,
+            500_000,
+            "mictrace".into(),
+            "Mic check complete 18/18 — 19:42:05".into(),
+            Vec::new(),
+            true,
+            NoteTarget::Show,
+            None,
+        ));
+        let envelope = StateDelta::encode(&payload).expect("encode");
         assert_eq!(envelope.decode().expect("decode"), payload);
     }
 

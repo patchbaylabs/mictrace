@@ -37,6 +37,7 @@ use mictrace_server::engine_thread::{
 use mictrace_server::latency::{self, LatencyResult};
 use mictrace_server::net::telemetry_poller::{LatestTelemetry, TelemetryPollerHandle};
 
+use crate::actor_photo;
 use crate::alerts_panel::{self, AlertSoundSettings};
 use crate::cli::CliOptions;
 use crate::connect_window;
@@ -47,6 +48,7 @@ use crate::ltc_window::{build_ltc_readout, digit_segments, LtcReadoutState, SEGM
 use crate::mic_asset_view::{self, MicLinkAction};
 use crate::mic_check_view::{self, MicCheckAction};
 use crate::network_settings::{self, ListenSettings};
+use crate::notebook_panel::{self, NotebookAction, NotebookPanelState};
 use crate::patch_editor;
 use crate::settings::{self, AudioSettings};
 use crate::show_file::{self, ShowFile};
@@ -635,18 +637,28 @@ fn apply_ack_alert(
     engine.event(alert).cloned()
 }
 
-/// `Command::EditChannel`'s name change (spec/03 §3.3) applied to
+/// `Command::EditChannel`'s name and/or actor change (spec/03 §3.3, spec/05
+/// §5.2's card context menu "Edit actor…", TODO M5.11) applied to
 /// `channels`, returning the updated channel's wire snapshot for
-/// broadcasting. `None` for a `None` name (`mictrace_proto::ChannelPatch`'s
-/// own doc comment: nothing else is edit-able yet) or an unknown channel id.
+/// broadcasting. `None` when neither `name` nor `actor` is set (nothing to
+/// apply) or the channel id is unknown.
 fn apply_edit_channel(
     channels: &mut [ChannelEntry],
     channel: mictrace_proto::ChannelId,
     patch: mictrace_proto::ChannelPatch,
 ) -> Option<mictrace_proto::ChannelSnapshot> {
-    let name = patch.name?;
+    if patch.name.is_none() && patch.actor.is_none() {
+        return None;
+    }
     let entry = channels.iter_mut().find(|c| c.id == channel)?;
-    entry.name = name;
+    if let Some(name) = patch.name {
+        entry.name = name;
+    }
+    if let Some(actor) = patch.actor {
+        entry.actor = actor
+            .as_ref()
+            .map(mictrace_core::wire::actor_profile_from_proto);
+    }
     Some(mictrace_core::wire::channel_snapshot(entry))
 }
 
@@ -1047,6 +1059,29 @@ impl Default for WindowSizes {
     }
 }
 
+/// The card context menu's "Edit actor…" modal draft (spec/05 §5.2, TODO
+/// M5.11) — name/role/pronouns text fields plus whatever headshot the
+/// operator has picked (copied into the project directory, spec/04 §4.6,
+/// only on Save, not eagerly on pick — a Cancel must never leave an unused
+/// file behind in the project folder).
+#[derive(Debug, Clone, Default)]
+struct ActorEditForm {
+    name: String,
+    role: String,
+    pronouns: String,
+    /// The channel's *existing* headshot path (relative to the project
+    /// dir), carried through unedited unless `picked_photo` replaces it.
+    existing_photo: Option<String>,
+    /// An operator-picked source file this Save should copy into the
+    /// project directory (`crate::actor_photo::copy_into_project_dir`) —
+    /// `None` until "Choose photo…" is clicked.
+    picked_photo: Option<PathBuf>,
+    /// "Remove photo" was clicked — Save clears `existing_photo` instead of
+    /// copying `picked_photo` (mutually exclusive with it by construction:
+    /// picking a new photo clears this flag and vice versa).
+    remove_photo: bool,
+}
+
 /// The pre-toggle state an armed plain card click saves, so a following
 /// `double_clicked()` on the same card can undo it — see
 /// `MictraceApp::pending_solo_click`'s doc comment for why this is needed
@@ -1135,6 +1170,17 @@ pub struct MictraceApp {
     /// actually runs, all covered by this module's own unit tests plus
     /// `mictrace_core::mic_inventory`'s.
     mic_inventory: Arc<Mutex<MicInventory>>,
+    /// Notebook entries (spec/04 §4.1, spec/05 §5.7, TODO M5.11) —
+    /// project-persisted, same `Arc<Mutex<>>`-shared-with-a-future-viewport
+    /// shape as `mic_inventory`/`groups`. Mutated through `dispatch_command`'s
+    /// `AddNote` handler (manual entries) and the four auto-note call sites
+    /// this task converted (`mictrace_core::notebook`'s own doc comment
+    /// lists them) — same "never written to directly" rule `telemetry_
+    /// sources` follows, except the one `mic_asset_view` chip closure that
+    /// (like its `mic_link`/`MicInventory` writes right next to it) mutates
+    /// directly rather than through `dispatch_command`, a documented scope
+    /// cut shared with that call site's own doc comment.
+    notebook: Arc<Mutex<mictrace_core::notebook::Notebook>>,
     /// Groups (spec/04 §4.1, TODO M5.9) — project-persisted, same
     /// `Arc<Mutex<>>`-shared-with-a-future-viewport shape as `channels`/
     /// `bindings`/`mic_inventory`, mutated only through `dispatch_command`'s
@@ -1154,6 +1200,26 @@ pub struct MictraceApp {
     /// renders inline in `ui()` (never a deferred viewport), same reasoning
     /// as `alert_ack_all_confirm`.
     groups_panel_state: GroupsPanelState,
+    /// Notebook sidebar panel toggle (spec/05 §5.1/§5.7, TODO M5.11) — same
+    /// "docked panel, toggled from the toolbar" shape as `show_groups_panel`.
+    /// Available in both modes (spec/07's M6 note that iOS notebook rides
+    /// the same command path — client mode isn't a special case here).
+    show_notebook_panel: bool,
+    /// The Notebook panel's own filter/search/composer draft state — same
+    /// "plain field, not `Arc<Mutex<>>`, since this panel renders inline"
+    /// reasoning as `groups_panel_state`.
+    notebook_panel_state: NotebookPanelState,
+    /// spec/05 §5.2's card context menu "Edit actor…" (TODO M5.11): `Some`
+    /// while the modal is open, carrying which channel it's editing. A
+    /// plain field, not `Arc<Mutex<>>`, same reasoning as
+    /// `notebook_panel_state` — the modal renders inline in `ui()`, not a
+    /// deferred viewport.
+    actor_edit_target: Option<mictrace_proto::ChannelId>,
+    /// The actor-edit modal's own draft fields, valid only while
+    /// `actor_edit_target` is `Some` — reset by
+    /// [`open_actor_edit`](Self::open_actor_edit) every time the modal opens
+    /// on a (possibly different) channel.
+    actor_edit_form: ActorEditForm,
     /// Settings→Telemetry's add/edit-source form draft state (spec/05 §5.9),
     /// same `Arc<Mutex<>>`-for-the-deferred-viewport-closure reasoning as
     /// `audio_settings`/`network_listen`.
@@ -1619,6 +1685,7 @@ fn build_channel_entries(count: u16) -> Vec<ChannelEntry> {
             name: format!("Ch {}", i + 1),
             mic_link: None,
             mic_check: Default::default(),
+            actor: None,
         })
         .collect()
 }
@@ -2064,6 +2131,7 @@ impl MictraceApp {
         let mut telemetry_sources = Vec::new();
         let mut bindings = BindingTable::default();
         let mut mic_inventory = MicInventory::default();
+        let mut notebook = mictrace_core::notebook::Notebook::default();
         let mut groups: Vec<Group> = Vec::new();
         let mut snapshots: Vec<Snapshot> = Vec::new();
         // "open the previously opened show file when opening, if it doesn't
@@ -2085,6 +2153,7 @@ impl MictraceApp {
                         telemetry_sources = show.project.telemetry_sources;
                         bindings = show.project.bindings;
                         mic_inventory = show.project.mic_inventory;
+                        notebook = show.project.notebook;
                         groups = show.project.groups;
                         snapshots = show.project.snapshots;
                         current_show_path = Some(last_path);
@@ -2186,10 +2255,15 @@ impl MictraceApp {
             telemetry_sources: Arc::new(Mutex::new(telemetry_sources)),
             bindings: Arc::new(Mutex::new(bindings)),
             mic_inventory: Arc::new(Mutex::new(mic_inventory)),
+            notebook: Arc::new(Mutex::new(notebook)),
             groups: Arc::new(Mutex::new(groups)),
             snapshots: Arc::new(Mutex::new(snapshots)),
             show_groups_panel: false,
             groups_panel_state: GroupsPanelState::default(),
+            show_notebook_panel: false,
+            notebook_panel_state: NotebookPanelState::default(),
+            actor_edit_target: None,
+            actor_edit_form: ActorEditForm::default(),
             telemetry_source_form: Arc::new(Mutex::new(TelemetrySourceForm::default())),
             pending_telemetry_actions: Arc::new(Mutex::new(Vec::new())),
             telemetry_history: HashMap::new(),
@@ -2274,6 +2348,11 @@ impl MictraceApp {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .clone(),
+                notebook: self
+                    .notebook
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone(),
                 groups: self
                     .groups
                     .lock()
@@ -2342,6 +2421,7 @@ impl MictraceApp {
             .unwrap_or_else(|p| p.into_inner()) = show.project.telemetry_sources;
         *self.bindings.lock().unwrap_or_else(|p| p.into_inner()) = show.project.bindings;
         *self.mic_inventory.lock().unwrap_or_else(|p| p.into_inner()) = show.project.mic_inventory;
+        *self.notebook.lock().unwrap_or_else(|p| p.into_inner()) = show.project.notebook;
         *self.groups.lock().unwrap_or_else(|p| p.into_inner()) = show.project.groups;
         *self.snapshots.lock().unwrap_or_else(|p| p.into_inner()) = show.project.snapshots;
         // A running session's poller must rebuild its `ReceiverSource`s
@@ -2403,6 +2483,8 @@ impl MictraceApp {
             .unwrap_or_else(|p| p.into_inner()) = Vec::new();
         *self.bindings.lock().unwrap_or_else(|p| p.into_inner()) = BindingTable::default();
         *self.mic_inventory.lock().unwrap_or_else(|p| p.into_inner()) = MicInventory::default();
+        *self.notebook.lock().unwrap_or_else(|p| p.into_inner()) =
+            mictrace_core::notebook::Notebook::default();
         *self.groups.lock().unwrap_or_else(|p| p.into_inner()) = Vec::new();
         *self.snapshots.lock().unwrap_or_else(|p| p.into_inner()) = Vec::new();
         // Same re-sync as `apply_show_file` (this method's sibling on the
@@ -2500,6 +2582,13 @@ impl MictraceApp {
                 touched.push(mic);
             }
         }
+        // Collected rather than turned into Notebook entries inline: `self.
+        // add_auto_note` needs `&mut self`, but `session` (borrowed from
+        // `self.audio` above, still read from inside this loop) and
+        // `inventory` (a live `MutexGuard`) are both still in scope here —
+        // see `add_auto_note`'s own doc comment on why a caller can't hold
+        // either across that call.
+        let mut pending_advisories: Vec<(String, MicAssetId)> = Vec::new();
         for mic in touched {
             let Some(asset) = inventory.get(mic) else {
                 continue;
@@ -2516,7 +2605,21 @@ impl MictraceApp {
                 evaluate_maintenance_advisories(asset, &marked_dates, IncidentRule::default());
             for advisory in advisories {
                 tracing::warn!(mic = advisory.mic, "{}", advisory.message);
+                pending_advisories.push((advisory.message, mic));
             }
+        }
+        drop(inventory);
+        // Real auto Notebook entries (spec/04 §4.3/§4.7, spec/08 §8.4:
+        // "lands in the alerts panel and as an auto Notebook entry only",
+        // TODO M5.11) — `NoteTarget::Show` since an advisory is mic-asset-
+        // scoped, not channel-scoped; `mic_asset` carries the actual asset
+        // link (`MicAsset::notes`'s own back-reference).
+        for (message, mic) in pending_advisories {
+            self.add_auto_note(
+                message,
+                mictrace_core::notebook::NoteTarget::Show,
+                Some(mic),
+            );
         }
     }
 
@@ -3507,14 +3610,7 @@ impl MictraceApp {
                 self.dispatch_set_mic_check(origin, channel, state)
             }
             Command::ResetMicCheck { scope } => self.dispatch_reset_mic_check(origin, scope),
-            // Decode fine, applied nowhere yet -- each landing milestone
-            // named per the M4.5 design note (TODO.md M4.5).
-            Command::AddNote { .. } => {
-                tracing::debug!(
-                    ?origin,
-                    "AddNote decoded but not applied (Notebook lands M5.11)"
-                );
-            }
+            Command::AddNote { target, text } => self.dispatch_add_note(origin, target, text),
             Command::RecallSnapshot { snapshot } => self.dispatch_recall_snapshot(origin, snapshot),
             Command::RequestReplay { channel, range } => {
                 self.dispatch_request_replay(origin, channel, range)
@@ -3757,10 +3853,9 @@ impl MictraceApp {
             ),
         }
         if let Some(note) = complete_note {
-            // Auto Notebook entry (spec/04 §4.2) — tracing hook until
-            // M5.11's Notebook exists to persist it, same precedent as
-            // `groups::snapshot_recall_note_text`'s call site.
+            // Real auto Notebook entry (spec/04 §4.2, TODO M5.11).
             tracing::info!(?origin, "{note}");
+            self.add_auto_note(note, mictrace_core::notebook::NoteTarget::Show, None);
         }
     }
 
@@ -3790,6 +3885,117 @@ impl MictraceApp {
         tracing::info!(?origin, ?scope, changed, "Mic check started (reset)");
         let network = self.audio.as_ref().and_then(|s| s.network.as_ref());
         broadcast_delta_via_network(network, delta);
+    }
+
+    /// `Command::AddNote` (spec/03 §3.3, spec/04 §4.1, spec/05 §5.7's entry
+    /// composer / §5.3's Timeline `[Add note]`, TODO M5.11): appends a
+    /// manual (`auto: false`) entry to the live `Notebook` and broadcasts
+    /// `NotebookEntryAdded`. `author` is the server-resolved origin name
+    /// (`command_actor_name`), never a client-claimed field — same
+    /// server-authoritative-`by` precedent `net::mic_check_commands::
+    /// apply_set_mic_check`'s doc comment establishes for `SetMicCheck`.
+    /// `at` reads 0 without a running session, same convention
+    /// `dispatch_set_mic_check` already documents.
+    fn dispatch_add_note(
+        &mut self,
+        origin: CommandOrigin,
+        target: mictrace_proto::NoteTarget,
+        text: String,
+    ) {
+        let Some(core_target) = mictrace_core::wire::note_target_from_proto(target) else {
+            tracing::debug!(?origin, "AddNote: unrecognized target variant; ignoring");
+            return;
+        };
+        let actor = self.command_actor_name(origin);
+        let at = self
+            .audio
+            .as_ref()
+            .map(|s| s.transport_view.snapshot().live_edge)
+            .unwrap_or(0);
+        let entry = {
+            let mut notebook = self.notebook.lock().unwrap_or_else(|p| p.into_inner());
+            let id = notebook.add_manual(at, actor, text, core_target, Vec::new());
+            notebook
+                .entries()
+                .iter()
+                .find(|e| e.id == id)
+                .cloned()
+                .expect("just-inserted entry is present")
+        };
+        let network = self.audio.as_ref().and_then(|s| s.network.as_ref());
+        broadcast_delta_via_network(
+            network,
+            mictrace_proto::DeltaPayload::NotebookEntryAdded(
+                mictrace_core::wire::notebook_entry_to_proto(&entry),
+            ),
+        );
+    }
+
+    /// Creates a real, `auto: true` Notebook entry and broadcasts it —
+    /// [`dispatch_add_note`](Self::dispatch_add_note)'s auto-entry twin, the
+    /// single place every auto-note call site (spec/04 §4.2's mic-check
+    /// completion, §4.4's snapshot recall, §4.7's maintenance advisories —
+    /// `mictrace_core::notebook`'s own doc comment lists the fourth,
+    /// mic-swap, which mutates `self.notebook` directly instead from inside
+    /// a deferred-viewport closure, see `notebook_for_chip`'s doc comment)
+    /// funnels through. Callers must not hold a `self.audio` borrow (e.g. an
+    /// `AudioSession` reference named `session`) or a `self.mic_inventory`
+    /// lock across this call — it reads `self.audio` for the sample clock
+    /// and the network broadcast, and (when `mic_asset` is `Some`) locks
+    /// `self.mic_inventory` to append the new entry's id to that asset's
+    /// `notes` (spec/04 §4.7's `MicAsset::notes: Vec<NotebookEntryId>`
+    /// back-reference).
+    fn add_auto_note(
+        &mut self,
+        text: impl Into<String>,
+        target: mictrace_core::notebook::NoteTarget,
+        mic_asset: Option<MicAssetId>,
+    ) {
+        let at = self
+            .audio
+            .as_ref()
+            .map(|s| s.transport_view.snapshot().live_edge)
+            .unwrap_or(0);
+        let entry = {
+            let mut notebook = self.notebook.lock().unwrap_or_else(|p| p.into_inner());
+            let id = notebook.add_auto(at, text, target, mic_asset);
+            notebook
+                .entries()
+                .iter()
+                .find(|e| e.id == id)
+                .cloned()
+                .expect("just-inserted entry is present")
+        };
+        if let Some(mic) = mic_asset {
+            let mut inventory = self.mic_inventory.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(asset) = inventory.get_mut(mic) {
+                asset.notes.push(entry.id);
+            }
+        }
+        let network = self.audio.as_ref().and_then(|s| s.network.as_ref());
+        broadcast_delta_via_network(
+            network,
+            mictrace_proto::DeltaPayload::NotebookEntryAdded(
+                mictrace_core::wire::notebook_entry_to_proto(&entry),
+            ),
+        );
+    }
+
+    /// The generic mode-aware chokepoint every non-mic-check-specific
+    /// project-level `Command` that also needs client-mode wire-send flows
+    /// through (spec/04 §4.6) — identical body to
+    /// [`send_mic_check_command`](Self::send_mic_check_command) (that
+    /// method's own doc comment covers the rationale in full); kept as its
+    /// own method rather than reused under that name so call sites read
+    /// correctly regardless of which command they're actually sending.
+    fn send_note_command(&mut self, command: mictrace_proto::Command) {
+        if self.client_mode_active() {
+            if let Some(session) = &self.client_session {
+                session.send_command(command);
+            }
+        } else {
+            self.dispatch_command(CommandOrigin::Server, command);
+        }
     }
 
     /// `Command::SetReceiverBinding` (spec/03 §3.3, spec/04 §4.5's binding
@@ -4157,6 +4363,17 @@ impl MictraceApp {
         }
         let note = groups::snapshot_recall_note_text(&snapshot.name, &group_name);
         tracing::info!(?origin, snapshot_id, changed = changes.len(), "{note}");
+        // `groups_guard`/`channels_guard` must be dropped explicitly before
+        // `add_auto_note` can borrow `self` again (`add_auto_note`'s own doc
+        // comment on why a caller can't hold a live borrow across it) --
+        // `session` (borrowed from `self.audio`) isn't used again after the
+        // loop above, so NLL already lets that one go, but a `MutexGuard`'s
+        // `Drop` impl keeps the borrow checker treating it as live through
+        // the end of scope otherwise.
+        drop(groups_guard);
+        drop(channels_guard);
+        // Real auto Notebook entry (spec/04 §4.4, TODO M5.11).
+        self.add_auto_note(note, mictrace_core::notebook::NoteTarget::Show, None);
     }
 
     /// `Command::Listen` (spec/03 §3.3): stored per-client on that client's
@@ -4438,6 +4655,11 @@ impl MictraceApp {
         // read/write, so a fresh client's `Welcome.snapshot` and every
         // periodic `StateHash` both reflect the actual configured groups.
         let groups_guard = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+        // Notebook (spec/04 §4.1, TODO M5.11) — real live entries, same
+        // `Arc<Mutex<>>` field `dispatch_add_note`/the four auto-note call
+        // sites read/write, so a fresh client's `Welcome.snapshot` and every
+        // periodic `StateHash` both reflect the actual notebook contents.
+        let notebook_guard = self.notebook.lock().unwrap_or_else(|p| p.into_inner());
         let snapshot = mictrace_core::wire::build_state_snapshot(
             &channels_guard,
             &patch_guard,
@@ -4446,12 +4668,14 @@ impl MictraceApp {
             &telemetry_sources_guard,
             &bindings_guard,
             &groups_guard,
+            notebook_guard.entries(),
         );
         drop(channels_guard);
         drop(patch_guard);
         drop(telemetry_sources_guard);
         drop(bindings_guard);
         drop(groups_guard);
+        drop(notebook_guard);
         network.latest_snapshot().publish(snapshot.clone());
 
         let now = Instant::now();
@@ -4774,6 +4998,273 @@ impl MictraceApp {
                 self.show_groups_panel = false;
             }
         }
+    }
+
+    /// This frame's Notebook entries to render (spec/05 §5.7, TODO M5.11) —
+    /// server mode's live `self.notebook`, or client mode's mirror
+    /// (`ClientMirror::snapshot.notebook_entries`) converted back through
+    /// `mictrace_core::wire::notebook_entry_from_proto`, same "one core type
+    /// either mode's panel renders from" shape `mic_check_channels` already
+    /// establishes for the Mic Check overlay. A wire entry whose `target`
+    /// doesn't decode (a future variant this build predates) is dropped
+    /// rather than guessed at, matching that conversion's own "skip rather
+    /// than guess" doc comment.
+    fn notebook_entries_for_panel(&self) -> Vec<mictrace_core::notebook::NotebookEntry> {
+        if self.client_mode_active() {
+            self.client_session
+                .as_ref()
+                .and_then(|s| s.mirror())
+                .map(|m| {
+                    m.snapshot
+                        .notebook_entries
+                        .iter()
+                        .filter_map(mictrace_core::wire::notebook_entry_from_proto)
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            self.notebook
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .entries()
+                .to_vec()
+        }
+    }
+
+    /// Renders the Notebook sidebar (spec/05 §5.1's "Sidebar: Groups /
+    /// Alerts / Notebook", §5.7, TODO M5.11) when open — reverse-
+    /// chronological entries, tag/auto/manual filters, live search, and the
+    /// `[Add note]` composer. Available in both modes (this fn's own
+    /// `notebook_entries_for_panel` call resolves either).
+    fn render_notebook_panel(&mut self, ui: &mut egui::Ui) {
+        if !self.show_notebook_panel {
+            return;
+        }
+        let entries = self.notebook_entries_for_panel();
+        let mut actions = Vec::new();
+        egui::Panel::right("notebook-panel")
+            .resizable(true)
+            .default_size(340.0)
+            .show(ui, |ui| {
+                actions = notebook_panel::show(ui, &entries, &mut self.notebook_panel_state);
+            });
+        for action in actions {
+            self.apply_notebook_action(action);
+        }
+    }
+
+    /// Applies one [`NotebookAction`] the panel produced this frame — the
+    /// composer's `[Add note]` sends `Command::AddNote` through the mode-
+    /// aware [`send_note_command`](Self::send_note_command) chokepoint
+    /// (spec/04 §4.6), same "server's own UI uses the identical command
+    /// path" convention `apply_group_action` already follows.
+    fn apply_notebook_action(&mut self, action: NotebookAction) {
+        match action {
+            NotebookAction::AddNote { text } => {
+                self.send_note_command(mictrace_proto::Command::AddNote {
+                    target: mictrace_proto::NoteTarget::Show,
+                    text,
+                });
+            }
+            NotebookAction::ClearFilters => {
+                self.notebook_panel_state.filter_tag = None;
+                self.notebook_panel_state.filter_auto = None;
+                self.notebook_panel_state.search_text.clear();
+            }
+        }
+    }
+
+    /// Opens the card context menu's "Edit actor…" modal (spec/05 §5.2,
+    /// TODO M5.11) for `channel`, prefilling every field from that channel's
+    /// current `ActorProfile` (server mode's live `self.channels`; client
+    /// mode's mirror, same per-mode resolution `mic_check_channels` uses).
+    fn open_actor_edit(&mut self, channel: mictrace_proto::ChannelId) {
+        let actor = if self.client_mode_active() {
+            self.client_session
+                .as_ref()
+                .and_then(|s| s.mirror())
+                .and_then(|m| {
+                    m.snapshot
+                        .channels
+                        .iter()
+                        .find(|c| c.id == channel)
+                        .cloned()
+                })
+                .and_then(|c| c.actor)
+                .map(|a| mictrace_core::wire::actor_profile_from_proto(&a))
+        } else {
+            self.channels
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .find(|c| c.id == channel)
+                .and_then(|c| c.actor.clone())
+        };
+        self.actor_edit_form = match actor {
+            Some(actor) => ActorEditForm {
+                name: actor.name,
+                role: actor.role,
+                pronouns: actor.pronouns.unwrap_or_default(),
+                existing_photo: actor.photo,
+                picked_photo: None,
+                remove_photo: false,
+            },
+            None => ActorEditForm::default(),
+        };
+        self.actor_edit_target = Some(channel);
+    }
+
+    /// Renders the actor-edit modal (spec/05 §5.2's card context menu "Edit
+    /// actor…" — name/role/headshot upload, TODO M5.11) when open. Save
+    /// builds a whole-value `ActorProfileEntry` (or clears the actor
+    /// entirely if every field is left blank) and sends it via
+    /// `Command::EditChannel`'s `ChannelPatch::with_actor` through the
+    /// mode-aware [`send_note_command`](Self::send_note_command) chokepoint
+    /// (spec/04 §4.6) — reused here even though this isn't a note: its body
+    /// is command-agnostic (that method's own doc comment).
+    fn render_actor_edit_modal(&mut self, ctx: &egui::Context) {
+        let Some(channel) = self.actor_edit_target else {
+            return;
+        };
+        let mut open = true;
+        let mut save = false;
+        let mut cancel = false;
+        egui::Window::new("Edit actor")
+            .id(egui::Id::new("actor-edit-modal"))
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                egui::Grid::new("actor-edit-grid")
+                    .num_columns(2)
+                    .show(ui, |ui| {
+                        ui.label("Name");
+                        ui.text_edit_singleline(&mut self.actor_edit_form.name);
+                        ui.end_row();
+                        ui.label("Role");
+                        ui.text_edit_singleline(&mut self.actor_edit_form.role);
+                        ui.end_row();
+                        ui.label("Pronouns");
+                        ui.text_edit_singleline(&mut self.actor_edit_form.pronouns);
+                        ui.end_row();
+                        ui.label("Headshot");
+                        ui.horizontal(|ui| {
+                            let current = self
+                                .actor_edit_form
+                                .picked_photo
+                                .as_ref()
+                                .map(|p| p.display().to_string())
+                                .or_else(|| {
+                                    if self.actor_edit_form.remove_photo {
+                                        None
+                                    } else {
+                                        self.actor_edit_form.existing_photo.clone()
+                                    }
+                                })
+                                .unwrap_or_else(|| "(none)".to_string());
+                            ui.label(current);
+                            // Same `rfd::FileDialog` convention every other
+                            // file picker in this codebase already uses (e.g.
+                            // `open_show`/`save_show_as`).
+                            if ui.button("Choose photo…").clicked() {
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .set_title("Choose headshot")
+                                    .add_filter("Image", &["png", "jpg", "jpeg", "gif", "bmp"])
+                                    .pick_file()
+                                {
+                                    self.actor_edit_form.picked_photo = Some(path);
+                                    self.actor_edit_form.remove_photo = false;
+                                }
+                            }
+                            if (self.actor_edit_form.existing_photo.is_some()
+                                || self.actor_edit_form.picked_photo.is_some())
+                                && ui.button("Remove photo").clicked()
+                            {
+                                self.actor_edit_form.picked_photo = None;
+                                self.actor_edit_form.remove_photo = true;
+                            }
+                        });
+                        ui.end_row();
+                    });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Save").clicked() {
+                        save = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if save {
+            self.save_actor_edit(channel);
+            self.actor_edit_target = None;
+        } else if cancel || !open {
+            self.actor_edit_target = None;
+        }
+    }
+
+    /// The actor-edit modal's Save action: copies a freshly-picked headshot
+    /// into the project directory (spec/04 §4.6) if one was chosen, builds
+    /// the resulting `ActorProfileEntry` (or `None` to clear the actor
+    /// entirely when every field is blank and no photo remains), and sends
+    /// `Command::EditChannel`.
+    fn save_actor_edit(&mut self, channel: mictrace_proto::ChannelId) {
+        let form = self.actor_edit_form.clone();
+        let photo = if let Some(source) = &form.picked_photo {
+            match self.current_show_path.as_ref().and_then(|p| p.parent()) {
+                Some(project_dir) => {
+                    match actor_photo::copy_into_project_dir(project_dir, source) {
+                        Ok(relative) => Some(relative),
+                        Err(err) => {
+                            tracing::warn!(error = %err, "failed to copy headshot into project directory");
+                            form.existing_photo.clone()
+                        }
+                    }
+                }
+                // spec/04 §4.6: photos live beside the project *file* --
+                // with no saved show yet there is no directory to copy
+                // into, so the newly-picked photo is dropped rather than
+                // silently written somewhere outside the (not yet existing)
+                // project folder. The operator sees this as "the photo
+                // didn't take" until they save the show once and re-pick --
+                // an acceptable v1 rough edge for a case the UI doesn't yet
+                // warn about up front.
+                None => {
+                    tracing::warn!(
+                        "no saved show path; headshot upload dropped (save the show first)"
+                    );
+                    form.existing_photo.clone()
+                }
+            }
+        } else if form.remove_photo {
+            None
+        } else {
+            form.existing_photo.clone()
+        };
+        let pronouns = if form.pronouns.trim().is_empty() {
+            None
+        } else {
+            Some(form.pronouns.trim().to_string())
+        };
+        let actor = if form.name.trim().is_empty()
+            && form.role.trim().is_empty()
+            && pronouns.is_none()
+            && photo.is_none()
+        {
+            None
+        } else {
+            Some(mictrace_proto::ActorProfileEntry::new(
+                form.name.trim().to_string(),
+                form.role.trim().to_string(),
+                pronouns,
+                photo,
+            ))
+        };
+        self.send_note_command(mictrace_proto::Command::EditChannel {
+            channel,
+            patch: mictrace_proto::ChannelPatch::new(None).with_actor(actor),
+        });
     }
 
     /// The channel list Mic Check mode reads/acts on (spec/05 §5.6, TODO
@@ -6076,6 +6567,23 @@ impl MictraceApp {
         // will eventually do (spec/05 §5.2's "drag to reorder").
         let card_id = ui.id().with(("channel-card", card.channel));
         let response = ui.interact(outer.response.rect, card_id, egui::Sense::click());
+        // Card context menu (spec/05 §5.2: "a card context menu → 'Edit
+        // actor…' sets name/role and uploads the headshot", TODO M5.11).
+        // `context_menu`'s closure only captures a plain local (never
+        // `self`), same "closure can't hold `&mut self`" constraint every
+        // deferred-viewport closure in this file already works around —
+        // the actual `&mut self` call happens just below, once the menu
+        // closure (and its borrow of `response`) has already returned.
+        let mut open_actor_edit = None;
+        response.context_menu(|ui| {
+            if ui.button("Edit actor…").clicked() {
+                open_actor_edit = Some(card.channel as u16);
+                ui.close();
+            }
+        });
+        if let Some(channel) = open_actor_edit {
+            self.open_actor_edit(channel);
+        }
         if audio_running {
             let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
             let now = ui.input(|i| i.time);
@@ -6533,6 +7041,31 @@ impl MictraceApp {
             // mutation rather than a queued `Command`.
             let channels_for_chip = self.channels.clone();
             let mic_inventory_for_chip = self.mic_inventory.clone();
+            // The mic-swap auto-note (spec/04 §4.7, TODO M5.11) mutates
+            // `Notebook` directly from inside the closure below, the exact
+            // same "clone the `Arc` in, lock fresh each frame, direct
+            // mutation rather than a queued `Command`" shape
+            // `channels_for_chip`/`mic_inventory_for_chip` just above already
+            // use for the mic-link edit it's a side effect of — it doesn't
+            // broadcast a `NotebookEntryAdded` delta the way every other
+            // auto-note call site does; the entry still lands in this
+            // session's own Notebook (and reaches a *newly* connecting
+            // client via the next full snapshot), a documented scope cut
+            // that rides along with mic_link's own not-wire-synced-yet one.
+            let notebook_for_chip = self.notebook.clone();
+            // The Timeline header's "latest note" readout (spec/05 §5.3) +
+            // `[Add note]` composer (TODO M5.11): the latest note's text is
+            // resolved once here (same 15 Hz-rebuild-is-fresh-enough
+            // precedent `mic_check_status` above already uses); `[Add note]`
+            // itself queues a real `Command::AddNote` through
+            // `pending_server_commands` (declared just above) exactly like
+            // the Patch Editor's renames do — this module's own doc comment
+            // on that field.
+            let latest_note = {
+                let notebook_guard = self.notebook.lock().unwrap_or_else(|p| p.into_inner());
+                notebook_panel::latest_note_for_channel(notebook_guard.entries(), channel_id)
+                    .map(str::to_string)
+            };
             let replay_store = replay_store.clone();
             let export_status = export_status.clone();
             let title = name.clone();
@@ -6664,6 +7197,10 @@ impl MictraceApp {
                                 let mut inventory_guard = mic_inventory_for_chip
                                     .lock()
                                     .unwrap_or_else(|p| p.into_inner());
+                                let new_mic_link = channels_guard
+                                    .iter()
+                                    .find(|c| c.id == channel_id)
+                                    .and_then(|c| c.mic_link);
                                 if let Some(note) = apply_mic_link_action(
                                     &mut channels_guard,
                                     &mut inventory_guard,
@@ -6674,12 +7211,51 @@ impl MictraceApp {
                                         channel = u32::from(channel_id),
                                         "{note}"
                                     );
+                                    // Real auto Notebook entry (spec/04 §4.7:
+                                    // "auto-notes it", TODO M5.11) — see
+                                    // `notebook_for_chip`'s own doc comment
+                                    // for why this mutates directly rather
+                                    // than broadcasting a delta.
+                                    notebook_for_chip
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .add_auto(
+                                            live_edge,
+                                            note,
+                                            mictrace_core::notebook::NoteTarget::Channel(
+                                                channel_id,
+                                            ),
+                                            new_mic_link,
+                                        );
                                 }
                                 drop(channels_guard);
                                 drop(inventory_guard);
                                 ctx.request_repaint_of(egui::ViewportId::ROOT);
                             }
                         }
+
+                        // Latest note + `[Add note]` composer (spec/05
+                        // §5.3, TODO M5.11).
+                        ui.horizontal(|ui| {
+                            match &latest_note {
+                                Some(text) => ui.weak(format!("Note: {text}")),
+                                None => ui.weak("No notes yet"),
+                            };
+                        });
+                        ui.horizontal(|ui| {
+                            ui.text_edit_singleline(&mut state.note_draft);
+                            if ui.button("Add note").clicked()
+                                && !state.note_draft.trim().is_empty()
+                            {
+                                pending_server_commands.lock().unwrap_or_else(|p| p.into_inner()).push(
+                                    mictrace_proto::Command::AddNote {
+                                        target: mictrace_proto::NoteTarget::Channel(channel_id),
+                                        text: state.note_draft.trim().to_string(),
+                                    },
+                                );
+                                state.note_draft.clear();
+                            }
+                        });
 
                         ui.horizontal(|ui| {
                             ui.colored_label(readout_color, &readout);
@@ -8448,6 +9024,16 @@ impl eframe::App for MictraceApp {
             // before the central grid panel, same ordering rationale
             // `render_alerts_panel`'s own doc comment gives.
             self.render_groups_panel(ui);
+            // Notebook panel (spec/05 §5.1/§5.7, TODO M5.11) — unlike Groups,
+            // available in both modes (`render_notebook_panel`'s own doc
+            // comment), docked the same "before the central grid panel"
+            // ordering as Groups/Alerts.
+            self.render_notebook_panel(ui);
+            // Actor-edit modal (spec/05 §5.2's card context menu "Edit
+            // actor…", TODO M5.11) — renders as an ordinary `egui::Window`
+            // over the main viewport, not a deferred viewport, so it can
+            // call `&mut self` methods directly on Save/Cancel.
+            self.render_actor_edit_modal(&ctx);
             let open_alerts = self.render_alerts_panel(ui);
             let alert_badge = alerts_panel::badge_count(open_alerts.iter());
             let alert_tints = alerts_panel::card_tints(open_alerts.iter());
@@ -8629,6 +9215,12 @@ impl eframe::App for MictraceApp {
                 });
                 if ui.add(alerts_button).clicked() {
                     self.show_alerts_panel = !self.show_alerts_panel;
+                }
+                // Notebook sidebar toggle (spec/05 §5.1/§5.7, TODO M5.11) —
+                // available in both modes, unlike Groups above (`render_
+                // notebook_panel`'s own doc comment).
+                if ui.button("Notebook").clicked() {
+                    self.show_notebook_panel = !self.show_notebook_panel;
                 }
                 // Transport-strip mini LTC (spec/05 §5.5) — the always-
                 // visible strip itself was moved off the main screen by
@@ -10678,12 +11270,14 @@ mod tests {
                 name: "Ch 1".into(),
                 mic_link: None,
                 mic_check: Default::default(),
+                actor: None,
             },
             ChannelEntry {
                 id: 2,
                 name: "Ch 2".into(),
                 mic_link: None,
                 mic_check: Default::default(),
+                actor: None,
             },
         ];
         let snapshot = apply_edit_channel(
@@ -10705,6 +11299,7 @@ mod tests {
             name: "Ch 1".into(),
             mic_link: None,
             mic_check: Default::default(),
+            actor: None,
         }];
         assert!(apply_edit_channel(
             &mut channels,
@@ -10721,6 +11316,7 @@ mod tests {
             name: "Ch 1".into(),
             mic_link: None,
             mic_check: Default::default(),
+            actor: None,
         }];
         assert!(
             apply_edit_channel(&mut channels, 1, mictrace_proto::ChannelPatch::new(None)).is_none()
@@ -10827,6 +11423,7 @@ mod tests {
             name: "Lav 12".into(),
             mic_link: None,
             mic_check: Default::default(),
+            actor: None,
         }];
         let mut inventory = MicInventory::default();
         let id = inventory.add("H-14", "DPA 4061");
@@ -10847,6 +11444,7 @@ mod tests {
             name: "Lav 12".into(),
             mic_link: Some(id),
             mic_check: Default::default(),
+            actor: None,
         }];
 
         let note = apply_mic_link_action(&mut channels, &mut inventory, 1, MicLinkAction::Unlink)
@@ -10863,6 +11461,7 @@ mod tests {
             name: "Lav 12".into(),
             mic_link: None,
             mic_check: Default::default(),
+            actor: None,
         }];
         let mut inventory = MicInventory::default();
 
@@ -10895,6 +11494,7 @@ mod tests {
             name: "Lav 12".into(),
             mic_link: Some(old_id),
             mic_check: Default::default(),
+            actor: None,
         }];
 
         let note = apply_mic_link_action(

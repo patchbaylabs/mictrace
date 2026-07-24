@@ -279,7 +279,27 @@ mod tests {
             channel: 2,
             patch: ChannelPatch {
                 name: Some("Lav 12".into()),
+                actor: None,
             },
+        });
+    }
+
+    #[test]
+    fn edit_channel_round_trips_an_actor_edit() {
+        use crate::types::ActorProfileEntry;
+
+        assert_round_trips(&Command::EditChannel {
+            channel: 2,
+            patch: ChannelPatch::new(None).with_actor(Some(ActorProfileEntry::new(
+                "Anna".into(),
+                "Lead".into(),
+                Some("she/her".into()),
+                Some("actors/anna.jpg".into()),
+            ))),
+        });
+        assert_round_trips(&Command::EditChannel {
+            channel: 2,
+            patch: ChannelPatch::new(None).with_actor(None),
         });
     }
 
