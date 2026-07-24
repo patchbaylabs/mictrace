@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use mictrace_core::alerts::{
     AlertConfig, AlertEngine, AlertEvent, AlertKind, AlertThresholds, ChannelReading,
+    TelemetryReading,
 };
 use mictrace_core::diagnostics::LogRing;
 use mictrace_core::marked_events::{FeatureSlice, MarkedEvent};
@@ -1676,6 +1677,30 @@ fn rf_samples_in_window(
     let first_visible =
         rf_history.partition_point(|s| now.saturating_duration_since(s.at) > window);
     &rf_history[first_visible..]
+}
+
+/// The pure "find this channel's resolved telemetry, if any" half of
+/// [`MictraceApp::evaluate_alerts`]'s per-channel join, split out so it's
+/// unit-testable without a live `AudioSession` (same reasoning as
+/// [`rf_samples_in_window`] just above) — `evaluate_alerts` calls this once
+/// per channel per frame, exactly like its `meters`/`fd_scores` sibling
+/// joins. Returns `None` for a channel with no matching, bound
+/// `TelemetryUpdate` (spec/04 §4.5: `channel` is `None` for an unbound
+/// receiver reading, and there may be no reading — bound or not — at all)
+/// so [`AlertKind::Battery`]/[`AlertKind::LowRf`] never evaluate for it.
+fn telemetry_reading_for_channel(
+    telemetry_now: &[mictrace_proto::TelemetryUpdate],
+    channel: mictrace_core::patch::ChannelId,
+) -> Option<TelemetryReading> {
+    telemetry_now
+        .iter()
+        .find(|t| t.channel == Some(channel))
+        .map(|t| TelemetryReading {
+            battery: t.battery,
+            rf_a_dbm: t.rf_a_dbm,
+            rf_b_dbm: t.rf_b_dbm,
+            carrier: t.carrier,
+        })
 }
 
 /// One RF antenna's (A or B) polyline point-runs from `visible` (already
@@ -3743,7 +3768,13 @@ impl MictraceApp {
     /// TODO M3.15 (FD fusion is now wired into the tick pipeline's per-
     /// channel loop, `mictrace_server::engine_thread::spawn`) — closing the
     /// M3.9/M3.12 "fully wired end-to-end ... for the moment something
-    /// feeds it a score" cut; `AlertKind::Fd` can fire live now. `group` is
+    /// feeds it a score" cut; `AlertKind::Fd` can fire live now. `telemetry`
+    /// joins the same way from `session.latest_telemetry`'s snapshot (spec/04
+    /// §4.5, TODO M5.5) — matched by `t.channel == Some(ch.id)`, `None` for
+    /// any channel with no bound receiver — closing `mictrace_core::alerts`'
+    /// own former "Battery/LowRf need `TelemetrySample`, which doesn't land
+    /// until M5.1" scope cut now that telemetry does exist; `AlertKind::
+    /// Battery`/`AlertKind::LowRf` can fire live now too. `group` is
     /// always `None` — the real `Group` entity lands in M5.9, matching
     /// `mictrace_core::alerts`' own documented placeholder. Every alert
     /// transition (fire or, diffed against the open set before/after this
@@ -3769,6 +3800,17 @@ impl MictraceApp {
 
         let meters = session.meters.snapshot();
         let fd_scores = session.fd.snapshot();
+        // Battery/LowRf (spec/04 §4.3, TODO M5.5): joined in below by
+        // `ch.id` exactly like `meters`/`fd_scores` above -- same
+        // once-per-frame snapshot-then-join shape, not a separate
+        // evaluation path, so these two kinds flow through the identical
+        // `AlertEngine::evaluate`/broadcast pipeline as Peak/Fd/Silence. A
+        // channel with no bound receiver simply finds no matching entry
+        // (`TelemetryUpdate::channel` is `None` for it) and gets
+        // `telemetry: None`, so it never evaluates these kinds (spec/04
+        // §4.5: "Unbound channels simply have no RF/battery/quality series
+        // or alerts").
+        let telemetry_now = session.latest_telemetry.snapshot();
         let live_edge = session.transport_view.snapshot().live_edge;
         let sample_rate = session.capture.sample_rate();
 
@@ -3791,6 +3833,7 @@ impl MictraceApp {
                 .iter()
                 .find(|s| s.channel == u32::from(ch.id))
                 .map(|s| s.score);
+            let telemetry = telemetry_reading_for_channel(&telemetry_now, ch.id);
             let reading = ChannelReading {
                 channel: ch.id,
                 group: None,
@@ -3798,6 +3841,7 @@ impl MictraceApp {
                 dt_s,
                 meter,
                 fd_score,
+                telemetry,
             };
             fired.extend(session.alert_engine.evaluate(&reading));
         }
@@ -8454,6 +8498,50 @@ mod tests {
         );
     }
 
+    // --- telemetry_reading_for_channel (evaluate_alerts' telemetry join,
+    // spec/04 §4.5, TODO M5.5) -----------------------------------------
+
+    fn telemetry_update(
+        channel: Option<u16>,
+        battery: Option<u8>,
+    ) -> mictrace_proto::TelemetryUpdate {
+        mictrace_proto::TelemetryUpdate::new(
+            "mock:demo".into(),
+            0,
+            channel,
+            battery,
+            Some(-40),
+            Some(-40),
+            Some(5),
+            true,
+        )
+    }
+
+    #[test]
+    fn telemetry_reading_for_channel_finds_the_bound_update() {
+        let updates = vec![
+            telemetry_update(Some(1), Some(80)),
+            telemetry_update(Some(2), Some(15)),
+        ];
+        let reading = telemetry_reading_for_channel(&updates, 2).expect("channel 2 is bound");
+        assert_eq!(reading.battery, Some(15));
+        assert_eq!(reading.rf_a_dbm, Some(-40));
+        assert!(reading.carrier);
+    }
+
+    #[test]
+    fn telemetry_reading_for_channel_is_none_for_an_unbound_or_missing_channel() {
+        let updates = vec![
+            telemetry_update(None, Some(80)), // reported, but not bound to any channel
+            telemetry_update(Some(1), Some(80)),
+        ];
+        // Channel 3 has no entry at all.
+        assert!(telemetry_reading_for_channel(&updates, 3).is_none());
+        // The one entry that IS present but unbound (`channel: None`) must
+        // never be mistaken for channel 3's (or anyone's) reading.
+        assert!(telemetry_reading_for_channel(&[telemetry_update(None, Some(80))], 3).is_none());
+    }
+
     // --- telemetry_history must not survive a project/session swap ---------
 
     fn stub_telemetry_history() -> HashMap<u32, TelemetryHistory> {
@@ -9130,6 +9218,7 @@ mod tests {
                 clip: false,
             }),
             fd_score: None,
+            telemetry: None,
         };
         let fired = engine.evaluate(&reading);
         assert_eq!(fired.len(), 1, "test setup must fire exactly one alert");

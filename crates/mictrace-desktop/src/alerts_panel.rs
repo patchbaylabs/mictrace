@@ -75,10 +75,12 @@ impl SoundLevel {
     }
 }
 
-/// Per-kind sound preference (spec/05 §5.8). Only the three kinds the alert
-/// engine actually evaluates today (M3.9's scope cut: `Battery`/`LowRf` need
-/// `TelemetrySample`, which lands in M5.1) get a control — those two always
-/// read `Off` and are never consulted.
+/// Per-kind sound preference (spec/05 §5.8). Only Peak/FD/Silence get a
+/// control — `Battery`/`LowRf` are evaluated now (TODO M5.5) but
+/// deliberately stay silent: spec/05 §5.2 gives them "badge icons" instead
+/// of the card flash/tint the audio-domain kinds get, matching this
+/// existing "quieter, at-a-glance" treatment rather than adding a fourth
+/// chime. Those two always read `Off` and are never consulted.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct AlertSoundSettings {
     pub peak: SoundLevel,
@@ -201,8 +203,11 @@ pub fn sounds_for_newly_fired<'a>(
 }
 
 /// spec/05 §5.2: "peak = red flash, FD = amber, silence = blue-grey".
-/// `Battery`/`LowRf` get "badge icons" instead (spec) — and aren't evaluated
-/// yet anyway (M5.1) — so they have no tint.
+/// `Battery`/`LowRf` get "badge icons" instead (same line of spec) even
+/// though they're evaluated now too (TODO M5.5) — the per-channel telemetry
+/// gauges `paint_card_battery_row`/`paint_card_rf_row` already paint on the
+/// card are that badge, so these two kinds deliberately have no card tint
+/// here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AlertTint {
     Peak,

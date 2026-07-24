@@ -1580,7 +1580,18 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       Follow-up flagged: desktop has no autosave-dirty subsystem for ANY
       dispatch handler (manual Save captures everything; spec 04 §4.6's 2 s
       debounced autosave remains unimplemented app-wide, predating M5.4).)_
-- [ ] **M5.5** Battery/LowRf alerts with thresholds (04 §4.3)
+- [x] (2026-07-24) **M5.5** Battery/LowRf alerts with thresholds (04 §4.3)
+      _(Evaluated in `core::alerts::AlertEngine` via the same Schmitt-trigger
+      + clear-dwell machinery Peak/Fd/Silence use — no parallel path; fed
+      per frame from the resolved-telemetry snapshot in `app.rs`'s existing
+      `evaluate_alerts` join (the same site every other kind evaluates at,
+      not the poller task). Battery: `< battery_min` (default 20%), clears
+      at +5% held 2 s; `battery: None` and unbound channels never alert.
+      LowRf: worst-of-A/B `< rf_min_dbm` (default −85 dBm) per 08 §8.3's
+      "either antenna" wording, `carrier: false` unconditionally bad
+      (documented inference — spec assigns carrier loss no explicit kind);
+      clears at +5 dBm held 2 s. Per-channel overrides work through the
+      pre-existing `AlertConfig::channel_overrides`. 18 new tests.)_
 - [ ] **M5.6** RF-correlation fusion in the alert engine: `likely_cause`
       Unknown|RfLink|Hardware from ±2 s telemetry window; badge in alerts panel +
       timeline markers (08 §8.3). Test: scripted mock dip vs. fixture dropout → both
