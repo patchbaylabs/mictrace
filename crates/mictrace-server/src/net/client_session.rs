@@ -409,6 +409,26 @@ impl ClientMirror {
                 }
             }
             DeltaPayload::MicCheckReset(_) => {}
+            // spec/04 §4.5/§4.6, TODO M5.4: a full-list replace of both
+            // (`delta_kind::TELEMETRY_CONFIG`'s doc comment), same "whole
+            // table, not per-entry" handling `DeltaPayload::PatchChanged`
+            // gets above. Re-sorted into `build_state_snapshot`'s canonical
+            // order on apply, like every other arm here — `state_hash` is
+            // computed over the canonical encoding, so adopting a
+            // differently-ordered list verbatim would flag a false desync
+            // on the next `StateHash` broadcast. Handling this is required,
+            // not optional: `state_hash` covers these fields, so a no-op
+            // here would desync every connected client's mirror the moment
+            // an operator edited a telemetry source or binding.
+            DeltaPayload::TelemetryConfigChanged {
+                mut sources,
+                mut bindings,
+            } => {
+                sources.sort_by(|a, b| a.source_id.cmp(&b.source_id));
+                bindings.sort_by_key(|e| e.channel);
+                self.snapshot.telemetry_sources = sources;
+                self.snapshot.bindings = bindings;
+            }
             DeltaPayload::StateHash(server_hash) => {
                 let mine = mictrace_core::wire::state_hash(&self.snapshot);
                 if mine != server_hash {
@@ -1706,6 +1726,73 @@ async fn read_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// spec/04 §4.5/§4.6, TODO M5.4: `DeltaPayload::TelemetryConfigChanged`
+    /// must actually be applied to the mirror's snapshot, not silently
+    /// dropped like an unrecognized delta kind — `apply_delta`'s own doc
+    /// comment on this arm explains why that matters (state-hash coverage).
+    #[test]
+    fn apply_delta_telemetry_config_changed_replaces_both_lists() {
+        use mictrace_proto::{ReceiverBindingEntry, TelemetrySourceEntry, TelemetrySourceKind};
+
+        let mut mirror = ClientMirror::seed(mictrace_proto::StateSnapshot::default());
+        assert!(mirror.snapshot.telemetry_sources.is_empty());
+        assert!(mirror.snapshot.bindings.is_empty());
+
+        let sources = vec![TelemetrySourceEntry::new(
+            "mock:demo".into(),
+            "Demo receiver".into(),
+            TelemetrySourceKind::MockDemo { channels: 4 },
+        )];
+        let bindings = vec![ReceiverBindingEntry {
+            channel: 1,
+            source_id: "mock:demo".into(),
+            rx_channel: 0,
+        }];
+        mirror.apply_delta(DeltaPayload::TelemetryConfigChanged {
+            sources: sources.clone(),
+            bindings: bindings.clone(),
+        });
+        assert_eq!(mirror.snapshot.telemetry_sources, sources);
+        assert_eq!(mirror.snapshot.bindings, bindings);
+
+        // A later replace really replaces, not merges.
+        mirror.apply_delta(DeltaPayload::TelemetryConfigChanged {
+            sources: Vec::new(),
+            bindings: Vec::new(),
+        });
+        assert!(mirror.snapshot.telemetry_sources.is_empty());
+        assert!(mirror.snapshot.bindings.is_empty());
+    }
+
+    /// The mirror's own computed hash (what `DeltaPayload::StateHash`
+    /// compares against) must actually change when a
+    /// `TelemetryConfigChanged` delta lands — otherwise a real desync
+    /// (server and mirror disagreeing about telemetry config) would never
+    /// be caught, defeating the point of `state_hash` covering these
+    /// fields at all (`mictrace_core::wire::build_state_snapshot`'s own doc
+    /// comment).
+    #[test]
+    fn apply_delta_telemetry_config_changed_is_reflected_in_the_mirrors_state_hash() {
+        use mictrace_proto::{ReceiverBindingEntry, TelemetrySourceEntry, TelemetrySourceKind};
+
+        let mut mirror = ClientMirror::seed(mictrace_proto::StateSnapshot::default());
+        let before = mictrace_core::wire::state_hash(&mirror.snapshot);
+        mirror.apply_delta(DeltaPayload::TelemetryConfigChanged {
+            sources: vec![TelemetrySourceEntry::new(
+                "mock:demo".into(),
+                "Demo receiver".into(),
+                TelemetrySourceKind::MockDemo { channels: 4 },
+            )],
+            bindings: vec![ReceiverBindingEntry {
+                channel: 1,
+                source_id: "mock:demo".into(),
+                rx_channel: 0,
+            }],
+        });
+        let after = mictrace_core::wire::state_hash(&mirror.snapshot);
+        assert_ne!(before, after);
+    }
 
     #[test]
     fn describe_close_code_covers_every_defined_code() {

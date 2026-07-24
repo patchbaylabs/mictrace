@@ -44,9 +44,14 @@ pub fn required_permission(command: &Command) -> Option<DeniedPermission> {
         | Command::AddNote { .. }
         | Command::AckAlert { .. }
         | Command::MarkFault { .. } => Some(DeniedPermission::Mark),
-        Command::EditChannel { .. } | Command::RecallSnapshot { .. } => {
-            Some(DeniedPermission::Edit)
-        }
+        Command::EditChannel { .. }
+        | Command::RecallSnapshot { .. }
+        // Telemetry source/binding config (spec/04 §4.5/§4.6, TODO M5.4) is
+        // administrative configuration, same tier as `EditChannel`/patch
+        // edits — not a moment-to-moment `mark`-level action.
+        | Command::SetReceiverBinding { .. }
+        | Command::UpsertTelemetrySource(_)
+        | Command::RemoveTelemetrySource { .. } => Some(DeniedPermission::Edit),
         // Fail-closed default for a future `Command` variant — this
         // function's own doc comment.
         _ => Some(DeniedPermission::Edit),
@@ -200,6 +205,49 @@ mod tests {
                 required_permission(&command),
                 Some(DeniedPermission::Edit),
                 "{command:?} must require edit"
+            );
+        }
+    }
+
+    /// spec/04 §4.5/§4.6, TODO M5.4: telemetry source/binding config is the
+    /// same `edit` tier as `EditChannel`/patch edits (this module's own doc
+    /// comment on the `required_permission` match arm).
+    #[test]
+    fn required_permission_is_edit_for_every_telemetry_config_command() {
+        use mictrace_proto::{TelemetrySourceEntry, TelemetrySourceKind};
+
+        for command in [
+            Command::SetReceiverBinding {
+                channel: 0,
+                binding: Some(("mock:demo".into(), 0)),
+            },
+            Command::SetReceiverBinding {
+                channel: 0,
+                binding: None,
+            },
+            Command::UpsertTelemetrySource(TelemetrySourceEntry::new(
+                "mock:demo".into(),
+                "Demo receiver".into(),
+                TelemetrySourceKind::MockDemo { channels: 4 },
+            )),
+            Command::RemoveTelemetrySource {
+                source_id: "mock:demo".into(),
+            },
+        ] {
+            assert_eq!(
+                required_permission(&command),
+                Some(DeniedPermission::Edit),
+                "{command:?} must require edit"
+            );
+            assert_eq!(
+                check(Some(&edit_only()), &command),
+                Ok(()),
+                "{command:?} must be allowed with edit"
+            );
+            assert_eq!(
+                check(Some(&mark_only()), &command),
+                Err(DeniedPermission::Edit),
+                "{command:?} must be denied with only mark"
             );
         }
     }

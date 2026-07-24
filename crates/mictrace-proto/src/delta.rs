@@ -29,7 +29,10 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::ProtoError;
-use crate::types::{AlertEvent, ChannelSnapshot, MarkedEvent, PatchEntry};
+use crate::types::{
+    AlertEvent, ChannelSnapshot, MarkedEvent, PatchEntry, ReceiverBindingEntry,
+    TelemetrySourceEntry,
+};
 
 /// Stable numeric tags for [`DeltaPayload`] variants. Never renumber an
 /// existing constant — that would silently reinterpret old bytes on the
@@ -50,6 +53,15 @@ pub mod delta_kind {
     /// even need that excuse — it's a genuinely new, additive `kind`, not a
     /// renumbering).
     pub const STATE_HASH: u16 = 6;
+    /// spec/04 §4.5/§4.6's telemetry-source/binding-table config, TODO
+    /// M5.4: a full-list replace of both, matching `PATCH_CHANGED`'s own
+    /// "the whole table, not per-entry" precedent (`DeltaPayload::
+    /// TelemetryConfigChanged`'s own doc comment) — both lists are small
+    /// enough that per-entry diffing isn't worth the complexity. Purely
+    /// additive, same "old readers already tolerate an unknown `kind`"
+    /// reasoning [`STATE_HASH`]'s own doc comment gives — no `PROTO_VER`
+    /// bump needed.
+    pub const TELEMETRY_CONFIG: u16 = 7;
 }
 
 /// spec/04 §4.2: "Start mic check" resets channels to `Unchecked`, scoped
@@ -89,6 +101,15 @@ pub enum DeltaPayload {
     /// over its own mirrored state and flags a mismatch rather than trying
     /// to reconcile it in place (v1's remedy is a full reconnect, M4.8).
     StateHash(u64),
+    /// The telemetry-source list and/or receiver-binding table changed
+    /// (spec/04 §4.5/§4.6, TODO M5.4) — a full-list replace of both (see
+    /// [`delta_kind::TELEMETRY_CONFIG`]'s doc comment), sent whenever
+    /// `Command::SetReceiverBinding`/`UpsertTelemetrySource`/
+    /// `RemoveTelemetrySource` is applied.
+    TelemetryConfigChanged {
+        sources: Vec<TelemetrySourceEntry>,
+        bindings: Vec<ReceiverBindingEntry>,
+    },
     /// A delta kind this build doesn't recognize — skippable, see this
     /// module's doc comment.
     Unknown { kind: u16, payload: Vec<u8> },
@@ -120,6 +141,10 @@ impl StateDelta {
                 (delta_kind::MIC_CHECK_RESET, postcard::to_allocvec(v)?)
             }
             DeltaPayload::StateHash(v) => (delta_kind::STATE_HASH, postcard::to_allocvec(v)?),
+            DeltaPayload::TelemetryConfigChanged { sources, bindings } => (
+                delta_kind::TELEMETRY_CONFIG,
+                postcard::to_allocvec(&(sources, bindings))?,
+            ),
             DeltaPayload::Unknown { kind, payload } => (*kind, payload.clone()),
         };
         Ok(Self {
@@ -150,6 +175,11 @@ impl StateDelta {
                 DeltaPayload::MicCheckReset(postcard::from_bytes(&self.payload)?)
             }
             delta_kind::STATE_HASH => DeltaPayload::StateHash(postcard::from_bytes(&self.payload)?),
+            delta_kind::TELEMETRY_CONFIG => {
+                let (sources, bindings): (Vec<TelemetrySourceEntry>, Vec<ReceiverBindingEntry>) =
+                    postcard::from_bytes(&self.payload)?;
+                DeltaPayload::TelemetryConfigChanged { sources, bindings }
+            }
             kind => DeltaPayload::Unknown {
                 kind,
                 payload: self.payload.clone(),
@@ -223,6 +253,41 @@ mod tests {
                 payload: vec![1, 2, 3, 4, 5],
             }
         );
+    }
+
+    #[test]
+    fn telemetry_config_changed_round_trips() {
+        use crate::types::{ShureSlpFamily, TelemetrySourceKind};
+        let payload = DeltaPayload::TelemetryConfigChanged {
+            sources: vec![TelemetrySourceEntry::new(
+                "shure-slp:10.0.0.5:2202".into(),
+                "Shure ULX-D/QLX-D @ 10.0.0.5:2202".into(),
+                TelemetrySourceKind::ShureSlp {
+                    host: "10.0.0.5".into(),
+                    port: 2202,
+                    family: ShureSlpFamily::UlxQlx,
+                    channels: 4,
+                },
+            )],
+            bindings: vec![ReceiverBindingEntry {
+                channel: 3,
+                source_id: "shure-slp:10.0.0.5:2202".into(),
+                rx_channel: 1,
+            }],
+        };
+        let envelope = StateDelta::encode(&payload).expect("encode");
+        assert_eq!(envelope.kind, delta_kind::TELEMETRY_CONFIG);
+        assert_eq!(envelope.decode().expect("decode"), payload);
+    }
+
+    #[test]
+    fn telemetry_config_changed_round_trips_when_empty() {
+        let payload = DeltaPayload::TelemetryConfigChanged {
+            sources: Vec::new(),
+            bindings: Vec::new(),
+        };
+        let envelope = StateDelta::encode(&payload).expect("encode");
+        assert_eq!(envelope.decode().expect("decode"), payload);
     }
 
     /// The envelope itself must also survive a raw postcard round trip

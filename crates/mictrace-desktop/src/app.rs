@@ -1638,7 +1638,11 @@ impl MictraceApp {
     /// desktop-only settings an operator would otherwise re-enter every
     /// session. `marked_events` is left empty — it's session/replay-clock
     /// scoped (see `AudioSession::marked_events`'s doc comment) and has no
-    /// stable meaning outside a running session yet.
+    /// stable meaning outside a running session yet. `telemetry_sources`/
+    /// `bindings` (TODO M5.4) are left at their defaults for the same
+    /// reason -- `MictraceApp` has no live fields for either yet; wiring
+    /// real telemetry-config persistence into the show file is the M5.4
+    /// desktop-UI follow-up's job, not this plumbing pass's.
     fn build_show_file(&self) -> ShowFile {
         ShowFile {
             project: Project {
@@ -1649,6 +1653,8 @@ impl MictraceApp {
                     .unwrap_or_else(|p| p.into_inner())
                     .clone(),
                 marked_events: Vec::new(),
+                telemetry_sources: Vec::new(),
+                bindings: Default::default(),
             },
             audio_settings: self
                 .audio_settings
@@ -3135,11 +3141,20 @@ impl MictraceApp {
         };
         let channels_guard = self.channels.lock().unwrap_or_else(|p| p.into_inner());
         let patch_guard = self.patch.lock().unwrap_or_else(|p| p.into_inner());
+        // `telemetry_sources`/`bindings` (TODO M5.4) read empty here --
+        // `MictraceApp` has no live fields for either yet (this function's
+        // own scope note on `marked_events`' identical treatment doesn't
+        // apply here since network state must still be a valid, if
+        // telemetry-empty, snapshot); wiring real config into this
+        // publish is the M5.4 desktop-UI follow-up's job, not this
+        // plumbing pass's.
         let snapshot = mictrace_core::wire::build_state_snapshot(
             &channels_guard,
             &patch_guard,
             session.alert_engine.open_events(),
             &session.marked_events,
+            &[],
+            &mictrace_core::telemetry_cfg::BindingTable::default(),
         );
         drop(channels_guard);
         drop(patch_guard);
