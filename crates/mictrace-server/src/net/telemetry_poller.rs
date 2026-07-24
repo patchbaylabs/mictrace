@@ -372,4 +372,126 @@ mod tests {
     // this crate's existing style for untestable-without-hardware I/O
     // shells (`shure_slp`/`sennheiser_ssc`'s own "pure protocol logic only"
     // test-module doc comments).
+
+    // --- TODO M5.6 gate test: mictrace_telemetry::mock end-to-end fusion ---
+    //
+    // spec/08 §8.3: "Testable end-to-end with the mock telemetry source:
+    // script an RF dip against a fixture dropout and assert the
+    // classification." `mictrace_core::alerts`'s own unit tests cover the
+    // fusion rule against hand-built `TelemetryReading`s (preferred there, a
+    // pure core test); these two exercise the actual scripted
+    // `mictrace_telemetry::mock` machinery end-to-end instead, which is why
+    // they live here rather than in `mictrace-core`: `mictrace-core` must
+    // never depend on `mictrace-telemetry` (`AGENTS.md`'s dependency
+    // direction -- `telemetry ← server`, not `core`), and `mictrace-server`
+    // (this crate) is the first one up the graph that legitimately depends
+    // on both, via this very module's own `resolve_sample`.
+    use mictrace_core::alerts::{
+        AlertConfig, AlertEngine, AlertKind, ChannelReading, LikelyCause, TelemetryReading,
+    };
+    use mictrace_telemetry::mock::{ChannelScript, Effect, MockSource, ScriptEvent, TestClock};
+    use mictrace_telemetry::SourceId;
+    use std::time::Duration;
+
+    /// Polls `source` at `elapsed`, resolves the one scripted channel's
+    /// sample against `bindings`, and converts it into the
+    /// `mictrace_core::alerts::TelemetryReading` shape `app.rs`'s
+    /// `telemetry_reading_for_channel` feeds `AlertEngine::evaluate` from in
+    /// the real app.
+    fn telemetry_reading_at(
+        source: &mut MockSource,
+        bindings: &BindingTable,
+        elapsed: Duration,
+        clock: &TestClock,
+    ) -> TelemetryReading {
+        clock.set(elapsed);
+        let sample = source
+            .poll()
+            .into_iter()
+            .next()
+            .expect("one scripted channel");
+        let update = resolve_sample(&sample, bindings);
+        TelemetryReading {
+            battery: update.battery,
+            rf_a_dbm: update.rf_a_dbm,
+            rf_b_dbm: update.rf_b_dbm,
+            carrier: update.carrier,
+            quality: update.quality,
+        }
+    }
+
+    /// A single-channel `AlertEngine` scenario, `at` seconds into the show
+    /// (48 kHz), with an FD score that crosses the default 60 threshold —
+    /// standing in for "a fixture dropout" (spec's own phrase): the FD event
+    /// itself is driven directly, same as the real app's `evaluate_alerts`
+    /// (the Tier-1 detector producing the score is out of scope for this
+    /// fusion test, which is only about what happens once an FD event and a
+    /// telemetry reading meet).
+    fn fd_event_likely_cause(telemetry: TelemetryReading, at_secs: u64) -> LikelyCause {
+        const SAMPLE_RATE: u32 = 48_000;
+        let mut engine = AlertEngine::new(SAMPLE_RATE, AlertConfig::default());
+        let reading = ChannelReading {
+            channel: 0,
+            group: None,
+            at: at_secs * u64::from(SAMPLE_RATE),
+            dt_s: 0.1,
+            meter: None,
+            fd_score: Some(75.0),
+            telemetry: Some(telemetry),
+        };
+        // A dipped-enough RF reading can also cross `LowRf`'s own threshold
+        // in the same tick (expected, unrelated to fusion) -- find the `Fd`
+        // event specifically rather than assuming it's the only one fired.
+        let fired = engine.evaluate(&reading);
+        fired
+            .iter()
+            .find(|e| e.kind == AlertKind::Fd)
+            .expect("Fd alert must fire")
+            .likely_cause
+    }
+
+    #[test]
+    fn fusion_end_to_end_scripted_mock_rf_dip_classifies_rflink() {
+        let clock = TestClock::new();
+        let script = ChannelScript::healthy(0).with_event(ScriptEvent {
+            start: Duration::from_secs(5),
+            duration: Duration::from_secs(2),
+            effect: Effect::RfDip { delta_db: 50 },
+        });
+        let mut source = MockSource::new(
+            SourceId::new("mock:fusion"),
+            "fusion test",
+            vec![script],
+            clock.clone(),
+        );
+        let mut bindings = BindingTable::new();
+        bindings.set(0, "mock:fusion", 0);
+
+        // t=6s is squarely inside the scripted dip's 5s..7s window -- a
+        // coincident dip and dropout.
+        let telemetry =
+            telemetry_reading_at(&mut source, &bindings, Duration::from_secs(6), &clock);
+        assert_eq!(fd_event_likely_cause(telemetry, 6), LikelyCause::RfLink);
+    }
+
+    #[test]
+    fn fusion_end_to_end_scripted_mock_healthy_rf_classifies_hardware() {
+        let clock = TestClock::new();
+        let script = ChannelScript::healthy(0); // no scripted events -- RF solid throughout.
+        let mut source = MockSource::new(
+            SourceId::new("mock:fusion"),
+            "fusion test",
+            vec![script],
+            clock.clone(),
+        );
+        let mut bindings = BindingTable::new();
+        bindings.set(0, "mock:fusion", 0);
+
+        // "fixture dropout": an FD event fires with the same healthy
+        // telemetry throughout -- no RF correlation, so it's a hardware
+        // fault.
+        let telemetry =
+            telemetry_reading_at(&mut source, &bindings, Duration::from_secs(6), &clock);
+        assert_eq!(fd_event_likely_cause(telemetry, 6), LikelyCause::Hardware);
+    }
 }

@@ -330,11 +330,30 @@ fn value_label(kind: AlertKind, value: f32) -> String {
     }
 }
 
-fn likely_cause_label(cause: LikelyCause) -> &'static str {
+/// spec/08 §8.3: text for the `likely_cause` badge (alerts-panel row) and
+/// the Timeline window's alert-marker hover tooltip (`app.rs`'s
+/// `paint_alert_markers`) — the single source of truth for that label so
+/// both views read identically.
+pub fn likely_cause_label(cause: LikelyCause) -> &'static str {
     match cause {
         LikelyCause::Unknown => "Unknown",
         LikelyCause::RfLink => "RF link",
         LikelyCause::Hardware => "Hardware",
+    }
+}
+
+/// spec/08 §8.3: color for the `likely_cause` badge/marker, shared between
+/// the alerts panel row (below) and the Timeline window's alert marker tick
+/// (`app.rs`'s `paint_alert_markers`) so a tech sees one consistent color
+/// vocabulary in both places. `Unknown` reuses [`tint_color`]'s own `None`
+/// fallback gray — the vast majority of alerts (every kind except
+/// `AlertKind::Fd` with bound telemetry) never get classified away from it,
+/// so their badge/marker looks exactly as it did before this task.
+pub fn likely_cause_color(cause: LikelyCause) -> egui::Color32 {
+    match cause {
+        LikelyCause::Unknown => egui::Color32::GRAY,
+        LikelyCause::RfLink => egui::Color32::from_rgb(230, 160, 50),
+        LikelyCause::Hardware => egui::Color32::from_rgb(150, 110, 220),
     }
 }
 
@@ -391,6 +410,10 @@ pub struct AlertRowVm {
     pub channel_label: String,
     pub age: Duration,
     pub value_label: String,
+    /// The raw fused cause (spec/08 §8.3, TODO M5.6), kept alongside
+    /// `likely_cause_label` so `show()` can color the badge
+    /// (`likely_cause_color`) without re-deriving it from the label text.
+    pub likely_cause: LikelyCause,
     pub likely_cause_label: &'static str,
     pub status_label: &'static str,
     /// Ack/Dismiss are only legal from `Active` (`mictrace_core::alerts`'
@@ -437,6 +460,7 @@ pub fn build_alert_rows<'a>(
                 channel_label,
                 age,
                 value_label: value_label(event.kind, event.value),
+                likely_cause: event.likely_cause,
                 likely_cause_label: likely_cause_label(event.likely_cause),
                 status_label: status_label(&event.status),
                 ackable: matches!(event.status, AlertStatus::Active),
@@ -596,7 +620,14 @@ pub fn show(
                     });
                     ui.horizontal(|ui| {
                         ui.label(&row.value_label);
-                        ui.small(format!("cause: {}", row.likely_cause_label));
+                        // spec/08 §8.3: "UIs render it as a badge on the
+                        // alert row" -- a small colored tag, same color
+                        // vocabulary as the Timeline window's alert marker
+                        // (`likely_cause_color`).
+                        ui.colored_label(
+                            likely_cause_color(row.likely_cause),
+                            format!("cause: {}", row.likely_cause_label),
+                        );
                         ui.small(row.status_label);
                     });
                     if let Some(capture) = row.fd_capture {
