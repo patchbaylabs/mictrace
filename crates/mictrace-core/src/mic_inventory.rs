@@ -186,6 +186,30 @@ impl Date {
     pub fn add_days(self, n: i32) -> Date {
         Date(self.0 + n)
     }
+
+    /// Today's calendar date from the system clock, in this struct's own
+    /// days-since-epoch representation -- the "what day is it" resolution
+    /// the host needs to date-stamp a fresh `ShowFingerprint` (spec/04 §4.7:
+    /// "one entry per show") or a `MarkedEvent` that only carries a
+    /// session-relative sample time, not a calendar date (this module's own
+    /// doc comment on the marked-incident rule). Pulled out of what was
+    /// previously duplicated inline in `mictrace-desktop`'s
+    /// `finalize_mic_fingerprints` so the mic-asset history view (spec/05
+    /// §5.3, M5.8) can resolve the identical "today" for its own
+    /// marked-incident advisory check without a second copy of this exact
+    /// computation. Falls back to epoch day 0 if the system clock somehow
+    /// reports a time before 1970 (`duration_since` erroring) rather than
+    /// panicking -- this is a UI-facing date label, not a security-sensitive
+    /// one, so an implausible fallback beats a crash.
+    pub fn today() -> Self {
+        Date(
+            (std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+                / 86_400) as i32,
+        )
+    }
 }
 
 // --- MicAsset / ShowFingerprint (spec/04 §4.7, field-for-field) --------
@@ -532,7 +556,11 @@ impl FingerprintStat {
         FingerprintStat::ClicksPerHour,
     ];
 
-    fn pick(self, fp: &ShowFingerprint) -> f32 {
+    /// The stat's value out of one `ShowFingerprint` -- `pub` (not just
+    /// crate-private) so `mictrace-desktop`'s mic-asset history view (spec/05
+    /// §5.3, M5.8) can build a per-stat trend series straight from
+    /// `MicAsset::fingerprint` without duplicating this match.
+    pub fn pick(self, fp: &ShowFingerprint) -> f32 {
         match self {
             FingerprintStat::SpectralTilt => fp.spectral_tilt,
             FingerprintStat::HfRatio => fp.hf_ratio,
@@ -862,6 +890,19 @@ mod tests {
     fn date_add_days_matches_days_since() {
         let d = Date::from_ymd(2026, 1, 1);
         assert_eq!(d.add_days(14).days_since(d), 14);
+    }
+
+    /// Not a fixed-value test (the system clock isn't deterministic) --
+    /// just pins that it lands somewhere plausible (this repo did not exist
+    /// before 2026) rather than the epoch-day-0 fallback firing on an
+    /// ordinary, correctly-clocked machine.
+    #[test]
+    fn today_lands_after_this_repo_existed() {
+        let (year, _, _) = Date::today().to_ymd();
+        assert!(
+            year >= 2026,
+            "Date::today() reported an implausible year {year}"
+        );
     }
 
     // --- MicInventory ---

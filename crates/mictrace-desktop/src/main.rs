@@ -13,6 +13,7 @@ mod deny_toast;
 mod fd_capture_store;
 mod keymap;
 mod ltc_window;
+mod mic_asset_view;
 #[cfg(target_os = "macos")]
 mod native_menu;
 mod network_settings;

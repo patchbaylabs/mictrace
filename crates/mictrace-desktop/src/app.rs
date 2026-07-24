@@ -13,8 +13,9 @@ use mictrace_core::alerts::{
 use mictrace_core::diagnostics::LogRing;
 use mictrace_core::marked_events::{FeatureSlice, MarkedEvent};
 use mictrace_core::mic_inventory::{
-    evaluate_maintenance_advisories, finalize_show_fingerprints, Date, FingerprintAccumulator,
-    FingerprintTick, IncidentRule, MicAssetId, MicInventory, RawFingerprint,
+    evaluate_maintenance_advisories, finalize_show_fingerprints, mic_swap_note_text, Date,
+    FingerprintAccumulator, FingerprintTick, IncidentRule, MicAsset, MicAssetId, MicInventory,
+    RawFingerprint,
 };
 use mictrace_core::patch::Patch;
 use mictrace_core::project::{ChannelEntry, Project};
@@ -41,6 +42,7 @@ use crate::connect_window;
 use crate::deny_toast::DenyToast;
 use crate::keymap::{command_for_key, UiCommand};
 use crate::ltc_window::{build_ltc_readout, digit_segments, LtcReadoutState, SEGMENT_ENDPOINTS};
+use crate::mic_asset_view::{self, MicLinkAction};
 use crate::network_settings::{self, ListenSettings};
 use crate::patch_editor;
 use crate::settings::{self, AudioSettings};
@@ -647,12 +649,18 @@ fn apply_edit_channel(
 
 /// `Command::MarkFault` (spec/03 §3.3, spec/04 §4.8): samples the embedded
 /// `FeatureSlice` from `replay` over `range` and creates a real
-/// `MarkedEvent` via the existing creation path (mic resolution against an
-/// empty map — spec/04 §4.7's `MicAsset` inventory doesn't exist yet, M5.7),
-/// appending it to `marked_events` and advancing `next_id`. `Err` (nothing
-/// appended, `next_id` untouched) when the selection has aged out of the
-/// replay window — the caller decides how to surface that
-/// (`dispatch_mark_fault`'s doc comment).
+/// `MarkedEvent` via the existing creation path, resolving `mic` from
+/// `mic_links` (the channel -> `MicAssetId` snapshot `dispatch_mark_fault`
+/// builds fresh off `MictraceApp::channels` each call, spec/04 §4.8: "mic:
+/// resolved from the channel's `mic_link` AT MARK TIME"). Prior to M5.8 this
+/// always passed an empty map (`mictrace_core::mic_inventory::MicAsset`
+/// hadn't landed yet, M5.7) — every mark's `mic` was silently `None`, which
+/// would have made the mic-asset history view's incident list (spec/05
+/// §5.3, M5.8) permanently empty; wiring the real snapshot through here is
+/// what that list actually needs. Appends the result to `marked_events` and
+/// advances `next_id`. `Err` (nothing appended, `next_id` untouched) when
+/// the selection has aged out of the replay window — the caller decides how
+/// to surface that (`dispatch_mark_fault`'s doc comment).
 #[allow(clippy::too_many_arguments)]
 fn apply_mark_fault(
     replay: &ReplayStore,
@@ -663,21 +671,46 @@ fn apply_mark_fault(
     range: Range<u64>,
     class: Option<mictrace_core::marked_events::FaultClass>,
     actor: String,
+    mic_links: &HashMap<mictrace_proto::ChannelId, MicAssetId>,
 ) -> Result<MarkedEvent, String> {
     let features = sample_feature_slice(replay, u32::from(channel), &range)?;
     let event = MarkedEvent::create(
-        *next_id,
-        channel,
-        range,
-        class,
-        features,
-        actor,
-        at,
-        &HashMap::new(),
+        *next_id, channel, range, class, features, actor, at, mic_links,
     );
     *next_id += 1;
     marked_events.push(event.clone());
     Ok(event)
+}
+
+/// Applies the Timeline header chip/menu's link/create/unlink edit (spec/04
+/// §4.7: "swapping a mic mid-show is a one-field edit") directly to
+/// `channels`/`inventory` — no `Command` round trip, since `ChannelEntry::
+/// mic_link`/`MicInventory` aren't wire-synced yet
+/// (`crate::mic_asset_view`'s own doc comment) — the same direct-local-
+/// mutation path `patch_editor::show`'s device-input `ComboBox` already uses
+/// for a different not-wire-synced field. Returns the swap's auto-note text
+/// (spec/04 §4.7: "auto-notes it") for the caller to log — there's no real
+/// `Notebook` entity to write it to yet (M5.11), the identical "log it via
+/// tracing and leave a documented hook" precedent
+/// `mictrace_core::mic_inventory::mic_swap_note_text`'s own doc comment
+/// sets. `None` for an unknown channel id (nothing to mutate).
+fn apply_mic_link_action(
+    channels: &mut [ChannelEntry],
+    inventory: &mut MicInventory,
+    channel: mictrace_core::patch::ChannelId,
+    action: MicLinkAction,
+) -> Option<String> {
+    let new_id = match action {
+        MicLinkAction::Link(id) => Some(id),
+        MicLinkAction::Unlink => None,
+        MicLinkAction::CreateAndLink { label, kind } => Some(inventory.add(label, kind)),
+    };
+    let entry = channels.iter_mut().find(|c| c.id == channel)?;
+    let old_asset: Option<MicAsset> = entry.mic_link.and_then(|id| inventory.get(id)).cloned();
+    let new_asset: Option<MicAsset> = new_id.and_then(|id| inventory.get(id)).cloned();
+    let note = mic_swap_note_text(&entry.name, old_asset.as_ref(), new_asset.as_ref());
+    entry.mic_link = new_id;
+    Some(note)
 }
 
 /// The latency loopback test blocks its thread for ~300ms and must not race
@@ -957,6 +990,8 @@ struct WindowSizes {
     big_ltc: egui::Vec2,
     /// Connect window (spec/05 §5.1, TODO M4.4).
     connect: egui::Vec2,
+    /// Mic-asset history view (spec/05 §5.3, M5.8).
+    mic_history: egui::Vec2,
 }
 
 impl Default for WindowSizes {
@@ -972,6 +1007,7 @@ impl Default for WindowSizes {
             diagnostics: egui::vec2(520.0, 460.0),
             big_ltc: egui::vec2(560.0, 220.0),
             connect: egui::vec2(520.0, 480.0),
+            mic_history: egui::vec2(480.0, 460.0),
         }
     }
 }
@@ -1215,6 +1251,13 @@ pub struct MictraceApp {
     /// done with the last one). Set by a card click; cleared either by that
     /// replacement or by `CloseWaveformWindow` (OS chrome close button).
     open_waveform_window: Option<u32>,
+    /// The asset with an open mic-asset history view (spec/05 §5.3, M5.8) —
+    /// opened by clicking the Timeline header's chip
+    /// (`crate::mic_asset_view::show_chip`), closed by `CloseMicHistory`
+    /// (OS chrome close button). Server-mode only, same reasoning as
+    /// `mic_inventory` itself: `mic_link` isn't wire-synced, so nothing in
+    /// client mode ever sets this.
+    mic_history_open: Option<MicAssetId>,
     /// The one-line export result ("Exporting…", "Exported to …", or an
     /// error), written by the export worker thread (see
     /// `export_channel_to`) and displayed in every open waveform window
@@ -2051,6 +2094,7 @@ impl MictraceApp {
             timeline_points: Vec::new(),
             fd_amps: Vec::new(),
             open_waveform_window: None,
+            mic_history_open: None,
             export_status: Arc::new(Mutex::new(None)),
             pending_channel_export: Arc::new(Mutex::new(None)),
             timeline_drag: Arc::new(Mutex::new(HashMap::new())),
@@ -2297,16 +2341,7 @@ impl MictraceApp {
         if session.fingerprint_accs.is_empty() {
             return;
         }
-        // Days since the Unix epoch -- `Date`'s own representation
-        // (`mic_inventory`'s doc comment); no calendar library needed for
-        // just "what day is it".
-        let today = Date(
-            (std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs()
-                / 86_400) as i32,
-        );
+        let today = Date::today();
         let raws: Vec<(MicAssetId, RawFingerprint)> = session
             .fingerprint_accs
             .drain()
@@ -2328,13 +2363,16 @@ impl MictraceApp {
             let Some(asset) = inventory.get(mic) else {
                 continue;
             };
-            // Marked-incident dates aren't resolved here: `MarkedEvent`
-            // only carries a session-relative sample time, not a calendar
-            // date (`mic_inventory`'s own doc comment on why that
-            // resolution is a host concern) -- this v1 wiring only
-            // evaluates fingerprint drift at save time, not the
-            // marked-incident count rule.
-            let advisories = evaluate_maintenance_advisories(asset, &[], IncidentRule::default());
+            // This session's own marked incidents, date-stamped `today` --
+            // the only calendar anchor a session-relative `MarkedEvent::at`
+            // can get in this v1 wiring, and (since marks aren't persisted
+            // across shows yet either, `build_show_file`'s own doc comment)
+            // the only incident data available at all. See
+            // `mic_asset_view::resolve_incident_dates`'s doc comment.
+            let marked_dates =
+                mic_asset_view::resolve_incident_dates(&session.marked_events, mic, today);
+            let advisories =
+                evaluate_maintenance_advisories(asset, &marked_dates, IncidentRule::default());
             for advisory in advisories {
                 tracing::warn!(mic = advisory.mic, "{}", advisory.message);
             }
@@ -3418,16 +3456,18 @@ impl MictraceApp {
 
     /// `Command::MarkFault` (spec/03 §3.3, spec/04 §4.8): creates a real
     /// `MarkedEvent` via the existing creation path (replay-ring feature
-    /// sampling + mic resolution at mark time), broadcasting
-    /// `MarkedEventAdded`. `note`'s operator-typed text has nowhere to
-    /// persist yet (spec/04 §4.8's `note: Option<NotebookEntryId>` — the
-    /// `Notebook` entity itself lands M5.11) so it's dropped here, matching
-    /// this command's own field being "there for M5" per the design note.
-    /// A sampling failure (selection aged out of the replay window) drops
-    /// the mark with a warning rather than creating an empty one; a
-    /// `Server`-origin failure also surfaces in `export_status` so the
-    /// operator sees why nothing appeared, mirroring this codebase's
-    /// pre-M4.5 local-only error feedback.
+    /// sampling + mic resolution at mark time — against a fresh channel ->
+    /// `MicAssetId` snapshot read off `self.channels` right here, M5.8;
+    /// `apply_mark_fault`'s own doc comment on why this used to be an empty
+    /// map), broadcasting `MarkedEventAdded`. `note`'s operator-typed text
+    /// has nowhere to persist yet (spec/04 §4.8's `note:
+    /// Option<NotebookEntryId>` — the `Notebook` entity itself lands M5.11)
+    /// so it's dropped here, matching this command's own field being "there
+    /// for M5" per the design note. A sampling failure (selection aged out
+    /// of the replay window) drops the mark with a warning rather than
+    /// creating an empty one; a `Server`-origin failure also surfaces in
+    /// `export_status` so the operator sees why nothing appeared, mirroring
+    /// this codebase's pre-M4.5 local-only error feedback.
     fn dispatch_mark_fault(
         &mut self,
         origin: CommandOrigin,
@@ -3439,6 +3479,13 @@ impl MictraceApp {
         let actor = self.command_actor_name(origin);
         let core_class = class.and_then(mictrace_core::wire::fault_class_from_proto);
         let sample_range: Range<u64> = range.into();
+        let mic_links: HashMap<mictrace_proto::ChannelId, MicAssetId> = self
+            .channels
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter_map(|c| c.mic_link.map(|mic| (c.id, mic)))
+            .collect();
         let Some(session) = &mut self.audio else {
             return;
         };
@@ -3452,6 +3499,7 @@ impl MictraceApp {
             sample_range,
             core_class,
             actor,
+            &mic_links,
         ) {
             Ok(event) => {
                 broadcast_delta_via_network(
@@ -4501,6 +4549,14 @@ impl MictraceApp {
                 self.show_connect_window = false;
                 return;
             }
+            UiCommand::OpenMicHistory(asset) => {
+                self.mic_history_open = Some(asset);
+                return;
+            }
+            UiCommand::CloseMicHistory => {
+                self.mic_history_open = None;
+                return;
+            }
             // Closing a scrub window leaves the shared transport wherever it
             // was mid-scrub (spec/05 §5.4: one replay cursor for every
             // listener) — without snapping back to LIVE here, audio would
@@ -4585,7 +4641,9 @@ impl MictraceApp {
             | UiCommand::CloseWaveformWindow(_)
             | UiCommand::ResetDiagnosticsCounters
             | UiCommand::ToggleSoloMode
-            | UiCommand::ClearAllSolos => {}
+            | UiCommand::ClearAllSolos
+            | UiCommand::OpenMicHistory(_)
+            | UiCommand::CloseMicHistory => {}
         }
     }
 
@@ -5673,6 +5731,15 @@ impl MictraceApp {
             let pending_range_export = self.pending_range_export.clone();
             let pending_server_commands = self.pending_server_commands.clone();
             let timeline_drag = self.timeline_drag.clone();
+            // The Timeline header's mic-asset chip (spec/05 §5.3, M5.8) reads
+            // and writes `mic_link`/`MicInventory` live from inside the
+            // closure below, the same "clone the `Arc` in, lock fresh each
+            // frame" shape `patch_editor.rs`'s viewport already uses for its
+            // own direct (not-wire-synced) mutations — see
+            // `crate::mic_asset_view`'s doc comment for why this is a direct
+            // mutation rather than a queued `Command`.
+            let channels_for_chip = self.channels.clone();
+            let mic_inventory_for_chip = self.mic_inventory.clone();
             let replay_store = replay_store.clone();
             let export_status = export_status.clone();
             let title = name.clone();
@@ -5747,6 +5814,73 @@ impl MictraceApp {
                     ctx.request_repaint_after(Duration::from_millis(66));
                     egui::CentralPanel::default().show(ui, |ui| {
                         ui.heading(&title);
+
+                        // Timeline drag-select/mark-form state (M3.13),
+                        // read once as an owned clone and released
+                        // immediately — see this fn's doc comment on why
+                        // the mutex isn't held across the rest of this
+                        // closure. Loaded here (rather than right before
+                        // the drag-select toolbar, M3.13's original spot)
+                        // since the mic-asset chip below also needs its
+                        // `mic_link_form` sub-state.
+                        let mut state: TimelineDragState = {
+                            let mut map = timeline_drag.lock().unwrap_or_else(|p| p.into_inner());
+                            map.entry(channel).or_default().clone()
+                        };
+
+                        // Mic-asset chip (spec/05 §5.3, M5.8): reads
+                        // `mic_link`/`MicInventory` fresh each frame (a mid-
+                        // show swap from another operator's click, or this
+                        // very click, must show up immediately) rather than
+                        // a value captured before entering this closure.
+                        {
+                            let mic_link = channels_for_chip
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .iter()
+                                .find(|c| c.id == channel_id)
+                                .and_then(|c| c.mic_link);
+                            let outcome = {
+                                let inventory = mic_inventory_for_chip
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner());
+                                mic_asset_view::show_chip(
+                                    ui,
+                                    &inventory,
+                                    mic_link,
+                                    &mut state.mic_link_form,
+                                )
+                            };
+                            if let Some(asset) = outcome.open_history {
+                                pending
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .push(UiCommand::OpenMicHistory(asset));
+                            }
+                            if let Some(action) = outcome.action {
+                                let mut channels_guard = channels_for_chip
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner());
+                                let mut inventory_guard = mic_inventory_for_chip
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner());
+                                if let Some(note) = apply_mic_link_action(
+                                    &mut channels_guard,
+                                    &mut inventory_guard,
+                                    channel_id,
+                                    action,
+                                ) {
+                                    tracing::info!(
+                                        channel = u32::from(channel_id),
+                                        "{note}"
+                                    );
+                                }
+                                drop(channels_guard);
+                                drop(inventory_guard);
+                                ctx.request_repaint_of(egui::ViewportId::ROOT);
+                            }
+                        }
+
                         ui.horizontal(|ui| {
                             ui.colored_label(readout_color, &readout);
                             ui.small("keys: L = LIVE, R = back 10 s, P = play/pause");
@@ -5833,15 +5967,6 @@ impl MictraceApp {
                                 ui.small(status);
                             }
                         });
-
-                        // Timeline drag-select/mark-form state (M3.13): read
-                        // once as an owned clone, released immediately —
-                        // see this fn's doc comment on why the mutex isn't
-                        // held across the rest of this closure.
-                        let mut state: TimelineDragState = {
-                            let mut map = timeline_drag.lock().unwrap_or_else(|p| p.into_inner());
-                            map.entry(channel).or_default().clone()
-                        };
 
                         // Drag-select toolbar (spec/05 §5.3: "export range
                         // to WAV or Mark as fault"), shown only once a
@@ -6420,7 +6545,12 @@ impl MictraceApp {
     /// deny toasts on refusal are `client_deny_toast`'s job, unchanged.
     /// **Export is hidden in client mode** (spec/05 §5.3: pulled via
     /// `Command::RequestReplay` and written locally, TODO M4.15) — this is
-    /// the doc-marked insertion point that button lands at.
+    /// the doc-marked insertion point that button lands at. **The mic-asset
+    /// chip is hidden in client mode too** (spec/05 §5.3, M5.8): `mic_link`/
+    /// `MicInventory` aren't wire-synced (`crate::mic_asset_view`'s own doc
+    /// comment), so a client has no way to know a channel's mic link at
+    /// all — this function never calls into that module, same scope-cut
+    /// shape as the Export button just above.
     fn show_network_waveform_window(&mut self, ctx: &egui::Context) {
         // Feeds the Timeline RF lane's in-app history ring every frame this
         // is called, regardless of whether a Timeline window is even open —
@@ -8206,6 +8336,111 @@ impl eframe::App for MictraceApp {
         // channel's window replaces it rather than stacking another one.
         self.show_waveform_windows(&ctx);
 
+        // Mic-asset history view (spec/05 §5.3, M5.8) — opened by clicking
+        // the Timeline header's chip (`mic_asset_view::show_chip`). Server-
+        // mode only: nothing in client mode ever sets `mic_history_open`
+        // (`show_network_waveform_window`'s own doc comment on why the chip
+        // that opens this is hidden there).
+        if let Some(asset_id) = self.mic_history_open {
+            let asset: Option<MicAsset> = self
+                .mic_inventory
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(asset_id)
+                .cloned();
+            match asset {
+                Some(asset) => {
+                    let today = Date::today();
+                    let incidents = self
+                        .audio
+                        .as_ref()
+                        .map(|session| {
+                            mic_asset_view::asset_incidents(&session.marked_events, asset_id)
+                        })
+                        .unwrap_or_default();
+                    let marked_dates = self
+                        .audio
+                        .as_ref()
+                        .map(|session| {
+                            mic_asset_view::resolve_incident_dates(
+                                &session.marked_events,
+                                asset_id,
+                                today,
+                            )
+                        })
+                        .unwrap_or_default();
+                    let advisories = evaluate_maintenance_advisories(
+                        &asset,
+                        &marked_dates,
+                        IncidentRule::default(),
+                    );
+                    let channel_names: HashMap<u16, String> = self
+                        .channels
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .iter()
+                        .map(|c| (c.id, c.name.clone()))
+                        .collect();
+                    let pending = self.pending_ui_commands.clone();
+                    let window_sizes = self.window_sizes.clone();
+                    let initial_size = window_sizes
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .mic_history;
+                    ctx.show_viewport_deferred(
+                        egui::ViewportId::from_hash_of(("mic-history", asset_id)),
+                        egui::ViewportBuilder::default()
+                            .with_title(format!("{} — mic history", asset.label))
+                            .with_inner_size(initial_size),
+                        move |ui, _class| {
+                            let ctx = ui.ctx().clone();
+                            if let Some(rect) = ctx.input(|i| i.viewport().inner_rect) {
+                                window_sizes
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .mic_history = rect.size();
+                            }
+                            // The OS close button only requests this
+                            // viewport close; it doesn't touch
+                            // `mic_history_open`, so without this the
+                            // viewport would just get recreated next frame.
+                            // Queued like every other click here since the
+                            // closure can't call `&mut self` methods
+                            // directly.
+                            if ctx.input(|i| i.viewport().close_requested()) {
+                                pending
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .push(UiCommand::CloseMicHistory);
+                                ctx.request_repaint_of(egui::ViewportId::ROOT);
+                            }
+                            egui::CentralPanel::default().show(ui, |ui| {
+                                mic_asset_view::show_history(
+                                    ui,
+                                    &asset,
+                                    &incidents,
+                                    &advisories,
+                                    |channel| {
+                                        channel_names
+                                            .get(&channel)
+                                            .cloned()
+                                            .unwrap_or_else(|| format!("Ch {}", channel + 1))
+                                    },
+                                );
+                            });
+                        },
+                    );
+                }
+                None => {
+                    // Deleted out from under an open view (no delete UI
+                    // exists yet, but this stays total rather than
+                    // assuming) — nothing to show; clear the flag so this
+                    // doesn't retry every frame.
+                    self.mic_history_open = None;
+                }
+            }
+        }
+
         if self.show_about {
             let pending = self.pending_ui_commands.clone();
             ctx.show_viewport_deferred(
@@ -9606,6 +9841,7 @@ mod tests {
             0..1_000,
             Some(mictrace_core::marked_events::FaultClass::Moisture),
             "tech1".to_string(),
+            &HashMap::new(),
         )
         .expect("a covered range must sample successfully");
 
@@ -9619,6 +9855,39 @@ mod tests {
         );
         assert_eq!(marked_events[0].author, "tech1");
         assert!(!marked_events[0].features.samples.is_empty());
+    }
+
+    /// M5.8's fix: before this, `dispatch_mark_fault` always passed an empty
+    /// map, so `MarkedEvent::mic` was silently `None` forever regardless of
+    /// the channel's actual `mic_link` — which would have made the mic-asset
+    /// history view's incident list (spec/05 §5.3) permanently empty. Pins
+    /// that `apply_mark_fault` now actually resolves `mic` from whatever
+    /// snapshot it's handed.
+    #[test]
+    fn apply_mark_fault_resolves_mic_from_the_supplied_link_snapshot() {
+        let (mut writer, handle) = ReplayWriter::create_with_capacity(48_000, 1_000)
+            .unwrap_or_else(|e| panic!("create ring: {e}"));
+        writer.append(&[0.5_f32; 1_000]);
+        let store = ReplayStore(vec![Some(handle)]);
+        let mut marked_events = Vec::new();
+        let mut next_id = 1u64;
+        let mut mic_links = HashMap::new();
+        mic_links.insert(0u16, 7u32);
+
+        let event = apply_mark_fault(
+            &store,
+            &mut marked_events,
+            &mut next_id,
+            500,
+            0,
+            0..1_000,
+            None,
+            "tech1".to_string(),
+            &mic_links,
+        )
+        .expect("a covered range must sample successfully");
+
+        assert_eq!(event.mic, Some(7));
     }
 
     #[test]
@@ -9636,11 +9905,112 @@ mod tests {
             0..100,
             None,
             "tech1".to_string(),
+            &HashMap::new(),
         );
 
         assert!(result.is_err());
         assert!(marked_events.is_empty());
         assert_eq!(next_id, 1, "the counter must not advance on failure");
+    }
+
+    // --- apply_mic_link_action (spec/04 §4.7, spec/05 §5.3, M5.8) ---
+
+    #[test]
+    fn apply_mic_link_action_links_an_unlinked_channel_to_an_existing_asset() {
+        let mut channels = vec![ChannelEntry {
+            id: 1,
+            name: "Lav 12".into(),
+            mic_link: None,
+        }];
+        let mut inventory = MicInventory::default();
+        let id = inventory.add("H-14", "DPA 4061");
+
+        let note = apply_mic_link_action(&mut channels, &mut inventory, 1, MicLinkAction::Link(id))
+            .expect("channel 1 exists");
+
+        assert_eq!(channels[0].mic_link, Some(id));
+        assert!(note.contains("linked to H-14"), "note was: {note}");
+    }
+
+    #[test]
+    fn apply_mic_link_action_unlink_clears_the_field_and_notes_it() {
+        let mut inventory = MicInventory::default();
+        let id = inventory.add("H-14", "DPA 4061");
+        let mut channels = vec![ChannelEntry {
+            id: 1,
+            name: "Lav 12".into(),
+            mic_link: Some(id),
+        }];
+
+        let note = apply_mic_link_action(&mut channels, &mut inventory, 1, MicLinkAction::Unlink)
+            .expect("channel 1 exists");
+
+        assert_eq!(channels[0].mic_link, None);
+        assert!(note.contains("unlinked"), "note was: {note}");
+    }
+
+    #[test]
+    fn apply_mic_link_action_create_and_link_adds_a_fresh_asset() {
+        let mut channels = vec![ChannelEntry {
+            id: 1,
+            name: "Lav 12".into(),
+            mic_link: None,
+        }];
+        let mut inventory = MicInventory::default();
+
+        let note = apply_mic_link_action(
+            &mut channels,
+            &mut inventory,
+            1,
+            MicLinkAction::CreateAndLink {
+                label: "H-99".into(),
+                kind: "Sanken COS-11".into(),
+            },
+        )
+        .expect("channel 1 exists");
+
+        let linked_id = channels[0]
+            .mic_link
+            .expect("must have linked the new asset");
+        assert_eq!(inventory.get(linked_id).unwrap().label, "H-99");
+        assert_eq!(inventory.get(linked_id).unwrap().kind, "Sanken COS-11");
+        assert!(note.contains("linked to H-99"), "note was: {note}");
+    }
+
+    #[test]
+    fn apply_mic_link_action_swap_notes_the_transition_between_two_linked_assets() {
+        let mut inventory = MicInventory::default();
+        let old_id = inventory.add("H-14", "DPA 4061");
+        let new_id = inventory.add("H-15", "DPA 4061");
+        let mut channels = vec![ChannelEntry {
+            id: 1,
+            name: "Lav 12".into(),
+            mic_link: Some(old_id),
+        }];
+
+        let note = apply_mic_link_action(
+            &mut channels,
+            &mut inventory,
+            1,
+            MicLinkAction::Link(new_id),
+        )
+        .expect("channel 1 exists");
+
+        assert_eq!(channels[0].mic_link, Some(new_id));
+        assert!(
+            note.contains("swapped from H-14 to H-15"),
+            "note was: {note}"
+        );
+    }
+
+    #[test]
+    fn apply_mic_link_action_returns_none_for_an_unknown_channel() {
+        let mut channels: Vec<ChannelEntry> = Vec::new();
+        let mut inventory = MicInventory::default();
+        assert!(
+            apply_mic_link_action(&mut channels, &mut inventory, 1, MicLinkAction::Unlink)
+                .is_none()
+        );
     }
 
     /// The alerts panel's Ack/Dismiss/"Ack all" click handlers construct

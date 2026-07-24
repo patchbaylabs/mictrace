@@ -75,6 +75,20 @@ pub enum UiCommand {
     /// Closes the Connect window (spec/03 §3.1, TODO M4.4). Not key-bound —
     /// same `close_requested` path as `ClosePatchEditor`.
     CloseConnectWindow,
+    /// Opens the mic-asset history view (spec/05 §5.3, M5.8) for the given
+    /// asset — produced by clicking the Timeline header's mic-asset chip.
+    /// Not key-bound. The deferred-viewport closure that owns the chip can't
+    /// flip `MictraceApp::mic_history_open` on `self` directly (the same
+    /// constraint every other queued-here click works around), so this just
+    /// carries the id across that boundary. Payload is a plain `u32` rather
+    /// than `mictrace_core::mic_inventory::MicAssetId` so `keymap.rs` (like
+    /// `SoloChannel(u32)`'s identical `ChannelId`-as-raw-`u32` choice above)
+    /// doesn't need a `mictrace-core` import for one type alias — the two
+    /// are the same primitive.
+    OpenMicHistory(u32),
+    /// Closes the mic-asset history viewport. Not key-bound — same
+    /// `close_requested` path as `ClosePatchEditor`.
+    CloseMicHistory,
 }
 
 /// Maps a key press to a `UiCommand`, or `None` if this key isn't bound.

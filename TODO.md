@@ -1623,8 +1623,20 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       those tick fields wire as None (accumulator paths unit-tested);
       marked-incident calendar dates await a date-carrying integration;
       `mic_link` not yet wire-synced (M5.8 UI territory).)_
-- [ ] **M5.8** Mic-asset chip + history view (trends, incidents, advisories) in the
+- [x] (2026-07-24) **M5.8** Mic-asset chip + history view (trends, incidents, advisories) in the
       Timeline header (05 §5.3)
+      _(`mic_asset_view.rs`: pure trend/incident/label helpers (12 tests)
+      under thin egui painting; chip in the Timeline header opens a deferred-
+      viewport history view (per-stat trend polylines across shows, marked-
+      incident list, advisories via `evaluate_maintenance_advisories` on
+      open). Link/create/unlink mutate local state directly per the patch-
+      editor precedent — `mic_link`/inventory aren't wire-synced, so the
+      whole surface is server-mode-only (documented, same shape as "Export
+      hidden in client mode"). Also fixed a latent M5.7 bug: `apply_mark_
+      fault` resolved `MarkedEvent::mic` against an always-empty map, which
+      would have kept incident lists permanently empty; marked-incident
+      dates now stamp `Date::today()` at finalize (documented v1 anchor).
+      Swap auto-notes remain a tracing hook until M5.11's Notebook.)_
 - [ ] **M5.9** Groups + colors + drag reorder; snapshots (per-group member state,
       atomic recall + auto note) (04 §4.4)
 - [ ] **M5.10** Mic check mode: tri-state cards, progress, group reset, keyboard,
