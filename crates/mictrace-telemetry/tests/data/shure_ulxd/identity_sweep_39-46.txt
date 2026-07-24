@@ -1,0 +1,55 @@
+### 10.249.2.39
+< REP DEVICE_ID {ULXD4Q  } >
+< REP MODEL {ULXD4Q                          } >
+< REP FW_VER {2.8.6.0                 } >
+< REP NA_DEVICE_NAME {Y005-ULXD1-4                   } >
+< REP ERR >
+
+### 10.249.2.40
+< REP DEVICE_ID {ULXD4Q  } >
+< REP MODEL {ULXD4Q                          } >
+< REP FW_VER {2.8.6.0                 } >
+< REP NA_DEVICE_NAME {Y006-ULXD5-8                   } >
+< REP ERR >
+
+### 10.249.2.41
+< REP DEVICE_ID {ULXD4Q  } >
+< REP MODEL {ULXD4Q                          } >
+< REP FW_VER {2.8.6.0                 } >
+< REP NA_DEVICE_NAME {Y007-ULXD9-12                  } >
+< REP ERR >
+
+### 10.249.2.42
+< REP DEVICE_ID {ULXD4Q  } >
+< REP MODEL {ULXD4Q                          } >
+< REP FW_VER {2.8.6.0                 } >
+< REP NA_DEVICE_NAME {Y008-ULXD13-16                 } >
+< REP ERR >
+
+### 10.249.2.43
+< REP DEVICE_ID {ULXD4Q  } >
+< REP MODEL {ULXD4Q                          } >
+< REP FW_VER {2.8.6.0                 } >
+< REP NA_DEVICE_NAME {Y009-ULXD17-20                 } >
+< REP ERR >
+
+### 10.249.2.44
+< REP DEVICE_ID {ULXD4Q  } >
+< REP MODEL {ULXD4Q                          } >
+< REP FW_VER {2.8.6.0                 } >
+< REP NA_DEVICE_NAME {Y010-ULXD21-24                 } >
+< REP ERR >
+
+### 10.249.2.45
+< REP DEVICE_ID {ULXD4Q  } >
+< REP MODEL {ULXD4Q                          } >
+< REP FW_VER {2.8.7.0                 } >
+< REP NA_DEVICE_NAME {Y011-ULXD25-28                 } >
+< REP ERR >
+
+### 10.249.2.46
+< REP DEVICE_ID {ULXD4D  } >
+< REP MODEL {ULXD4D                          } >
+< REP FW_VER {2.8.6.0                 } >
+< REP NA_DEVICE_NAME {Y013-ULXD29-30                 } >
+< REP ERR >
