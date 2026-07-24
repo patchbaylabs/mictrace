@@ -740,12 +740,12 @@ mod tests {
     fn import_bundle_round_trips_through_the_fixture_gate_reader() {
         let root = temp_dir("import-round-trip");
         let samples: Vec<i16> = (0..48_000).map(|i| ((i % 2000) - 1000) as i16).collect();
-        let bundle = build_bundle(Stream::A, Some("loose-capsule"), Some(samples.clone()));
+        let bundle = build_bundle(Stream::A, Some("loose-housing"), Some(samples.clone()));
         import_bundle(&root, &bundle, "test.mtfixture").unwrap();
 
         let corpus = mictrace_engine::fixture_gate::load_corpus(&root).unwrap();
         assert_eq!(corpus.len(), 1);
-        assert_eq!(corpus[0].fixture.class, "loose-capsule");
+        assert_eq!(corpus[0].fixture.class, "loose-housing");
         assert_eq!(corpus[0].sample_rate, 48_000);
         assert_eq!(corpus[0].samples.len(), samples.len());
     }
