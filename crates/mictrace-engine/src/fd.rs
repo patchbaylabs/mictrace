@@ -1840,10 +1840,9 @@ mod tests {
         );
 
         let mut moderate = FdChannel::new(0, SR);
-        // The moderate channel's "ordinary" level *is* its everyday speech
-        // here -- no separate loud passage in this scenario, so its own
-        // history settles at moderate_ordinary_amp throughout.
-        settle_quiet_phase(&mut moderate, moderate_ordinary_amp, 20);
+        settle_quiet_phase(&mut moderate, SETTLE_QUIET_AMP, 20);
+        let moderate_seed = vec![moderate_ordinary_amp; RATTLE_BLOCK_LEN];
+        moderate.process_block(&moderate_seed, None);
         let moderate_clean = vec![moderate_ordinary_amp; RATTLE_BLOCK_LEN];
         let moderate_frame = moderate.process_block(&moderate_clean, None);
         assert_eq!(
