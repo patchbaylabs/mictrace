@@ -720,6 +720,141 @@ impl LtcFrame {
     }
 }
 
+/// One receiver channel's periodic telemetry reading (spec/04 §4.5,
+/// `mictrace_telemetry::TelemetrySample`'s wire mirror, TODO M5.4) — one per
+/// receiver channel per poll tick; [`crate::Event::Telemetry`]'s payload is
+/// a `Vec` of these. `channel` is the server-resolved binding against the
+/// live [`ReceiverBindingEntry`] table — `None` for an unbound receiver
+/// channel, still sent so the binding UI's live probe can show every
+/// discovered receiver channel, bound or not.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct TelemetryUpdate {
+    pub source_id: String,
+    pub rx_channel: u16,
+    pub channel: Option<ChannelId>,
+    /// Battery level, percent (0-100), normalized across protocols.
+    pub battery: Option<u8>,
+    /// RF antenna A signal strength, dBm.
+    pub rf_a_dbm: Option<i16>,
+    /// RF antenna B signal strength, dBm.
+    pub rf_b_dbm: Option<i16>,
+    /// Audio/RF quality, normalized to 0-5 across protocols.
+    pub quality: Option<u8>,
+    pub carrier: bool,
+}
+
+impl TelemetryUpdate {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        source_id: String,
+        rx_channel: u16,
+        channel: Option<ChannelId>,
+        battery: Option<u8>,
+        rf_a_dbm: Option<i16>,
+        rf_b_dbm: Option<i16>,
+        quality: Option<u8>,
+        carrier: bool,
+    ) -> Self {
+        Self {
+            source_id,
+            rx_channel,
+            channel,
+            battery,
+            rf_a_dbm,
+            rf_b_dbm,
+            quality,
+            carrier,
+        }
+    }
+}
+
+/// One binding-table row inside a [`StateSnapshot`]/
+/// [`crate::delta::DeltaPayload::TelemetryConfigChanged`] — which logical
+/// channel a receiver channel feeds (spec/04 §4.5's binding UI, TODO M5.4).
+/// Mirrors [`PatchEntry`]'s own "small, stable, no `#[non_exhaustive]`"
+/// shape: plain construction ergonomics matter more than forward-compat
+/// here, and a real shape change is a `PROTO_VER` bump either way.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReceiverBindingEntry {
+    pub channel: ChannelId,
+    pub source_id: String,
+    pub rx_channel: u16,
+}
+
+/// Which Shure receiver family a [`TelemetrySourceKind::ShureSlp`] source
+/// talks to — mirrors `mictrace_telemetry::shure_slp::SlpFamily`
+/// variant-for-variant. Spelled out here rather than imported:
+/// `mictrace-telemetry` is a heavier, GPL-licensed crate this dependency-
+/// light, dual-licensed leaf crate must never depend on (AGENTS.md's
+/// dependency direction, `telemetry ← server` only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum ShureSlpFamily {
+    /// ULX-D / QLX-D.
+    UlxQlx,
+    /// Axient Digital.
+    Ad,
+    /// SLX-D.
+    Slx,
+}
+
+/// Which Sennheiser SSC address tree a [`TelemetrySourceKind::SennheiserSsc`]
+/// source talks to — mirrors `mictrace_telemetry::sennheiser_ssc::SscFamily`
+/// variant-for-variant, same "can't import that crate" rationale as
+/// [`ShureSlpFamily`]'s own doc comment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum SennheiserSscFamily {
+    /// EW-DX (e.g. EW-DX EM 2).
+    EwDx,
+    /// Digital 6000 (e.g. EM 6000).
+    Digital6000,
+}
+
+/// A configured telemetry source's protocol + connection details (spec/04
+/// §4.5/§4.6, spec/05 §5.9's binding UI "add/edit receiver sources (type,
+/// IP)", TODO M5.4).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum TelemetrySourceKind {
+    /// The deterministic dev/demo source (`mictrace_telemetry::mock`).
+    MockDemo { channels: u16 },
+    ShureSlp {
+        host: String,
+        port: u16,
+        family: ShureSlpFamily,
+        channels: u16,
+    },
+    SennheiserSsc {
+        host: String,
+        port: u16,
+        family: SennheiserSscFamily,
+        channels: u16,
+    },
+}
+
+/// One configured telemetry source inside a [`StateSnapshot`]/
+/// [`crate::delta::DeltaPayload::TelemetryConfigChanged`] — the wire mirror
+/// of `mictrace_core::telemetry_cfg::TelemetrySourceConfig` (TODO M5.4).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct TelemetrySourceEntry {
+    pub source_id: String,
+    pub label: String,
+    pub kind: TelemetrySourceKind,
+}
+
+impl TelemetrySourceEntry {
+    pub fn new(source_id: String, label: String, kind: TelemetrySourceKind) -> Self {
+        Self {
+            source_id,
+            label,
+            kind,
+        }
+    }
+}
+
 /// `Event::Welcome`'s payload — the v1 slice of spec/04's `Project` a
 /// client can actually render today. Scoped to what exists in
 /// `mictrace-core` right now (channels/patch entries, alerts, marked
@@ -737,20 +872,32 @@ pub struct StateSnapshot {
     /// snapshot state a fresh client needs to render.
     pub alerts: Vec<AlertEvent>,
     pub marked_events: Vec<MarkedEvent>,
+    /// Every configured telemetry source (spec/04 §4.5/§4.6, TODO M5.4) —
+    /// so a late-joining client's binding UI has the full source list
+    /// without waiting for a `DeltaPayload::TelemetryConfigChanged`.
+    pub telemetry_sources: Vec<TelemetrySourceEntry>,
+    /// The whole receiver-binding table (spec/04 §4.5, TODO M5.4), same
+    /// "ships in the snapshot too" reasoning as `telemetry_sources`.
+    pub bindings: Vec<ReceiverBindingEntry>,
 }
 
 impl StateSnapshot {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         channels: Vec<ChannelSnapshot>,
         patch: Vec<PatchEntry>,
         alerts: Vec<AlertEvent>,
         marked_events: Vec<MarkedEvent>,
+        telemetry_sources: Vec<TelemetrySourceEntry>,
+        bindings: Vec<ReceiverBindingEntry>,
     ) -> Self {
         Self {
             channels,
             patch,
             alerts,
             marked_events,
+            telemetry_sources,
+            bindings,
         }
     }
 }
@@ -975,7 +1122,68 @@ mod tests {
                 at: 60_000,
                 note: Some(123),
             }],
+            telemetry_sources: vec![TelemetrySourceEntry::new(
+                "mock:demo".into(),
+                "Demo receiver".into(),
+                TelemetrySourceKind::MockDemo { channels: 4 },
+            )],
+            bindings: vec![ReceiverBindingEntry {
+                channel: 3,
+                source_id: "mock:demo".into(),
+                rx_channel: 0,
+            }],
         };
         assert_eq!(round_trip(&snapshot), snapshot);
+    }
+
+    #[test]
+    fn telemetry_update_round_trips_with_every_field_populated_and_all_none() {
+        let full = TelemetryUpdate::new(
+            "shure-slp:10.0.0.5:2202".into(),
+            1,
+            Some(4),
+            Some(80),
+            Some(-45),
+            Some(-48),
+            Some(5),
+            true,
+        );
+        assert_eq!(round_trip(&full), full);
+
+        let unbound =
+            TelemetryUpdate::new("mock:demo".into(), 0, None, None, None, None, None, false);
+        assert_eq!(round_trip(&unbound), unbound);
+    }
+
+    #[test]
+    fn receiver_binding_entry_round_trips() {
+        let entry = ReceiverBindingEntry {
+            channel: 7,
+            source_id: "mock:demo".into(),
+            rx_channel: 2,
+        };
+        assert_eq!(round_trip(&entry), entry);
+    }
+
+    #[test]
+    fn telemetry_source_entry_round_trips_every_kind() {
+        for kind in [
+            TelemetrySourceKind::MockDemo { channels: 8 },
+            TelemetrySourceKind::ShureSlp {
+                host: "10.0.0.5".into(),
+                port: 2202,
+                family: ShureSlpFamily::UlxQlx,
+                channels: 4,
+            },
+            TelemetrySourceKind::SennheiserSsc {
+                host: "10.0.0.6".into(),
+                port: 45,
+                family: SennheiserSscFamily::EwDx,
+                channels: 2,
+            },
+        ] {
+            let entry = TelemetrySourceEntry::new("src-1".into(), "Rack A".into(), kind);
+            assert_eq!(round_trip(&entry), entry);
+        }
     }
 }

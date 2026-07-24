@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::marked_events::MarkedEvent;
 use crate::patch::Patch;
+use crate::telemetry_cfg::{BindingTable, TelemetrySourceConfig};
 
 /// Full `Channel` entity (actor, receiver/mic links, alert overrides, ...)
 /// lands with M3-M5; M1 only needs enough to patch and label a channel.
@@ -29,6 +30,14 @@ pub struct Project {
     /// in the project file (M3.10).
     #[serde(default)]
     pub marked_events: Vec<MarkedEvent>,
+    /// Configured wireless-receiver telemetry sources (spec/04 §4.5/§4.6,
+    /// TODO M5.4) — persisted like everything else in the project file.
+    #[serde(default)]
+    pub telemetry_sources: Vec<TelemetrySourceConfig>,
+    /// The channel <-> receiver-channel binding table (spec/04 §4.5, TODO
+    /// M5.4).
+    #[serde(default)]
+    pub bindings: BindingTable,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -198,15 +207,22 @@ mod tests {
         let _ = fs::remove_file(backup_path(&path));
     }
 
-    /// A project file saved before M3.10 (no `marked_events` key) must
-    /// still load — new optional fields default rather than breaking old
-    /// saves.
+    /// A project file saved before M3.10 (no `marked_events` key) — and, as
+    /// of M5.4, before `telemetry_sources`/`bindings` existed either — must
+    /// still load: every field added since v1's original JSON shape is
+    /// `#[serde(default)]`, so an old save with none of them present still
+    /// loads with empty/default values rather than failing to parse.
     #[test]
     fn project_file_without_marked_events_field_loads_with_empty_vec() {
         let path = temp_path("legacy-no-marked-events.mictrace");
         fs::write(&path, r#"{"patch":{"entries":[]},"channels":[]}"#).expect("write legacy json");
         let loaded = Project::load(&path).expect("load");
         assert_eq!(loaded.marked_events, Vec::new());
+        assert_eq!(loaded.telemetry_sources, Vec::new());
+        assert_eq!(
+            loaded.bindings,
+            crate::telemetry_cfg::BindingTable::default()
+        );
         let _ = fs::remove_file(&path);
     }
 

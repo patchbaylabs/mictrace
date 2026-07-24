@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::ProtoError;
 use crate::types::{
     ChannelId, ChannelPatch, CheckState, ClientKind, FaultClass, ListenSelection, NoteTarget,
-    SnapshotId, TimeRange, TransportCommand,
+    SnapshotId, TelemetrySourceEntry, TimeRange, TransportCommand,
 };
 use crate::AlertId;
 
@@ -85,6 +85,28 @@ pub enum Command {
     /// [`Pair`]'s doc comment explains above — no `PROTO_VER` bump, existing
     /// variant discriminants and golden bytes are untouched.
     Transport(TransportCommand),
+    /// Binds (or unbinds, if `binding` is `None`) `channel` to a receiver
+    /// channel (spec/04 §4.5's binding UI, TODO M5.4). Permission-gated
+    /// (`edit`, spec/03 §3.6 — same tier as `EditChannel`/patch edits: both
+    /// are administrative configuration, not the moment-to-moment
+    /// `mark`-level actions). Appended at the end of the enum for the same
+    /// in-place-v1-amendment reason [`Pair`]'s doc comment explains above —
+    /// no `PROTO_VER` bump, existing variant discriminants and golden bytes
+    /// are untouched.
+    SetReceiverBinding {
+        channel: ChannelId,
+        /// `Some((source_id, rx_channel))` to bind; `None` to unbind.
+        binding: Option<(String, u16)>,
+    },
+    /// Adds a new configured telemetry source, or replaces the existing one
+    /// with the same `source_id` (spec/05 §5.9's "add/edit receiver sources
+    /// (type, IP)"). Same permission tier as [`SetReceiverBinding`].
+    UpsertTelemetrySource(TelemetrySourceEntry),
+    /// Removes a configured telemetry source and every binding-table entry
+    /// referencing it. Same permission tier as [`SetReceiverBinding`].
+    RemoveTelemetrySource {
+        source_id: String,
+    },
 }
 
 impl Command {
@@ -217,5 +239,34 @@ mod tests {
         assert_round_trips(&Command::Transport(TransportCommand::JumpBack(480_000)));
         assert_round_trips(&Command::Transport(TransportCommand::JumpForward(480_000)));
         assert_round_trips(&Command::Transport(TransportCommand::TogglePlay));
+    }
+
+    #[test]
+    fn set_receiver_binding_round_trips_bind_and_unbind() {
+        assert_round_trips(&Command::SetReceiverBinding {
+            channel: 4,
+            binding: Some(("mock:demo".into(), 2)),
+        });
+        assert_round_trips(&Command::SetReceiverBinding {
+            channel: 4,
+            binding: None,
+        });
+    }
+
+    #[test]
+    fn upsert_telemetry_source_round_trips() {
+        use crate::types::TelemetrySourceKind;
+        assert_round_trips(&Command::UpsertTelemetrySource(TelemetrySourceEntry::new(
+            "mock:demo".into(),
+            "Demo receiver".into(),
+            TelemetrySourceKind::MockDemo { channels: 4 },
+        )));
+    }
+
+    #[test]
+    fn remove_telemetry_source_round_trips() {
+        assert_round_trips(&Command::RemoveTelemetrySource {
+            source_id: "mock:demo".into(),
+        });
     }
 }

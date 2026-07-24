@@ -27,6 +27,7 @@ use crate::alerts;
 use crate::marked_events;
 use crate::patch;
 use crate::project;
+use crate::telemetry_cfg;
 
 // --- AlertKind / LikelyCause / AlertStatus / AlertEvent ---------------------
 
@@ -261,18 +262,191 @@ pub fn channel_entry_from_proto(snapshot: &proto::ChannelSnapshot) -> project::C
     }
 }
 
+// --- Telemetry sources / bindings -------------------------------------------
+
+pub fn shure_slp_family_to_proto(family: telemetry_cfg::ShureSlpFamily) -> proto::ShureSlpFamily {
+    match family {
+        telemetry_cfg::ShureSlpFamily::UlxQlx => proto::ShureSlpFamily::UlxQlx,
+        telemetry_cfg::ShureSlpFamily::Ad => proto::ShureSlpFamily::Ad,
+        telemetry_cfg::ShureSlpFamily::Slx => proto::ShureSlpFamily::Slx,
+    }
+}
+
+/// The inverse of [`shure_slp_family_to_proto`]. `None` for a wire variant
+/// this build doesn't recognize, same "skip rather than guess" convention as
+/// [`fault_class_from_proto`].
+pub fn shure_slp_family_from_proto(
+    family: proto::ShureSlpFamily,
+) -> Option<telemetry_cfg::ShureSlpFamily> {
+    Some(match family {
+        proto::ShureSlpFamily::UlxQlx => telemetry_cfg::ShureSlpFamily::UlxQlx,
+        proto::ShureSlpFamily::Ad => telemetry_cfg::ShureSlpFamily::Ad,
+        proto::ShureSlpFamily::Slx => telemetry_cfg::ShureSlpFamily::Slx,
+        _ => return None,
+    })
+}
+
+pub fn sennheiser_ssc_family_to_proto(
+    family: telemetry_cfg::SennheiserSscFamily,
+) -> proto::SennheiserSscFamily {
+    match family {
+        telemetry_cfg::SennheiserSscFamily::EwDx => proto::SennheiserSscFamily::EwDx,
+        telemetry_cfg::SennheiserSscFamily::Digital6000 => proto::SennheiserSscFamily::Digital6000,
+    }
+}
+
+/// The inverse of [`sennheiser_ssc_family_to_proto`]. `None` for a wire
+/// variant this build doesn't recognize, same convention as
+/// [`shure_slp_family_from_proto`].
+pub fn sennheiser_ssc_family_from_proto(
+    family: proto::SennheiserSscFamily,
+) -> Option<telemetry_cfg::SennheiserSscFamily> {
+    Some(match family {
+        proto::SennheiserSscFamily::EwDx => telemetry_cfg::SennheiserSscFamily::EwDx,
+        proto::SennheiserSscFamily::Digital6000 => telemetry_cfg::SennheiserSscFamily::Digital6000,
+        _ => return None,
+    })
+}
+
+pub fn telemetry_source_kind_to_proto(
+    kind: &telemetry_cfg::TelemetrySourceKind,
+) -> proto::TelemetrySourceKind {
+    match kind {
+        telemetry_cfg::TelemetrySourceKind::MockDemo { channels } => {
+            proto::TelemetrySourceKind::MockDemo {
+                channels: *channels,
+            }
+        }
+        telemetry_cfg::TelemetrySourceKind::ShureSlp {
+            host,
+            port,
+            family,
+            channels,
+        } => proto::TelemetrySourceKind::ShureSlp {
+            host: host.clone(),
+            port: *port,
+            family: shure_slp_family_to_proto(*family),
+            channels: *channels,
+        },
+        telemetry_cfg::TelemetrySourceKind::SennheiserSsc {
+            host,
+            port,
+            family,
+            channels,
+        } => proto::TelemetrySourceKind::SennheiserSsc {
+            host: host.clone(),
+            port: *port,
+            family: sennheiser_ssc_family_to_proto(*family),
+            channels: *channels,
+        },
+    }
+}
+
+/// The inverse of [`telemetry_source_kind_to_proto`]. `None` for a wire
+/// variant (or family) this build doesn't recognize, same "skip rather than
+/// guess" convention as [`fault_class_from_proto`] — `proto::
+/// TelemetrySourceKind` is `#[non_exhaustive]`, so a future proto-side
+/// addition must still compile here.
+pub fn telemetry_source_kind_from_proto(
+    kind: &proto::TelemetrySourceKind,
+) -> Option<telemetry_cfg::TelemetrySourceKind> {
+    Some(match kind {
+        proto::TelemetrySourceKind::MockDemo { channels } => {
+            telemetry_cfg::TelemetrySourceKind::MockDemo {
+                channels: *channels,
+            }
+        }
+        proto::TelemetrySourceKind::ShureSlp {
+            host,
+            port,
+            family,
+            channels,
+        } => telemetry_cfg::TelemetrySourceKind::ShureSlp {
+            host: host.clone(),
+            port: *port,
+            family: shure_slp_family_from_proto(*family)?,
+            channels: *channels,
+        },
+        proto::TelemetrySourceKind::SennheiserSsc {
+            host,
+            port,
+            family,
+            channels,
+        } => telemetry_cfg::TelemetrySourceKind::SennheiserSsc {
+            host: host.clone(),
+            port: *port,
+            family: sennheiser_ssc_family_from_proto(*family)?,
+            channels: *channels,
+        },
+        _ => return None,
+    })
+}
+
+/// `mictrace_core::telemetry_cfg::TelemetrySourceConfig` -> its wire mirror.
+pub fn telemetry_source_config_to_proto(
+    config: &telemetry_cfg::TelemetrySourceConfig,
+) -> proto::TelemetrySourceEntry {
+    proto::TelemetrySourceEntry::new(
+        config.source_id.clone(),
+        config.label.clone(),
+        telemetry_source_kind_to_proto(&config.kind),
+    )
+}
+
+/// The inverse of [`telemetry_source_config_to_proto`]. `None` if `kind`
+/// doesn't decode (`telemetry_source_kind_from_proto`'s own doc comment).
+pub fn telemetry_source_config_from_proto(
+    entry: &proto::TelemetrySourceEntry,
+) -> Option<telemetry_cfg::TelemetrySourceConfig> {
+    Some(telemetry_cfg::TelemetrySourceConfig {
+        source_id: entry.source_id.clone(),
+        label: entry.label.clone(),
+        kind: telemetry_source_kind_from_proto(&entry.kind)?,
+    })
+}
+
+/// `mictrace_core::telemetry_cfg::BindingEntry` -> its wire mirror.
+pub fn binding_entry_to_proto(entry: &telemetry_cfg::BindingEntry) -> proto::ReceiverBindingEntry {
+    proto::ReceiverBindingEntry {
+        channel: entry.channel,
+        source_id: entry.source_id.clone(),
+        rx_channel: entry.rx_channel,
+    }
+}
+
+/// The inverse of [`binding_entry_to_proto`] — infallible, unlike most of
+/// this module's other `_from_proto` conversions: every field here is
+/// already a plain `String`/`u16`/[`patch::ChannelId`], nothing to fail to
+/// decode.
+pub fn binding_entry_from_proto(
+    entry: &proto::ReceiverBindingEntry,
+) -> telemetry_cfg::BindingEntry {
+    telemetry_cfg::BindingEntry {
+        channel: entry.channel,
+        source_id: entry.source_id.clone(),
+        rx_channel: entry.rx_channel,
+    }
+}
+
 // --- StateSnapshot -----------------------------------------------------------
 
 /// Assembles a wire [`proto::StateSnapshot`] from the live state, in
 /// canonical (id-sorted) order — see this module's doc comment. `alerts` is
 /// meant to be `AlertEngine::open_events()` (spec/03's `Welcome`/snapshot
 /// only ever carries not-yet-`Cleared` alerts, matching
-/// [`proto::StateSnapshot::alerts`]'s own doc comment).
+/// [`proto::StateSnapshot::alerts`]'s own doc comment). `telemetry_sources`/
+/// `bindings` are `Project::telemetry_sources`/`Project::bindings` (TODO
+/// M5.4) — canonically sorted by `source_id`/`channel` respectively, same
+/// "shuffled input, byte-identical output" guarantee every other list here
+/// gets, and folded into [`state_hash`] like everything else this function
+/// assembles.
 pub fn build_state_snapshot<'a>(
     channels: &[project::ChannelEntry],
     patch: &patch::Patch,
     alerts: impl Iterator<Item = &'a alerts::AlertEvent>,
     marked_events: &[marked_events::MarkedEvent],
+    telemetry_sources: &[telemetry_cfg::TelemetrySourceConfig],
+    bindings: &telemetry_cfg::BindingTable,
 ) -> proto::StateSnapshot {
     let mut channel_snapshots: Vec<proto::ChannelSnapshot> =
         channels.iter().map(channel_snapshot).collect();
@@ -293,11 +467,26 @@ pub fn build_state_snapshot<'a>(
         marked_events.iter().map(marked_event_to_proto).collect();
     marked_event_snapshots.sort_by_key(|e| e.id);
 
+    let mut telemetry_source_entries: Vec<proto::TelemetrySourceEntry> = telemetry_sources
+        .iter()
+        .map(telemetry_source_config_to_proto)
+        .collect();
+    telemetry_source_entries.sort_by(|a, b| a.source_id.cmp(&b.source_id));
+
+    let mut binding_entries: Vec<proto::ReceiverBindingEntry> = bindings
+        .entries()
+        .iter()
+        .map(binding_entry_to_proto)
+        .collect();
+    binding_entries.sort_by_key(|e| e.channel);
+
     proto::StateSnapshot::new(
         channel_snapshots,
         patch_entries,
         alert_snapshots,
         marked_event_snapshots,
+        telemetry_source_entries,
+        binding_entries,
     )
 }
 
@@ -545,6 +734,18 @@ mod tests {
         assert_eq!(wire.mic_check, proto::CheckState::Unchecked);
     }
 
+    /// No configured telemetry sources/bindings — the vast majority of this
+    /// module's tests don't care about them, so this pair of empty defaults
+    /// is threaded through as the last two `build_state_snapshot` args
+    /// wherever that's true; the dedicated telemetry tests below construct
+    /// real ones instead.
+    fn no_telemetry() -> (
+        Vec<telemetry_cfg::TelemetrySourceConfig>,
+        telemetry_cfg::BindingTable,
+    ) {
+        (Vec::new(), telemetry_cfg::BindingTable::default())
+    }
+
     #[test]
     fn build_state_snapshot_sorts_shuffled_channels_by_id() {
         let channels = vec![
@@ -553,7 +754,15 @@ mod tests {
             sample_channel(2, "B"),
         ];
         let patch = patch::Patch::new();
-        let snapshot = build_state_snapshot(&channels, &patch, std::iter::empty(), &[]);
+        let (sources, bindings) = no_telemetry();
+        let snapshot = build_state_snapshot(
+            &channels,
+            &patch,
+            std::iter::empty(),
+            &[],
+            &sources,
+            &bindings,
+        );
         let ids: Vec<u16> = snapshot.channels.iter().map(|c| c.id).collect();
         assert_eq!(ids, vec![1, 2, 3]);
     }
@@ -564,7 +773,9 @@ mod tests {
         patch.set(5, 0);
         patch.set(1, 1);
         patch.set(3, 2);
-        let snapshot = build_state_snapshot(&[], &patch, std::iter::empty(), &[]);
+        let (sources, bindings) = no_telemetry();
+        let snapshot =
+            build_state_snapshot(&[], &patch, std::iter::empty(), &[], &sources, &bindings);
         let inputs: Vec<u16> = snapshot.patch.iter().map(|e| e.device_input).collect();
         assert_eq!(inputs, vec![1, 3, 5]);
     }
@@ -584,7 +795,9 @@ mod tests {
         };
         let mut b = a.clone();
         b.id = 1;
-        let snapshot = build_state_snapshot(&[], &patch, [&a, &b].into_iter(), &[]);
+        let (sources, bindings) = no_telemetry();
+        let snapshot =
+            build_state_snapshot(&[], &patch, [&a, &b].into_iter(), &[], &sources, &bindings);
         let ids: Vec<u64> = snapshot.alerts.iter().map(|e| e.id).collect();
         assert_eq!(ids, vec![1, 5]);
 
@@ -608,9 +821,46 @@ mod tests {
             0,
             &HashMap::new(),
         );
-        let snapshot = build_state_snapshot(&[], &patch, std::iter::empty(), &[m1, m2]);
+        let snapshot = build_state_snapshot(
+            &[],
+            &patch,
+            std::iter::empty(),
+            &[m1, m2],
+            &sources,
+            &bindings,
+        );
         let ids: Vec<u64> = snapshot.marked_events.iter().map(|e| e.id).collect();
         assert_eq!(ids, vec![2, 9]);
+    }
+
+    #[test]
+    fn build_state_snapshot_sorts_telemetry_sources_by_id_and_bindings_by_channel() {
+        let patch = patch::Patch::new();
+        let sources = vec![
+            telemetry_cfg::TelemetrySourceConfig {
+                source_id: "shure-slp:10.0.0.5:2202".into(),
+                label: "Rack A".into(),
+                kind: telemetry_cfg::TelemetrySourceKind::MockDemo { channels: 4 },
+            },
+            telemetry_cfg::TelemetrySourceConfig {
+                source_id: "mock:demo".into(),
+                label: "Demo".into(),
+                kind: telemetry_cfg::TelemetrySourceKind::MockDemo { channels: 2 },
+            },
+        ];
+        let mut bindings = telemetry_cfg::BindingTable::new();
+        bindings.set(5, "mock:demo", 0);
+        bindings.set(1, "mock:demo", 1);
+        let snapshot =
+            build_state_snapshot(&[], &patch, std::iter::empty(), &[], &sources, &bindings);
+        let source_ids: Vec<&str> = snapshot
+            .telemetry_sources
+            .iter()
+            .map(|e| e.source_id.as_str())
+            .collect();
+        assert_eq!(source_ids, vec!["mock:demo", "shure-slp:10.0.0.5:2202"]);
+        let channels: Vec<u16> = snapshot.bindings.iter().map(|e| e.channel).collect();
+        assert_eq!(channels, vec![1, 5]);
     }
 
     #[test]
@@ -618,8 +868,23 @@ mod tests {
         let a_channels = vec![sample_channel(1, "A"), sample_channel(2, "B")];
         let b_channels = vec![sample_channel(2, "B"), sample_channel(1, "A")];
         let patch = patch::Patch::new();
-        let snap_a = build_state_snapshot(&a_channels, &patch, std::iter::empty(), &[]);
-        let snap_b = build_state_snapshot(&b_channels, &patch, std::iter::empty(), &[]);
+        let (sources, bindings) = no_telemetry();
+        let snap_a = build_state_snapshot(
+            &a_channels,
+            &patch,
+            std::iter::empty(),
+            &[],
+            &sources,
+            &bindings,
+        );
+        let snap_b = build_state_snapshot(
+            &b_channels,
+            &patch,
+            std::iter::empty(),
+            &[],
+            &sources,
+            &bindings,
+        );
         assert_eq!(
             postcard::to_allocvec(&snap_a).unwrap(),
             postcard::to_allocvec(&snap_b).unwrap(),
@@ -631,20 +896,37 @@ mod tests {
     #[test]
     fn state_hash_is_deterministic() {
         let patch = patch::Patch::new();
-        let snapshot =
-            build_state_snapshot(&[sample_channel(1, "A")], &patch, std::iter::empty(), &[]);
+        let (sources, bindings) = no_telemetry();
+        let snapshot = build_state_snapshot(
+            &[sample_channel(1, "A")],
+            &patch,
+            std::iter::empty(),
+            &[],
+            &sources,
+            &bindings,
+        );
         assert_eq!(state_hash(&snapshot), state_hash(&snapshot));
     }
 
     #[test]
     fn state_hash_changes_when_a_channel_name_changes() {
         let patch = patch::Patch::new();
-        let a = build_state_snapshot(&[sample_channel(1, "A")], &patch, std::iter::empty(), &[]);
+        let (sources, bindings) = no_telemetry();
+        let a = build_state_snapshot(
+            &[sample_channel(1, "A")],
+            &patch,
+            std::iter::empty(),
+            &[],
+            &sources,
+            &bindings,
+        );
         let b = build_state_snapshot(
             &[sample_channel(1, "A-renamed")],
             &patch,
             std::iter::empty(),
             &[],
+            &sources,
+            &bindings,
         );
         assert_ne!(state_hash(&a), state_hash(&b));
     }
@@ -664,23 +946,78 @@ mod tests {
         };
         let mut acked = active.clone();
         acked.status = alerts::AlertStatus::Acked { by: "x".into() };
-        let snap_active = build_state_snapshot(&[], &patch, std::iter::once(&active), &[]);
-        let snap_acked = build_state_snapshot(&[], &patch, std::iter::once(&acked), &[]);
+        let (sources, bindings) = no_telemetry();
+        let snap_active = build_state_snapshot(
+            &[],
+            &patch,
+            std::iter::once(&active),
+            &[],
+            &sources,
+            &bindings,
+        );
+        let snap_acked = build_state_snapshot(
+            &[],
+            &patch,
+            std::iter::once(&acked),
+            &[],
+            &sources,
+            &bindings,
+        );
         assert_ne!(state_hash(&snap_active), state_hash(&snap_acked));
+    }
+
+    /// Locks in the spec/03 "hash must cover them so reconnect divergence is
+    /// caught" requirement for the M5.4 binding table specifically — a
+    /// binding change with every other field held constant must still flip
+    /// the hash, exactly like a channel rename ([`state_hash_changes_when_a_
+    /// channel_name_changes`]) or an alert status change already do above.
+    #[test]
+    fn state_hash_changes_when_a_binding_changes() {
+        let patch = patch::Patch::new();
+        let sources = vec![telemetry_cfg::TelemetrySourceConfig {
+            source_id: "mock:demo".into(),
+            label: "Demo".into(),
+            kind: telemetry_cfg::TelemetrySourceKind::MockDemo { channels: 2 },
+        }];
+        let mut unbound = telemetry_cfg::BindingTable::new();
+        let mut bound = telemetry_cfg::BindingTable::new();
+        bound.set(1, "mock:demo", 0);
+
+        let snap_unbound =
+            build_state_snapshot(&[], &patch, std::iter::empty(), &[], &sources, &unbound);
+        let snap_bound =
+            build_state_snapshot(&[], &patch, std::iter::empty(), &[], &sources, &bound);
+        assert_ne!(state_hash(&snap_unbound), state_hash(&snap_bound));
+
+        // A no-op mutation (unbinding an already-unbound channel) must
+        // *not* perturb the hash -- confirms the sensitivity above is
+        // tracking real content, not incidental churn.
+        unbound.unbind(99);
+        let snap_unbound_again =
+            build_state_snapshot(&[], &patch, std::iter::empty(), &[], &sources, &unbound);
+        assert_eq!(state_hash(&snap_unbound), state_hash(&snap_unbound_again));
     }
 
     /// Golden value for a fixed tiny snapshot — changing [`state_hash`]'s
     /// truncation/byte-order is a wire-visible break (this module's doc
-    /// comment); a diff here means that happened, deliberately or not.
+    /// comment); a diff here means that happened, deliberately or not. This
+    /// value was recomputed for M5.4: adding `StateSnapshot::
+    /// telemetry_sources`/`bindings` changed every snapshot's postcard
+    /// encoding (two new, always-present fields), which is exactly the kind
+    /// of deliberate wire-shape change this golden test exists to make
+    /// visible rather than silently invisible.
     #[test]
     fn state_hash_golden_value_for_a_fixed_tiny_snapshot() {
         let patch = patch::Patch::new();
+        let (sources, bindings) = no_telemetry();
         let snapshot = build_state_snapshot(
             &[sample_channel(1, "Host")],
             &patch,
             std::iter::empty(),
             &[],
+            &sources,
+            &bindings,
         );
-        assert_eq!(state_hash(&snapshot), 0x62656687c7e5b246_u64);
+        assert_eq!(state_hash(&snapshot), 0x57098766bed5772e_u64);
     }
 }
