@@ -11,6 +11,7 @@ mod cli;
 mod connect_window;
 mod deny_toast;
 mod fd_capture_store;
+mod groups_panel;
 mod keymap;
 mod ltc_window;
 mod mic_asset_view;

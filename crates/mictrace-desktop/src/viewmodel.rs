@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
+use mictrace_core::groups::{self, Group, GroupColor};
 use mictrace_core::project::ChannelEntry;
 use mictrace_engine::decimate::{TimelinePoint, WaveformColumn};
 use mictrace_engine::meters::MeterFrame;
@@ -65,6 +66,12 @@ pub struct ChannelCardVm {
     /// Whether the bound receiver channel currently reports an RF carrier
     /// present — `None` when unbound (there is no receiver channel to ask).
     pub carrier: Option<bool>,
+    /// This channel's group color (spec/04 §4.1's "color-inherit-from-
+    /// group": a channel has no independent color, only its group's — spec/
+    /// 05 §5.2's "group color on the edge + name chip"), `None` when
+    /// ungrouped — the card paints no color edge at all, never a fake
+    /// default swatch.
+    pub group_color: Option<GroupColor>,
 }
 
 /// One channel's telemetry fields (spec/05 §5.2/§5.3, TODO M5.4), joined
@@ -105,14 +112,16 @@ pub fn join_channel_telemetry(
 
 /// Snapshots the channel grid: one card per configured channel, joined
 /// against the latest meter frame for that channel (missing meters — e.g. an
-/// unpatched channel — read as silence, never panic) and this frame's
-/// per-channel alert tint (M3.12, spec/05 §5.2).
+/// unpatched channel — read as silence, never panic), this frame's
+/// per-channel alert tint (M3.12, spec/05 §5.2), and its group color (spec/04
+/// §4.1, TODO M5.9 — `None` when ungrouped).
 pub fn build_channel_cards(
     channels: &[ChannelEntry],
     meters: &[MeterFrame],
     selection: &ListenSelection,
     alert_tints: &HashMap<u32, AlertTint>,
     telemetry: &[mictrace_proto::TelemetryUpdate],
+    groups: &[Group],
 ) -> Vec<ChannelCardVm> {
     channels
         .iter()
@@ -126,6 +135,9 @@ pub fn build_channel_cards(
                 _ => ListenState::None,
             };
             let tele = join_channel_telemetry(u32::from(ch.id), telemetry);
+            let group_color = groups::group_for_channel(groups, ch.id)
+                .and_then(|gid| groups.iter().find(|g| g.id == gid))
+                .map(|g| g.color);
             ChannelCardVm {
                 channel: u32::from(ch.id),
                 name: ch.name.clone(),
@@ -138,6 +150,7 @@ pub fn build_channel_cards(
                 rf_a_dbm: tele.rf_a_dbm,
                 rf_b_dbm: tele.rf_b_dbm,
                 quality: tele.quality,
+                group_color,
                 battery: tele.battery,
                 carrier: tele.carrier,
             }
@@ -196,6 +209,7 @@ pub fn build_network_channel_cards(
     selection: &ListenSelection,
     alert_tints: &HashMap<u32, AlertTint>,
     telemetry: &[mictrace_proto::TelemetryUpdate],
+    groups: &[mictrace_proto::GroupEntry],
 ) -> Vec<ChannelCardVm> {
     channels
         .iter()
@@ -215,6 +229,10 @@ pub fn build_network_channel_cards(
                 None => true,
             };
             let tele = join_channel_telemetry(channel, telemetry);
+            let group_color = groups
+                .iter()
+                .find(|g| g.members.contains(&ch.id))
+                .map(|g| GroupColor::new(g.color.r, g.color.g, g.color.b, g.color.a));
             ChannelCardVm {
                 channel,
                 name: ch.name.clone(),
@@ -227,6 +245,7 @@ pub fn build_network_channel_cards(
                 rf_a_dbm: tele.rf_a_dbm,
                 rf_b_dbm: tele.rf_b_dbm,
                 quality: tele.quality,
+                group_color,
                 battery: tele.battery,
                 carrier: tele.carrier,
             }
@@ -801,7 +820,14 @@ mod tests {
 
     #[test]
     fn card_reads_silence_when_no_meter_frame_present() {
-        let cards = build_channel_cards(&channels(), &[], &ListenSelection::None, &no_tints(), &[]);
+        let cards = build_channel_cards(
+            &channels(),
+            &[],
+            &ListenSelection::None,
+            &no_tints(),
+            &[],
+            &[],
+        );
         assert_eq!(cards.len(), 2);
         assert_eq!(cards[0].rms_db, FLOOR_DB);
         assert_eq!(cards[0].listen, ListenState::None);
@@ -822,6 +848,7 @@ mod tests {
             &ListenSelection::None,
             &no_tints(),
             &[],
+            &[],
         );
         assert_eq!(cards[1].rms_db, -18.2);
         assert_eq!(cards[1].peak_db, -6.1);
@@ -838,12 +865,13 @@ mod tests {
             &ListenSelection::solo(2),
             &no_tints(),
             &[],
+            &[],
         );
         assert_eq!(cards[0].listen, ListenState::None);
         assert_eq!(cards[1].listen, ListenState::Soloed);
 
         let multi = ListenSelection::multi([(1, 1.0)]);
-        let cards = build_channel_cards(&channels(), &[], &multi, &no_tints(), &[]);
+        let cards = build_channel_cards(&channels(), &[], &multi, &no_tints(), &[], &[]);
         assert_eq!(cards[0].listen, ListenState::Multi);
         assert_eq!(cards[1].listen, ListenState::None);
     }
@@ -852,7 +880,7 @@ mod tests {
     fn card_carries_its_channels_alert_tint() {
         let mut tints = HashMap::new();
         tints.insert(2, AlertTint::Fd);
-        let cards = build_channel_cards(&channels(), &[], &ListenSelection::None, &tints, &[]);
+        let cards = build_channel_cards(&channels(), &[], &ListenSelection::None, &tints, &[], &[]);
         assert_eq!(cards[0].alert_tint, None);
         assert_eq!(cards[1].alert_tint, Some(AlertTint::Fd));
     }
@@ -875,6 +903,7 @@ mod tests {
             &ListenSelection::None,
             &no_tints(),
             &telemetry,
+            &[],
         );
         // Unbound channel 1 reads every telemetry field as absent, never a
         // fake zero (spec/05 §5.2 "unbound... reads as silence").
@@ -893,7 +922,14 @@ mod tests {
 
     #[test]
     fn card_telemetry_is_absent_with_an_empty_telemetry_snapshot() {
-        let cards = build_channel_cards(&channels(), &[], &ListenSelection::None, &no_tints(), &[]);
+        let cards = build_channel_cards(
+            &channels(),
+            &[],
+            &ListenSelection::None,
+            &no_tints(),
+            &[],
+            &[],
+        );
         for card in &cards {
             assert_eq!(card.rf_a_dbm, None);
             assert_eq!(card.rf_b_dbm, None);
@@ -1675,6 +1711,7 @@ mod tests {
             &ListenSelection::None,
             &no_tints(),
             &[],
+            &[],
         );
         assert_eq!(cards.len(), 2);
         assert_eq!(cards[0].rms_db, FLOOR_DB);
@@ -1698,6 +1735,7 @@ mod tests {
             &ListenSelection::None,
             &no_tints(),
             &[],
+            &[],
         );
         assert_eq!(cards[1].rms_db, -18.2);
         assert_eq!(cards[1].peak_db, -6.1);
@@ -1718,6 +1756,7 @@ mod tests {
             &ListenSelection::None,
             &no_tints(),
             &[],
+            &[],
         );
         // clock=0, estimated now = 10_000_000 samples (~208s) later --
         // comfortably past the 1s threshold.
@@ -1733,6 +1772,7 @@ mod tests {
             48_000,
             &ListenSelection::solo(2),
             &no_tints(),
+            &[],
             &[],
         );
         assert_eq!(cards[0].listen, ListenState::None);
@@ -1750,6 +1790,7 @@ mod tests {
             48_000,
             &ListenSelection::None,
             &tints,
+            &[],
             &[],
         );
         assert_eq!(cards[0].alert_tint, None);
@@ -1776,6 +1817,7 @@ mod tests {
             &ListenSelection::None,
             &no_tints(),
             &telemetry,
+            &[],
         );
         assert_eq!(cards[0].rf_a_dbm, None);
         assert_eq!(cards[0].battery, None);

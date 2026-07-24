@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::groups::{Group, Snapshot};
 use crate::marked_events::MarkedEvent;
 use crate::mic_inventory::{MicAssetId, MicInventory};
 use crate::patch::Patch;
@@ -53,6 +54,21 @@ pub struct Project {
     /// M5.7) — persisted like everything else in the project file.
     #[serde(default)]
     pub mic_inventory: MicInventory,
+    /// Groups (spec/04 §4.1, TODO M5.9) — persisted like everything else in
+    /// the project file; wire-synced to clients (`crate::wire::
+    /// build_state_snapshot`) since group colors/membership affect what
+    /// every connected card grid renders.
+    #[serde(default)]
+    pub groups: Vec<Group>,
+    /// Per-group saved member state (spec/04 §4.4, TODO M5.9) — project-only:
+    /// unlike `groups` itself, the saved presets aren't wire-synced (a
+    /// recall's *effects* still broadcast through the ordinary per-field
+    /// delta paths, `crate::groups::apply_snapshot`'s own doc comment), so
+    /// Snapshot save/recall is a server-mode-only surface today, same scope
+    /// cut `mic_asset_view`'s M5.8 doc comment already established for the
+    /// mic inventory's own UI.
+    #[serde(default)]
+    pub snapshots: Vec<Snapshot>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -225,11 +241,12 @@ mod tests {
     }
 
     /// A project file saved before M3.10 (no `marked_events` key) — and, as
-    /// of M5.4, before `telemetry_sources`/`bindings` existed either, and as
-    /// of M5.7, before `mic_inventory` existed either — must still load:
-    /// every field added since v1's original JSON shape is
-    /// `#[serde(default)]`, so an old save with none of them present still
-    /// loads with empty/default values rather than failing to parse.
+    /// of M5.4, before `telemetry_sources`/`bindings` existed either, as of
+    /// M5.7, before `mic_inventory` existed either, and as of M5.9, before
+    /// `groups`/`snapshots` existed either — must still load: every field
+    /// added since v1's original JSON shape is `#[serde(default)]`, so an
+    /// old save with none of them present still loads with empty/default
+    /// values rather than failing to parse.
     #[test]
     fn project_file_without_marked_events_field_loads_with_empty_vec() {
         let path = temp_path("legacy-no-marked-events.mictrace");
@@ -245,7 +262,49 @@ mod tests {
             loaded.mic_inventory,
             crate::mic_inventory::MicInventory::default()
         );
+        assert_eq!(loaded.groups, Vec::new());
+        assert_eq!(loaded.snapshots, Vec::new());
         let _ = fs::remove_file(&path);
+    }
+
+    /// Groups (spec/04 §4.1) and their snapshots (spec/04 §4.4) round-trip
+    /// through save/load exactly like every other project field.
+    #[test]
+    fn groups_and_snapshots_persist_in_project_file() {
+        use crate::groups::{Group, GroupColor, MemberState, Snapshot};
+
+        let path = temp_path("groups-round-trip.mictrace");
+        let mut project = Project::default();
+        project.channels.push(ChannelEntry {
+            id: 1,
+            name: "Lav 12".into(),
+            mic_link: None,
+        });
+        project.groups.push(Group {
+            id: 0,
+            name: "Act 1".into(),
+            color: GroupColor::opaque(200, 0, 0),
+            members: vec![1],
+        });
+        project.snapshots.push(Snapshot {
+            id: 0,
+            group: 0,
+            name: "Act 1 cast".into(),
+            color: GroupColor::opaque(200, 0, 0),
+            members: vec![MemberState {
+                channel: 1,
+                name: "Lav 12".into(),
+                alert_overrides: None,
+            }],
+        });
+
+        project.save(&path).expect("save");
+        let loaded = Project::load(&path).expect("load");
+        assert_eq!(project, loaded);
+        assert_eq!(loaded.groups.len(), 1);
+        assert_eq!(loaded.snapshots.len(), 1);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(backup_path(&path));
     }
 
     /// A project file saved before M5.7 whose `channels` entries predate

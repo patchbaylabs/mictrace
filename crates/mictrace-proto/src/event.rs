@@ -135,6 +135,7 @@ mod tests {
             marked_events: Vec::new(),
             telemetry_sources: Vec::new(),
             bindings: Vec::new(),
+            groups: Vec::new(),
         }
     }
 

@@ -429,6 +429,15 @@ impl ClientMirror {
                 self.snapshot.telemetry_sources = sources;
                 self.snapshot.bindings = bindings;
             }
+            // spec/04 §4.1, TODO M5.9: a full-list replace, same "whole
+            // table, not per-entry" handling as `DeltaPayload::
+            // TelemetryConfigChanged` right above — required, not optional,
+            // for the identical `state_hash` reason that arm's own comment
+            // gives.
+            DeltaPayload::GroupsChanged(mut groups) => {
+                groups.sort_by_key(|g| g.id);
+                self.snapshot.groups = groups;
+            }
             DeltaPayload::StateHash(server_hash) => {
                 let mine = mictrace_core::wire::state_hash(&self.snapshot);
                 if mine != server_hash {

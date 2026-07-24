@@ -33,11 +33,13 @@
 //!   Tier-1 score (spec/02 §2.5) that rolls every audio-domain fault feature
 //!   (dropout, click burst, pumping, `mute_stuck`, ...) into one alert kind.
 //!   Peak/Silence are level-domain conditions, not FD events.
-//! - Per-group overrides are keyed by a placeholder [`GroupId`] the caller
-//!   supplies — the real `Group` entity lands in M5.9. `AlertConfig`'s
-//!   resolution order (channel override, then group override, then global)
-//!   is spec-correct today; wiring it to actual channel/group membership is
-//!   a later integration task.
+//! - Per-group overrides are keyed by [`GroupId`] (now `crate::groups::
+//!   Group`'s real id, M5.9 — see that re-export's own doc comment).
+//!   `AlertConfig`'s resolution order (channel override, then group
+//!   override, then global) is spec-correct; the host resolves each
+//!   channel's live `group` via `crate::groups::group_for_channel` before
+//!   calling [`AlertConfig::thresholds_for`] (`mictrace-desktop`'s
+//!   `evaluate_alerts`).
 //! - `Acked`/`Dismissed`'s `by` field is a plain `String` (a display name)
 //!   rather than spec's `ClientName` — that type doesn't exist anywhere in
 //!   the codebase yet (it's introduced with M4's network/proto layer).
@@ -51,11 +53,15 @@ use mictrace_engine::meters::MeterFrame;
 
 pub use crate::patch::ChannelId;
 
-/// Placeholder key for per-group threshold overrides (spec/04 §4.3's
-/// `AlertConfig`). The real `Group` entity (spec/04 §4.1) lands in M5.9;
-/// until then callers that don't group channels can simply always pass
-/// `None` to [`AlertConfig::thresholds_for`].
-pub type GroupId = u32;
+/// Key for per-group threshold overrides (spec/04 §4.3's `AlertConfig`).
+/// Previously a placeholder `u32` alias defined right here (this module's
+/// doc comment used to read "the real `Group` entity lands in M5.9") — the
+/// real `crate::groups::Group` entity now exists (M5.9), so this just
+/// re-exports its id type, the same "placeholder promoted to the real
+/// thing" move `crate::mic_inventory::MicAssetId` made for
+/// `crate::marked_events` at M5.7. Callers that don't group a channel can
+/// still simply always pass `None` to [`AlertConfig::thresholds_for`].
+pub use crate::groups::GroupId;
 
 /// Samples since engine start — the same clock `mictrace_engine::replay`
 /// uses (spec/02 §2.3).

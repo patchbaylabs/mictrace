@@ -11,6 +11,7 @@ use mictrace_core::alerts::{
     TelemetryReading,
 };
 use mictrace_core::diagnostics::LogRing;
+use mictrace_core::groups::{self, Group, GroupColor, GroupId, Snapshot, SnapshotId};
 use mictrace_core::marked_events::{FeatureSlice, MarkedEvent};
 use mictrace_core::mic_inventory::{
     evaluate_maintenance_advisories, finalize_show_fingerprints, mic_swap_note_text, Date,
@@ -40,6 +41,7 @@ use crate::alerts_panel::{self, AlertSoundSettings};
 use crate::cli::CliOptions;
 use crate::connect_window;
 use crate::deny_toast::DenyToast;
+use crate::groups_panel::{self, GroupAction, GroupsPanelState};
 use crate::keymap::{command_for_key, UiCommand};
 use crate::ltc_window::{build_ltc_readout, digit_segments, LtcReadoutState, SEGMENT_ENDPOINTS};
 use crate::mic_asset_view::{self, MicLinkAction};
@@ -1100,6 +1102,25 @@ pub struct MictraceApp {
     /// actually runs, all covered by this module's own unit tests plus
     /// `mictrace_core::mic_inventory`'s.
     mic_inventory: Arc<Mutex<MicInventory>>,
+    /// Groups (spec/04 §4.1, TODO M5.9) — project-persisted, same
+    /// `Arc<Mutex<>>`-shared-with-a-future-viewport shape as `channels`/
+    /// `bindings`/`mic_inventory`, mutated only through `dispatch_command`'s
+    /// group-command handlers (spec/04 §4.6's single chokepoint) — same
+    /// "never written to directly" rule `telemetry_sources` follows.
+    groups: Arc<Mutex<Vec<Group>>>,
+    /// Per-group saved member state (spec/04 §4.4, TODO M5.9) — project-
+    /// persisted but server-side/project-only, not wire-synced (`Project::
+    /// snapshots`'s own doc comment), so this stays local state exactly like
+    /// `mic_inventory` before M5.8's chip UI existed.
+    snapshots: Arc<Mutex<Vec<Snapshot>>>,
+    /// Groups sidebar panel toggle (spec/05 §5.1) — same "docked panel,
+    /// toggled from the toolbar" shape as `show_alerts_panel`.
+    show_groups_panel: bool,
+    /// The Groups panel's own text-field drafts (new group name, rename,
+    /// snapshot name) — a plain field, not `Arc<Mutex<>>`, since this panel
+    /// renders inline in `ui()` (never a deferred viewport), same reasoning
+    /// as `alert_ack_all_confirm`.
+    groups_panel_state: GroupsPanelState,
     /// Settings→Telemetry's add/edit-source form draft state (spec/05 §5.9),
     /// same `Arc<Mutex<>>`-for-the-deferred-viewport-closure reasoning as
     /// `audio_settings`/`network_listen`.
@@ -1636,6 +1657,26 @@ fn default_channels_and_patch(devices: &[DeviceInfo]) -> (Vec<ChannelEntry>, Pat
 /// Absent telemetry (every field `None` — an unbound channel or no
 /// telemetry source configured, spec/05 §5.2 "unbound... reads as silence")
 /// paints a single dim placeholder rather than fake zero bars.
+/// spec/04 §4.1's "color-inherit-from-group", spec/05 §5.2's "group color on
+/// the edge + name chip" (TODO M5.9): a thin colored stripe along the card's
+/// left edge — `None` (an ungrouped channel) paints nothing at all, never a
+/// fake default color. Shared by `show_card`/`show_network_card` so both
+/// paths render it identically (same "one painting fn, two callers" shape
+/// `paint_card_rf_row`/`paint_card_battery_row` already use).
+fn paint_card_group_edge(ui: &mut egui::Ui, rect: egui::Rect, color: Option<GroupColor>) {
+    let Some(color) = color else {
+        return;
+    };
+    const EDGE_WIDTH: f32 = 4.0;
+    let stripe =
+        egui::Rect::from_min_max(rect.min, egui::pos2(rect.min.x + EDGE_WIDTH, rect.max.y));
+    ui.painter().rect_filled(
+        stripe,
+        0.0,
+        egui::Color32::from_rgba_unmultiplied(color.r, color.g, color.b, color.a),
+    );
+}
+
 fn paint_card_rf_row(ui: &mut egui::Ui, card: &ChannelCardVm, row_height: f32) {
     ui.horizontal(|ui| {
         ui.small("RF");
@@ -1947,6 +1988,8 @@ impl MictraceApp {
         let mut telemetry_sources = Vec::new();
         let mut bindings = BindingTable::default();
         let mut mic_inventory = MicInventory::default();
+        let mut groups: Vec<Group> = Vec::new();
+        let mut snapshots: Vec<Snapshot> = Vec::new();
         // "open the previously opened show file when opening, if it doesn't
         // exist then start new" — the remembered path is only ever written
         // by a successful Save/Save As/Open (see `show_file::remember_last_show_path`),
@@ -1966,6 +2009,8 @@ impl MictraceApp {
                         telemetry_sources = show.project.telemetry_sources;
                         bindings = show.project.bindings;
                         mic_inventory = show.project.mic_inventory;
+                        groups = show.project.groups;
+                        snapshots = show.project.snapshots;
                         current_show_path = Some(last_path);
                     }
                     Err(e) => {
@@ -2065,6 +2110,10 @@ impl MictraceApp {
             telemetry_sources: Arc::new(Mutex::new(telemetry_sources)),
             bindings: Arc::new(Mutex::new(bindings)),
             mic_inventory: Arc::new(Mutex::new(mic_inventory)),
+            groups: Arc::new(Mutex::new(groups)),
+            snapshots: Arc::new(Mutex::new(snapshots)),
+            show_groups_panel: false,
+            groups_panel_state: GroupsPanelState::default(),
             telemetry_source_form: Arc::new(Mutex::new(TelemetrySourceForm::default())),
             pending_telemetry_actions: Arc::new(Mutex::new(Vec::new())),
             telemetry_history: HashMap::new(),
@@ -2147,6 +2196,16 @@ impl MictraceApp {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .clone(),
+                groups: self
+                    .groups
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone(),
+                snapshots: self
+                    .snapshots
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone(),
             },
             audio_settings: self
                 .audio_settings
@@ -2205,6 +2264,8 @@ impl MictraceApp {
             .unwrap_or_else(|p| p.into_inner()) = show.project.telemetry_sources;
         *self.bindings.lock().unwrap_or_else(|p| p.into_inner()) = show.project.bindings;
         *self.mic_inventory.lock().unwrap_or_else(|p| p.into_inner()) = show.project.mic_inventory;
+        *self.groups.lock().unwrap_or_else(|p| p.into_inner()) = show.project.groups;
+        *self.snapshots.lock().unwrap_or_else(|p| p.into_inner()) = show.project.snapshots;
         // A running session's poller must rebuild its `ReceiverSource`s
         // against the just-loaded show's sources, not whatever the previous
         // one had configured (finding: File→Open didn't re-sync a running
@@ -2264,6 +2325,8 @@ impl MictraceApp {
             .unwrap_or_else(|p| p.into_inner()) = Vec::new();
         *self.bindings.lock().unwrap_or_else(|p| p.into_inner()) = BindingTable::default();
         *self.mic_inventory.lock().unwrap_or_else(|p| p.into_inner()) = MicInventory::default();
+        *self.groups.lock().unwrap_or_else(|p| p.into_inner()) = Vec::new();
+        *self.snapshots.lock().unwrap_or_else(|p| p.into_inner()) = Vec::new();
         // Same re-sync as `apply_show_file` (this method's sibling on the
         // File menu) — a running session's poller must drop back to no
         // configured sources rather than keep polling the discarded show's
@@ -3376,12 +3439,7 @@ impl MictraceApp {
                     "AddNote decoded but not applied (Notebook lands M5.11)"
                 );
             }
-            Command::RecallSnapshot { .. } => {
-                tracing::debug!(
-                    ?origin,
-                    "RecallSnapshot decoded but not applied (group Snapshots land M5.9)"
-                );
-            }
+            Command::RecallSnapshot { snapshot } => self.dispatch_recall_snapshot(origin, snapshot),
             Command::RequestReplay { channel, range } => {
                 self.dispatch_request_replay(origin, channel, range)
             }
@@ -3393,6 +3451,20 @@ impl MictraceApp {
             }
             Command::RemoveTelemetrySource { source_id } => {
                 self.dispatch_remove_telemetry_source(origin, source_id)
+            }
+            Command::CreateGroup { name, color } => self.dispatch_create_group(origin, name, color),
+            Command::UpdateGroup { group, name, color } => {
+                self.dispatch_update_group(origin, group, name, color)
+            }
+            Command::RemoveGroup { group } => self.dispatch_remove_group(origin, group),
+            Command::SetChannelGroup { channel, group } => {
+                self.dispatch_set_channel_group(origin, channel, group)
+            }
+            Command::ReorderGroupMembers { group, members } => {
+                self.dispatch_reorder_group_members(origin, group, members)
+            }
+            Command::SaveSnapshot { group, name } => {
+                self.dispatch_save_snapshot(origin, group, name)
             }
             // `Hello`/`Ping`/`Pair` are handled earlier in the connection
             // lifecycle (handshake, pairing gate, clock ping) and should
@@ -3676,6 +3748,237 @@ impl MictraceApp {
         broadcast_delta_via_network(network, delta);
     }
 
+    /// `Command::CreateGroup` (spec/03 §3.3, spec/04 §4.1, TODO M5.9):
+    /// creates a new, empty group and broadcasts the full canonical group
+    /// list (`net::group_commands::apply_create_group`'s own "not worth
+    /// per-entry diffing" doc comment). Works whether or not a session is
+    /// running -- project-level config, same shape as
+    /// `dispatch_set_receiver_binding`.
+    fn dispatch_create_group(
+        &mut self,
+        origin: CommandOrigin,
+        name: String,
+        color: mictrace_proto::GroupColor,
+    ) {
+        let core_color = mictrace_core::wire::group_color_from_proto(color);
+        let delta = {
+            let mut groups = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+            mictrace_server::net::group_commands::apply_create_group(&mut groups, name, core_color)
+        };
+        tracing::debug!(?origin, "CreateGroup applied");
+        let network = self.audio.as_ref().and_then(|s| s.network.as_ref());
+        broadcast_delta_via_network(network, delta);
+    }
+
+    /// `Command::UpdateGroup` (spec/03 §3.3, spec/04 §4.1): renames/recolors
+    /// an existing group in place. An unknown `group` id is a harmless no-op
+    /// (nothing changed, nothing to broadcast), same convention
+    /// `dispatch_edit_channel` follows for an unknown channel id.
+    fn dispatch_update_group(
+        &mut self,
+        origin: CommandOrigin,
+        group: GroupId,
+        name: Option<String>,
+        color: Option<mictrace_proto::GroupColor>,
+    ) {
+        let core_color = color.map(mictrace_core::wire::group_color_from_proto);
+        let delta = {
+            let mut groups = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+            mictrace_server::net::group_commands::apply_update_group(
+                &mut groups,
+                group,
+                name,
+                core_color,
+            )
+        };
+        match delta {
+            Some(delta) => {
+                let network = self.audio.as_ref().and_then(|s| s.network.as_ref());
+                broadcast_delta_via_network(network, delta);
+            }
+            None => tracing::debug!(?origin, group, "UpdateGroup: unknown group id; ignoring"),
+        }
+    }
+
+    /// `Command::RemoveGroup` (spec/03 §3.3, spec/04 §4.1): deletes the group
+    /// and every snapshot scoped to it (`mictrace_core::groups::remove_group`'s
+    /// own doc comment).
+    fn dispatch_remove_group(&mut self, origin: CommandOrigin, group: GroupId) {
+        let delta = {
+            let mut groups = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+            let mut snapshots = self.snapshots.lock().unwrap_or_else(|p| p.into_inner());
+            mictrace_server::net::group_commands::apply_remove_group(
+                &mut groups,
+                &mut snapshots,
+                group,
+            )
+        };
+        tracing::debug!(?origin, group, "RemoveGroup applied");
+        let network = self.audio.as_ref().and_then(|s| s.network.as_ref());
+        broadcast_delta_via_network(network, delta);
+    }
+
+    /// `Command::SetChannelGroup` (spec/03 §3.3, spec/04 §4.1): assigns (or
+    /// un-assigns, if `group` is `None`) `channel` to `group` — a channel
+    /// belongs to at most one group at a time
+    /// (`mictrace_core::groups::set_channel_group`'s own doc comment).
+    fn dispatch_set_channel_group(
+        &mut self,
+        origin: CommandOrigin,
+        channel: mictrace_proto::ChannelId,
+        group: Option<GroupId>,
+    ) {
+        let delta = {
+            let mut groups = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+            mictrace_server::net::group_commands::apply_set_channel_group(
+                &mut groups,
+                channel,
+                group,
+            )
+        };
+        tracing::debug!(?origin, channel, ?group, "SetChannelGroup applied");
+        let network = self.audio.as_ref().and_then(|s| s.network.as_ref());
+        broadcast_delta_via_network(network, delta);
+    }
+
+    /// `Command::ReorderGroupMembers` (spec/03 §3.3, spec/05 §5.2's "Drag to
+    /// reorder within a group"): replaces `group`'s member order wholesale.
+    /// Rejected silently (no broadcast) if `members` wasn't a genuine
+    /// permutation of the group's current members
+    /// (`mictrace_core::groups::reorder_group_members`'s own doc comment).
+    fn dispatch_reorder_group_members(
+        &mut self,
+        origin: CommandOrigin,
+        group: GroupId,
+        members: Vec<mictrace_proto::ChannelId>,
+    ) {
+        let delta = {
+            let mut groups = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+            mictrace_server::net::group_commands::apply_reorder_group_members(
+                &mut groups,
+                group,
+                members,
+            )
+        };
+        match delta {
+            Some(delta) => {
+                let network = self.audio.as_ref().and_then(|s| s.network.as_ref());
+                broadcast_delta_via_network(network, delta);
+            }
+            None => tracing::debug!(
+                ?origin,
+                group,
+                "ReorderGroupMembers: rejected (unknown group or not a genuine permutation); ignoring"
+            ),
+        }
+    }
+
+    /// `Command::SaveSnapshot` (spec/03 §3.3, spec/04 §4.4, TODO M5.9):
+    /// captures `group`'s current member state (name + this running
+    /// session's live per-channel `AlertThresholds` overrides —
+    /// `mictrace_core::groups`'s own top-of-file doc comment covers exactly
+    /// what's captured vs. deferred) into a new, named `Snapshot`. Requires
+    /// a running session: alert overrides only exist inside the live
+    /// `AlertEngine` today (never persisted outside one), same "nothing to
+    /// read without a session" shape `dispatch_mark_fault` already follows
+    /// for its own session-scoped read. Snapshots are project-only and never
+    /// broadcast (`net::group_commands`'s own doc comment on why).
+    fn dispatch_save_snapshot(&mut self, origin: CommandOrigin, group: GroupId, name: String) {
+        let groups_guard = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+        let channels_guard = self.channels.lock().unwrap_or_else(|p| p.into_inner());
+        let mut snapshots_guard = self.snapshots.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(session) = &self.audio else {
+            tracing::debug!(?origin, group, "SaveSnapshot: no running session; ignoring");
+            return;
+        };
+        let id = groups::next_snapshot_id(&snapshots_guard);
+        match groups::take_snapshot(
+            id,
+            &groups_guard,
+            &channels_guard,
+            session.alert_engine.config(),
+            group,
+            name,
+        ) {
+            Some(snapshot) => {
+                tracing::info!(?origin, group, snapshot = id, "snapshot saved");
+                snapshots_guard.push(snapshot);
+            }
+            None => tracing::debug!(?origin, group, "SaveSnapshot: unknown group id; ignoring"),
+        }
+    }
+
+    /// `Command::RecallSnapshot` (spec/03 §3.3, spec/04 §4.4): atomically
+    /// applies `snapshot`'s per-member state
+    /// (`mictrace_core::groups::apply_snapshot`'s own atomicity doc
+    /// comment), broadcasting a `ChannelUpdated` delta for every member
+    /// whose name actually changed — alert-override changes stay local to
+    /// this session's `AlertEngine` (not wire-synced, same scope
+    /// `dispatch_save_snapshot` documents). Writes the auto Notebook note
+    /// via the tracing-hook precedent (`mictrace_core::mic_inventory::
+    /// mic_swap_note_text`'s identical M5.7 shape; `Notebook` itself lands
+    /// M5.11). Requires a running session for the same reason
+    /// `dispatch_save_snapshot` does.
+    fn dispatch_recall_snapshot(&mut self, origin: CommandOrigin, snapshot_id: SnapshotId) {
+        let snapshot = {
+            let snapshots_guard = self.snapshots.lock().unwrap_or_else(|p| p.into_inner());
+            snapshots_guard
+                .iter()
+                .find(|s| s.id == snapshot_id)
+                .cloned()
+        };
+        let Some(snapshot) = snapshot else {
+            tracing::debug!(
+                ?origin,
+                snapshot_id,
+                "RecallSnapshot: unknown snapshot id; ignoring"
+            );
+            return;
+        };
+        let mut groups_guard = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+        let mut channels_guard = self.channels.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(session) = &mut self.audio else {
+            tracing::debug!(
+                ?origin,
+                snapshot_id,
+                "RecallSnapshot: no running session; ignoring"
+            );
+            return;
+        };
+        let Some(changes) = groups::apply_snapshot(
+            &mut groups_guard,
+            &mut channels_guard,
+            session.alert_engine.config_mut(),
+            &snapshot,
+        ) else {
+            tracing::warn!(
+                ?origin,
+                snapshot_id,
+                "RecallSnapshot: a member channel no longer exists; recall aborted atomically"
+            );
+            return;
+        };
+        let group_name = groups_guard
+            .iter()
+            .find(|g| g.id == snapshot.group)
+            .map(|g| g.name.clone())
+            .unwrap_or_default();
+        for change in &changes {
+            if change.name_changed {
+                if let Some(entry) = channels_guard.iter().find(|c| c.id == change.channel) {
+                    broadcast_delta_via_network(
+                        session.network.as_ref(),
+                        mictrace_proto::DeltaPayload::ChannelUpdated(
+                            mictrace_core::wire::channel_snapshot(entry),
+                        ),
+                    );
+                }
+            }
+        }
+        let note = groups::snapshot_recall_note_text(&snapshot.name, &group_name);
+        tracing::info!(?origin, snapshot_id, changed = changes.len(), "{note}");
+    }
+
     /// `Command::Listen` (spec/03 §3.3): stored per-client on that client's
     /// audio tap (`ClientAudioTaps::set_listen`, TODO M4.6 — the engine tick
     /// thread reads it from there every tick for that client's per-listener
@@ -3950,6 +4253,11 @@ impl MictraceApp {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         let bindings_guard = self.bindings.lock().unwrap_or_else(|p| p.into_inner());
+        // Groups (spec/04 §4.1, TODO M5.9) — real live state, same
+        // `Arc<Mutex<>>` field the group-command dispatch handlers above
+        // read/write, so a fresh client's `Welcome.snapshot` and every
+        // periodic `StateHash` both reflect the actual configured groups.
+        let groups_guard = self.groups.lock().unwrap_or_else(|p| p.into_inner());
         let snapshot = mictrace_core::wire::build_state_snapshot(
             &channels_guard,
             &patch_guard,
@@ -3957,11 +4265,13 @@ impl MictraceApp {
             &session.marked_events,
             &telemetry_sources_guard,
             &bindings_guard,
+            &groups_guard,
         );
         drop(channels_guard);
         drop(patch_guard);
         drop(telemetry_sources_guard);
         drop(bindings_guard);
+        drop(groups_guard);
         network.latest_snapshot().publish(snapshot.clone());
 
         let now = Instant::now();
@@ -3993,10 +4303,13 @@ impl MictraceApp {
     /// any channel with no bound receiver — closing `mictrace_core::alerts`'
     /// own former "Battery/LowRf need `TelemetrySample`, which doesn't land
     /// until M5.1" scope cut now that telemetry does exist; `AlertKind::
-    /// Battery`/`AlertKind::LowRf` can fire live now too. `group` is
-    /// always `None` — the real `Group` entity lands in M5.9, matching
-    /// `mictrace_core::alerts`' own documented placeholder. Every alert
-    /// transition (fire or, diffed against the open set before/after this
+    /// Battery`/`AlertKind::LowRf` can fire live now too. `group` is resolved
+    /// per channel via `mictrace_core::groups::group_for_channel` against the
+    /// live `self.groups` (TODO M5.9) — closing `mictrace_core::alerts`' own
+    /// former "always `None`, wiring it to actual channel/group membership is
+    /// a later integration task" scope cut; `AlertConfig::group_overrides`
+    /// can resolve live now too. Every alert transition (fire or, diffed
+    /// against the open set before/after this
     /// call, clear) broadcasts `AlertUpdated` (spec/04 §4.6, TODO M4.5) —
     /// Ack/Dismiss transitions broadcast from `dispatch_ack_alert` instead,
     /// since they don't originate here.
@@ -4043,6 +4356,7 @@ impl MictraceApp {
 
         let mut fired: Vec<AlertEvent> = Vec::new();
         let channels_guard = self.channels.lock().unwrap_or_else(|p| p.into_inner());
+        let groups_guard = self.groups.lock().unwrap_or_else(|p| p.into_inner());
         for ch in channels_guard.iter() {
             let meter = meters
                 .iter()
@@ -4055,7 +4369,7 @@ impl MictraceApp {
             let telemetry = telemetry_reading_for_channel(&telemetry_now, ch.id);
             let reading = ChannelReading {
                 channel: ch.id,
-                group: None,
+                group: groups::group_for_channel(&groups_guard, ch.id),
                 at: live_edge,
                 dt_s,
                 meter,
@@ -4101,6 +4415,7 @@ impl MictraceApp {
             }
         }
         drop(channels_guard);
+        drop(groups_guard);
 
         let open_after: HashSet<u64> = session.alert_engine.open_events().map(|e| e.id).collect();
         for event in &fired {
@@ -4180,6 +4495,103 @@ impl MictraceApp {
             let samples = alerts_panel::chime_samples(kind, level, sample_rate);
             if !samples.is_empty() {
                 session.pending_impulse.queue(&samples);
+            }
+        }
+    }
+
+    /// Renders the Groups sidebar (spec/05 §5.1's "Sidebar: Groups / Alerts /
+    /// Notebook", spec/04 §4.1/§4.4, TODO M5.9) when open — group create/
+    /// rename/color/membership/reorder and per-group snapshot save/recall,
+    /// server-mode-only (this call site's own doc comment covers why).
+    fn render_groups_panel(&mut self, ui: &mut egui::Ui) {
+        if !self.show_groups_panel {
+            return;
+        }
+        let vm = {
+            let groups_guard = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+            let channels_guard = self.channels.lock().unwrap_or_else(|p| p.into_inner());
+            let snapshots_guard = self.snapshots.lock().unwrap_or_else(|p| p.into_inner());
+            groups_panel::build_groups_panel_vm(&groups_guard, &channels_guard, &snapshots_guard)
+        };
+        let mut actions = Vec::new();
+        egui::Panel::right("groups-panel")
+            .resizable(true)
+            .default_size(340.0)
+            .show(ui, |ui| {
+                actions = groups_panel::show(ui, &vm, &mut self.groups_panel_state);
+            });
+        for action in actions {
+            self.apply_group_action(action);
+        }
+    }
+
+    /// Applies one [`GroupAction`] the Groups panel produced this frame,
+    /// through `dispatch_command` (spec/04 §4.6's single chokepoint) — same
+    /// "server's own UI uses the identical command path" convention
+    /// `apply_alert_action` already follows for the Alerts panel.
+    fn apply_group_action(&mut self, action: GroupAction) {
+        match action {
+            GroupAction::Create { name, color } => {
+                self.dispatch_command(
+                    CommandOrigin::Server,
+                    mictrace_proto::Command::CreateGroup {
+                        name,
+                        color: mictrace_core::wire::group_color_to_proto(color),
+                    },
+                );
+            }
+            GroupAction::Rename { group, name } => {
+                self.dispatch_command(
+                    CommandOrigin::Server,
+                    mictrace_proto::Command::UpdateGroup {
+                        group,
+                        name: Some(name),
+                        color: None,
+                    },
+                );
+            }
+            GroupAction::Recolor { group, color } => {
+                self.dispatch_command(
+                    CommandOrigin::Server,
+                    mictrace_proto::Command::UpdateGroup {
+                        group,
+                        name: None,
+                        color: Some(mictrace_core::wire::group_color_to_proto(color)),
+                    },
+                );
+            }
+            GroupAction::Remove(group) => {
+                self.dispatch_command(
+                    CommandOrigin::Server,
+                    mictrace_proto::Command::RemoveGroup { group },
+                );
+            }
+            GroupAction::AssignChannel { channel, group } => {
+                self.dispatch_command(
+                    CommandOrigin::Server,
+                    mictrace_proto::Command::SetChannelGroup { channel, group },
+                );
+            }
+            GroupAction::Reorder { group, members } => {
+                self.dispatch_command(
+                    CommandOrigin::Server,
+                    mictrace_proto::Command::ReorderGroupMembers { group, members },
+                );
+            }
+            GroupAction::SaveSnapshot { group, name } => {
+                self.dispatch_command(
+                    CommandOrigin::Server,
+                    mictrace_proto::Command::SaveSnapshot { group, name },
+                );
+            }
+            GroupAction::RecallSnapshot(snapshot) => {
+                self.dispatch_command(
+                    CommandOrigin::Server,
+                    mictrace_proto::Command::RecallSnapshot { snapshot },
+                );
+            }
+            GroupAction::Close => {
+                self.show_groups_panel = false;
             }
         }
     }
@@ -5284,6 +5696,10 @@ impl MictraceApp {
             });
         });
 
+        // Group color edge (spec/04 §4.1's "color-inherit-from-group",
+        // spec/05 §5.2's "group color on the edge + name chip", TODO M5.9).
+        paint_card_group_edge(ui, outer.response.rect, card.group_color);
+
         // Card clicks are moded by the global Solo toggle (spec/05 §5.2 rev.
         // 2026-07-17, M3.16) — this one click target spanning the whole card
         // replaces the removed per-card 🎧/Scrub buttons. Every element
@@ -5543,6 +5959,11 @@ impl MictraceApp {
                 });
             });
         });
+
+        // Group color edge (spec/04 §4.1/spec/05 §5.2, TODO M5.9) — same
+        // painting as `show_card`'s own; groups are wire-synced (unlike
+        // Snapshots), so a client mode card renders this identically.
+        paint_card_group_edge(ui, outer.response.rect, card.group_color);
 
         let card_id = ui.id().with(("network-channel-card", card.channel));
         let response = ui
@@ -7593,6 +8014,13 @@ impl eframe::App for MictraceApp {
             // comment). Both read `self.telemetry_now`, this frame's
             // already-snapshotted active holder, rather than re-snapshotting
             // it themselves.
+            // Groups (spec/04 §4.1, TODO M5.9) are wire-synced (unlike
+            // Snapshots), so a client's own mirror already has them — group
+            // colors render identically in both modes.
+            let network_groups = mirror
+                .as_ref()
+                .map(|m| m.snapshot.groups.clone())
+                .unwrap_or_default();
             let cards = build_network_channel_cards(
                 &channels,
                 meters.as_ref(),
@@ -7601,6 +8029,7 @@ impl eframe::App for MictraceApp {
                 &self.selection,
                 &alert_tints,
                 &self.telemetry_now,
+                &network_groups,
             );
             (alert_badge, cards)
         } else {
@@ -7609,17 +8038,30 @@ impl eframe::App for MictraceApp {
                 .as_ref()
                 .map(|a| a.meters.snapshot())
                 .unwrap_or_default();
+            // Groups panel (spec/05 §5.1, TODO M5.9) — server-mode-only,
+            // same "management surface, not just display" scope cut
+            // `mic_asset_view`'s M5.8 doc comment already established
+            // (create/rename/color/membership/reorder/snapshot save-recall
+            // all mutate through `dispatch_command`, which only a server-
+            // mode instance's own UI reaches directly here — a client would
+            // need its own `Command` round trip, not built yet). Docked
+            // before the alerts panel so both claim their slice of `ui`
+            // before the central grid panel, same ordering rationale
+            // `render_alerts_panel`'s own doc comment gives.
+            self.render_groups_panel(ui);
             let open_alerts = self.render_alerts_panel(ui);
             let alert_badge = alerts_panel::badge_count(open_alerts.iter());
             let alert_tints = alerts_panel::card_tints(open_alerts.iter());
             let cards = {
                 let channels_guard = self.channels.lock().unwrap_or_else(|p| p.into_inner());
+                let groups_guard = self.groups.lock().unwrap_or_else(|p| p.into_inner());
                 build_channel_cards(
                     &channels_guard,
                     &meters,
                     &self.selection,
                     &alert_tints,
                     &self.telemetry_now,
+                    &groups_guard,
                 )
             };
             (alert_badge, cards)
@@ -7737,6 +8179,16 @@ impl eframe::App for MictraceApp {
                 };
                 if ui.button(connect_label).clicked() {
                     self.show_connect_window = !self.show_connect_window;
+                }
+                // Groups sidebar toggle (spec/05 §5.1, TODO M5.9) —
+                // server-mode-only, same disabled-not-hidden convention as
+                // the Patch Editor button above.
+                if ui
+                    .add_enabled(!client_mode, egui::Button::new("Groups"))
+                    .on_disabled_hover_text("Server-mode only.")
+                    .clicked()
+                {
+                    self.show_groups_panel = !self.show_groups_panel;
                 }
                 // Sidebar tab toggle + badge count (spec/05 §5.8). Fill
                 // color carries the "has active alerts" state rather than an

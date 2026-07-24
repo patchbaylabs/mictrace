@@ -24,6 +24,7 @@
 use mictrace_proto as proto;
 
 use crate::alerts;
+use crate::groups;
 use crate::marked_events;
 use crate::patch;
 use crate::project;
@@ -435,6 +436,39 @@ pub fn binding_entry_from_proto(
     }
 }
 
+// --- Groups (spec/04 §4.1, TODO M5.9) ---------------------------------------
+
+pub fn group_color_to_proto(color: groups::GroupColor) -> proto::GroupColor {
+    proto::GroupColor::new(color.r, color.g, color.b, color.a)
+}
+
+pub fn group_color_from_proto(color: proto::GroupColor) -> groups::GroupColor {
+    groups::GroupColor::new(color.r, color.g, color.b, color.a)
+}
+
+/// `mictrace_core::groups::Group` -> its wire mirror, field-for-field.
+pub fn group_to_proto(group: &groups::Group) -> proto::GroupEntry {
+    proto::GroupEntry::new(
+        group.id,
+        group.name.clone(),
+        group_color_to_proto(group.color),
+        group.members.clone(),
+    )
+}
+
+/// The inverse of [`group_to_proto`] — infallible: every field is already a
+/// plain `String`/`u8`/[`patch::ChannelId`], nothing to fail to decode
+/// (same "no fallible sub-conversions" shape as
+/// [`binding_entry_from_proto`]).
+pub fn group_from_proto(entry: &proto::GroupEntry) -> groups::Group {
+    groups::Group {
+        id: entry.id,
+        name: entry.name.clone(),
+        color: group_color_from_proto(entry.color),
+        members: entry.members.clone(),
+    }
+}
+
 // --- StateSnapshot -----------------------------------------------------------
 
 /// Assembles a wire [`proto::StateSnapshot`] from the live state, in
@@ -446,7 +480,9 @@ pub fn binding_entry_from_proto(
 /// M5.4) — canonically sorted by `source_id`/`channel` respectively, same
 /// "shuffled input, byte-identical output" guarantee every other list here
 /// gets, and folded into [`state_hash`] like everything else this function
-/// assembles.
+/// assembles. `groups` is `Project::groups` (spec/04 §4.1, TODO M5.9),
+/// canonically sorted by id, same treatment.
+#[allow(clippy::too_many_arguments)]
 pub fn build_state_snapshot<'a>(
     channels: &[project::ChannelEntry],
     patch: &patch::Patch,
@@ -454,6 +490,7 @@ pub fn build_state_snapshot<'a>(
     marked_events: &[marked_events::MarkedEvent],
     telemetry_sources: &[telemetry_cfg::TelemetrySourceConfig],
     bindings: &telemetry_cfg::BindingTable,
+    groups: &[groups::Group],
 ) -> proto::StateSnapshot {
     let mut channel_snapshots: Vec<proto::ChannelSnapshot> =
         channels.iter().map(channel_snapshot).collect();
@@ -487,6 +524,9 @@ pub fn build_state_snapshot<'a>(
         .collect();
     binding_entries.sort_by_key(|e| e.channel);
 
+    let mut group_entries: Vec<proto::GroupEntry> = groups.iter().map(group_to_proto).collect();
+    group_entries.sort_by_key(|g| g.id);
+
     proto::StateSnapshot::new(
         channel_snapshots,
         patch_entries,
@@ -494,6 +534,7 @@ pub fn build_state_snapshot<'a>(
         marked_event_snapshots,
         telemetry_source_entries,
         binding_entries,
+        group_entries,
     )
 }
 
@@ -755,6 +796,88 @@ mod tests {
     }
 
     #[test]
+    fn group_converts_every_field_and_round_trips() {
+        let group = groups::Group {
+            id: 3,
+            name: "Ensemble".into(),
+            color: groups::GroupColor::opaque(10, 20, 30),
+            members: vec![1, 2, 3],
+        };
+        let wire = group_to_proto(&group);
+        assert_eq!(wire.id, 3);
+        assert_eq!(wire.name, "Ensemble");
+        assert_eq!(wire.color, proto::GroupColor::new(10, 20, 30, 255));
+        assert_eq!(wire.members, vec![1, 2, 3]);
+        assert_eq!(group_from_proto(&wire), group);
+    }
+
+    #[test]
+    fn build_state_snapshot_sorts_groups_by_id() {
+        let patch = patch::Patch::new();
+        let (sources, bindings) = no_telemetry();
+        let groups = vec![
+            groups::Group {
+                id: 2,
+                name: "B".into(),
+                color: groups::GroupColor::default(),
+                members: vec![],
+            },
+            groups::Group {
+                id: 1,
+                name: "A".into(),
+                color: groups::GroupColor::default(),
+                members: vec![],
+            },
+        ];
+        let snapshot = build_state_snapshot(
+            &[],
+            &patch,
+            std::iter::empty(),
+            &[],
+            &sources,
+            &bindings,
+            &groups,
+        );
+        let ids: Vec<u32> = snapshot.groups.iter().map(|g| g.id).collect();
+        assert_eq!(ids, vec![1, 2]);
+    }
+
+    /// Locks in the spec/03 "hash must cover them so reconnect divergence is
+    /// caught" requirement for M5.9's groups, same shape as
+    /// `state_hash_changes_when_a_binding_changes`'s identical M5.4 lock-in.
+    #[test]
+    fn state_hash_changes_when_a_group_changes() {
+        let patch = patch::Patch::new();
+        let (sources, bindings) = no_telemetry();
+        let no_groups: Vec<groups::Group> = Vec::new();
+        let with_group = vec![groups::Group {
+            id: 0,
+            name: "Act 1".into(),
+            color: groups::GroupColor::opaque(200, 0, 0),
+            members: vec![1],
+        }];
+        let snap_a = build_state_snapshot(
+            &[],
+            &patch,
+            std::iter::empty(),
+            &[],
+            &sources,
+            &bindings,
+            &no_groups,
+        );
+        let snap_b = build_state_snapshot(
+            &[],
+            &patch,
+            std::iter::empty(),
+            &[],
+            &sources,
+            &bindings,
+            &with_group,
+        );
+        assert_ne!(state_hash(&snap_a), state_hash(&snap_b));
+    }
+
+    #[test]
     fn build_state_snapshot_sorts_shuffled_channels_by_id() {
         let channels = vec![
             sample_channel(3, "C"),
@@ -770,6 +893,7 @@ mod tests {
             &[],
             &sources,
             &bindings,
+            &[],
         );
         let ids: Vec<u16> = snapshot.channels.iter().map(|c| c.id).collect();
         assert_eq!(ids, vec![1, 2, 3]);
@@ -782,8 +906,15 @@ mod tests {
         patch.set(1, 1);
         patch.set(3, 2);
         let (sources, bindings) = no_telemetry();
-        let snapshot =
-            build_state_snapshot(&[], &patch, std::iter::empty(), &[], &sources, &bindings);
+        let snapshot = build_state_snapshot(
+            &[],
+            &patch,
+            std::iter::empty(),
+            &[],
+            &sources,
+            &bindings,
+            &[],
+        );
         let inputs: Vec<u16> = snapshot.patch.iter().map(|e| e.device_input).collect();
         assert_eq!(inputs, vec![1, 3, 5]);
     }
@@ -804,8 +935,15 @@ mod tests {
         let mut b = a.clone();
         b.id = 1;
         let (sources, bindings) = no_telemetry();
-        let snapshot =
-            build_state_snapshot(&[], &patch, [&a, &b].into_iter(), &[], &sources, &bindings);
+        let snapshot = build_state_snapshot(
+            &[],
+            &patch,
+            [&a, &b].into_iter(),
+            &[],
+            &sources,
+            &bindings,
+            &[],
+        );
         let ids: Vec<u64> = snapshot.alerts.iter().map(|e| e.id).collect();
         assert_eq!(ids, vec![1, 5]);
 
@@ -836,6 +974,7 @@ mod tests {
             &[m1, m2],
             &sources,
             &bindings,
+            &[],
         );
         let ids: Vec<u64> = snapshot.marked_events.iter().map(|e| e.id).collect();
         assert_eq!(ids, vec![2, 9]);
@@ -859,8 +998,15 @@ mod tests {
         let mut bindings = telemetry_cfg::BindingTable::new();
         bindings.set(5, "mock:demo", 0);
         bindings.set(1, "mock:demo", 1);
-        let snapshot =
-            build_state_snapshot(&[], &patch, std::iter::empty(), &[], &sources, &bindings);
+        let snapshot = build_state_snapshot(
+            &[],
+            &patch,
+            std::iter::empty(),
+            &[],
+            &sources,
+            &bindings,
+            &[],
+        );
         let source_ids: Vec<&str> = snapshot
             .telemetry_sources
             .iter()
@@ -884,6 +1030,7 @@ mod tests {
             &[],
             &sources,
             &bindings,
+            &[],
         );
         let snap_b = build_state_snapshot(
             &b_channels,
@@ -892,6 +1039,7 @@ mod tests {
             &[],
             &sources,
             &bindings,
+            &[],
         );
         assert_eq!(
             postcard::to_allocvec(&snap_a).unwrap(),
@@ -912,6 +1060,7 @@ mod tests {
             &[],
             &sources,
             &bindings,
+            &[],
         );
         assert_eq!(state_hash(&snapshot), state_hash(&snapshot));
     }
@@ -927,6 +1076,7 @@ mod tests {
             &[],
             &sources,
             &bindings,
+            &[],
         );
         let b = build_state_snapshot(
             &[sample_channel(1, "A-renamed")],
@@ -935,6 +1085,7 @@ mod tests {
             &[],
             &sources,
             &bindings,
+            &[],
         );
         assert_ne!(state_hash(&a), state_hash(&b));
     }
@@ -962,6 +1113,7 @@ mod tests {
             &[],
             &sources,
             &bindings,
+            &[],
         );
         let snap_acked = build_state_snapshot(
             &[],
@@ -970,6 +1122,7 @@ mod tests {
             &[],
             &sources,
             &bindings,
+            &[],
         );
         assert_ne!(state_hash(&snap_active), state_hash(&snap_acked));
     }
@@ -991,29 +1144,42 @@ mod tests {
         let mut bound = telemetry_cfg::BindingTable::new();
         bound.set(1, "mock:demo", 0);
 
-        let snap_unbound =
-            build_state_snapshot(&[], &patch, std::iter::empty(), &[], &sources, &unbound);
+        let snap_unbound = build_state_snapshot(
+            &[],
+            &patch,
+            std::iter::empty(),
+            &[],
+            &sources,
+            &unbound,
+            &[],
+        );
         let snap_bound =
-            build_state_snapshot(&[], &patch, std::iter::empty(), &[], &sources, &bound);
+            build_state_snapshot(&[], &patch, std::iter::empty(), &[], &sources, &bound, &[]);
         assert_ne!(state_hash(&snap_unbound), state_hash(&snap_bound));
 
         // A no-op mutation (unbinding an already-unbound channel) must
         // *not* perturb the hash -- confirms the sensitivity above is
         // tracking real content, not incidental churn.
         unbound.unbind(99);
-        let snap_unbound_again =
-            build_state_snapshot(&[], &patch, std::iter::empty(), &[], &sources, &unbound);
+        let snap_unbound_again = build_state_snapshot(
+            &[],
+            &patch,
+            std::iter::empty(),
+            &[],
+            &sources,
+            &unbound,
+            &[],
+        );
         assert_eq!(state_hash(&snap_unbound), state_hash(&snap_unbound_again));
     }
 
     /// Golden value for a fixed tiny snapshot — changing [`state_hash`]'s
     /// truncation/byte-order is a wire-visible break (this module's doc
     /// comment); a diff here means that happened, deliberately or not. This
-    /// value was recomputed for M5.4: adding `StateSnapshot::
-    /// telemetry_sources`/`bindings` changed every snapshot's postcard
-    /// encoding (two new, always-present fields), which is exactly the kind
-    /// of deliberate wire-shape change this golden test exists to make
-    /// visible rather than silently invisible.
+    /// value was recomputed for M5.9: adding `StateSnapshot::groups` changed
+    /// every snapshot's postcard encoding (one new, always-present field),
+    /// same kind of deliberate wire-shape change M5.4's own recomputation
+    /// note above already covers.
     #[test]
     fn state_hash_golden_value_for_a_fixed_tiny_snapshot() {
         let patch = patch::Patch::new();
@@ -1025,7 +1191,8 @@ mod tests {
             &[],
             &sources,
             &bindings,
+            &[],
         );
-        assert_eq!(state_hash(&snapshot), 0x57098766bed5772e_u64);
+        assert_eq!(state_hash(&snapshot), 0x28b080159032f735_u64);
     }
 }
