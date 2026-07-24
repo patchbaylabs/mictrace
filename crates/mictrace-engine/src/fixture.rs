@@ -414,10 +414,10 @@ mod tests {
 
     #[test]
     fn audio_path_is_the_sibling_wav() {
-        let json_path = Path::new("/corpus/faults/rattle/001-loose-housing/fixture.json");
+        let json_path = Path::new("/corpus/faults/loose-housing/001-loose-housing/fixture.json");
         assert_eq!(
             Fixture::audio_path(json_path),
-            Path::new("/corpus/faults/rattle/001-loose-housing/audio.wav")
+            Path::new("/corpus/faults/loose-housing/001-loose-housing/audio.wav")
         );
     }
 
