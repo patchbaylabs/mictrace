@@ -43,6 +43,33 @@ pub struct GeneratedFixture {
     pub samples: Vec<f32>,
 }
 
+/// Scales `samples` by `gain_db`, applied as a pure linear amplitude
+/// multiplier with **no clamping** (TODO.md X.12 part 4, spec/08
+/// §8.9 consumer #3's gain-augmentation axis): the single dB-to-linear
+/// gain application shared by [`GeneratedFixture::with_gain_db`] (used by
+/// this crate's level-invariance fixture tests) and `cargo xtask
+/// calibrate`'s level-robustness sweep (`crate::calibrate`), which scales
+/// already-loaded corpus fixtures the same way. No clamping: real
+/// gain-staged audio can be pushed past 0 dBFS by a positive offset, and
+/// both calibration and tests must be exercised against that too, not
+/// silently clipped back down.
+pub fn scale_samples_by_gain_db(samples: &[f32], gain_db: f32) -> Vec<f32> {
+    let factor = 10f32.powf(gain_db / 20.0);
+    samples.iter().map(|&s| s * factor).collect()
+}
+
+impl GeneratedFixture {
+    /// Returns a copy of this fixture with every sample scaled by `gain_db`
+    /// via [`scale_samples_by_gain_db`] -- regions and every other label are
+    /// unchanged, only level moves.
+    pub fn with_gain_db(&self, gain_db: f32) -> GeneratedFixture {
+        GeneratedFixture {
+            fixture: self.fixture.clone(),
+            samples: scale_samples_by_gain_db(&self.samples, gain_db),
+        }
+    }
+}
+
 // --- deterministic PRNG (splitmix64) -- avoids pulling in a `rand` dependency
 // for a handful of noise floors, matching AGENTS.md's dependency-light rule for
 // this crate. Not cryptographic, not RT (this module never runs on the tick
@@ -801,6 +828,46 @@ mod tests {
             min_in_episode < baseline_rms * (1.0 - 0.5 * cfg.pump_depth),
             "expected a modulation trough well below baseline: min={min_in_episode}, \
              baseline={baseline_rms}"
+        );
+    }
+
+    // --- with_gain_db / scale_samples_by_gain_db ---
+
+    #[test]
+    fn with_gain_db_at_zero_db_is_the_identity() {
+        let gen = impulse_train(ImpulseTrainConfig::default());
+        let scaled = gen.with_gain_db(0.0);
+        assert_eq!(scaled.samples, gen.samples);
+        assert_eq!(scaled.fixture, gen.fixture);
+    }
+
+    #[test]
+    fn with_gain_db_scales_every_sample_by_the_linear_factor_and_leaves_regions_unchanged() {
+        let gen = impulse_train(ImpulseTrainConfig::default());
+        let scaled = gen.with_gain_db(-6.0);
+        let factor = 10f32.powf(-6.0 / 20.0);
+        for (a, b) in gen.samples.iter().zip(scaled.samples.iter()) {
+            assert!(
+                (b - a * factor).abs() < 1e-6,
+                "expected {a} * {factor} = {}, got {b}",
+                a * factor
+            );
+        }
+        assert_eq!(scaled.fixture.regions, gen.fixture.regions);
+        assert_eq!(scaled.fixture.class, gen.fixture.class);
+    }
+
+    #[test]
+    fn with_gain_db_does_not_clamp_past_full_scale() {
+        let gen = impulse_train(ImpulseTrainConfig {
+            impulse_amplitude: 0.9,
+            ..ImpulseTrainConfig::default()
+        });
+        let boosted = gen.with_gain_db(12.0); // ~4x -- pushes the 0.9 impulse well past 1.0
+        let max_sample = boosted.samples.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+        assert!(
+            max_sample > 1.0,
+            "expected an unclamped sample past full scale, got max {max_sample}"
         );
     }
 
