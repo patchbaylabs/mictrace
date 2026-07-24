@@ -17,6 +17,7 @@ use mictrace_server::device::{DeviceInfo, DeviceKind};
 use serde::{Deserialize, Serialize};
 
 use crate::alerts_panel::AlertSoundSettings;
+use crate::card_photo::{AppearanceSettings, PhotoStyle, PHOTO_OPACITY_RANGE};
 
 /// A manual buffer-size choice starts here when the operator first
 /// unchecks "Auto" — a reasonable mid-range default (5.3 ms at 48 kHz) they
@@ -281,6 +282,44 @@ fn sound_row(ui: &mut egui::Ui, sound_settings: &mut AlertSoundSettings, kind: A
             sound_settings.set_level_for(kind, level.cycle());
         }
     });
+}
+
+/// Renders the Settings→Appearance body into `ui` (spec/05 §5.9: "card
+/// photo style (thumbnail / full-bleed) + global photo opacity, grid zoom
+/// default") -- `crate::card_photo::AppearanceSettings`'s own doc comment
+/// covers why grid zoom isn't here yet (zoom levels don't exist in the app
+/// at all yet). Same `&mut`-param, caller-owns-persistence pattern as
+/// `show`/`show_alerts` above.
+pub fn show_appearance(ui: &mut egui::Ui, settings: &mut AppearanceSettings) {
+    ui.heading("Settings — Appearance");
+    ui.separator();
+
+    ui.label("Card photo style");
+    ui.horizontal(|ui| {
+        for style in [PhotoStyle::Thumbnail, PhotoStyle::FullBleed] {
+            if ui
+                .selectable_label(settings.photo_style == style, style.label())
+                .clicked()
+            {
+                settings.photo_style = style;
+            }
+        }
+    });
+    ui.small(
+        "Thumbnail (default): the actor headshot sits behind the card at a modest opacity. \
+         Full-bleed: the headshot fills the whole card at full prominence, with a darkening \
+         gradient behind the meter/waveform/telemetry rows so they stay legible over any \
+         photo.",
+    );
+
+    ui.separator();
+    ui.label("Photo opacity");
+    ui.add(egui::Slider::new(&mut settings.photo_opacity, PHOTO_OPACITY_RANGE).text("opacity"));
+    ui.small(
+        "One slider for the whole grid (never per-card) so every card stays equally scannable \
+         at a glance. Channels without an actor -- or without a headshot uploaded yet -- show \
+         initials instead.",
+    );
 }
 
 fn device_label(name: Option<&str>) -> String {

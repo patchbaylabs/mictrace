@@ -1689,8 +1689,21 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       Known hole ridden along with the existing "mic_link not wire-synced"
       cut: the mic-swap note's call site can't broadcast, so connected
       clients see it only on next snapshot.)_
-- [ ] **M5.12** Card photo styles: thumbnail default + full-bleed with global opacity,
+- [x] (2026-07-24) **M5.12** Card photo styles: thumbnail default + full-bleed with global opacity,
       scrim, alert-tint-above-photo; Settings→Appearance (05 §5.2, §5.9)
+      _(`card_photo.rs`: pure layer math (opacity/scrim/initials, 10 tests)
+      + `PhotoTextureCache` (path-keyed, failed decodes cached, reset on
+      File→Open/New); photo + scrim painted BEFORE the card Frame so the
+      existing alert-tint fill composites above per spec, no z-machinery.
+      Settings→Appearance: style toggle + global opacity slider, persisted
+      in the show file per the AudioSettings precedent. Documented
+      interpretation: spec's "thumbnail (as drawn above)" annotation reads
+      as full-card overlay, so both styles paint full-card at global
+      opacity and FullBleed alone adds the scrim — revisit visually if that
+      reads wrong. "Grid zoom default" omitted (no zoom levels exist yet).
+      `image` crate gained jpeg/gif/bmp features matching the upload
+      dialog's filter. Client cards inherit styles over the initials
+      placeholder (headshot bytes still don't ride the wire).)_
 - [ ] **M5.13** Threshold suggestions from dismissal counts (local, 08 §8.5)
 - [ ] **M5.14** `*.mtfixture` export: consent-gated dialog (Stream B default,
       listen-through + rights affirmation for audio, PII strip) + [Contribute…] on

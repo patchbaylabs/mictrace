@@ -26,6 +26,7 @@ use mictrace_core::project::{Project, ProjectError};
 use serde::{Deserialize, Serialize};
 
 use crate::alerts_panel::AlertSoundSettings;
+use crate::card_photo::AppearanceSettings;
 use crate::network_settings::ListenSettings;
 use crate::settings::AudioSettings;
 
@@ -45,6 +46,12 @@ pub struct ShowFile {
     /// `audio_settings`).
     #[serde(default)]
     pub network_listen: ListenSettings,
+    /// Settings→Appearance's card photo style + global opacity (spec/05
+    /// §5.2/§5.9, TODO M5.12) -- `AppearanceSettings`'s own doc comment
+    /// covers why a "global" setting still persists per-show rather than
+    /// in a separate per-machine config this codebase doesn't have.
+    #[serde(default)]
+    pub appearance_settings: AppearanceSettings,
 }
 
 fn backup_path(path: &Path) -> PathBuf {
@@ -142,6 +149,8 @@ mod tests {
         show.audio_settings.input_device = Some("Scarlett 18i20".into());
         show.alert_thresholds.fd_score = 42;
         show.alert_sound_settings.peak = crate::alerts_panel::SoundLevel::Off;
+        show.appearance_settings.photo_style = crate::card_photo::PhotoStyle::FullBleed;
+        show.appearance_settings.photo_opacity = 0.75;
 
         show.save(&path).expect("save");
         let loaded = ShowFile::load(&path).expect("load");
@@ -160,6 +169,7 @@ mod tests {
         assert_eq!(loaded.audio_settings, AudioSettings::default());
         assert_eq!(loaded.alert_thresholds, AlertThresholds::default());
         assert_eq!(loaded.alert_sound_settings, AlertSoundSettings::default());
+        assert_eq!(loaded.appearance_settings, AppearanceSettings::default());
         let _ = fs::remove_file(&path);
     }
 
