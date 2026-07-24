@@ -98,9 +98,19 @@ Per channel, computed on each tick from the raw block:
 | `mute_stuck`  | dead channel                           | RMS below noise floor while receiver reports carrier present (needs telemetry; optional input)                                                         |
 | `lf_thump`    | lav cable microphonics, handling noise | impulsive energy < 150 Hz while speech-band (300 Hz–3 kHz) energy stays low                                                                            |
 | `click_low`   | connector oxidation                    | `click_rate` relative to the local envelope instead of block MAD, so quiet scratchiness isn't masked on low-level channels                             |
-| `rattle`      | loose capsule housing                  | impulsive discontinuities gated to a **high** envelope — clicks only on loud passages (polarity opposite of `click_low`)                               |
-| `env_ceiling` | TX limiter engagement / hot gain       | crest-factor collapse at a consistent ceiling below 0 dBFS sustained over seconds — feeds a gain advisory, not the fault score                         |
+| `rattle`      | loose capsule housing                  | impulsive discontinuities gated to a **high** envelope — loud _relative to this channel's own recent envelope distribution_, never an absolute dBFS threshold — clicks only on loud passages (polarity opposite of `click_low`) |
+| `env_ceiling` | TX limiter engagement / hot gain       | crest-factor collapse at a consistent ceiling sustained over seconds, gated to a program-present floor _relative to this channel's own tracked noise floor_ ([08-fault-detection.md](08-fault-detection.md) §8.8) — feeds a gain advisory, not the fault score |
 | `moisture`    | sweat-out in progress                  | joint 60 s-window condition: `hf_ratio` falling **and** `click_rate` rising **and** slow RMS drop — runs at 1 Hz on the decimated series, not per-tick |
+
+**Normalize the FD view, never the signal.** `rattle` and `click_low`'s shared
+loud/quiet envelope classifier and `env_ceiling`'s noise-floor-relative candidate
+floor are FD-internal concepts only — a per-channel level estimate (a leaky envelope,
+a slower loud reference, a tracked noise floor) that FD carries alongside the raw
+block purely to decide what "loud" or "quiet" means for _this_ channel right now. None
+of it is ever used to apply gain to that block: meters (§2.4), the replay ring (§2.3)
+and its WAV export, the waveform/timeline decimator (§2.7), and the LTC decoder (§2.6)
+all fan out from the same raw samples shown in §2.1's per-tick pipeline and always see
+the true on-the-wire level, regardless of what FD normalized its own view against.
 
 The full failure taxonomy, RF-correlation fusion (which classifies events as RF-link
 vs. hardware faults — it lives in `mictrace-core`, not here), longitudinal per-mic
