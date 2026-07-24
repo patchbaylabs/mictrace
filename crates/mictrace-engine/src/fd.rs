@@ -2347,11 +2347,10 @@ mod tests {
     /// "a gain range spanning real-world staging (~ -24...+6 dB)"), applied
     /// as a pure amplitude scale with *no* clamping -- the FD view must stay
     /// level-invariant even past 0 dBFS, not just within it.
-    const LEVEL_INVARIANCE_GAIN_OFFSETS_DB: [f32; 6] = [-24.0, -18.0, -12.0, -6.0, 0.0, 6.0];
+    const LEVEL_INVARIANCE_GAIN_OFFSETS_DB: [f32; 6] = crate::calibrate::CALIBRATION_GAIN_SWEEP_DB;
 
     fn scale_by_db(samples: &[f32], gain_db: f32) -> Vec<f32> {
-        let gain = 10f32.powf(gain_db / 20.0);
-        samples.iter().map(|&s| s * gain).collect()
+        crate::fixture_gen::scale_samples_by_gain_db(samples, gain_db)
     }
 
     /// Builds the real FD path's per-tick feature stage -- `FdChannel`
