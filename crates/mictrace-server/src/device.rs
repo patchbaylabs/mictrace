@@ -146,18 +146,28 @@ mod tests {
     }
 
     #[test]
-    fn default_device_none_iff_no_devices_enumerate() {
+    fn default_device_some_iff_enumerate_finds_a_default() {
         // Issue #21: on a host with zero real input/output devices, cpal can
         // still hand back `Some(Device)` wrapping CoreAudio's
         // `kAudioObjectUnknown` sentinel. `default_input_device`/
         // `default_output_device` must agree with `enumerate_devices` about
-        // whether any usable device exists, rather than surfacing that
-        // sentinel as a live device.
+        // whether an OS-designated default device exists, rather than
+        // surfacing that sentinel as a live device.
+        //
+        // This deliberately checks `is_default`, not just "some input/output
+        // device is enumerable" — cpal can enumerate real devices on a host
+        // that has no OS-designated default at all (e.g. a sandboxed/headless
+        // runner), which is a different condition from the sentinel-device
+        // bug this guards against.
         let devices = enumerate_devices();
-        let has_input = devices.iter().any(|d| d.kind == DeviceKind::Input);
-        let has_output = devices.iter().any(|d| d.kind == DeviceKind::Output);
-        assert_eq!(default_input_device().is_some(), has_input);
-        assert_eq!(default_output_device().is_some(), has_output);
+        let has_default_input = devices
+            .iter()
+            .any(|d| d.kind == DeviceKind::Input && d.is_default);
+        let has_default_output = devices
+            .iter()
+            .any(|d| d.kind == DeviceKind::Output && d.is_default);
+        assert_eq!(default_input_device().is_some(), has_default_input);
+        assert_eq!(default_output_device().is_some(), has_default_output);
     }
 
     #[test]
