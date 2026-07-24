@@ -102,6 +102,7 @@ pub mod inbox;
 pub mod interfaces;
 pub mod jitter;
 pub mod mdns;
+pub mod mic_check_commands;
 pub mod pairing;
 pub(crate) mod peer_cert;
 pub mod permissions;

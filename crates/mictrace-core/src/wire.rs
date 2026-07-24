@@ -26,6 +26,7 @@ use mictrace_proto as proto;
 use crate::alerts;
 use crate::groups;
 use crate::marked_events;
+use crate::mic_check;
 use crate::patch;
 use crate::project;
 use crate::telemetry_cfg;
@@ -235,13 +236,42 @@ pub fn marked_event_to_proto(event: &marked_events::MarkedEvent) -> proto::Marke
 
 // --- Channel / Patch ---------------------------------------------------------
 
-/// `mictrace_core::project::ChannelEntry` -> its wire mirror. `mic_check`
-/// always reads [`proto::CheckState::Unchecked`] — `mictrace-core` doesn't
-/// track per-channel mic-check state yet (lands M5.10; see
-/// [`proto::CheckState`]'s own doc comment for the identical scope note on
-/// the wire side).
+/// `mictrace_core::mic_check::CheckState` -> its wire mirror.
+pub fn mic_check_state_to_proto(state: &mic_check::CheckState) -> proto::CheckState {
+    match state {
+        mic_check::CheckState::Unchecked => proto::CheckState::Unchecked,
+        mic_check::CheckState::Checked { by, at } => proto::CheckState::Checked {
+            by: by.clone(),
+            at: *at,
+        },
+        mic_check::CheckState::Attention => proto::CheckState::Attention,
+    }
+}
+
+/// The inverse of [`mic_check_state_to_proto`]. `proto::CheckState` is
+/// `#[non_exhaustive]`; a future variant this build predates degrades to
+/// `Unchecked` -- the safest of the three states to assume (never claims a
+/// mic was verified when it wasn't), same "skip rather than guess"
+/// convention [`fault_class_from_proto`] already follows.
+pub fn mic_check_state_from_proto(state: &proto::CheckState) -> mic_check::CheckState {
+    match state {
+        proto::CheckState::Unchecked => mic_check::CheckState::Unchecked,
+        proto::CheckState::Checked { by, at } => mic_check::CheckState::Checked {
+            by: by.clone(),
+            at: *at,
+        },
+        proto::CheckState::Attention => mic_check::CheckState::Attention,
+        _ => mic_check::CheckState::Unchecked,
+    }
+}
+
+/// `mictrace_core::project::ChannelEntry` -> its wire mirror.
 pub fn channel_snapshot(entry: &project::ChannelEntry) -> proto::ChannelSnapshot {
-    proto::ChannelSnapshot::new(entry.id, entry.name.clone(), proto::CheckState::Unchecked)
+    proto::ChannelSnapshot::new(
+        entry.id,
+        entry.name.clone(),
+        mic_check_state_to_proto(&entry.mic_check),
+    )
 }
 
 pub fn patch_entry_to_proto(entry: patch::PatchEntry) -> proto::PatchEntry {
@@ -251,22 +281,19 @@ pub fn patch_entry_to_proto(entry: patch::PatchEntry) -> proto::PatchEntry {
     }
 }
 
-/// `mictrace_proto::ChannelSnapshot` -> `mictrace_core::project::ChannelEntry`,
-/// dropping `mic_check` (spec/04's per-channel mic-check tracking lands
-/// M5.10, matching [`channel_snapshot`]'s own scope note on the forward
-/// direction). A client's alerts-panel channel-label lookup (TODO M4.8,
-/// reusing `alerts_panel::build_alert_rows`) only needs `id`/`name`.
+/// `mictrace_proto::ChannelSnapshot` -> `mictrace_core::project::ChannelEntry`.
+/// `mic_check` now round-trips (TODO M5.10 -- it used to be dropped here,
+/// back when `mictrace-core` had nowhere to put it); `mic_link` (spec/04
+/// §4.7, TODO M5.7) still isn't part of `proto::ChannelSnapshot` at all --
+/// syncing it to clients over the network stayed out of scope at M5.7's
+/// data-model-plus-drift-detection task, so a client-side `ChannelEntry`
+/// built from a snapshot is always unlinked.
 pub fn channel_entry_from_proto(snapshot: &proto::ChannelSnapshot) -> project::ChannelEntry {
     project::ChannelEntry {
         id: snapshot.id,
         name: snapshot.name.clone(),
-        // `mic_link` (spec/04 §4.7, TODO M5.7) isn't part of
-        // `proto::ChannelSnapshot` yet -- syncing it to clients over the
-        // network is out of scope for M5.7's data-model-plus-drift-detection
-        // task (same scope cut as `mic_check` above); a client-side
-        // `ChannelEntry` built from a snapshot is always unlinked until that
-        // wire work lands.
         mic_link: None,
+        mic_check: mic_check_state_from_proto(&snapshot.mic_check),
     }
 }
 
@@ -574,6 +601,7 @@ mod tests {
             id,
             name: name.to_string(),
             mic_link: None,
+            mic_check: Default::default(),
         }
     }
 
@@ -715,13 +743,16 @@ mod tests {
         assert_eq!(alert_event_from_proto(&wire), Some(event));
     }
 
+    /// TODO M5.10: `mic_check` now round-trips both directions (it used to
+    /// be dropped here, back when `mictrace-core` had nowhere to put it).
     #[test]
-    fn channel_entry_from_proto_drops_mic_check() {
+    fn channel_entry_from_proto_carries_mic_check() {
         let snapshot =
             proto::ChannelSnapshot::new(7, "Lav 7".to_string(), proto::CheckState::Attention);
         let entry = channel_entry_from_proto(&snapshot);
         assert_eq!(entry.id, 7);
         assert_eq!(entry.name, "Lav 7");
+        assert_eq!(entry.mic_check, mic_check::CheckState::Attention);
     }
 
     #[test]
@@ -775,12 +806,44 @@ mod tests {
     }
 
     #[test]
-    fn channel_snapshot_mic_check_is_always_unchecked_pending_m5_10() {
+    fn channel_snapshot_defaults_mic_check_to_unchecked() {
         let entry = sample_channel(4, "Lav 12");
         let wire = channel_snapshot(&entry);
         assert_eq!(wire.id, 4);
         assert_eq!(wire.name, "Lav 12");
         assert_eq!(wire.mic_check, proto::CheckState::Unchecked);
+    }
+
+    #[test]
+    fn channel_snapshot_reflects_the_entrys_real_mic_check_state() {
+        let mut entry = sample_channel(4, "Lav 12");
+        entry.mic_check = mic_check::CheckState::Checked {
+            by: "Cole".into(),
+            at: 480_000,
+        };
+        let wire = channel_snapshot(&entry);
+        assert_eq!(
+            wire.mic_check,
+            proto::CheckState::Checked {
+                by: "Cole".into(),
+                at: 480_000
+            }
+        );
+    }
+
+    #[test]
+    fn mic_check_state_to_and_from_proto_round_trips_every_variant() {
+        for state in [
+            mic_check::CheckState::Unchecked,
+            mic_check::CheckState::Checked {
+                by: "Cole".into(),
+                at: 480_000,
+            },
+            mic_check::CheckState::Attention,
+        ] {
+            let wire = mic_check_state_to_proto(&state);
+            assert_eq!(mic_check_state_from_proto(&wire), state);
+        }
     }
 
     /// No configured telemetry sources/bindings — the vast majority of this
@@ -1080,6 +1143,40 @@ mod tests {
         );
         let b = build_state_snapshot(
             &[sample_channel(1, "A-renamed")],
+            &patch,
+            std::iter::empty(),
+            &[],
+            &sources,
+            &bindings,
+            &[],
+        );
+        assert_ne!(state_hash(&a), state_hash(&b));
+    }
+
+    /// Locks in the spec/03 "hash must cover them" requirement for M5.10's
+    /// per-channel mic-check state — a mic-check change with every other
+    /// field held constant must still flip the hash, exactly like a channel
+    /// rename above.
+    #[test]
+    fn state_hash_changes_when_a_mic_check_state_changes() {
+        let patch = patch::Patch::new();
+        let (sources, bindings) = no_telemetry();
+        let mut checked = sample_channel(1, "A");
+        checked.mic_check = mic_check::CheckState::Checked {
+            by: "Cole".into(),
+            at: 480_000,
+        };
+        let a = build_state_snapshot(
+            &[sample_channel(1, "A")],
+            &patch,
+            std::iter::empty(),
+            &[],
+            &sources,
+            &bindings,
+            &[],
+        );
+        let b = build_state_snapshot(
+            &[checked],
             &patch,
             std::iter::empty(),
             &[],

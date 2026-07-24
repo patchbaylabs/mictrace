@@ -128,11 +128,11 @@ pub enum ClientKind {
 }
 
 /// spec/04 §4.2's mic-check lifecycle: `Unchecked -> Checked { by, at }`,
-/// plus `Attention` ("checked but has an issue"). `mictrace-core` doesn't
-/// track per-channel mic-check state yet (no task lands it before M4), so
-/// every [`ChannelSnapshot::mic_check`] this crate's callers can currently
-/// produce reads `Unchecked` — the type exists now so the wire shape is
-/// stable once that tracking is added.
+/// plus `Attention` ("checked but has an issue"). `mictrace-core` tracks
+/// this for real as of TODO M5.10 (`mictrace_core::mic_check::CheckState`,
+/// converted at the wire boundary by `mictrace_core::wire::
+/// mic_check_state_to_proto`/`_from_proto`) — this type's shape was stable
+/// from the moment it was introduced, so that landing needed no wire change.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum CheckState {

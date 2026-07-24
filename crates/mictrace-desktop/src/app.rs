@@ -45,6 +45,7 @@ use crate::groups_panel::{self, GroupAction, GroupsPanelState};
 use crate::keymap::{command_for_key, UiCommand};
 use crate::ltc_window::{build_ltc_readout, digit_segments, LtcReadoutState, SEGMENT_ENDPOINTS};
 use crate::mic_asset_view::{self, MicLinkAction};
+use crate::mic_check_view::{self, MicCheckAction};
 use crate::network_settings::{self, ListenSettings};
 use crate::patch_editor;
 use crate::settings::{self, AudioSettings};
@@ -649,6 +650,38 @@ fn apply_edit_channel(
     Some(mictrace_core::wire::channel_snapshot(entry))
 }
 
+/// Wall-clock `HH:MM:SS` for spec/04 §4.2's "Mic check complete 18/18 —
+/// 19:42:05" auto note (TODO M5.10). UTC, not local time: this workspace
+/// deliberately has no timezone-database dependency (`std` alone cannot
+/// resolve the local offset), and the note is a tracing hook until M5.11's
+/// Notebook lands a real destination — revisit the formatting there if
+/// local time matters then.
+fn wall_clock_hms() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (h, m, s) = ((secs / 3600) % 24, (secs / 60) % 60, secs % 60);
+    format!("{h:02}:{m:02}:{s:02}")
+}
+
+/// The Timeline header's mic-check readout (spec/05 §5.3's "actor photo,
+/// name, role, mic-check state, ...", TODO M5.10) — one formatter for both
+/// modes (client mode converts its wire state first), so the header reads
+/// identically on every screen.
+fn mic_check_status_label(state: &mictrace_core::mic_check::CheckState) -> String {
+    match state {
+        mictrace_core::mic_check::CheckState::Unchecked => "Mic check: unchecked".to_string(),
+        mictrace_core::mic_check::CheckState::Checked { by, .. } if by.is_empty() => {
+            "Mic check: checked".to_string()
+        }
+        mictrace_core::mic_check::CheckState::Checked { by, .. } => {
+            format!("Mic check: checked by {by}")
+        }
+        mictrace_core::mic_check::CheckState::Attention => "Mic check: ATTENTION".to_string(),
+    }
+}
+
 /// `Command::MarkFault` (spec/03 §3.3, spec/04 §4.8): samples the embedded
 /// `FeatureSlice` from `replay` over `range` and creates a real
 /// `MarkedEvent` via the existing creation path, resolving `mic` from
@@ -1220,6 +1253,22 @@ pub struct MictraceApp {
     /// clear this field outright whenever it can no longer be the pending
     /// half of anything, as defense in depth on top of the timestamp check.
     pending_solo_click: Option<PendingSoloClick>,
+    /// Mic Check mode (spec/05 §5.6, spec/04 §4.2, TODO M5.10): the modal
+    /// overlay over the grid (spec/05 §5.1's "Mic Check Overlay"). While
+    /// active, the central panel renders `mic_check_view::show` instead of
+    /// the channel grid, and `keymap::command_for_key` remaps Space/`a`/
+    /// Escape to the check/attention/[Done] actions. Available in **both**
+    /// modes — a client tapping cards is exactly the "two people can split
+    /// the stage" story — with every mutation routed through
+    /// [`send_mic_check_command`](Self::send_mic_check_command)'s
+    /// mode-aware chokepoint.
+    mic_check_mode: bool,
+    /// Whether the *global* mic-check progress read complete on the last
+    /// `dispatch_set_mic_check` apply — the edge detector behind spec/04
+    /// §4.2's "Mic check complete 18/18 — 19:42:05" auto note, so crossing
+    /// into complete fires the note exactly once rather than on every
+    /// subsequent tap of an already-complete board.
+    mic_check_was_complete: bool,
 
     audio: Option<AudioSession>,
     audio_error: Option<String>,
@@ -1569,6 +1618,7 @@ fn build_channel_entries(count: u16) -> Vec<ChannelEntry> {
             id: i,
             name: format!("Ch {}", i + 1),
             mic_link: None,
+            mic_check: Default::default(),
         })
         .collect()
 }
@@ -1675,6 +1725,32 @@ fn paint_card_group_edge(ui: &mut egui::Ui, rect: egui::Rect, color: Option<Grou
         0.0,
         egui::Color32::from_rgba_unmultiplied(color.r, color.g, color.b, color.a),
     );
+}
+
+/// spec/04 §4.2's tri-state mic-check mark as a small top-right corner
+/// badge on the channel card (TODO M5.10), painted identically in both
+/// modes (spec/05 §5.2's client-mode card parity): green square = checked,
+/// amber square = attention, nothing when unchecked — never a fake
+/// "unchecked" chip crowding every card that hasn't been part of a check
+/// session at all. Colors match `mic_check_view::state_visual`'s overlay
+/// buttons so the vocabulary is one system.
+fn paint_card_mic_check_badge(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    state: crate::viewmodel::CardMicCheck,
+) {
+    let color = match state {
+        crate::viewmodel::CardMicCheck::Unchecked => return,
+        crate::viewmodel::CardMicCheck::Checked => egui::Color32::from_rgb(46, 139, 60),
+        crate::viewmodel::CardMicCheck::Attention => egui::Color32::from_rgb(255, 179, 0),
+    };
+    const BADGE: f32 = 8.0;
+    const INSET: f32 = 3.0;
+    let badge = egui::Rect::from_min_size(
+        egui::pos2(rect.max.x - BADGE - INSET, rect.min.y + INSET),
+        egui::vec2(BADGE, BADGE),
+    );
+    ui.painter().rect_filled(badge, 2.0, color);
 }
 
 fn paint_card_rf_row(ui: &mut egui::Ui, card: &ChannelCardVm, row_height: f32) {
@@ -2128,6 +2204,8 @@ impl MictraceApp {
             solo_mode_armed: false,
             solo_awaiting_first_click: false,
             pending_solo_click: None,
+            mic_check_mode: false,
+            mic_check_was_complete: false,
             audio: None,
             audio_error: None,
             audio_start: Arc::new(Mutex::new(AudioStartState::Idle)),
@@ -3425,14 +3503,12 @@ impl MictraceApp {
             }
             Command::Listen(selection) => self.dispatch_listen(origin, selection),
             Command::Transport(cmd) => self.dispatch_transport(origin, cmd),
+            Command::SetMicCheck { channel, state } => {
+                self.dispatch_set_mic_check(origin, channel, state)
+            }
+            Command::ResetMicCheck { scope } => self.dispatch_reset_mic_check(origin, scope),
             // Decode fine, applied nowhere yet -- each landing milestone
             // named per the M4.5 design note (TODO.md M4.5).
-            Command::SetMicCheck { .. } => {
-                tracing::debug!(
-                    ?origin,
-                    "SetMicCheck decoded but not applied (mic-check tracking lands M5.10)"
-                );
-            }
             Command::AddNote { .. } => {
                 tracing::debug!(
                     ?origin,
@@ -3620,6 +3696,100 @@ impl MictraceApp {
                 "EditChannel: unknown channel id or no name given; ignoring"
             ),
         }
+    }
+
+    /// `Command::SetMicCheck` (spec/03 §3.3, spec/04 §4.2, TODO M5.10):
+    /// sets one channel's tri-state mic-check mark and broadcasts the
+    /// resulting `ChannelUpdated` delta. The server re-stamps `Checked`'s
+    /// `by`/`at` with the authenticated origin name and its own live sample
+    /// clock (`net::mic_check_commands`'s own doc comment on why a
+    /// client-claimed pair is never trusted). Works whether or not a
+    /// session is running — project-level state, same shape as
+    /// `dispatch_edit_channel` (`at` reads 0 without a session's clock;
+    /// good enough for a state whose UI only shows `by`). Crossing into
+    /// "every channel checked" fires spec/04 §4.2's auto Notebook entry
+    /// ("Mic check complete 18/18 — 19:42:05") exactly once, via the
+    /// tracing-hook-until-M5.11 precedent every other auto note here uses.
+    fn dispatch_set_mic_check(
+        &mut self,
+        origin: CommandOrigin,
+        channel: mictrace_proto::ChannelId,
+        state: mictrace_proto::CheckState,
+    ) {
+        let actor = self.command_actor_name(origin);
+        let at = self
+            .audio
+            .as_ref()
+            .map(|s| s.transport_view.snapshot().live_edge)
+            .unwrap_or(0);
+        let (delta, complete_note) = {
+            let mut channels = self.channels.lock().unwrap_or_else(|p| p.into_inner());
+            let delta = mictrace_server::net::mic_check_commands::apply_set_mic_check(
+                &mut channels,
+                channel,
+                &state,
+                &actor,
+                at,
+            );
+            let progress =
+                mictrace_core::mic_check::progress(channels.iter().map(|c| &c.mic_check));
+            let complete_note = if progress.is_complete() && !self.mic_check_was_complete {
+                Some(mictrace_core::mic_check::mic_check_complete_note_text(
+                    progress.done,
+                    progress.total,
+                    &wall_clock_hms(),
+                ))
+            } else {
+                None
+            };
+            self.mic_check_was_complete = progress.is_complete();
+            (delta, complete_note)
+        };
+        match delta {
+            Some(delta) => {
+                let network = self.audio.as_ref().and_then(|s| s.network.as_ref());
+                broadcast_delta_via_network(network, delta);
+            }
+            None => tracing::debug!(
+                ?origin,
+                channel,
+                "SetMicCheck: unknown channel id or unrecognized state; ignoring"
+            ),
+        }
+        if let Some(note) = complete_note {
+            // Auto Notebook entry (spec/04 §4.2) — tracing hook until
+            // M5.11's Notebook exists to persist it, same precedent as
+            // `groups::snapshot_recall_note_text`'s call site.
+            tracing::info!(?origin, "{note}");
+        }
+    }
+
+    /// `Command::ResetMicCheck` (spec/03 §3.3, spec/04 §4.2's "Start mic
+    /// check", spec/05 §5.6's [Reset all]/[Reset group ▾], TODO M5.10):
+    /// resets the scope's channels to `Unchecked` and broadcasts one
+    /// `MicCheckReset` delta carrying the same scope — every mirror applies
+    /// the identical bulk mutation via the shared scope-membership helper
+    /// (`net::mic_check_commands::reset_channel_snapshots`). Also writes the
+    /// session-start auto note (tracing hook until M5.11) and re-arms the
+    /// completion-note edge detector.
+    fn dispatch_reset_mic_check(
+        &mut self,
+        origin: CommandOrigin,
+        scope: mictrace_proto::MicCheckResetScope,
+    ) {
+        let (delta, changed) = {
+            let mut channels = self.channels.lock().unwrap_or_else(|p| p.into_inner());
+            let groups = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+            mictrace_server::net::mic_check_commands::apply_mic_check_reset(
+                &mut channels,
+                &groups,
+                scope,
+            )
+        };
+        self.mic_check_was_complete = false;
+        tracing::info!(?origin, ?scope, changed, "Mic check started (reset)");
+        let network = self.audio.as_ref().and_then(|s| s.network.as_ref());
+        broadcast_delta_via_network(network, delta);
     }
 
     /// `Command::SetReceiverBinding` (spec/03 §3.3, spec/04 §4.5's binding
@@ -3899,6 +4069,12 @@ impl MictraceApp {
             session.alert_engine.config(),
             group,
             name,
+            // spec/04 §4.4's per-member mic-check reset policy (TODO
+            // M5.10): captured uniformly at its safe default
+            // (`ResetToUnchecked`, that type's own doc comment on the
+            // cast-swap rationale) — no per-snapshot picker in the panel
+            // yet, `mictrace_core::groups`'s own top-of-file scope note.
+            groups::MicCheckResetPolicy::default(),
         ) {
             Some(snapshot) => {
                 tracing::info!(?origin, group, snapshot = id, "snapshot saved");
@@ -3964,7 +4140,11 @@ impl MictraceApp {
             .map(|g| g.name.clone())
             .unwrap_or_default();
         for change in &changes {
-            if change.name_changed {
+            // `ChannelUpdated` carries the whole channel snapshot, so one
+            // delta covers a name restore and/or a mic-check reset (spec/04
+            // §4.4's per-member reset policy, TODO M5.10) — either change
+            // alone must reach every mirror, since `state_hash` covers both.
+            if change.name_changed || change.mic_check_reset {
                 if let Some(entry) = channels_guard.iter().find(|c| c.id == change.channel) {
                     broadcast_delta_via_network(
                         session.network.as_ref(),
@@ -4596,6 +4776,151 @@ impl MictraceApp {
         }
     }
 
+    /// The channel list Mic Check mode reads/acts on (spec/05 §5.6, TODO
+    /// M5.10), resolved per mode: server mode's live project channels, or
+    /// client mode's mirror snapshot converted back to core entries
+    /// (`mictrace_core::wire::channel_entry_from_proto` carries `mic_check`
+    /// as of this task) — one list for both the overlay's cards and the
+    /// keyboard actions' focused-channel resolution, so what the operator
+    /// sees and what Space acts on can never be two different lists.
+    fn mic_check_channels(&self) -> Vec<ChannelEntry> {
+        if self.client_mode_active() {
+            self.client_session
+                .as_ref()
+                .and_then(|s| s.mirror())
+                .map(|m| {
+                    m.snapshot
+                        .channels
+                        .iter()
+                        .map(mictrace_core::wire::channel_entry_from_proto)
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            self.channels
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+        }
+    }
+
+    /// The groups Mic Check mode's [Reset group ▾] menu lists, resolved per
+    /// mode the same way [`mic_check_channels`](Self::mic_check_channels)
+    /// resolves channels (groups are wire-synced since M5.9, so a client's
+    /// mirror has them).
+    fn mic_check_groups(&self) -> Vec<mictrace_core::groups::Group> {
+        if self.client_mode_active() {
+            self.client_session
+                .as_ref()
+                .and_then(|s| s.mirror())
+                .map(|m| {
+                    m.snapshot
+                        .groups
+                        .iter()
+                        .map(mictrace_core::wire::group_from_proto)
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            self.groups
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+        }
+    }
+
+    /// **The** mode-aware chokepoint every mic-check mutation flows through
+    /// (spec/04 §4.6, TODO M5.10) — the mic-check analog of
+    /// [`apply_selection`](Self::apply_selection)'s TODO M4.13 rule: server
+    /// mode dispatches locally through `dispatch_command` (spec/04 §4.6's
+    /// "the server's own UI uses the identical command path"); client mode
+    /// sends the same `Command` over the wire and mutates **nothing**
+    /// locally — the tap only lands once the server's resulting
+    /// `ChannelUpdated`/`MicCheckReset` broadcast comes back through the
+    /// mirror (spec/04 §4.6's "local optimistic edits are dropped"
+    /// philosophy). That server-side single apply order is what keeps two
+    /// clients checking in parallel consistent (spec/05 §5.6, spec/07 §M5's
+    /// acceptance).
+    fn send_mic_check_command(&mut self, command: mictrace_proto::Command) {
+        if self.client_mode_active() {
+            if let Some(session) = &self.client_session {
+                session.send_command(command);
+            }
+        } else {
+            self.dispatch_command(CommandOrigin::Server, command);
+        }
+    }
+
+    /// A mic-check card's primary tap (spec/05 §5.6's "space = check" /
+    /// big-button click): computes the toggle target from the *currently
+    /// visible* state via `mictrace_core::mic_check::toggle_checked` and
+    /// sends `Command::SetMicCheck` carrying that target — a client-computed
+    /// target, deliberately not a server-side toggle, so two simultaneous
+    /// taps of the same card converge on "checked" instead of flipping it
+    /// twice (`net::mic_check_commands`'s own doc comment). `by`/`at` in the
+    /// sent state are placeholders — the server re-stamps both.
+    fn mic_check_tap(&mut self, channel: mictrace_proto::ChannelId) {
+        let channels = self.mic_check_channels();
+        let Some(entry) = channels.iter().find(|c| c.id == channel) else {
+            return;
+        };
+        let target = mictrace_core::mic_check::toggle_checked(&entry.mic_check, String::new(), 0);
+        self.send_mic_check_command(mictrace_proto::Command::SetMicCheck {
+            channel,
+            state: mictrace_core::wire::mic_check_state_to_proto(&target),
+        });
+    }
+
+    /// spec/05 §5.6's "`a` = attention" / a card's "!" corner button —
+    /// always sets `Attention` outright (`mictrace_core::mic_check::
+    /// attention`'s "flagging an issue is never a toggle" doc comment).
+    fn mic_check_attention(&mut self, channel: mictrace_proto::ChannelId) {
+        let target = mictrace_core::mic_check::attention();
+        self.send_mic_check_command(mictrace_proto::Command::SetMicCheck {
+            channel,
+            state: mictrace_core::wire::mic_check_state_to_proto(&target),
+        });
+    }
+
+    /// The focused channel Mic Check mode's keyboard actions act on
+    /// (spec/05 §5.6's "arrows move focus, space = check") — resolved
+    /// against [`mic_check_channels`](Self::mic_check_channels) with the
+    /// shared `focused_index` wrapped into range, so a mode entered with a
+    /// stale index (e.g. the mirror has fewer channels than the local
+    /// project the grid was cycling) still lands on a real card.
+    fn mic_check_focused_channel(&self) -> Option<mictrace_proto::ChannelId> {
+        let channels = self.mic_check_channels();
+        if channels.is_empty() {
+            return None;
+        }
+        Some(channels[self.focused_index % channels.len()].id)
+    }
+
+    /// Applies one [`MicCheckAction`] the overlay produced this frame —
+    /// every mutation routes through
+    /// [`send_mic_check_command`](Self::send_mic_check_command)'s
+    /// mode-aware chokepoint, same convention `apply_group_action` follows
+    /// with `dispatch_command`.
+    fn apply_mic_check_action(&mut self, action: MicCheckAction) {
+        match action {
+            MicCheckAction::Tap(channel) => self.mic_check_tap(channel),
+            MicCheckAction::Attention(channel) => self.mic_check_attention(channel),
+            MicCheckAction::ResetAll => {
+                self.send_mic_check_command(mictrace_proto::Command::ResetMicCheck {
+                    scope: mictrace_proto::MicCheckResetScope::All,
+                });
+            }
+            MicCheckAction::ResetGroup(group) => {
+                self.send_mic_check_command(mictrace_proto::Command::ResetMicCheck {
+                    scope: mictrace_proto::MicCheckResetScope::Group(group),
+                });
+            }
+            MicCheckAction::Done => {
+                self.mic_check_mode = false;
+            }
+        }
+    }
+
     /// Renders the alerts sidebar (spec/05 §5.1's "Sidebar: Groups / Alerts
     /// / Notebook", spec/05 §5.8) when open, and always returns this frame's
     /// alert events regardless of whether the panel is showing — the grid's
@@ -5006,6 +5331,42 @@ impl MictraceApp {
                 self.apply_selection(ListenSelection::None);
                 return;
             }
+            // Mic Check mode (spec/05 §5.6, TODO M5.10). The [Done] exit,
+            // and the check/attention taps on the focused card — resolved
+            // against `mic_check_channels()` (not the `self.channels` guard
+            // below, which is server-mode-local and can be empty/differently
+            // sized in client mode) and routed through the mode-aware
+            // mic-check chokepoint.
+            UiCommand::CloseMicCheckMode => {
+                self.mic_check_mode = false;
+                return;
+            }
+            UiCommand::MicCheckCheckFocused => {
+                if let Some(channel) = self.mic_check_focused_channel() {
+                    self.mic_check_tap(channel);
+                }
+                return;
+            }
+            UiCommand::MicCheckAttentionFocused => {
+                if let Some(channel) = self.mic_check_focused_channel() {
+                    self.mic_check_attention(channel);
+                }
+                return;
+            }
+            // spec/05 §5.6's "arrows move focus" must keep working over the
+            // overlay's own channel list in client mode too — the generic
+            // FocusNext/FocusPrev below cycles over the *local* project's
+            // channels, which client mode may not have any of.
+            UiCommand::FocusNext | UiCommand::FocusPrev if self.mic_check_mode => {
+                let count = self.mic_check_channels().len();
+                if count > 0 {
+                    self.focused_index = match cmd {
+                        UiCommand::FocusNext => (self.focused_index + 1) % count,
+                        _ => (self.focused_index + count - 1) % count,
+                    };
+                }
+                return;
+            }
             _ => {}
         }
         let (count, focused_channel) = {
@@ -5055,7 +5416,10 @@ impl MictraceApp {
             | UiCommand::ToggleSoloMode
             | UiCommand::ClearAllSolos
             | UiCommand::OpenMicHistory(_)
-            | UiCommand::CloseMicHistory => {}
+            | UiCommand::CloseMicHistory
+            | UiCommand::MicCheckCheckFocused
+            | UiCommand::MicCheckAttentionFocused
+            | UiCommand::CloseMicCheckMode => {}
         }
     }
 
@@ -5699,6 +6063,7 @@ impl MictraceApp {
         // Group color edge (spec/04 §4.1's "color-inherit-from-group",
         // spec/05 §5.2's "group color on the edge + name chip", TODO M5.9).
         paint_card_group_edge(ui, outer.response.rect, card.group_color);
+        paint_card_mic_check_badge(ui, outer.response.rect, card.mic_check);
 
         // Card clicks are moded by the global Solo toggle (spec/05 §5.2 rev.
         // 2026-07-17, M3.16) — this one click target spanning the whole card
@@ -5964,6 +6329,7 @@ impl MictraceApp {
         // painting as `show_card`'s own; groups are wire-synced (unlike
         // Snapshots), so a client mode card renders this identically.
         paint_card_group_edge(ui, outer.response.rect, card.group_color);
+        paint_card_mic_check_badge(ui, outer.response.rect, card.mic_check);
 
         let card_id = ui.id().with(("network-channel-card", card.channel));
         let response = ui
@@ -6126,12 +6492,18 @@ impl MictraceApp {
         // can safely clear the real field mid-loop without this needing to
         // change.
         if let Some(channel) = self.open_waveform_window {
-            let Some((channel_id, name)) = ({
+            let Some((channel_id, name, mic_check_status)) = ({
                 let channels_guard = self.channels.lock().unwrap_or_else(|p| p.into_inner());
                 channels_guard
                     .iter()
                     .find(|ch| u32::from(ch.id) == channel)
-                    .map(|ch| (ch.id, ch.name.clone()))
+                    .map(|ch| {
+                        (
+                            ch.id,
+                            ch.name.clone(),
+                            mic_check_status_label(&ch.mic_check),
+                        )
+                    })
             }) else {
                 return;
             };
@@ -6235,6 +6607,13 @@ impl MictraceApp {
                     ctx.request_repaint_after(Duration::from_millis(66));
                     egui::CentralPanel::default().show(ui, |ui| {
                         ui.heading(&title);
+                        // Mic-check state in the Timeline header (spec/05
+                        // §5.3's "actor photo, name, role, mic-check
+                        // state...", TODO M5.10) — captured at window-build
+                        // time like `title`; the 15 Hz rebuild keeps it
+                        // fresh enough for a state that changes at
+                        // human tap speed.
+                        ui.weak(&mic_check_status);
 
                         // Timeline drag-select/mark-form state (M3.13),
                         // read once as an owned clone and released
@@ -7031,21 +7410,34 @@ impl MictraceApp {
         let window_secs = u64::from(window_secs);
 
         let mirror = session.mirror();
-        let (channel_id, title): (mictrace_proto::ChannelId, String) = mirror
-            .as_ref()
-            .and_then(|m| {
-                m.snapshot
-                    .channels
-                    .iter()
-                    .find(|c| u32::from(c.id) == channel)
-            })
-            .map(|c| (c.id, c.name.clone()))
-            .unwrap_or_else(|| {
-                (
-                    u16::try_from(channel).unwrap_or(u16::MAX),
-                    format!("Channel {}", channel + 1),
-                )
-            });
+        let (channel_id, title, mic_check_status): (mictrace_proto::ChannelId, String, String) =
+            mirror
+                .as_ref()
+                .and_then(|m| {
+                    m.snapshot
+                        .channels
+                        .iter()
+                        .find(|c| u32::from(c.id) == channel)
+                })
+                .map(|c| {
+                    (
+                        c.id,
+                        c.name.clone(),
+                        // Same header line as server mode's (spec/05 §5.3's
+                        // "mic-check state" — client parity), converted from
+                        // the mirror's wire state.
+                        mic_check_status_label(&mictrace_core::wire::mic_check_state_from_proto(
+                            &c.mic_check,
+                        )),
+                    )
+                })
+                .unwrap_or_else(|| {
+                    (
+                        u16::try_from(channel).unwrap_or(u16::MAX),
+                        format!("Channel {}", channel + 1),
+                        mic_check_status_label(&mictrace_core::mic_check::CheckState::Unchecked),
+                    )
+                });
         // spec/08 §8.3, TODO M5.6: the mirror's alerts are wire
         // `proto::AlertEvent`s -- convert `likely_cause` back to the core
         // type via `mictrace_core::wire::likely_cause_from_proto` (never
@@ -7155,6 +7547,9 @@ impl MictraceApp {
                 ctx.request_repaint_after(Duration::from_millis(66));
                 egui::CentralPanel::default().show(ui, |ui| {
                     ui.heading(&title);
+                    // Mic-check state in the Timeline header (spec/05 §5.3,
+                    // TODO M5.10) — same line server mode's window shows.
+                    ui.weak(&mic_check_status);
                     ui.horizontal(|ui| {
                         ui.colored_label(readout_color, &readout);
                         ui.small("keys: L = LIVE, R = back 10 s, P = play/pause");
@@ -7845,6 +8240,10 @@ impl eframe::App for MictraceApp {
                 crate::native_menu::FileMenuAction::About => self.show_about = true,
             }
         }
+        // `mic_check_mode` remaps Space/`a`/Escape while the Mic Check
+        // overlay is up (spec/05 §5.6's keyboard, TODO M5.10) — read before
+        // the `ctx.input` closure since `self` can't be borrowed inside it.
+        let mic_check_mode = self.mic_check_mode;
         ctx.input(|i| {
             for event in &i.events {
                 if let egui::Event::Key {
@@ -7854,7 +8253,7 @@ impl eframe::App for MictraceApp {
                     ..
                 } = event
                 {
-                    if let Some(cmd) = command_for_key(*key, *modifiers) {
+                    if let Some(cmd) = command_for_key(*key, *modifiers, mic_check_mode) {
                         // Deferred: mutating self inside `ctx.input` would double-borrow.
                         self.pending_command = Some(cmd);
                     }
@@ -8190,6 +8589,30 @@ impl eframe::App for MictraceApp {
                 {
                     self.show_groups_panel = !self.show_groups_panel;
                 }
+                // Mic Check mode toggle (spec/05 §5.6, TODO M5.10) —
+                // available in **both** modes (spec/04 §4.2: "Any client
+                // with `mark` permission can check"; spec/05 §5.6's "two
+                // people can split the stage" is exactly a client doing
+                // this). Fill color carries the active-mode state, same
+                // font-coverage-safe convention as the Solo toggle.
+                {
+                    let mic_check_button =
+                        egui::Button::new("Mic check").fill(if self.mic_check_mode {
+                            egui::Color32::from_rgb(46, 139, 60)
+                        } else {
+                            ui.visuals().widgets.inactive.bg_fill
+                        });
+                    if ui
+                        .add(mic_check_button)
+                        .on_hover_text(
+                            "Mic check mode (spec 5.6): cards become tri-state check buttons. \
+                             Arrows move focus, Space = check, A = attention, Esc = done.",
+                        )
+                        .clicked()
+                    {
+                        self.mic_check_mode = !self.mic_check_mode;
+                    }
+                }
                 // Sidebar tab toggle + badge count (spec/05 §5.8). Fill
                 // color carries the "has active alerts" state rather than an
                 // appended glyph — same font-coverage-safe convention the
@@ -8311,34 +8734,60 @@ impl eframe::App for MictraceApp {
 
             ui.separator();
 
-            ui.label("Channel grid");
-            egui::ScrollArea::vertical()
-                .id_salt("channel-grid")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    // Flex-wrap layout (CSS-grid-style "auto-fill"): as many
-                    // square cards as fit the panel's width per row, with
-                    // overflow spilling to the next row — instead of a
-                    // fixed column count that ran cards off the right edge
-                    // of the panel with no horizontal scroll to recover them.
-                    // `ScrollArea` defaults to shrinking its width to fit
-                    // its content on the non-scrolling axis, which left
-                    // `horizontal_wrapped` with no bounded width to wrap
-                    // against (it just grew to fit however wide the
-                    // unwrapped row of cards wanted to be) — pinning the
-                    // width to the panel's available width here is what
-                    // actually makes wrapping kick in.
-                    ui.set_width(ui.available_width());
-                    ui.horizontal_wrapped(|ui| {
-                        for card in cards.iter() {
-                            if client_mode {
-                                self.show_network_card(ui, card);
-                            } else {
-                                self.show_card(ui, card);
+            // Mic Check mode (spec/05 §5.6, TODO M5.10): the modal overlay
+            // over the grid (spec/05 §5.1's "Mic Check Overlay") — while
+            // active, the grid area renders the big tri-state buttons +
+            // progress header instead of the channel cards ("dims
+            // non-essential chrome and turns every card into a big
+            // tri-state button"). Identical in both modes: the VM builds
+            // from `mic_check_channels()`/`mic_check_groups()`'s per-mode
+            // resolution, and every action routes through the mode-aware
+            // mic-check chokepoint.
+            if self.mic_check_mode {
+                let vm = {
+                    let channels = self.mic_check_channels();
+                    let groups = self.mic_check_groups();
+                    let focused = if channels.is_empty() {
+                        0
+                    } else {
+                        self.focused_index % channels.len()
+                    };
+                    mic_check_view::build_mic_check_vm(&channels, &groups, focused)
+                };
+                let actions = mic_check_view::show(ui, &vm);
+                for action in actions {
+                    self.apply_mic_check_action(action);
+                }
+            } else {
+                ui.label("Channel grid");
+                egui::ScrollArea::vertical()
+                    .id_salt("channel-grid")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        // Flex-wrap layout (CSS-grid-style "auto-fill"): as many
+                        // square cards as fit the panel's width per row, with
+                        // overflow spilling to the next row — instead of a
+                        // fixed column count that ran cards off the right edge
+                        // of the panel with no horizontal scroll to recover them.
+                        // `ScrollArea` defaults to shrinking its width to fit
+                        // its content on the non-scrolling axis, which left
+                        // `horizontal_wrapped` with no bounded width to wrap
+                        // against (it just grew to fit however wide the
+                        // unwrapped row of cards wanted to be) — pinning the
+                        // width to the panel's available width here is what
+                        // actually makes wrapping kick in.
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            for card in cards.iter() {
+                                if client_mode {
+                                    self.show_network_card(ui, card);
+                                } else {
+                                    self.show_card(ui, card);
+                                }
                             }
-                        }
+                        });
                     });
-                });
+            }
         });
 
         if self.show_patch_editor {
@@ -10228,11 +10677,13 @@ mod tests {
                 id: 1,
                 name: "Ch 1".into(),
                 mic_link: None,
+                mic_check: Default::default(),
             },
             ChannelEntry {
                 id: 2,
                 name: "Ch 2".into(),
                 mic_link: None,
+                mic_check: Default::default(),
             },
         ];
         let snapshot = apply_edit_channel(
@@ -10253,6 +10704,7 @@ mod tests {
             id: 1,
             name: "Ch 1".into(),
             mic_link: None,
+            mic_check: Default::default(),
         }];
         assert!(apply_edit_channel(
             &mut channels,
@@ -10268,6 +10720,7 @@ mod tests {
             id: 1,
             name: "Ch 1".into(),
             mic_link: None,
+            mic_check: Default::default(),
         }];
         assert!(
             apply_edit_channel(&mut channels, 1, mictrace_proto::ChannelPatch::new(None)).is_none()
@@ -10373,6 +10826,7 @@ mod tests {
             id: 1,
             name: "Lav 12".into(),
             mic_link: None,
+            mic_check: Default::default(),
         }];
         let mut inventory = MicInventory::default();
         let id = inventory.add("H-14", "DPA 4061");
@@ -10392,6 +10846,7 @@ mod tests {
             id: 1,
             name: "Lav 12".into(),
             mic_link: Some(id),
+            mic_check: Default::default(),
         }];
 
         let note = apply_mic_link_action(&mut channels, &mut inventory, 1, MicLinkAction::Unlink)
@@ -10407,6 +10862,7 @@ mod tests {
             id: 1,
             name: "Lav 12".into(),
             mic_link: None,
+            mic_check: Default::default(),
         }];
         let mut inventory = MicInventory::default();
 
@@ -10438,6 +10894,7 @@ mod tests {
             id: 1,
             name: "Lav 12".into(),
             mic_link: Some(old_id),
+            mic_check: Default::default(),
         }];
 
         let note = apply_mic_link_action(
@@ -10505,20 +10962,15 @@ mod tests {
 
     /// Commands that decode fine but have no landing logic yet from a
     /// `Server` origin (spec/04 §4.6, TODO M4.5's design note:
-    /// `SetMicCheck`/`AddNote`/`RecallSnapshot`, plus `RequestReplay`'s own
+    /// `AddNote`/`RecallSnapshot`, plus `RequestReplay`'s own
     /// documented `Server`-origin no-op, TODO M4.15's
     /// `dispatch_request_replay` doc comment) must be pure no-ops -- logged,
-    /// never a panic, nothing queued or mutated.
+    /// never a panic, nothing queued or mutated. (`SetMicCheck` left this
+    /// list at M5.10 — it applies for real now, covered by its own
+    /// dispatch tests below.)
     #[test]
     fn dispatch_command_ignores_not_yet_implemented_commands_without_panicking() {
         let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
-        app.dispatch_command(
-            CommandOrigin::Server,
-            mictrace_proto::Command::SetMicCheck {
-                channel: 1,
-                state: mictrace_proto::CheckState::Unchecked,
-            },
-        );
         app.dispatch_command(
             CommandOrigin::Server,
             mictrace_proto::Command::AddNote {
@@ -10592,6 +11044,120 @@ mod tests {
         );
         let channels = app.channels.lock().unwrap_or_else(|p| p.into_inner());
         assert_eq!(channels[0].name, "Renamed by operator");
+    }
+
+    /// `Command::SetMicCheck` from the server's own UI (spec/04 §4.2/§4.6,
+    /// TODO M5.10): applies to the live project channels through the one
+    /// dispatch chokepoint, re-stamping `Checked`'s `by` with the resolved
+    /// origin name (the local operator here) rather than trusting the
+    /// command's own claimed value.
+    #[test]
+    fn dispatch_set_mic_check_applies_and_stamps_the_resolved_actor() {
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        app.dispatch_command(
+            CommandOrigin::Server,
+            mictrace_proto::Command::SetMicCheck {
+                channel: 0,
+                state: mictrace_proto::CheckState::Checked {
+                    by: "Spoofed".into(),
+                    at: 42,
+                },
+            },
+        );
+        let channels = app.channels.lock().unwrap_or_else(|p| p.into_inner());
+        match &channels[0].mic_check {
+            mictrace_core::mic_check::CheckState::Checked { by, .. } => {
+                assert_eq!(by, alerts_panel::LOCAL_OPERATOR);
+            }
+            other => panic!("expected Checked, got {other:?}"),
+        }
+    }
+
+    /// `Command::ResetMicCheck` (spec/04 §4.2's "Start mic check", spec/05
+    /// §5.6's [Reset all]): every channel back to `Unchecked`, and the
+    /// completion-note edge detector re-armed.
+    #[test]
+    fn dispatch_reset_mic_check_all_resets_every_channel() {
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        app.dispatch_command(
+            CommandOrigin::Server,
+            mictrace_proto::Command::SetMicCheck {
+                channel: 0,
+                state: mictrace_proto::CheckState::Attention,
+            },
+        );
+        app.dispatch_command(
+            CommandOrigin::Server,
+            mictrace_proto::Command::ResetMicCheck {
+                scope: mictrace_proto::MicCheckResetScope::All,
+            },
+        );
+        let channels = app.channels.lock().unwrap_or_else(|p| p.into_inner());
+        assert!(channels
+            .iter()
+            .all(|c| c.mic_check == mictrace_core::mic_check::CheckState::Unchecked));
+        assert!(!app.mic_check_was_complete);
+    }
+
+    /// spec/04 §4.2's "Mic check complete 18/18" edge detector: checking
+    /// every channel flips `mic_check_was_complete` exactly at the
+    /// crossing (the auto note fires once there), and a reset re-arms it.
+    #[test]
+    fn mic_check_completion_edge_fires_once_when_the_last_channel_is_checked() {
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let ids: Vec<u16> = {
+            let channels = app.channels.lock().unwrap_or_else(|p| p.into_inner());
+            channels.iter().map(|c| c.id).collect()
+        };
+        assert!(!ids.is_empty(), "the default project must seed channels");
+        for (i, id) in ids.iter().enumerate() {
+            app.dispatch_command(
+                CommandOrigin::Server,
+                mictrace_proto::Command::SetMicCheck {
+                    channel: *id,
+                    state: mictrace_proto::CheckState::Checked {
+                        by: String::new(),
+                        at: 0,
+                    },
+                },
+            );
+            let expected_complete = i + 1 == ids.len();
+            assert_eq!(
+                app.mic_check_was_complete, expected_complete,
+                "complete flag must flip only on the last channel"
+            );
+        }
+        app.dispatch_command(
+            CommandOrigin::Server,
+            mictrace_proto::Command::ResetMicCheck {
+                scope: mictrace_proto::MicCheckResetScope::All,
+            },
+        );
+        assert!(
+            !app.mic_check_was_complete,
+            "a reset must re-arm the completion edge"
+        );
+    }
+
+    /// The `Client`-origin fail-closed mirror for mic check (spec/03 §3.6,
+    /// spec/04 §4.2's "any client with `mark` permission"): with no session
+    /// running, a client's permissions can't be resolved, so `SetMicCheck`
+    /// (mark-gated) must be denied before it ever mutates state.
+    #[test]
+    fn dispatch_command_client_origin_set_mic_check_is_denied_and_does_not_mutate_state() {
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        app.dispatch_command(
+            CommandOrigin::Client(1),
+            mictrace_proto::Command::SetMicCheck {
+                channel: 0,
+                state: mictrace_proto::CheckState::Attention,
+            },
+        );
+        let channels = app.channels.lock().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(
+            channels[0].mic_check,
+            mictrace_core::mic_check::CheckState::Unchecked
+        );
     }
 
     /// The `Client`-origin mirror of the test above: with no session

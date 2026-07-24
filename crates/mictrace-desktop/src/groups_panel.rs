@@ -375,6 +375,7 @@ mod tests {
             id,
             name: name.to_string(),
             mic_link: None,
+            mic_check: Default::default(),
         }
     }
 

@@ -164,6 +164,21 @@ pub enum Command {
         group: GroupId,
         name: String,
     },
+    /// spec/04 §4.2's "Start mic check": resets every channel (or one
+    /// group's members) to `Unchecked` (spec/05 §5.6's "[Reset all], [Reset
+    /// group ▾]", TODO M5.10). `mark` permission — the same tier as
+    /// [`SetMicCheck`](Command::SetMicCheck) itself (spec/03 §3.6's `mark`
+    /// gates "mic check", and starting a check session is part of the same
+    /// workflow §5.6 expects any checking client to drive, e.g. two techs
+    /// splitting the stage). Appended at the end of the enum for the same
+    /// in-place-v1-amendment reason [`Pair`](Command::Pair)'s doc comment
+    /// explains — no `PROTO_VER` bump, existing variant discriminants and
+    /// golden bytes are untouched. The server applies the reset and
+    /// broadcasts `crate::DeltaPayload::MicCheckReset` with the same scope;
+    /// every mirror applies the identical reset locally.
+    ResetMicCheck {
+        scope: crate::delta::MicCheckResetScope,
+    },
 }
 
 impl Command {
@@ -381,6 +396,17 @@ mod tests {
         assert_round_trips(&Command::SaveSnapshot {
             group: 1,
             name: "Act 1 cast".into(),
+        });
+    }
+
+    #[test]
+    fn reset_mic_check_round_trips_both_scopes() {
+        use crate::delta::MicCheckResetScope;
+        assert_round_trips(&Command::ResetMicCheck {
+            scope: MicCheckResetScope::All,
+        });
+        assert_round_trips(&Command::ResetMicCheck {
+            scope: MicCheckResetScope::Group(2),
         });
     }
 }
