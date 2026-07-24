@@ -15,7 +15,7 @@ jobs:
   dco-check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           # Need the full range between base and head to inspect every commit.
           fetch-depth: 0

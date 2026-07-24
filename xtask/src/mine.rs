@@ -744,7 +744,7 @@ mod tests {
         }];
         let text = format_label_track(&candidates);
         assert!(
-            text.contains("(~oxidation?)"),
+            text.contains("(~connector-oxidation?)"),
             "expected a fault-class hint in {text:?}"
         );
     }
@@ -928,7 +928,7 @@ mod tests {
             track: track.clone(),
             start_s: 10.0,
             end_s: 10.5,
-            class: "rattle".to_string(),
+            class: "loose-housing".to_string(),
             slug: "loose housing".to_string(),
             labels: None,
             lead_in_s: 1.0,
@@ -943,10 +943,10 @@ mod tests {
 
         run_extract(&parsed).unwrap();
 
-        let fixture_dir = out.join("faults/rattle/001-loose-housing");
+        let fixture_dir = out.join("faults/loose-housing/001-loose-housing");
         assert!(fixture_dir.join("audio.wav").exists());
         let fixture = Fixture::load(&fixture_dir.join("fixture.json")).unwrap();
-        assert_eq!(fixture.class, "rattle");
+        assert_eq!(fixture.class, "loose-housing");
         assert_eq!(fixture.mic, "DPA 4061");
         // clip is [9.0, 11.5) show-relative -> region [10.0,10.5) rebases to
         // [1.0, 1.5) clip-relative.
