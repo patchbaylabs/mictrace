@@ -9,10 +9,12 @@
 //! - [`mock`] — a deterministic, clock-injected scripted source for
 //!   dev/demo mode and for M5.6's RF-correlation fusion tests.
 //! - [`shure_slp`] (M5.2) — a real Shure SLP integration (TCP :2202,
-//!   `< GET/REP >` polling). `sennheiser_ssc` (M5.3) will add another; see
-//!   `PROVENANCE.md` in this crate's root for the protocol-provenance
-//!   requirement every non-mock integration must satisfy before it merges.
-//!   The mock source needs no provenance entry — it invents its own values.
+//!   `< GET/REP >` polling).
+//! - [`sennheiser_ssc`] (M5.3) — a real Sennheiser SSC integration (JSON
+//!   over UDP :45, EW-DX + Digital 6000). See `PROVENANCE.md` in this
+//!   crate's root for the protocol-provenance requirement every non-mock
+//!   integration must satisfy before it merges. The mock source needs no
+//!   provenance entry — it invents its own values.
 //!
 //! Std-only for now: no `serde` (persisting a `ReceiverRef` binding is the
 //! binding table's job in `mictrace-core`, M5.4) and no async runtime —
@@ -20,6 +22,7 @@
 //! polling thread.
 
 pub mod mock;
+pub mod sennheiser_ssc;
 pub mod shure_slp;
 
 use std::fmt;
