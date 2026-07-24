@@ -51,12 +51,20 @@ Use the template at the bottom.
 
 ### Shure SLP — _planned (M5.1)_
 
-- **Protocol:** Shure receiver telemetry protocol.
-- **Source:** _(Fill in: public open-source reference project(s) — name, URL, license —
-  and/or black-box packet capture on our own hardware.)_
-- **NDA / TPM:** none used — no confidential docs, no firmware decryption/circumvention.
-- **Copied code:** _(Fill in: "none — reimplemented from facts", or source project +
-  license + where notices are preserved.)_
+- **Protocol:** Shure ULX-D **command strings** (ASCII `< GET/SET/REP >` over a TCP raw
+  socket, port 2202 — the documented AMX/Crestron third-party-control interface). Note the
+  spec/TODO label "SLP" conflates two things: Shure's SLP is the UDP-multicast *discovery*
+  protocol (group 239.255.254.253:8427), whereas per-channel telemetry (RF/audio/battery)
+  comes from the command-strings interface above. Both may be used by the source.
+- **Source:** (1) Shure's **public** ULX-D command-strings documentation
+  (https://www.shure.com/en-US/docs/commandstrings/ULXD) plus the public IP-ports-and-protocols
+  reference; (2) **black-box packet capture on our own hardware** — 8 ULXD receivers, fw
+  2.8.6.0, read-only `GET` polling + a metering subscription, captured 2026-07-23. Raw
+  transcripts and analysis live in `tests/data/shure_ulxd/` (see its README).
+- **NDA / TPM:** none used — public docs + our own hardware only; no confidential/NDA
+  material, no firmware decryption or circumvention of any technical protection measure.
+- **Copied code:** none — to be reimplemented from the captured protocol facts (message
+  layouts, field formats, port). No third-party code copied.
 
 ---
 
