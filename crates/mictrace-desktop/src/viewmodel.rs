@@ -785,10 +785,12 @@ mod tests {
             ChannelEntry {
                 id: 1,
                 name: "Anna".into(),
+                mic_link: None,
             },
             ChannelEntry {
                 id: 2,
                 name: "Ben".into(),
+                mic_link: None,
             },
         ]
     }

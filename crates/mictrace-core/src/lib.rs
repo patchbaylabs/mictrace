@@ -5,6 +5,7 @@ pub mod alerts;
 pub mod diagnosis;
 pub mod diagnostics;
 pub mod marked_events;
+pub mod mic_inventory;
 pub mod patch;
 pub mod project;
 pub mod telemetry_cfg;
