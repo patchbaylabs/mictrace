@@ -1518,8 +1518,15 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
 
 ## M5 — Telemetry + show tooling (spec/07 §M5)
 
-- [ ] **M5.1** `telemetry`: `ReceiverSource` trait + `TelemetrySample` + **mock source**
+- [x] (2026-07-23) **M5.1** `telemetry`: `ReceiverSource` trait + `TelemetrySample` + **mock source**
       (scripted scenarios incl. RF dips for fusion tests) (04 §4.5)
+      _(Types match 04 §4.5's shapes verbatim; `SourceId` is a string newtype so
+      persisted `ReceiverRef` bindings (M5.4) survive restarts. `mock.rs` is
+      deterministic via an injected `Clock` — `TestClock` is manually advanced,
+      `Clone`-able, and not test-gated, so M5.6's fusion tests can script exact
+      RF-dip windows cross-crate; `MockSource::demo()` gives dev/demo mode a
+      one-call scenario. `SourceProtocol` pre-seeds `ShureSlp`/`SennheiserSsc`
+      variants so M5.2/M5.3 don't churn the enum.)_
 - [ ] **M5.2** Shure SLP source (TCP :2202, `< GET/REP >` polling)
       ⛔ HUMAN validation against real hardware
 - [ ] **M5.3** Sennheiser SSC source (JSON/UDP :45)
