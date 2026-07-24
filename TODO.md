@@ -1592,10 +1592,21 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       (documented inference — spec assigns carrier loss no explicit kind);
       clears at +5 dBm held 2 s. Per-channel overrides work through the
       pre-existing `AlertConfig::channel_overrides`. 18 new tests.)_
-- [ ] **M5.6** RF-correlation fusion in the alert engine: `likely_cause`
+- [x] (2026-07-24) **M5.6** RF-correlation fusion in the alert engine: `likely_cause`
       Unknown|RfLink|Hardware from ±2 s telemetry window; badge in alerts panel +
       timeline markers (08 §8.3). Test: scripted mock dip vs. fixture dropout → both
       classifications.
+      _(Pure in `core::alerts::AlertEngine`: per-channel ±2 s telemetry ring;
+      dip = either antenna < `rf_min_dbm` OR quality ≤ 1 (documented free
+      constant — spec gives "quality drop" no number) OR carrier loss.
+      Fd kind only (Battery/LowRf describe the link itself). Backward
+      lookback classifies at raise; a dip landing in the +2 s forward half
+      upgrades once to RfLink, and revisions broadcast via the existing
+      `AlertUpdated` path. Panel badge + cause-colored timeline markers in
+      both modes. Gate test per 07 §M5: scripted `Effect::RfDip` on the real
+      mock via TestClock → RfLink; same event with solid RF → Hardware; plus
+      no-telemetry→Unknown and outside-window→not-RfLink. `proto` already
+      carried `LikelyCause` — no wire change.)_
 - [ ] **M5.7** Mic inventory: `MicAsset`, `mic_link`, qualified-audio gating,
       `ShowFingerprint` accumulation, EWMA+CUSUM drift → maintenance advisories;
       marked-incident count rule (3-in-14-days) (04 §4.7, 08 §8.4). Test: synthetic
