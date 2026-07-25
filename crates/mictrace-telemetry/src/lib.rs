@@ -21,6 +21,7 @@
 //! `ReceiverSource::poll` is called synchronously from the server's T3
 //! polling thread.
 
+pub mod discovery;
 pub mod mock;
 pub mod sennheiser_ssc;
 pub mod shure_slp;

@@ -7,6 +7,12 @@ publish.workspace = true
 
 # Receiver integrations: shure_slp.rs, sennheiser_ssc.rs, plugin trait ReceiverSource.
 [dependencies]
+thiserror.workspace = true
 tracing.workspace = true
+# Discovery only (src/discovery/listen.rs): std::net::UdpSocket cannot set
+# SO_REUSEADDR/SO_REUSEPORT before bind, which the announce listener needs to
+# share :8427 with other tools already listening on it (Wireless Workbench, a
+# second mictrace instance).
+socket2.workspace = true
 
 [dev-dependencies]
