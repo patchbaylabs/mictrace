@@ -1340,7 +1340,7 @@ async fn client_transport_seek_replays_a_known_pattern_then_live_returns_to_the_
         mictrace_engine::replay::ReplayWriter::create_with_capacity(48_000, 48_000 * 30)
             .expect("build test replay ring");
 
-    let (engine_handle, .., engine_clock) = mictrace_server::engine_thread::spawn(
+    let (engine_handle, .., engine_clock, _drift_stats) = mictrace_server::engine_thread::spawn(
         device_rings,
         patch,
         1,
@@ -1869,7 +1869,7 @@ async fn meters_and_timeline_broadcast_reach_a_connected_client_session() {
     let block_len = 240;
     let audio_taps = ClientAudioTaps::new(block_len);
 
-    let (engine_handle, meters, _, _, _, waveforms, _, timeline, engine_clock) =
+    let (engine_handle, meters, _, _, _, waveforms, _, timeline, engine_clock, _drift_stats) =
         mictrace_server::engine_thread::spawn(
             device_rings,
             patch,
@@ -2013,7 +2013,7 @@ async fn waveform_broadcast_reaches_a_connected_client_session_index_aligned() {
     let block_len = 240;
     let audio_taps = ClientAudioTaps::new(block_len);
 
-    let (engine_handle, meters, _, _, _, waveforms, _, timeline, engine_clock) =
+    let (engine_handle, meters, _, _, _, waveforms, _, timeline, engine_clock, _drift_stats) =
         mictrace_server::engine_thread::spawn(
             device_rings,
             patch,
@@ -2131,7 +2131,7 @@ async fn audio_datagram_clock_is_monotonic_and_advances_about_one_frame_per_send
     let block_len = 240;
     let audio_taps = ClientAudioTaps::new(block_len);
 
-    let (engine_handle, .., engine_clock) = mictrace_server::engine_thread::spawn(
+    let (engine_handle, .., engine_clock, _drift_stats) = mictrace_server::engine_thread::spawn(
         device_rings,
         patch,
         1,
@@ -2432,7 +2432,7 @@ async fn reconnect_resets_meters_timeline_and_clock_estimator_to_a_fresh_epoch()
     let block_len = 240;
     let audio_taps = ClientAudioTaps::new(block_len);
 
-    let (engine_handle, meters, _, _, _, waveforms, _, timeline, engine_clock) =
+    let (engine_handle, meters, _, _, _, waveforms, _, timeline, engine_clock, _drift_stats) =
         mictrace_server::engine_thread::spawn(
             device_rings,
             patch,
@@ -3234,7 +3234,7 @@ async fn history_backfill_populates_a_late_joining_clients_rings_with_pre_connec
     let block_len = 240;
     let audio_taps = ClientAudioTaps::new(block_len);
 
-    let (engine_handle, meters, _, _, _, waveforms, _, timeline, engine_clock) =
+    let (engine_handle, meters, _, _, _, waveforms, _, timeline, engine_clock, _drift_stats) =
         mictrace_server::engine_thread::spawn(
             device_rings,
             patch,

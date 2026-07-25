@@ -1796,57 +1796,34 @@ consistent; snapshot round-trip; fusion + drift tests).
       Diagnostics cadence) so an operator can see the shape of a drift after the
       fact, not just that the xrun counter moved. Rendered as a small hand-rolled
       sparkline — no plotting crate pulled in for one widget.)_
-- [ ] **X.8** Input-ring drift/watermark compensation, mirroring the output ring's
-      clock-slip compensator (`capture.rs`'s `watermark_action`)
+- [x] (2026-07-25) **X.8** Input-ring drift/watermark compensation, mirroring the output
+      ring's clock-slip compensator (`capture.rs`'s `watermark_action`)
       \_(Root cause behind X.7: `tick.rs::run_with` drains each input ring with a
       fixed-size `ring.pop_into(buf)` every tick — exactly one block, never more,
       no matter how much backlog is sitting in the ring. The output ring has an
       explicit watermark-based compensator that actively drops/duplicates frames
-      to re-center occupancy after drift; the input ring (`ring.rs`) has no
-      equivalent — it's just a fixed 8192-frame (~170ms) drop-oldest buffer. So a
-      stall (scheduler/CPU/network contention — observed during heavy concurrent
-      load: screen-capture video encoding + iMessage file transfer, on top of an
-      already-marginal Dante Via/DVS network audio path) that lets backlog build
-      has no way to drain faster than it accumulated: the backlog, and the added
-      latency it represents, persists for the rest of the session until the audio
-      stream is restarted. Needs either an input-side watermark compensator like
-      the output ring's, or an occupancy check per tick that pops extra samples
-      once backlog exceeds nominal. Not yet a confirmed regression in mictrace's
-      own dedicated-soak numbers (M2.10 passed cleanly with nothing else running
-      on the host) — the reasoning here is inferred from the drain-loop code, not
-      yet reproduced in an isolated test.
+      to re-center occupancy after drift; the input ring (`ring.rs`) had no
+      equivalent — it was just a fixed 8192-frame (~170ms) drop-oldest buffer.
+      Compounding it, `engine_thread.rs`'s tick-scheduling loop forgives
+      accumulated deficit on every overrun tick (`next_tick = now` instead of
+      catching up), so ticks that should have run are simply never made up and
+      the samples they would have drained stay in the ring permanently.
 
-  Partially corroborated by X.7's occupancy readout post-merge: a session
-  with other apps active showed occupancy climbing steadily (~3% → 6-9%,
-  peak 9%) over 30-40 minutes — a slow monotonic creep, not a jump-and-stick
-  from a single stall. That shape is also consistent with a second,
-  independent mechanism beyond the stall theory above: ordinary clock-rate
-  mismatch between the tick thread's ~5ms timer and the audio device's
-  sample clock (the same "two crystals" problem `capture.rs`'s doc comment
-  names for the output ring, §capture.rs:5-6) — back-of-envelope, the
-  observed climb works out to only ~4-5 ppm of drift, unremarkable for
-  commodity hardware clocks. Both mechanisms point at the same fix (input
-  ring needs the output ring's watermark-style compensation) but a clean,
-  nothing-else-running soak (like M2.10's) is still needed to tell whether
-  pure clock drift alone produces the climb, or whether it's contention-
-  driven and only looks smooth at this sampling resolution.
-
-  **Design constraint, not a straight port of `watermark_action`:** the
-  output ring's compensator only affects what reaches the speakers/monitor
-  mix — nothing downstream cares. The input ring feeds _everything_
-  (meters, replay writer, decimator, and eventually SCP/LTC detection in
-  M3), all keyed to one shared absolute-sample-time clock (`transport.rs`'s
-  doc comment: "absolute sample times on the engine-start clock shared with
-  meters/timeline/alerts"). Running `watermark_action` independently per
-  channel ring — each of up to 128 crossing its own watermark at a
-  slightly different tick — would let channels drift out of phase with
-  _each other_, which matters more here than a bit of added latency:
-  cross-channel alignment is load-bearing once LTC/SCP land. The fix needs
-  to make one correction decision per tick (e.g. off the worst-case/a
-  reference channel's occupancy) and apply it uniformly to every channel's
-  ring in the same tick, so all channels stay time-aligned with each other
-  while collectively drift-correcting against the audio clock — not 128
-  independent watermark state machines.)\_
+  **Both open questions this entry used to pose are now settled, reproduced
+  in the field** (a real ~3h/38-channel show, not just inferred from the
+  drain-loop code): the input ring filled its full 8192 frames over the
+  session (8192/10800s = 0.76 frames/s = 15.8ppm deficit) while the output
+  ring's clock-slip counter slipped 9571 frames over the same session
+  (9571/10800s = 0.886 frames/s = 18.5ppm), with **zero** output underruns.
+  Those two rates agree to within ~15%, and the output ring's own
+  compensator was actively absorbing its side of the same drift the whole
+  time (that's what "zero underruns despite that many slips" means) — so
+  both rings were drifting against the same input sample clock at the same
+  rate, ordinary two-crystal clock drift, not scheduler/CPU/network
+  contention. Tick load was 1% (0.06ms of the 5ms budget) — not a
+  performance problem either. The input ring, having no compensator, simply
+  walked to its ceiling partway through the show and stuck there, leaving
+  the engine reading ~170ms stale audio for the back half.
 
   **Design constraint, not a straight port of `watermark_action`:** the
   output ring's compensator only affects what reaches the speakers/monitor
@@ -1863,7 +1840,135 @@ consistent; snapshot round-trip; fusion + drift tests).
   reference channel's occupancy) and apply it uniformly to every channel's
   ring in the same tick, so all channels stay time-aligned with each other
   while collectively drift-correcting against the audio clock — not 128
-  independent watermark state machines.)\_
+  independent watermark state machines.
+
+  **Shipped:** `mictrace_engine::ring::InputDriftCompensator` (one correction
+  decision per tick — at most one sample, one-directional since the input ring
+  only ever needs to shed backlog, never fabricate a sample) plus
+  `engine_thread.rs`'s `fan_out_refs`/`apply_input_drift_correction`, which
+  compute the worst-case occupancy across the *distinct device rings* a tick
+  is about to drain (not `refs`, where every unpatched channel shares one
+  `&silent_ring` — walking that instead would multiply-drain it) and apply
+  the same discard to each of them, before `EngineTick::run_with`'s own
+  fixed-size drain runs.
+
+  The compensator **latches** rather than thresholding: a pass starts at the
+  75% high watermark and then keeps correcting until occupancy is back to
+  `INPUT_DRIFT_TARGET_BLOCKS` (3) engine blocks of slack. That distinction is
+  the difference between fixing half of this entry and all of it. A stateless
+  "discard while above the high watermark" rule stops one sample under it, so
+  drift immediately pushes it back and the ring settles into a limit cycle
+  parked *at* the watermark — on the 8192-sample rings that is ~6144 samples,
+  ~128ms of standing latency that never recovers. That would have stopped the
+  sample loss (the half that corrupts replay/FD) while leaving most of the
+  latency this entry was opened over, since everything downstream reads that
+  stale. Latching down to target instead lands the ring at ~15ms, matching the
+  1-3 blocks X.7's field occupancy readouts show as healthy. Correction stays
+  at one sample/tick throughout: 200 samples/s against ~0.76-0.89 samples/s of
+  observed drift overpowers it by two orders of magnitude while taking ~27s to
+  walk a full ring back to target — a slow re-centering with no proportional
+  term to hunt or overshoot.
+
+  **Deliberately left open** (this entry is closed on the drift mechanism, not
+  on everything the problem statement above names):
+
+  - The tick loop's `next_tick = now` deficit forgiveness is *unchanged* — see
+    X.23. The compensator drains whatever backlog results regardless of cause,
+    so a stall no longer converts into permanent standing latency, but the
+    stall's samples are still discarded rather than caught up.
+  - Correction is one sample/tick (200/s). That beats the ~0.8 samples/s of
+    observed drift by two orders of magnitude, but a single hard stall dumping
+    more than ~2048 samples of backlog at once still reaches the ring's
+    ceiling before the compensator can walk it down. Raising the rate trades
+    against the gradualness that keeps a correction pass inaudible, so it is
+    deliberately not tuned for a case the field evidence doesn't show.)\_
+
+- [x] (2026-07-25) **X.21** Diagnostics: bound `patched_input_xruns`/
+      `patched_input_occupancy_frac` (app.rs) by the engine's active
+      `channel_count`, not just the patch
+      \_(Same field show as X.8: `Patch::ensure_default_mapping` is grow-only
+      and `resize_channels_for_device` resizes the channel grid without
+      touching the patch, so whenever the active channel count *shrinks*
+      (Settings→Audio's Active Input Channels cap lowered, a device swap to
+      fewer inputs, or a show file carrying a larger patch than the current
+      device exposes), the patch retains entries for channels the engine's
+      `for ch in 0..channel_count` fan-out never asks for. Those device rings
+      are never drained, so they overflow continuously — the same "no
+      consumer" situation X.7's unpatched-input filtering already handles,
+      reached through a different path. Undetected, this pinned the
+      occupancy readout at 100% (`fold(0.0, f32::max)`) and inflated the
+      xrun counter to ~7x the physical per-ring ceiling for the session (the
+      same show X.8 cites). Both diagnostics functions now take
+      `channel_count` (threaded from `AudioSession`, the same value passed
+      to `engine_thread::spawn`) and additionally filter out any patch entry
+      whose `channel >= channel_count`. Patch-entry pruning on shrink was
+      considered and deliberately skipped — it would contradict
+      `ensure_default_mapping`'s existing "never resets a patch the operator
+      already hand-edited" invariant, discarding a deliberate mapping across
+      what might be a temporary device swap; the diagnostics bound above is
+      sufficient on its own since it stops the over-reporting without
+      touching persisted state.)\_
+
+- [x] (2026-07-25) **X.22** Diagnostics: input drift-correction counters + "Copy
+      diagnostics" (05 §5.1)
+      \_(Follow-on to X.8. A correction pass discards real captured audio — one
+      sample per 5 ms tick, uniformly across channels — so an operator asking
+      "was the engine re-centring when FD fired?" had nothing to point at, and
+      the ~27s a full-ring recovery takes is exactly the window where an FD
+      false positive would be easiest to misattribute. `InputDriftCompensator`
+      now counts passes, samples discarded (per channel — also exactly the
+      latency recovered) and the last pass's size; `engine_thread::DriftStats`
+      publishes those to Diagnostics as plain relaxed atomics, same shape as
+      `TickLoad`, because the tick thread runs at elevated priority
+      (`elevate_to_realtime`) and must not log, allocate or block to report
+      anything. The UI thread does the formatting, and edge-triggers one
+      `tracing` line per completed pass into the log ring.
+
+      `last_pass_end` is stamped on the engine-start sample clock — the one
+      alerts and the timeline share (`transport.rs`) — which is what makes a
+      pass *correlatable* against an alert rather than merely countable; a bare
+      counter would answer "did it happen" but not "was it then". Cleared by
+      Reset stats except `last_pass_end`, which is a timestamp someone may
+      still be working against rather than a running tally.
+
+      Also adds **Copy diagnostics**, since the realistic support path is a
+      tech on site pasting into a message rather than screenshotting a
+      scrolling panel — and a screenshot loses the log lines, which is where
+      the drift-pass history lives.
+
+      Fixes stale text X.8 invalidated: the occupancy readout's help line and
+      `patched_input_occupancy_frac`'s doc comment both still claimed nothing
+      re-centers the input ring and a backlog persists until the stream is
+      restarted.
+
+      **Known limit:** the panel shows only the *most recent* pass. Earlier
+      ones exist solely as log-ring lines, and that ring is 500 entries
+      drop-oldest (`core::diagnostics::RING_CAPACITY`), so on a long show with
+      a chatty log the early passes can age out before anyone clicks Copy
+      diagnostics. A small bounded pass history in `DriftStats` would fix it;
+      not built speculatively, since it's unknown whether more than one pass
+      per show is even typical.)\_
+
+- [ ] **X.23** Tick-loop scheduling deficit: catch up missed ticks instead of
+      forgiving them
+      \_(Split out of X.8, which fixed the *consequence* but not this. When a
+      tick overruns its deadline `engine_thread.rs`'s loop does `next_tick =
+      now`, discarding however much schedule it fell behind by, so ticks that
+      should have run are never made up and the samples they would have
+      drained stay in the ring. X.8's compensator now walks that backlog back
+      down, so it no longer becomes permanent latency — but those samples are
+      *discarded*, not recovered, and the audio the engine metered/recorded
+      over a stall has a gap either way.
+
+      Not urgent on the field evidence: the ~3h/38-channel show that motivated
+      X.8 ran at 1% tick load, and its backlog matched clock drift (15.8ppm)
+      rather than stall behaviour, so this path may be rare in practice.
+      Deliberately left alone rather than fixed blind — a naive catch-up loop
+      would run several ticks back-to-back to close the gap, which is exactly
+      the burst most likely to blow the 5ms budget on the already-loaded
+      machine that caused the overrun. Needs a bounded catch-up budget
+      (at most N extra blocks per tick) and a soak that actually produces
+      stalls to verify against, neither of which X.8 needed.)\_
 
 - [x] (2026-07-18) **X.9** `cargo xtask mine <dir>` — offline FD candidate-mining over existing
       multitrack show recordings, to bootstrap the seed corpus from real audio
