@@ -194,6 +194,22 @@ Scanning is server-mode only. It is not exposed over the client protocol in v1.
 - **Server**: project JSON autosaved (2 s debounce) + `.bak` rotation; actor photos
   live beside it in the project directory. Replay rings are RAM-only and never
   persisted (02 §2.3).
+- A saved show is a **folder**, not a loose file — named for whatever the operator
+  typed into the save dialog, and holding the `.mictrace`, its `.bak`, and `actors/`:
+
+  ```text
+  Tuesday Rehearsal/
+    Tuesday Rehearsal.mictrace
+    Tuesday Rehearsal.mictrace.bak
+    actors/                          headshot uploads
+  ```
+
+  Because photos are stored relative to the show file's own directory, the bundle is
+  what makes a show portable in one piece: copy the folder and every headshot goes
+  with it. Without it, `actors/` and the `.bak` land as loose siblings in whatever
+  directory was picked. `actors/` is created with the bundle, so the shape is the same
+  before any headshot exists. Re-saving over an existing show writes into its folder
+  rather than nesting a second one.
 - **Clients**: nothing persisted except pairing info and window layout. On reconnect
   the `StateSnapshot` is authoritative; local optimistic edits (a mic-check tap made
   while offline) are dropped, not merged — simplicity beats CRDTs at this scale.

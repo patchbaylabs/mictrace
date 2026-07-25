@@ -72,6 +72,29 @@ fn backup_path(path: &Path) -> PathBuf {
 /// own home-relative conventions (`app.rs`'s `export_output_dir` does the
 /// same `home_dir` fallback) rather than pulling in a config-dir crate for
 /// one small file.
+///
+/// **Test isolation**: under `cfg(test)` this points at a per-process temp
+/// file instead of the real home-directory one. Without that, constructing a
+/// `MictraceApp` in a test silently loads whatever show the developer (or a
+/// CI runner) last had open and renders it — so the suite's result depended
+/// on machine state outside the repo. That is not hypothetical: a real
+/// 1737x3088 headshot in a locally-opened show panicked
+/// `egui::Context::load_texture` inside an unrelated widget-id test. The
+/// underlying crash was worth fixing on its own merits
+/// (`card_photo::MAX_TEXTURE_SIDE`), but a test should never have been
+/// reading that file in the first place. Keyed on the pid so parallel test
+/// binaries can't collide, and never cleaned up — it's a few bytes in the
+/// system temp dir, same throwaway convention this crate's other tests use
+/// for their scratch paths.
+#[cfg(test)]
+fn last_show_pointer_path() -> PathBuf {
+    std::env::temp_dir().join(format!(
+        "mictrace-test-{}-last-show-path",
+        std::process::id()
+    ))
+}
+
+#[cfg(not(test))]
 fn last_show_pointer_path() -> PathBuf {
     std::env::home_dir()
         .unwrap_or_else(std::env::temp_dir)
@@ -99,6 +122,73 @@ pub fn last_show_path() -> Option<PathBuf> {
     (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
 }
 
+// --- Show bundles ----------------------------------------------------------
+
+/// A saved show is a **folder**, not a loose file: saving as "Tuesday
+/// Rehearsal" produces
+///
+/// ```text
+/// Tuesday Rehearsal/
+///   Tuesday Rehearsal.mictrace
+///   Tuesday Rehearsal.mictrace.bak   (after the second save)
+///   actors/                          (headshot uploads, spec/04 §4.6)
+/// ```
+///
+/// Headshots are stored relative to the show file's own directory
+/// (`actor_photo::copy_into_project_dir`), so before this the `actors/`
+/// folder and the `.bak` landed as loose siblings in whatever directory the
+/// operator picked — littering a Desktop, and making a show impossible to
+/// move or hand off in one piece. With the bundle, the directory *is* the
+/// show: copy it to a USB stick and every headshot goes with it.
+///
+/// The name comes from whatever the operator typed into the macOS save
+/// panel, which is the one thing they actually chose.
+///
+/// Returns the path of the `.mictrace` file *inside* the bundle. `None` only
+/// for a path with no file name or non-UTF-8 components.
+pub fn bundle_show_path(picked: &Path) -> Option<PathBuf> {
+    let name = bundle_name(picked)?;
+    let parent = picked.parent()?;
+    // Re-saving over an existing show: the operator navigated into the
+    // bundle and picked the file already in it, so the enclosing folder is
+    // the bundle. Nesting another `Tuesday Rehearsal/` inside it would
+    // orphan the `actors/` folder that's already there.
+    if parent.file_name().and_then(|n| n.to_str()) == Some(name.as_str()) {
+        return Some(parent.join(format!("{name}.mictrace")));
+    }
+    Some(parent.join(&name).join(format!("{name}.mictrace")))
+}
+
+/// The bundle's name, from whatever the save panel handed back.
+///
+/// Only a literal `.mictrace` extension is stripped. A show called
+/// "Act 1.2" typed without an extension arrives as a path whose `extension()`
+/// is `"2"` — treating that as an extension would silently save it as
+/// "Act 1", so anything else is kept as part of the name.
+fn bundle_name(picked: &Path) -> Option<String> {
+    let file_name = picked.file_name()?.to_str()?;
+    match picked.extension().and_then(|e| e.to_str()) {
+        Some("mictrace") => Some(picked.file_stem()?.to_str()?.to_string()),
+        _ => Some(file_name.to_string()),
+    }
+}
+
+/// Creates the bundle directory for `show_path` (as returned by
+/// [`bundle_show_path`]) along with its `actors/` subdirectory, so the
+/// folder has the shape above from the very first save rather than growing
+/// `actors/` only once a headshot happens to be uploaded. Existing
+/// directories are left alone — re-saving over a show is not an error.
+pub fn create_bundle_dirs(show_path: &Path) -> std::io::Result<()> {
+    let dir = show_path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "show path has no parent directory",
+        )
+    })?;
+    // `create_dir_all` on the nested path makes both levels in one call.
+    fs::create_dir_all(dir.join(crate::actor_photo::ACTORS_DIR))
+}
+
 impl ShowFile {
     pub fn load(path: &Path) -> Result<Self, ProjectError> {
         let data = fs::read_to_string(path)?;
@@ -124,6 +214,144 @@ impl ShowFile {
 mod tests {
     use super::*;
     use mictrace_core::project::ChannelEntry;
+
+    /// The core of the bundle rule: whatever the operator typed becomes a
+    /// folder, and the show file sits inside it under the same name.
+    #[test]
+    fn a_picked_name_becomes_a_folder_holding_the_show_file() {
+        assert_eq!(
+            bundle_show_path(Path::new("/shows/Tuesday Rehearsal.mictrace")),
+            Some(PathBuf::from(
+                "/shows/Tuesday Rehearsal/Tuesday Rehearsal.mictrace"
+            ))
+        );
+    }
+
+    /// macOS may hand back the typed name with no extension at all — same
+    /// bundle either way.
+    #[test]
+    fn a_name_without_an_extension_produces_the_same_bundle() {
+        assert_eq!(
+            bundle_show_path(Path::new("/shows/Tuesday Rehearsal")),
+            Some(PathBuf::from(
+                "/shows/Tuesday Rehearsal/Tuesday Rehearsal.mictrace"
+            ))
+        );
+    }
+
+    /// Re-saving over an existing show must not nest a second bundle inside
+    /// the first — that would orphan the `actors/` folder already sitting
+    /// beside the original file.
+    #[test]
+    fn saving_into_an_existing_bundle_does_not_nest_another_one() {
+        assert_eq!(
+            bundle_show_path(Path::new(
+                "/shows/Tuesday Rehearsal/Tuesday Rehearsal.mictrace"
+            )),
+            Some(PathBuf::from(
+                "/shows/Tuesday Rehearsal/Tuesday Rehearsal.mictrace"
+            ))
+        );
+    }
+
+    /// ...but a *differently* named show saved inside another show's folder
+    /// still gets its own bundle — the no-nest rule keys on the names
+    /// matching, not merely on being inside some folder.
+    #[test]
+    fn a_differently_named_show_still_gets_its_own_bundle() {
+        assert_eq!(
+            bundle_show_path(Path::new("/shows/Tuesday Rehearsal/Wednesday.mictrace")),
+            Some(PathBuf::from(
+                "/shows/Tuesday Rehearsal/Wednesday/Wednesday.mictrace"
+            ))
+        );
+    }
+
+    /// Only a literal `.mictrace` extension is stripped: "Act 1.2" typed
+    /// without one must not be truncated to "Act 1"
+    /// ([`bundle_name`]'s doc comment).
+    #[test]
+    fn a_dotted_name_is_not_mistaken_for_an_extension() {
+        assert_eq!(
+            bundle_show_path(Path::new("/shows/Act 1.2")),
+            Some(PathBuf::from("/shows/Act 1.2/Act 1.2.mictrace"))
+        );
+        assert_eq!(
+            bundle_show_path(Path::new("/shows/Act 1.2.mictrace")),
+            Some(PathBuf::from("/shows/Act 1.2/Act 1.2.mictrace"))
+        );
+    }
+
+    #[test]
+    fn a_path_with_no_file_name_has_no_bundle() {
+        assert_eq!(bundle_show_path(Path::new("/")), None);
+    }
+
+    /// The bundle is created with `actors/` already in it, so a saved show
+    /// has the documented shape before any headshot is uploaded.
+    #[test]
+    fn creating_a_bundle_makes_the_actors_directory_too() {
+        let root = temp_path("bundle-dirs");
+        let show = bundle_show_path(&root.join("Tuesday Rehearsal")).expect("bundle path");
+
+        create_bundle_dirs(&show).expect("create bundle");
+
+        let dir = show.parent().expect("bundle dir");
+        assert!(dir.is_dir(), "bundle folder must exist");
+        assert!(dir.join("actors").is_dir(), "actors/ must exist");
+        assert_eq!(
+            show.file_name().and_then(|n| n.to_str()),
+            Some("Tuesday Rehearsal.mictrace")
+        );
+
+        // Idempotent: re-saving over an existing show is not an error.
+        create_bundle_dirs(&show).expect("second create");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A saved bundle holds its `.bak` inside the folder too, not loose
+    /// beside it — the whole point is that the directory *is* the show.
+    #[test]
+    fn the_backup_rotates_inside_the_bundle() {
+        let root = temp_path("bundle-bak");
+        let show = bundle_show_path(&root.join("My Show")).expect("bundle path");
+        create_bundle_dirs(&show).expect("create bundle");
+
+        let file = ShowFile::default();
+        file.save(&show).expect("first save");
+        file.save(&show).expect("second save");
+
+        let dir = show.parent().expect("bundle dir");
+        assert!(dir.join("My Show.mictrace").is_file());
+        assert!(dir.join("My Show.mictrace.bak").is_file());
+        assert!(
+            !root.join("My Show.mictrace.bak").exists(),
+            "the .bak must not land outside the bundle"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Test isolation (`last_show_pointer_path`'s doc comment): the pointer
+    /// a test reads/writes must live in the temp dir, never the developer's
+    /// real home-directory one, or the suite's result depends on which show
+    /// happened to be open last.
+    #[test]
+    fn the_last_show_pointer_is_isolated_from_the_real_one_in_tests() {
+        let pointer = last_show_pointer_path();
+        assert!(
+            pointer.starts_with(std::env::temp_dir()),
+            "test pointer escaped the temp dir: {}",
+            pointer.display()
+        );
+        if let Some(home) = std::env::home_dir() {
+            assert!(
+                !pointer.starts_with(home.join(".mictrace")),
+                "test pointer must never be the real one"
+            );
+        }
+    }
 
     fn temp_path(name: &str) -> PathBuf {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
