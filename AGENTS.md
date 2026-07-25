@@ -88,7 +88,10 @@ telemetry ← server
   `cargo bench -p mictrace-engine --bench tick`
 - `ring.rs`'s hand-rolled atomics are checked two ways, both required before touching
   that file:
-  - `cargo +nightly miri test -p mictrace-engine` (CI-enforced)
+  - `make miri` (CI-enforced). Note the `-- ring` filter CI uses — running the
+    whole crate under Miri drags the engine's FD/LTC/calibrate/fixture-gate
+    workloads through a MIR-level interpreter and takes hours, for no UB
+    coverage `ring.rs`'s own tests don't already give you.
   - `RUSTFLAGS="--cfg loom" cargo test --release -p mictrace-engine --lib ring::loom_tests` (opt-in locally,
     slow state-space exploration, not run in CI)
 - Format and lint (both CI-gated, `-D warnings` on clippy):
@@ -122,7 +125,8 @@ Linux/macOS/Windows, with four jobs that must all pass:
 3. **bench-compare** — `cargo bench -p mictrace-engine --bench tick`; hard-fails over
    the spec CPU-budget ceiling, warns (non-fatal) if >150% of
    `crates/mictrace-engine/benches/baseline_ns.txt`.
-4. **miri** — `cargo +nightly miri test -p mictrace-engine` for `ring.rs` UB detection.
+4. **miri** — `cargo +nightly miri test -p mictrace-engine -- ring` for `ring.rs`
+   UB detection (`make miri`; the `-- ring` filter is deliberate — see above).
 
 ## Pull Request Guidelines
 
