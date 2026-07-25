@@ -224,16 +224,60 @@ pub struct InputDriftCompensator {
     /// Whether a correction pass is currently under way — see the type's doc
     /// comment for why this has to be remembered across ticks.
     correcting: bool,
+    /// Counters below are diagnostics only — nothing about the correction
+    /// decision reads them. They exist because a pass is otherwise invisible
+    /// after the fact: it discards real captured audio (one sample per tick,
+    /// uniformly across channels), and an operator correlating an FD alert or
+    /// a dismissal against "was the engine re-centring right then?" has no
+    /// other way to tell. Counting in samples rather than seconds keeps them
+    /// exact; the UI converts using the sample rate it already knows.
+    passes: u64,
+    samples_discarded: u64,
+    current_pass_samples: u64,
+    last_pass_samples: u64,
 }
 
 impl InputDriftCompensator {
     pub const fn new() -> Self {
-        Self { correcting: false }
+        Self {
+            correcting: false,
+            passes: 0,
+            samples_discarded: 0,
+            current_pass_samples: 0,
+            last_pass_samples: 0,
+        }
     }
 
     /// True while a correction pass is running. Diagnostics-only.
     pub fn is_correcting(&self) -> bool {
         self.correcting
+    }
+
+    /// Correction passes started since the last [`reset_stats`](Self::reset_stats).
+    pub fn passes(&self) -> u64 {
+        self.passes
+    }
+
+    /// Samples discarded *per channel* since the last reset — the correction
+    /// drops the same count from every drained ring, so this is also exactly
+    /// the input latency recovered, in samples.
+    pub fn samples_discarded(&self) -> u64 {
+        self.samples_discarded
+    }
+
+    /// Samples discarded by the most recently *completed* pass (0 before the
+    /// first one finishes).
+    pub fn last_pass_samples(&self) -> u64 {
+        self.last_pass_samples
+    }
+
+    /// Clears the diagnostics counters without disturbing an in-flight pass —
+    /// same "since I last reset" semantics as
+    /// [`SampleRing::reset_overruns`], driven by the same Diagnostics button.
+    pub fn reset_stats(&mut self) {
+        self.passes = 0;
+        self.samples_discarded = 0;
+        self.last_pass_samples = 0;
     }
 
     /// One tick's decision. `occupancy` is the worst case across the rings
@@ -258,13 +302,18 @@ impl InputDriftCompensator {
         if self.correcting {
             if occupancy <= target {
                 self.correcting = false;
+                self.last_pass_samples = self.current_pass_samples;
                 return 0;
             }
         } else if occupancy >= high {
             self.correcting = true;
+            self.passes = self.passes.saturating_add(1);
+            self.current_pass_samples = 0;
         } else {
             return 0;
         }
+        self.samples_discarded = self.samples_discarded.saturating_add(1);
+        self.current_pass_samples = self.current_pass_samples.saturating_add(1);
         1
     }
 }
@@ -382,6 +431,53 @@ mod tests {
         assert_eq!(c.tick(high - 1, capacity, block_len), 0);
         // ...until it reaches the high watermark again.
         assert_eq!(c.tick(high, capacity, block_len), 1);
+    }
+
+    /// The diagnostics counters an operator correlates an FD alert against —
+    /// they must account for every discarded sample exactly, since "how much
+    /// real audio did the compensator throw away, and when" is the whole
+    /// question they exist to answer.
+    #[test]
+    fn input_drift_compensator_counts_passes_and_discarded_samples() {
+        let capacity = 8192;
+        let block_len = 240;
+        let target = block_len * INPUT_DRIFT_TARGET_BLOCKS;
+        let mut c = InputDriftCompensator::new();
+        assert_eq!(c.passes(), 0);
+        assert_eq!(c.samples_discarded(), 0);
+        assert_eq!(c.last_pass_samples(), 0);
+
+        let run_pass = |c: &mut InputDriftCompensator| {
+            let mut occupancy = capacity;
+            let mut discarded = 0u64;
+            while c.tick(occupancy, capacity, block_len) == 1 {
+                occupancy -= 1;
+                discarded += 1;
+            }
+            discarded
+        };
+
+        let first = run_pass(&mut c);
+        assert_eq!(first, (capacity - target) as u64, "walked the full backlog");
+        assert_eq!(c.passes(), 1);
+        assert_eq!(c.samples_discarded(), first);
+        assert_eq!(
+            c.last_pass_samples(),
+            first,
+            "last-pass figure is what the log line reports"
+        );
+
+        // A second pass adds to the cumulative total but replaces last-pass.
+        let second = run_pass(&mut c);
+        assert_eq!(c.passes(), 2);
+        assert_eq!(c.samples_discarded(), first + second);
+        assert_eq!(c.last_pass_samples(), second);
+
+        // Reset clears the counters, matching `reset_overruns`' semantics.
+        c.reset_stats();
+        assert_eq!(c.passes(), 0);
+        assert_eq!(c.samples_discarded(), 0);
+        assert_eq!(c.last_pass_samples(), 0);
     }
 
     /// A ring too small to hold `INPUT_DRIFT_TARGET_BLOCKS` blocks (only

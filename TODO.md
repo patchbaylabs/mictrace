@@ -1895,6 +1895,38 @@ consistent; snapshot round-trip; fusion + drift tests).
       sufficient on its own since it stops the over-reporting without
       touching persisted state.)\_
 
+- [x] (2026-07-25) **X.22** Diagnostics: input drift-correction counters + "Copy
+      diagnostics" (05 §5.1)
+      \_(Follow-on to X.8. A correction pass discards real captured audio — one
+      sample per 5 ms tick, uniformly across channels — so an operator asking
+      "was the engine re-centring when FD fired?" had nothing to point at, and
+      the ~27s a full-ring recovery takes is exactly the window where an FD
+      false positive would be easiest to misattribute. `InputDriftCompensator`
+      now counts passes, samples discarded (per channel — also exactly the
+      latency recovered) and the last pass's size; `engine_thread::DriftStats`
+      publishes those to Diagnostics as plain relaxed atomics, same shape as
+      `TickLoad`, because the tick thread runs at elevated priority
+      (`elevate_to_realtime`) and must not log, allocate or block to report
+      anything. The UI thread does the formatting, and edge-triggers one
+      `tracing` line per completed pass into the log ring.
+
+      `last_pass_end` is stamped on the engine-start sample clock — the one
+      alerts and the timeline share (`transport.rs`) — which is what makes a
+      pass *correlatable* against an alert rather than merely countable; a bare
+      counter would answer "did it happen" but not "was it then". Cleared by
+      Reset stats except `last_pass_end`, which is a timestamp someone may
+      still be working against rather than a running tally.
+
+      Also adds **Copy diagnostics**, since the realistic support path is a
+      tech on site pasting into a message rather than screenshotting a
+      scrolling panel — and a screenshot loses the log lines, which is where
+      the drift-pass history lives.
+
+      Fixes stale text X.8 invalidated: the occupancy readout's help line and
+      `patched_input_occupancy_frac`'s doc comment both still claimed nothing
+      re-centers the input ring and a backlog persists until the stream is
+      restarted.)\_
+
 - [x] (2026-07-18) **X.9** `cargo xtask mine <dir>` — offline FD candidate-mining over existing
       multitrack show recordings, to bootstrap the seed corpus from real audio
       (spec/08 §8.8, §8.9) without hours of manual listening. Walks `<dir>` for

@@ -457,6 +457,110 @@ impl TickLoad {
     }
 }
 
+/// Input-ring drift-correction activity, published from the tick thread for
+/// Diagnostics (TODO X.22). Same shape and reasoning as [`TickLoad`] above —
+/// plain relaxed atomics, one writer (the tick thread), any number of
+/// readers, no lock — because the tick thread runs at elevated priority
+/// (`elevate_to_realtime`) and must not log, allocate or block to report
+/// this. The UI reads these and does the formatting and log-line emission on
+/// its own thread.
+///
+/// Exists because a correction pass is otherwise invisible after the fact: it
+/// discards real captured audio, and an operator asking "was the engine
+/// re-centring when FD fired?" — or a tech sending a diagnostics dump to
+/// someone who can answer that — has nothing to point at. `last_pass_end`
+/// is on the engine-start sample clock (`EngineClock`, the same clock alerts
+/// and the timeline are keyed to per `transport.rs`), which is what makes a
+/// pass correlatable against an alert rather than merely countable.
+#[derive(Clone, Default)]
+pub struct DriftStats(Arc<DriftStatsInner>);
+
+struct DriftStatsInner {
+    passes: AtomicU64,
+    samples_discarded: AtomicU64,
+    last_pass_samples: AtomicU64,
+    /// Engine-clock sample time the last completed pass ended. `u64::MAX`
+    /// means "no pass has completed yet" — a sentinel rather than an
+    /// `Option`, since these have to be plain atomics.
+    last_pass_end: AtomicU64,
+    correcting: AtomicBool,
+}
+
+// Hand-written rather than derived: `last_pass_end` must start at the
+// `NO_PASS_YET` sentinel, and a derived `Default` would start it at 0 —
+// indistinguishable from "a pass ended at engine-clock zero".
+impl Default for DriftStatsInner {
+    fn default() -> Self {
+        Self {
+            passes: AtomicU64::new(0),
+            samples_discarded: AtomicU64::new(0),
+            last_pass_samples: AtomicU64::new(0),
+            last_pass_end: AtomicU64::new(NO_PASS_YET),
+            correcting: AtomicBool::new(false),
+        }
+    }
+}
+
+/// Sentinel for [`DriftStats::last_pass_end`] before any pass has finished.
+const NO_PASS_YET: u64 = u64::MAX;
+
+impl DriftStats {
+    fn publish(&self, compensator: &InputDriftCompensator) {
+        self.0.passes.store(compensator.passes(), Ordering::Relaxed);
+        self.0
+            .samples_discarded
+            .store(compensator.samples_discarded(), Ordering::Relaxed);
+        self.0
+            .last_pass_samples
+            .store(compensator.last_pass_samples(), Ordering::Relaxed);
+        self.0
+            .correcting
+            .store(compensator.is_correcting(), Ordering::Relaxed);
+    }
+
+    /// Called by the tick thread on the tick a pass finishes, with the engine
+    /// clock at that moment.
+    fn record_pass_end(&self, live_edge: u64) {
+        self.0.last_pass_end.store(live_edge, Ordering::Relaxed);
+    }
+
+    pub fn passes(&self) -> u64 {
+        self.0.passes.load(Ordering::Relaxed)
+    }
+
+    /// Samples discarded per channel since the last reset — also exactly the
+    /// input latency recovered, in samples.
+    pub fn samples_discarded(&self) -> u64 {
+        self.0.samples_discarded.load(Ordering::Relaxed)
+    }
+
+    pub fn last_pass_samples(&self) -> u64 {
+        self.0.last_pass_samples.load(Ordering::Relaxed)
+    }
+
+    /// Engine-clock sample time the last completed pass ended, or `None` if
+    /// none has.
+    pub fn last_pass_end(&self) -> Option<u64> {
+        match self.0.last_pass_end.load(Ordering::Relaxed) {
+            NO_PASS_YET => None,
+            samples => Some(samples),
+        }
+    }
+
+    pub fn is_correcting(&self) -> bool {
+        self.0.correcting.load(Ordering::Relaxed)
+    }
+
+    /// Diagnostics' "Reset stats" button. Clears the counters but leaves
+    /// `last_pass_end` alone — that one is a timestamp an operator may still
+    /// be correlating an alert against, not a running tally.
+    pub fn reset(&self) {
+        self.0.passes.store(0, Ordering::Relaxed);
+        self.0.samples_discarded.store(0, Ordering::Relaxed);
+        self.0.last_pass_samples.store(0, Ordering::Relaxed);
+    }
+}
+
 /// The local listener's transport command queue (spec/05 §5.4's strip;
 /// spec/05 §5.10: every UI action is a `UiCommand`, and transport ones land
 /// here). The UI pushes; the tick thread drains the whole queue once per
@@ -721,7 +825,10 @@ fn apply_input_drift_correction(
     drained_device_inputs: &[usize],
     compensator: &mut InputDriftCompensator,
     block_len: usize,
+    stats: &DriftStats,
+    live_edge: u64,
 ) {
+    let was_correcting = compensator.is_correcting();
     // `get` rather than indexing: these indices come from `fan_out_refs`,
     // which already bounds-checked them, but this runs on the tick thread
     // where a panic takes the whole engine down — cheap insurance against a
@@ -739,6 +846,15 @@ fn apply_input_drift_correction(
         return;
     };
     let discard = compensator.tick(occupancy, capacity, block_len);
+    // Published every tick, not just correcting ones, so the readout tracks
+    // `is_correcting` going false as promptly as it tracks it going true.
+    stats.publish(compensator);
+    if was_correcting && !compensator.is_correcting() {
+        // A pass just finished on this tick — stamp it with the engine clock
+        // so it can be lined up against alert/timeline times, which share
+        // that clock (`transport.rs`).
+        stats.record_pass_end(live_edge);
+    }
     if discard == 0 {
         return;
     }
@@ -812,6 +928,7 @@ pub fn spawn(
     LatestFd,
     LatestTimeline,
     EngineClock,
+    DriftStats,
 ) {
     let meters = LatestMeters::default();
     let meters_for_thread = meters.clone();
@@ -829,6 +946,8 @@ pub fn spawn(
     let latest_transport_for_thread = latest_transport.clone();
     let engine_clock = EngineClock::default();
     let engine_clock_for_thread = engine_clock.clone();
+    let drift_stats = DriftStats::default();
+    let drift_stats_for_thread = drift_stats.clone();
     let stop = Arc::new(AtomicBool::new(false));
     let stop_for_thread = stop.clone();
 
@@ -932,6 +1051,8 @@ pub fn spawn(
                     &drained_device_inputs,
                     &mut drift_compensator,
                     block_len,
+                    &drift_stats_for_thread,
+                    live_edge,
                 );
 
                 let current_selection = selection.get();
@@ -1070,6 +1191,7 @@ pub fn spawn(
         latest_fd,
         timeline,
         engine_clock,
+        drift_stats,
     )
 }
 
@@ -1395,6 +1517,7 @@ mod tests {
             _fd,
             _timeline,
             _engine_clock,
+            _drift_stats,
         ) = spawn(
             device_rings,
             patch,
@@ -1458,6 +1581,7 @@ mod tests {
             fd,
             timeline,
             _engine_clock,
+            _drift_stats,
         ) = spawn(
             device_rings,
             patch,
@@ -1527,6 +1651,7 @@ mod tests {
             _fd,
             _timeline,
             _engine_clock,
+            _drift_stats,
         ) = spawn(
             device_rings,
             patch,
@@ -1576,6 +1701,7 @@ mod tests {
             _fd,
             _timeline,
             engine_clock,
+            _drift_stats,
         ) = spawn(
             device_rings,
             patch,
@@ -1666,6 +1792,7 @@ mod tests {
             _fd,
             _timeline,
             _engine_clock,
+            _drift_stats,
         ) = spawn(
             device_rings,
             patch,
@@ -1726,6 +1853,7 @@ mod tests {
             _fd,
             _timeline,
             _engine_clock,
+            _drift_stats,
         ) = spawn(
             device_rings,
             patch,
@@ -1821,6 +1949,7 @@ mod tests {
             _fd,
             _timeline,
             _engine_clock,
+            _drift_stats,
         ) = spawn(
             device_rings,
             patch,
@@ -1940,6 +2069,7 @@ mod tests {
             _fd,
             _timeline,
             _engine_clock,
+            _drift_stats,
         ) = spawn(
             device_rings,
             patch,
@@ -2043,6 +2173,8 @@ mod tests {
                 &drained_device_inputs,
                 &mut compensator,
                 block_len,
+                &DriftStats::default(),
+                0,
             );
             ticks += 1;
             assert!(ticks < 1000, "must terminate");
@@ -2103,6 +2235,8 @@ mod tests {
             &drained_device_inputs,
             &mut InputDriftCompensator::new(),
             8,
+            &DriftStats::default(),
+            0,
         );
 
         let after: Vec<usize> = device_rings.iter().map(|r| r.len()).collect();
@@ -2163,6 +2297,8 @@ mod tests {
             &drained_device_inputs,
             &mut InputDriftCompensator::new(),
             8,
+            &DriftStats::default(),
+            0,
         );
 
         // Correction applied exactly once to the one real ring -- not three
