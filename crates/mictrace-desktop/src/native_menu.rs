@@ -28,8 +28,9 @@ use muda::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 /// a `MenuEvent` for it, so there's nothing for `poll()` to report.
 ///
 /// `About` lives in the app menu, not File (the conventional macOS home for
-/// it); the rest are the File menu's items. They share one enum because they
-/// share one `MenuEvent` stream.
+/// it); `ActorLibrary` lives in a Window menu, the conventional macOS home
+/// for "show me this window"; the rest are the File menu's items. They share
+/// one enum because they share one `MenuEvent` stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileMenuAction {
     New,
@@ -37,6 +38,10 @@ pub enum FileMenuAction {
     Save,
     SaveAs,
     About,
+    /// Window → Actor Library (spec/05 §5.11, TODO X.24) — the same window
+    /// the toolbar's "Actors" button opens. Discoverability was the whole
+    /// point of X.24, so it gets both entry points.
+    ActorLibrary,
 }
 
 /// Owns every `Menu`/`Submenu`/`MenuItem` for as long as the native menu
@@ -54,16 +59,19 @@ pub struct NativeMenu {
     _menu: Menu,
     _app_menu: Submenu,
     _file_menu: Submenu,
+    _window_menu: Submenu,
     _about_item: MenuItem,
     _new_item: MenuItem,
     _open_item: MenuItem,
     _save_item: MenuItem,
     _save_as_item: MenuItem,
+    _actor_library_item: MenuItem,
     about_id: MenuId,
     new_id: MenuId,
     open_id: MenuId,
     save_id: MenuId,
     save_as_id: MenuId,
+    actor_library_id: MenuId,
 }
 
 impl NativeMenu {
@@ -139,26 +147,45 @@ impl NativeMenu {
         )
         .expect("building the File submenu");
 
+        // Window menu (spec/05 §5.11, TODO X.24). ⌘⇧A for the Actor
+        // Library — ⌘A is the system Select All and must not be stolen.
+        let actor_library_item = MenuItem::new(
+            "Actor Library",
+            true,
+            Some(Accelerator::new(
+                Some(Modifiers::SUPER | Modifiers::SHIFT),
+                Code::KeyA,
+            )),
+        );
+        let actor_library_id = actor_library_item.id().clone();
+        let window_menu = Submenu::with_items("Window", true, &[&actor_library_item])
+            .expect("building the Window submenu");
+
         let menu = Menu::new();
         menu.append(&app_menu).expect("attaching the app menu");
         menu.append(&file_menu)
             .expect("attaching File to the menu bar");
+        menu.append(&window_menu)
+            .expect("attaching Window to the menu bar");
         menu.init_for_nsapp();
 
         Self {
             _menu: menu,
             _app_menu: app_menu,
             _file_menu: file_menu,
+            _window_menu: window_menu,
             _about_item: about_item,
             _new_item: new_item,
             _open_item: open_item,
             _save_item: save_item,
             _save_as_item: save_as_item,
+            _actor_library_item: actor_library_item,
             about_id,
             new_id,
             open_id,
             save_id,
             save_as_id,
+            actor_library_id,
         }
     }
 
@@ -177,6 +204,8 @@ impl NativeMenu {
             FileMenuAction::Save
         } else if event.id == self.save_as_id {
             FileMenuAction::SaveAs
+        } else if event.id == self.actor_library_id {
+            FileMenuAction::ActorLibrary
         } else {
             return None;
         })
