@@ -114,6 +114,37 @@ v1 implementations:
 Binding UI maps `ReceiverRef → ChannelId`. Unbound channels simply have no
 RF/battery/quality series or alerts.
 
+### 4.5.1 Source discovery
+
+Receiver sources may be found by scanning the network instead of typed in by hand
+(05 §5.9). Discovery is a **UI-time convenience that produces `TelemetrySourceConfig`
+entries** — it introduces no new persisted entity and no new wire message. Scan results
+live only in the Settings screen's transient state; nothing reaches the project file
+until the operator checks a device and confirms.
+
+Two mechanisms, both read-only with respect to device state — a scan never writes a
+setting to a receiver:
+
+- **Passive** (default, sends nothing): Shure devices announce themselves unprompted on
+  UDP multicast `239.255.254.253:8427` roughly every 4 s, carrying a stable device id,
+  device function, model/band string, and IP. Listening for one announce interval finds
+  every Shure device on the link.
+- **Active** (opt-in, off by default): a bounded-concurrency sweep of the selected
+  interface's subnet for TCP :2202 (Shure) and UDP :45 (Sennheiser), for gear the
+  multicast can't reach — a different VLAN, or a switch not forwarding the group. The
+  UI must state that this sends packets to every host on the show network before it runs.
+
+Either way, a candidate is **confirmed** by one read-only query on its own protocol
+(Shure: `< GET 0 ALL >`) to establish model, firmware, channel count, and per-channel
+names. Channel count is taken from that reply, never inferred from the announce alone.
+
+`source_id` for a discovered source is derived from the device's own stable hardware
+identity (Shure: its announce `cid`), **not** from `host:port` — an operator's DHCP
+lease change must not orphan every binding in the show file. Manually-added sources
+keep whatever `source_id` they were created with; ids are never rewritten in place.
+
+Scanning is server-mode only. It is not exposed over the client protocol in v1.
+
 ## 4.6 Persistence & sync rules
 
 - **Server**: project JSON autosaved (2 s debounce) + `.bak` rotation; actor photos
