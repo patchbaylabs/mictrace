@@ -212,7 +212,14 @@ listen-through + rights affirmation to include audio) — see
 - **Audio**: independent input and output device pickers (any pairing, e.g. Dante VSC
   in / headphone jack out); output choices are constrained to the input's sample rate,
   with mismatched devices shown greyed-out with the reason. Buffer size, measured
-  round-trip display, clock-slip counter.
+  round-trip display, clock-slip counter. An **active input channels** limit ("all", or
+  the first N of the device's inputs) so unused interface/Dante inputs never get a
+  channel card or patch slot, and so can't trip a Silence alert — with an **Apply**
+  button that resizes the channel grid immediately. Applying must not require starting
+  or restarting audio: choosing the right count is trial-and-error against what the
+  grid actually looks like, and a resize must preserve every channel's name, actor,
+  mic link and mic-check state, since an operator will do it repeatedly while setting
+  up.
 - **Patch editor**: two tabs, **Input patch** and **Output patch**. Both scroll
   independently of the window — at 128 channels, or on a 64-output Dante card, the
   grid must never require resizing the window to reach the bottom of it.

@@ -62,12 +62,19 @@ pub struct AudioSettings {
 /// `audio_running` only gates the "changes apply on next start" banner —
 /// live counters (buffer size actually negotiated, clock-slip counter,
 /// measured round trip) live in Diagnostics, not here.
+/// Returns `Some(channel_count)` when the operator clicked **Apply** beside
+/// the active-channel control, i.e. asked for the channel grid to be resized
+/// to that count *now* rather than at the next audio start.
+///
+/// The count is resolved here rather than by the caller because this is where
+/// the selected device's ceiling is already known — `None` from this function
+/// means "nothing to apply", never "apply zero".
 pub fn show(
     ui: &mut egui::Ui,
     devices: &[DeviceInfo],
     settings: &mut AudioSettings,
     audio_running: bool,
-) {
+) -> Option<u16> {
     ui.heading("Settings — Audio");
     if audio_running {
         ui.colored_label(
@@ -182,6 +189,7 @@ pub fn show(
 
     ui.separator();
     ui.label("Active input channels");
+    let mut apply = None;
     match selected_input.map(|d| d.channels) {
         Some(max_channels) => {
             let mut all = settings.active_input_channels.is_none();
@@ -203,17 +211,38 @@ pub fn show(
             if let Some(count) = settings.active_input_channels.as_mut() {
                 *count = (*count).clamp(1, max_channels);
                 ui.add(egui::Slider::new(count, 1..=max_channels).text("channels"));
-                ui.small(
-                    "Only the first N inputs get channel cards/patch slots — the rest of the \
-                     device's channels are never patched, so an unused Dante/interface input \
-                     can't trip a Silence alert.",
-                );
             }
+            // Without this the grid only picks the new count up the next time
+            // audio starts, so checking your work meant a Stop/Start cycle —
+            // clunky, and needlessly disruptive if audio is already running.
+            ui.horizontal(|ui| {
+                if ui
+                    .button("Apply")
+                    .on_hover_text("Resize the channel grid to this count now")
+                    .clicked()
+                {
+                    apply = Some(
+                        settings
+                            .active_input_channels
+                            .map_or(max_channels, |n| n.clamp(1, max_channels)),
+                    );
+                }
+                ui.small(match settings.active_input_channels {
+                    Some(n) => format!("grid will show {n} channel(s)"),
+                    None => format!("grid will show all {max_channels} channel(s)"),
+                });
+            });
+            ui.small(
+                "Only the first N inputs get channel cards/patch slots — the rest of the \
+                 device's channels are never patched, so an unused Dante/interface input \
+                 can't trip a Silence alert.",
+            );
         }
         None => {
             ui.small("Select an input device to set an active-channel limit.");
         }
     }
+    apply
 }
 
 /// Renders the Settings→Alerts body into `ui`, grouped by [`AlertKind`]

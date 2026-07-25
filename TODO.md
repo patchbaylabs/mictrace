@@ -2356,3 +2356,25 @@ consistent; snapshot round-trip; fusion + drift tests).
       hazards carry tests rather than comments: a patch saved against a 64-output
       interface opened on a 2-output one must not index past the frame, and re-routing a
       bus must silence the output it left instead of feeding both.)_
+
+- [x] (2026-07-24) **X.20** Settings→Audio: Apply button for the active-channel limit (05 §5.9)
+      _(Found running `make dev`. The "Active input channels" slider only took effect at
+      the next `start_audio`, so checking your work meant a Stop/Start cycle — clunky, and
+      needlessly disruptive when audio is already running. `settings::show` now returns
+      `Option<u16>` (the resolved count, clamped to the selected device's ceiling here
+      where that ceiling is already known) and `app.rs` queues it through
+      `pending_channel_resize`, drained next `ui()` pass by
+      `apply_pending_channel_resize` — the same deferred-viewport convention as the
+      telemetry/network action queues, since the Settings viewport has no `&mut self`.
+      Apply does the same two steps `start_audio` does: resize, then
+      `Patch::ensure_default_mapping`. The backfill is not optional — a grown grid whose
+      new channels have no patch entry reads as permanent silence, which looks like a bug
+      rather than like "you haven't patched those yet".
+      **Also fixed a latent destructive bug this surfaced:** `resize_channels_for_device`
+      rebuilt the whole `Vec<ChannelEntry>` from `build_channel_entries`, discarding every
+      channel's name, actor, mic link and mic-check state. That was survivable while it
+      only ran once at audio start (and even then it silently wiped names on a device
+      change), but Apply makes resizing a repeated setup action, so losing the names you
+      just typed each time would have made the control unusable. It now truncates or
+      extends in place, preserving existing entries; three tests cover grow-preserves,
+      shrink-drops-only-the-tail, and focus clamping.)_
