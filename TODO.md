@@ -2484,3 +2484,47 @@ consistent; snapshot round-trip; fusion + drift tests).
       machine that caused the overrun. Needs a bounded catch-up budget
       (at most N extra blocks per tick) and a soak that actually produces
       stalls to verify against, neither of which X.8 needed.)\_
+
+- [x] (2026-07-25) **X.24** Actor Library: project-level cast + per-channel
+      `actor_link`, replacing M5.11's per-channel embedded `ActorProfile`
+      (spec/04 §4.1, spec/05 §5.11)
+      _(Surfaced by real use: "Edit actor…" buried in a card right-click was
+      the **only** way to enter a cast, and the data model matched that
+      shape — each channel embedded its own whole `ActorProfile`, so a cast
+      was a set of disconnected copies and re-patching a performer to a
+      different pack meant retyping name/role/pronouns and re-uploading the
+      headshot.
+
+      Now the same library-plus-link pattern `MicInventory`/`mic_link`
+      already established: `ActorLibrary` holds each person once,
+      `ChannelEntry::actor_link` points into it, `ActorLibrary::profile_for`
+      resolves for display. A card composes its two halves from two sources —
+      the actor's name from the library, the channel's name from the patch
+      editor. Pre-X.24 projects migrate on load (`Project::migrate`,
+      idempotent, de-dupes by trimmed case-insensitive name; blank-named and
+      all-default profiles handled explicitly); the old inline field survives
+      as read-once `legacy_actor` and stops being written after the first
+      save.
+
+      **No wire change** (X.5 not triggered): the server resolves each link
+      before building a `ChannelSnapshot`, so clients render exactly as
+      before and `proto_ver` stays put. `Command::EditChannel`'s actor patch
+      now upserts the *linked* library entry, which is what keeps client-mode
+      actor editing working without new messages — clearing a channel's actor
+      unlinks the channel but deliberately leaves the person in the cast.
+
+      UI is a deferred-viewport window (toolbar "Actors", native Window menu
+      ⌘⇧A, or a card's "Edit actor…"), server-mode-only like Groups/Patch
+      editor. It edits a draft buffer rather than writing through, so
+      half-typed names never broadcast and a picked headshot is copied into
+      the project dir only on Save — a Revert can't orphan a file. Save also
+      persists the show when one is open, since this build still has no
+      autosave (see `finalize_mic_fingerprints`' note on that gap).
+
+      Two things this deliberately left open: an actor holds at most one
+      channel, because spec/05 §5.11's picker is a single-value control — the
+      data model (link on the channel) would support one-actor-many-channels
+      if a spare-pack workflow ever wants it. And the client-mode card menu
+      now hosts M5.11's per-channel modal, which had never actually been
+      wired into the client grid before this task; `apply_edit_channel`'s
+      upsert path was previously only reachable from tests.)_
