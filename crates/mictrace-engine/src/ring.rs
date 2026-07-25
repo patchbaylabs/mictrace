@@ -489,4 +489,77 @@ mod loom_tests {
             }
         });
     }
+
+    /// Covers the one branch `spsc_push_pop_has_no_data_race` above can never
+    /// reach: its producer pushes exactly `capacity` samples, so
+    /// `write - read` never *equals* capacity and `push`'s overwrite-oldest
+    /// `compare_exchange_weak` — the only place producer and consumer race to
+    /// advance the same `read` index, and the subtlest code in this file — is
+    /// dead under loom. Pushing one past capacity while the consumer is
+    /// concurrently popping is exactly that contention.
+    ///
+    /// Deliberately still tiny (3 pushes against a 2-slot ring, one
+    /// concurrent pop) — loom explores every interleaving, so each extra
+    /// atomic operation multiplies the state space. The post-join drain is
+    /// single-threaded and costs nothing to explore.
+    #[test]
+    fn spsc_overwrite_oldest_races_the_consumer_without_ub() {
+        // Proves this test actually reaches the branch it exists for. The
+        // invariant asserted inside the model holds just as well when the
+        // ring never fills, so without this the test could silently stop
+        // covering the CAS path (a capacity tweak, a push count change) and
+        // still pass — which is precisely how the gap it closes went
+        // unnoticed. A plain `std` atomic, not a loom one: it is a side
+        // channel for observing the exploration, not part of the modelled
+        // state loom is permuting.
+        static SAW_OVERRUN: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+
+        loom::model(|| {
+            let ring = Arc::new(SampleRing::new(2));
+            let producer = ring.clone();
+            let t = thread::spawn(move || {
+                // The third push finds the ring full — and so takes the
+                // CAS-overwrite branch — unless the consumer got in first and
+                // made room, so both sides of that branch get explored.
+                producer.push(1.0);
+                producer.push(2.0);
+                producer.push(3.0);
+            });
+
+            let mut received = 0u64;
+            if ring.pop().is_some() {
+                received += 1;
+            }
+            // `join()` (not `is_finished()`) is what carries the
+            // happens-before needed to observe the producer's last write —
+            // same reasoning as `concurrent_producer_consumer_never_panics`.
+            if t.join().is_err() {
+                panic!("producer thread panicked");
+            }
+            while ring.pop().is_some() {
+                received += 1;
+            }
+            // The invariant overwrite-oldest has to preserve on every
+            // interleaving: each pushed sample was either handed to the
+            // consumer or counted as an overrun — never silently dropped
+            // without being counted, never counted twice, and never both.
+            assert_eq!(
+                received + ring.overruns(),
+                3,
+                "received {received} + overruns {} must account for all 3 pushes",
+                ring.overruns()
+            );
+            if ring.overruns() > 0 {
+                SAW_OVERRUN.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+
+        assert!(
+            SAW_OVERRUN.load(std::sync::atomic::Ordering::Relaxed),
+            "no explored interleaving ever filled the ring, so push's \
+             overwrite-oldest CAS was never exercised — this test is not \
+             covering what it claims to"
+        );
+    }
 }
