@@ -1,0 +1,23 @@
+### 10.249.2.133
+< REP DEVICE_ID {SBRC 3                         } >
+< REP MODEL {SBRC                            } >
+< REP FW_VER {1.1.6.0                 } >
+< REP ERR >
+
+### 10.249.2.135
+< REP DEVICE_ID {SBRC 2                         } >
+< REP MODEL {SBRC                            } >
+< REP FW_VER {1.1.6.0                 } >
+< REP ERR >
+
+### 10.249.2.136
+< REP DEVICE_ID {SBRC 4                         } >
+< REP MODEL {SBRC                            } >
+< REP FW_VER {1.1.6.0                 } >
+< REP ERR >
+
+### 10.249.2.137
+< REP DEVICE_ID {SBRC 1                         } >
+< REP MODEL {SBRC                            } >
+< REP FW_VER {1.1.6.0                 } >
+< REP ERR >
