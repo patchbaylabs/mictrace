@@ -159,6 +159,116 @@ impl SampleRing {
     }
 }
 
+/// Input-side counterpart to `mictrace-server::capture::HIGH_WATERMARK_PCT`
+/// (0.75) — kept as its own constant here rather than shared, because this
+/// crate must stay dependency-light and reusable outside mictrace (see this
+/// module's own doc comment); depending on `mictrace-server` to share one
+/// float would invert the workspace's dependency direction (`engine <- core
+/// <- server`, never the reverse). Same value, same reasoning: above this
+/// fraction the ring is backing up rather than sitting in its normal,
+/// mostly-empty steady state.
+pub const INPUT_DRIFT_HIGH_WATERMARK_PCT: f32 = 0.75;
+
+/// Where a correction pass stops, expressed in engine tick blocks of slack
+/// left in the ring. Correcting all the way to empty would leave nothing to
+/// absorb ordinary arrival jitter and turn every late callback into an
+/// underrun (silence, via `tick.rs::run_with`'s zero-fill); X.7's field
+/// occupancy readouts put a healthy ring at roughly 1-3 blocks, so three is
+/// the top of normal rather than an aggressive floor.
+pub const INPUT_DRIFT_TARGET_BLOCKS: usize = 3;
+
+/// Input-ring drift compensation (TODO X.8, `capture.rs` module doc's "two
+/// crystals" problem applied to the input side): decides how many *extra*
+/// samples — beyond a tick's normal fixed-size `pop_into` drain — to discard,
+/// walking an accumulated backlog back down toward the ring's normal
+/// near-empty steady state.
+///
+/// **Latching, not a bare threshold.** Correction starts when occupancy
+/// reaches [`INPUT_DRIFT_HIGH_WATERMARK_PCT`] of capacity and then continues
+/// every tick until occupancy is back down to [`INPUT_DRIFT_TARGET_BLOCKS`]
+/// blocks, at which point it stops until the high watermark is crossed again.
+/// The latch is the whole point: a stateless "discard while above the high
+/// watermark" rule stops the instant occupancy dips one sample below it, so
+/// drift immediately pushes it back up and the ring settles into a limit
+/// cycle parked *at* the watermark — on the 8192-sample rings this engine
+/// uses that is ~6144 samples, ~128ms of standing latency that never
+/// recovers. Stopping the sample loss but leaving the latency is only half of
+/// what X.8 exists to fix, since everything downstream (meters, replay, FD,
+/// LTC) is reading that stale.
+///
+/// **One-directional by design**, unlike `capture::watermark_action`, which
+/// both drops *and* duplicates. The input ring only ever needs correcting in
+/// the "too full" direction. Field evidence from a real 3h/38-channel show
+/// (TODO.md's X.8 entry has the ppm arithmetic) showed it filling steadily
+/// toward its ceiling and sticking there — the engine tick thread's own timer
+/// running very slightly slow relative to the input device's sample clock, so
+/// real audio arrives fractionally faster than the fixed per-tick drain
+/// removes it; ordinary two-crystal drift rather than a stall. There is also
+/// no sound reason to add a "low watermark, duplicate a sample" side even if
+/// it did run dry: `SlipAction::DuplicateOne` replays a real, already-mixed
+/// *output* frame that is simply held a moment longer, but fabricating an
+/// *input* sample would inject audio that was never captured into the
+/// meters/replay/FD pipeline — those treat the input ring's contents as
+/// ground truth in a way nothing downstream of the output ring does.
+///
+/// **Deliberately slow:** at most one sample per tick, never "however far
+/// past the watermark we are right now." At the engine's ~5ms tick that is a
+/// 200 samples/s correction budget against field-observed drift of roughly
+/// 0.76-0.89 samples/s (X.8's arithmetic, input and output rings agreeing to
+/// within ~15%), so it overpowers drift by more than two orders of magnitude
+/// while taking ~27s to walk a full 8192-sample ring back to target — far
+/// too gradual to be audible as anything but a slow re-centering, and with no
+/// proportional term to hunt or overshoot.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct InputDriftCompensator {
+    /// Whether a correction pass is currently under way — see the type's doc
+    /// comment for why this has to be remembered across ticks.
+    correcting: bool,
+}
+
+impl InputDriftCompensator {
+    pub const fn new() -> Self {
+        Self { correcting: false }
+    }
+
+    /// True while a correction pass is running. Diagnostics-only.
+    pub fn is_correcting(&self) -> bool {
+        self.correcting
+    }
+
+    /// One tick's decision. `occupancy` is the worst case across the rings
+    /// this tick is about to drain, `capacity` that ring's capacity, and
+    /// `block_len` the tick's fixed drain size. Returns the number of extra
+    /// samples to discard from *every* drained ring this tick (0 or 1) — the
+    /// caller must apply it uniformly, never per-ring, or channels drift out
+    /// of phase with each other (see `engine_thread.rs`'s
+    /// `apply_input_drift_correction`).
+    pub fn tick(&mut self, occupancy: usize, capacity: usize, block_len: usize) -> usize {
+        if capacity == 0 {
+            self.correcting = false;
+            return 0;
+        }
+        let high = (capacity as f32 * INPUT_DRIFT_HIGH_WATERMARK_PCT) as usize;
+        // Clamped below `high` so a ring too small to hold the nominal slack
+        // (only reachable in tests — real rings are `DEFAULT_CAPACITY_FRAMES`)
+        // can still finish a pass instead of latching on forever.
+        let target = block_len
+            .saturating_mul(INPUT_DRIFT_TARGET_BLOCKS)
+            .min(high.saturating_sub(1));
+        if self.correcting {
+            if occupancy <= target {
+                self.correcting = false;
+                return 0;
+            }
+        } else if occupancy >= high {
+            self.correcting = true;
+        } else {
+            return 0;
+        }
+        1
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,6 +327,78 @@ mod tests {
         // Unread samples are untouched by a reset — it only clears the
         // counter, not the ring's actual contents.
         assert_eq!(ring.pop(), Some(4.0));
+    }
+
+    /// Mirrors `mictrace-server::capture::watermark_action_boundaries`'
+    /// shape, minus the low-watermark case — the compensator is
+    /// one-directional (see [`InputDriftCompensator`]'s doc comment).
+    #[test]
+    fn input_drift_compensator_boundaries() {
+        // block_len 8 -> target 24, high 75.
+        let mut c = InputDriftCompensator::new();
+        assert_eq!(c.tick(74, 100, 8), 0, "just under high: don't start");
+        assert!(!c.is_correcting());
+        assert_eq!(c.tick(75, 100, 8), 1, "exactly at high: start correcting");
+        assert!(c.is_correcting());
+        assert_eq!(c.tick(80, 100, 8), 1, "above high: keep correcting");
+
+        let mut c = InputDriftCompensator::new();
+        assert_eq!(c.tick(0, 100, 8), 0, "empty ring: nothing to discard");
+        assert_eq!(c.tick(0, 0, 8), 0, "zero capacity never discards");
+    }
+
+    /// The regression this type exists for: a bare "discard while above the
+    /// high watermark" rule stops one sample under it, so drift parks the
+    /// ring at ~75% of capacity forever (~128ms of standing latency on the
+    /// real 8192-sample rings). The latch must keep correcting all the way
+    /// down to the block-based target.
+    #[test]
+    fn input_drift_compensator_corrects_past_the_watermark_down_to_target() {
+        let capacity = 8192;
+        let block_len = 240;
+        let target = block_len * INPUT_DRIFT_TARGET_BLOCKS; // 720
+        let high = (capacity as f32 * INPUT_DRIFT_HIGH_WATERMARK_PCT) as usize; // 6144
+        let mut c = InputDriftCompensator::new();
+
+        // Simulate the field backlog, draining one sample per correcting tick.
+        let mut occupancy = capacity;
+        let mut ticks = 0;
+        while c.tick(occupancy, capacity, block_len) == 1 {
+            occupancy -= 1;
+            ticks += 1;
+            assert!(ticks < capacity * 2, "must terminate");
+        }
+        assert_eq!(occupancy, target, "must land on target, not the watermark");
+        assert!(
+            occupancy < high,
+            "must not park at the high watermark ({occupancy} vs {high})"
+        );
+        assert!(!c.is_correcting(), "pass must latch off once at target");
+
+        // Idle below the watermark: drift can push occupancy back up well
+        // past the target without restarting a pass, so ordinary jitter in
+        // the normal operating band never costs samples.
+        assert_eq!(c.tick(target + 1, capacity, block_len), 0);
+        assert_eq!(c.tick(high - 1, capacity, block_len), 0);
+        // ...until it reaches the high watermark again.
+        assert_eq!(c.tick(high, capacity, block_len), 1);
+    }
+
+    /// A ring too small to hold `INPUT_DRIFT_TARGET_BLOCKS` blocks (only
+    /// reachable in tests) must still be able to finish a pass rather than
+    /// latching on forever with an unreachable target.
+    #[test]
+    fn input_drift_compensator_terminates_when_target_exceeds_capacity() {
+        let mut c = InputDriftCompensator::new();
+        let (capacity, block_len) = (16, 240);
+        let mut occupancy = capacity;
+        let mut ticks = 0;
+        while c.tick(occupancy, capacity, block_len) == 1 {
+            occupancy -= 1;
+            ticks += 1;
+            assert!(ticks <= capacity, "must terminate, got {ticks} ticks");
+        }
+        assert!(!c.is_correcting());
     }
 
     #[test]

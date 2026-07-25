@@ -36,7 +36,7 @@ use mictrace_engine::fd::{FdChannel, FdFusion, FdScore};
 use mictrace_engine::meters::MeterFrame;
 use mictrace_engine::mixbus::ListenSelection;
 use mictrace_engine::replay::{i16_to_f32, ReplayWriter};
-use mictrace_engine::ring::SampleRing;
+use mictrace_engine::ring::{InputDriftCompensator, SampleRing};
 use mictrace_engine::tick::{EngineTick, MixTap};
 use mictrace_engine::transport::{TapSource, Transport, TransportCommand, TransportState};
 
@@ -654,6 +654,105 @@ fn fill_replay_block(
     }
 }
 
+/// Rebuilds this tick's channel->ring fan-out into `refs` (cleared first,
+/// same slots reused every tick — no per-tick allocation) from `patch`, and
+/// separately records the *distinct device rings* actually mapped to a
+/// channel into `drained_device_inputs` (also cleared first).
+///
+/// The second output exists for [`apply_input_drift_correction`]: every
+/// channel with no current patch entry maps to the single shared
+/// `silent_ring` in `refs`, so walking `refs` itself to find "the rings this
+/// tick drained" would count `silent_ring` once per unpatched channel and,
+/// worse, would apply a correction meant for one real device ring to a
+/// buffer nothing else reads. `Patch::set`'s own invariant (a device input
+/// feeds at most one channel) means `drained_device_inputs` never needs
+/// deduplicating — each index it records came from a distinct patch entry.
+fn fan_out_refs<'a>(
+    patch: &Patch,
+    channel_count: usize,
+    device_rings: &'a [Arc<SampleRing>],
+    silent_ring: &'a SampleRing,
+    refs: &mut Vec<&'a SampleRing>,
+    drained_device_inputs: &mut Vec<usize>,
+) {
+    refs.clear();
+    drained_device_inputs.clear();
+    for ch in 0..channel_count {
+        let mapped = patch.input_for_channel(ch as u16).and_then(|input| {
+            device_rings
+                .get(input as usize)
+                .map(|ring| (input as usize, ring.as_ref()))
+        });
+        match mapped {
+            Some((device_index, ring)) => {
+                refs.push(ring);
+                drained_device_inputs.push(device_index);
+            }
+            None => refs.push(silent_ring),
+        }
+    }
+}
+
+/// Input-ring drift compensation (TODO X.8), called once per tick *before*
+/// `EngineTick::run_with`'s fixed-size drain, so the correction below is
+/// reflected in what that drain actually reads this tick.
+///
+/// Makes exactly one correction decision per tick — off the single worst-case
+/// (highest occupancy fraction) ring among `drained_device_inputs` — and
+/// applies it uniformly to every one of those rings, never an independent
+/// per-ring watermark machine. That's a hard constraint, not a simplification
+/// of convenience: the input rings feed everything downstream (meters, replay
+/// writer, decimator, FD, and eventually LTC) off one shared absolute-sample-
+/// time clock, and up to 128 channels each crossing their own watermark on a
+/// slightly different tick would let channels drift out of phase with each
+/// other — cross-channel alignment is load-bearing once LTC/FD land, more so
+/// than the sub-sample latency this correction trims. See
+/// [`InputDriftCompensator`]'s doc comment for the per-tick decision itself
+/// (including why it latches rather than stopping at the watermark) and
+/// TODO.md's X.8 entry for the field evidence (ppm arithmetic) that motivated
+/// it. `compensator` carries that latch across ticks, so it must be the same
+/// instance for the life of the tick thread, not one built per tick.
+///
+/// Must be called with `drained_device_inputs` from [`fan_out_refs`], not a
+/// walk over `refs` — see that function's doc comment for why (the shared
+/// `silent_ring` trap).
+fn apply_input_drift_correction(
+    device_rings: &[Arc<SampleRing>],
+    drained_device_inputs: &[usize],
+    compensator: &mut InputDriftCompensator,
+    block_len: usize,
+) {
+    // `get` rather than indexing: these indices come from `fan_out_refs`,
+    // which already bounds-checked them, but this runs on the tick thread
+    // where a panic takes the whole engine down — cheap insurance against a
+    // future caller sourcing them some other way.
+    let worst = drained_device_inputs
+        .iter()
+        .filter_map(|&index| device_rings.get(index))
+        .map(|ring| (ring.len(), ring.capacity()))
+        .max_by(|(len_a, cap_a), (len_b, cap_b)| {
+            let frac_a = *len_a as f32 / (*cap_a).max(1) as f32;
+            let frac_b = *len_b as f32 / (*cap_b).max(1) as f32;
+            frac_a.total_cmp(&frac_b)
+        });
+    let Some((occupancy, capacity)) = worst else {
+        return;
+    };
+    let discard = compensator.tick(occupancy, capacity, block_len);
+    if discard == 0 {
+        return;
+    }
+    // Uniform across every drained ring in this same tick, not just the
+    // worst-case one — see this function's own doc comment for why.
+    for &index in drained_device_inputs {
+        if let Some(ring) = device_rings.get(index) {
+            for _ in 0..discard {
+                ring.pop();
+            }
+        }
+    }
+}
+
 /// Spawns T1. `device_rings[i]` is the ring for physical device input `i`;
 /// each tick, the patch is consulted to fan those out into `channel_count`
 /// logical channels for `EngineTick` (spec/04-data-model.md §Patch: "editing
@@ -743,6 +842,13 @@ pub fn spawn(
             // stand-in ring for any channel with no current patch entry.
             let silent_ring = SampleRing::new(2);
             let mut refs: Vec<&SampleRing> = Vec::with_capacity(channel_count);
+            // Scratch for `fan_out_refs`'s second output — see that
+            // function's doc comment. Reused every tick, same as `refs`.
+            let mut drained_device_inputs: Vec<usize> = Vec::with_capacity(channel_count);
+            // Lives for the whole thread, not per tick: it carries the
+            // correction latch that keeps a pass running past the high
+            // watermark down to target (see `InputDriftCompensator`).
+            let mut drift_compensator = InputDriftCompensator::new();
 
             let mut writers = replay_writers;
             // Per-channel decimators (spec/02 §2.7), fully sized in `new` so
@@ -809,15 +915,24 @@ pub fn spawn(
                 let tick_start = Instant::now();
                 {
                     let patch_guard = patch.lock().unwrap_or_else(|p| p.into_inner());
-                    refs.clear();
-                    for ch in 0..channel_count {
-                        let ring = patch_guard
-                            .input_for_channel(ch as u16)
-                            .and_then(|input| device_rings.get(input as usize))
-                            .map_or(&silent_ring, |r| r.as_ref());
-                        refs.push(ring);
-                    }
+                    fan_out_refs(
+                        &patch_guard,
+                        channel_count,
+                        &device_rings,
+                        &silent_ring,
+                        &mut refs,
+                        &mut drained_device_inputs,
+                    );
                 }
+                // Before the tick's own fixed-size drain, so the correction
+                // is reflected in what that drain reads this tick — see
+                // `apply_input_drift_correction`'s doc comment.
+                apply_input_drift_correction(
+                    &device_rings,
+                    &drained_device_inputs,
+                    &mut drift_compensator,
+                    block_len,
+                );
 
                 let current_selection = selection.get();
                 transport_control.apply_to(&mut transport, live_edge);
@@ -1849,5 +1964,209 @@ mod tests {
                 frame.rms_db
             );
         }
+    }
+
+    // --- X.8 input-ring drift compensation: `fan_out_refs`/
+    // `apply_input_drift_correction` are plain pure-ish functions over
+    // `Patch`/`Vec<Arc<SampleRing>>`, so these exercise them directly rather
+    // than through a spawned thread (unlike the `spawn`-level tests above,
+    // which need the real thread to prove the *wiring*; these need only
+    // prove the *decision*).
+
+    #[test]
+    fn fan_out_refs_collects_only_patched_device_rings_not_the_shared_silent_ring() {
+        let device_rings: Vec<Arc<SampleRing>> =
+            (0..3).map(|_| Arc::new(SampleRing::new(16))).collect();
+        let mut patch = Patch::new();
+        patch.set(0, 0); // device 0 -> channel 0
+        patch.set(2, 2); // device 2 -> channel 2
+                         // Channel 1 is deliberately left unpatched.
+        let silent_ring = SampleRing::new(2);
+        let mut refs: Vec<&SampleRing> = Vec::new();
+        let mut drained_device_inputs: Vec<usize> = Vec::new();
+
+        fan_out_refs(
+            &patch,
+            3,
+            &device_rings,
+            &silent_ring,
+            &mut refs,
+            &mut drained_device_inputs,
+        );
+
+        assert_eq!(refs.len(), 3, "one ring reference per logical channel");
+        assert!(
+            std::ptr::eq(refs[1], &silent_ring),
+            "unpatched channel 1 must fall back to the shared silent_ring"
+        );
+        let mut sorted = drained_device_inputs.clone();
+        sorted.sort_unstable();
+        assert_eq!(
+            sorted,
+            vec![0, 2],
+            "only the actually-patched device inputs, no entry standing in for the shared silent_ring"
+        );
+    }
+
+    #[test]
+    fn apply_input_drift_correction_converges_a_backlogged_ring_toward_nominal_occupancy() {
+        let capacity = 128; // power of two, matches SampleRing::new's own rounding
+        let block_len = 8;
+        let device_rings: Vec<Arc<SampleRing>> = vec![Arc::new(SampleRing::new(capacity))];
+        // Simulate the field backlog build: well above the 75% high
+        // watermark.
+        for i in 0..115 {
+            device_rings[0].push(i as f32);
+        }
+        let mut patch = Patch::new();
+        patch.set(0, 0);
+        let silent_ring = SampleRing::new(2);
+        let mut refs: Vec<&SampleRing> = Vec::new();
+        let mut drained_device_inputs: Vec<usize> = Vec::new();
+        let mut compensator = InputDriftCompensator::new();
+
+        let high =
+            (capacity as f32 * mictrace_engine::ring::INPUT_DRIFT_HIGH_WATERMARK_PCT) as usize;
+        let target = block_len * mictrace_engine::ring::INPUT_DRIFT_TARGET_BLOCKS;
+        let mut ticks = 0;
+        while compensator.is_correcting() || ticks == 0 {
+            fan_out_refs(
+                &patch,
+                1,
+                &device_rings,
+                &silent_ring,
+                &mut refs,
+                &mut drained_device_inputs,
+            );
+            apply_input_drift_correction(
+                &device_rings,
+                &drained_device_inputs,
+                &mut compensator,
+                block_len,
+            );
+            ticks += 1;
+            assert!(ticks < 1000, "must terminate");
+        }
+        // The point of the latch: it keeps going past the watermark all the
+        // way down to the block-based target. Stopping at `high` would leave
+        // the ring parked at 75% of capacity — on the real 8192-sample rings
+        // that is ~128ms of standing latency that never recovers.
+        assert_eq!(
+            device_rings[0].len(),
+            target,
+            "must land on target, not the {high} watermark, after {ticks} ticks"
+        );
+        // At most one sample discarded per tick, so this is a gradual walk,
+        // not an instant snap-to-target.
+        assert!(
+            ticks > 115 - target,
+            "must converge gradually, not in a single over-correcting tick"
+        );
+    }
+
+    #[test]
+    fn apply_input_drift_correction_applies_the_same_discard_to_every_drained_ring() {
+        let capacity = 128;
+        let device_rings: Vec<Arc<SampleRing>> = (0..3)
+            .map(|_| Arc::new(SampleRing::new(capacity)))
+            .collect();
+        // Ring 0 is way over the watermark; rings 1 and 2 are comfortably
+        // under it and would get `None`/0 if judged on their own occupancy.
+        for i in 0..120 {
+            device_rings[0].push(i as f32);
+        }
+        for i in 0..10 {
+            device_rings[1].push(i as f32);
+        }
+        for i in 0..20 {
+            device_rings[2].push(i as f32);
+        }
+        let before: Vec<usize> = device_rings.iter().map(|r| r.len()).collect();
+
+        let mut patch = Patch::new();
+        patch.set(0, 0);
+        patch.set(1, 1);
+        patch.set(2, 2);
+        let silent_ring = SampleRing::new(2);
+        let mut refs: Vec<&SampleRing> = Vec::new();
+        let mut drained_device_inputs: Vec<usize> = Vec::new();
+        fan_out_refs(
+            &patch,
+            3,
+            &device_rings,
+            &silent_ring,
+            &mut refs,
+            &mut drained_device_inputs,
+        );
+        apply_input_drift_correction(
+            &device_rings,
+            &drained_device_inputs,
+            &mut InputDriftCompensator::new(),
+            8,
+        );
+
+        let after: Vec<usize> = device_rings.iter().map(|r| r.len()).collect();
+        // The single correction decision is off ring 0's worst-case
+        // occupancy, but it must apply to *every* drained ring uniformly --
+        // that's what keeps all three channels sample-aligned with each
+        // other, per `apply_input_drift_correction`'s doc comment.
+        for (channel, (b, a)) in before.iter().zip(after.iter()).enumerate() {
+            assert_eq!(
+                b - a,
+                1,
+                "channel {channel} must discard exactly one sample this tick, uniformly with the others"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_input_drift_correction_never_multiply_drains_the_shared_silent_ring() {
+        let capacity = 128;
+        let device_rings: Vec<Arc<SampleRing>> = vec![Arc::new(SampleRing::new(capacity))];
+        for i in 0..120 {
+            device_rings[0].push(i as f32);
+        }
+
+        let mut patch = Patch::new();
+        patch.set(0, 0); // only channel 0 is patched
+                         // Channels 1..4 are left unpatched -- three logical channels all
+                         // fall back to the one shared silent_ring in `refs`. The trap this
+                         // guards against: naively looping over `refs` (rather than the
+                         // distinct `drained_device_inputs`) would apply the correction once
+                         // per unpatched channel too.
+        let silent_ring = SampleRing::new(2);
+        let mut refs: Vec<&SampleRing> = Vec::new();
+        let mut drained_device_inputs: Vec<usize> = Vec::new();
+        fan_out_refs(
+            &patch,
+            4,
+            &device_rings,
+            &silent_ring,
+            &mut refs,
+            &mut drained_device_inputs,
+        );
+        assert_eq!(
+            drained_device_inputs,
+            vec![0],
+            "only the one real patched device ring, never a stand-in for the shared silent_ring"
+        );
+        assert_eq!(
+            refs.iter()
+                .filter(|r| std::ptr::eq(**r, &silent_ring))
+                .count(),
+            3,
+            "sanity: 3 channels really do share silent_ring in refs"
+        );
+
+        apply_input_drift_correction(
+            &device_rings,
+            &drained_device_inputs,
+            &mut InputDriftCompensator::new(),
+            8,
+        );
+
+        // Correction applied exactly once to the one real ring -- not three
+        // or four times over.
+        assert_eq!(device_rings[0].len(), 119);
     }
 }
