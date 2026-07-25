@@ -1,3 +1,4 @@
+
 # mictrace — Implementation Backlog
 
 Agent-executable task list derived from `spec/` (normative — when this file and the
@@ -2438,24 +2439,24 @@ consistent; snapshot round-trip; fusion + drift tests).
       anything. The UI thread does the formatting, and edge-triggers one
       `tracing` line per completed pass into the log ring.
 
-      `last_pass_end` is stamped on the engine-start sample clock — the one
+     `last_pass_end` is stamped on the engine-start sample clock — the one
       alerts and the timeline share (`transport.rs`) — which is what makes a
       pass *correlatable* against an alert rather than merely countable; a bare
       counter would answer "did it happen" but not "was it then". Cleared by
       Reset stats except `last_pass_end`, which is a timestamp someone may
       still be working against rather than a running tally.
 
-      Also adds **Copy diagnostics**, since the realistic support path is a
+     Also adds **Copy diagnostics**, since the realistic support path is a
       tech on site pasting into a message rather than screenshotting a
       scrolling panel — and a screenshot loses the log lines, which is where
       the drift-pass history lives.
 
-      Fixes stale text X.8 invalidated: the occupancy readout's help line and
+     Fixes stale text X.8 invalidated: the occupancy readout's help line and
       `patched_input_occupancy_frac`'s doc comment both still claimed nothing
       re-centers the input ring and a backlog persists until the stream is
       restarted.
 
-      **Known limit:** the panel shows only the *most recent* pass. Earlier
+     **Known limit:** the panel shows only the *most recent* pass. Earlier
       ones exist solely as log-ring lines, and that ring is 500 entries
       drop-oldest (`core::diagnostics::RING_CAPACITY`), so on a long show with
       a chatty log the early passes can age out before anyone clicks Copy
@@ -2474,7 +2475,7 @@ consistent; snapshot round-trip; fusion + drift tests).
       *discarded*, not recovered, and the audio the engine metered/recorded
       over a stall has a gap either way.
 
-      Not urgent on the field evidence: the ~3h/38-channel show that motivated
+     Not urgent on the field evidence: the ~3h/38-channel show that motivated
       X.8 ran at 1% tick load, and its backlog matched clock drift (15.8ppm)
       rather than stall behaviour, so this path may be rare in practice.
       Deliberately left alone rather than fixed blind — a naive catch-up loop
