@@ -30,7 +30,7 @@ use mictrace_engine::transport::TransportCommand;
 use mictrace_server::capture::{self, CaptureHost};
 use mictrace_server::device::{self, DeviceInfo, DeviceKind};
 use mictrace_server::engine_thread::{
-    self, EngineThreadHandle, LatestFd, LatestMeters, LatestTimeline, LatestTransport,
+    self, DriftStats, EngineThreadHandle, LatestFd, LatestMeters, LatestTimeline, LatestTransport,
     LatestWaveforms, PendingImpulse, SharedSelection, TickLoad, TransportControl,
     TransportSnapshot, CARD_WAVEFORM_COLUMNS,
 };
@@ -232,6 +232,11 @@ struct AudioSession {
     /// see those functions' doc comments for why that bound matters.
     channel_count: usize,
     engine: EngineThreadHandle,
+    /// Input-ring drift-correction activity published by the tick thread
+    /// (TODO X.22). Read once per Diagnostics refresh; see `DriftStats`'
+    /// own doc comment for why the tick thread only publishes atomics and
+    /// leaves formatting/logging to this thread.
+    drift_stats: DriftStats,
     meters: LatestMeters,
     tick_load: TickLoad,
     pending_impulse: PendingImpulse,
@@ -905,6 +910,21 @@ struct DiagnosticsStats {
     /// drained back down, so a transient spike that self-corrects still
     /// shows up here.
     input_occupancy_peak_frac: f32,
+    /// Input-ring drift-correction activity (TODO X.22), snapshotted from
+    /// `DriftStats`. Surfaced because a correction pass discards real
+    /// captured audio — one sample per tick, uniformly across channels — so
+    /// "was the engine re-centring when FD fired?" is a question an operator
+    /// (or whoever they send a diagnostics dump to) has to be able to answer.
+    drift_passes: u64,
+    drift_samples_discarded: u64,
+    drift_last_pass_samples: u64,
+    /// Engine-clock sample time the last completed pass ended — the same
+    /// clock alerts and the timeline use, which is what makes a pass
+    /// correlatable rather than merely countable. `None` before any pass.
+    drift_last_pass_end: Option<u64>,
+    drift_correcting: bool,
+    /// Needed to render the sample counts above as seconds/timecode.
+    sample_rate: u32,
 }
 
 /// Diagnostics' client-mode section (TODO M4.8, design decision:
@@ -1058,16 +1078,16 @@ fn patched_input_xruns(rings: &[Arc<SampleRing>], patch: &Patch, channel_count: 
 /// channels that matter.
 ///
 /// This exists because the tick loop only ever pops one fixed-size block per
-/// tick (`tick.rs::run_with`'s `ring.pop_into(buf)`), unlike the *output*
-/// ring's watermark-based clock-slip compensator (`capture.rs`) which
-/// actively re-centers occupancy. A stall (scheduler contention, a busy
-/// system) that lets input backlog build has no mechanism to drain faster
-/// than it accumulated — the backlog, and the added latency it represents,
-/// simply persists at whatever level the stall left it until the stream is
-/// restarted. Surfacing occupancy (current + history, see
-/// `OccupancyHistory`) is what makes that visible; the cumulative xrun
-/// counter alone only tells you a backlog *once it overflows the ring*, not
-/// that a smaller, still-elevated backlog is quietly sitting there.
+/// tick (`tick.rs::run_with`'s `ring.pop_into(buf)`), so backlog accumulates
+/// rather than being drained faster than it arrived. `InputDriftCompensator`
+/// (X.8) now walks that backlog back down once it passes the high watermark,
+/// so occupancy no longer sticks wherever drift or a stall left it until the
+/// stream is restarted — but surfacing occupancy (current + history, see
+/// `OccupancyHistory`) is still what makes a backlog visible while it builds,
+/// and the cumulative xrun counter alone only tells you about one *once it
+/// overflows the ring*, not that a smaller, still-elevated backlog is quietly
+/// sitting there. The drift-correction counters (X.22) are the other half:
+/// they say what the compensator had to discard to get occupancy back.
 fn patched_input_occupancy_frac(
     rings: &[Arc<SampleRing>],
     patch: &Patch,
@@ -1092,6 +1112,136 @@ fn patched_input_occupancy_frac(
 /// xrun counter moved and switches over to look, without growing unbounded
 /// over an hours-long session.
 const OCCUPANCY_HISTORY_CAPACITY: usize = 4800;
+
+/// Plain-text Diagnostics dump for the "Copy" button (TODO X.22). Exists
+/// because the realistic support path is a tech on site pasting this into a
+/// message, not screenshotting a scrolling panel — and a screenshot loses the
+/// log lines, which is where the drift-pass history actually lives.
+///
+/// Deliberately rebuilt from the same snapshot the panel renders rather than
+/// scraped from the widgets: egui is immediate-mode, so there is no retained
+/// widget tree to walk, and duplicating a handful of `format!`s is cheaper
+/// than the machinery that would avoid it.
+fn diagnostics_report(
+    stats: Option<&DiagnosticsStats>,
+    process_ram_bytes: Option<u64>,
+    log_lines: &[String],
+) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "mictrace {} ({} build)",
+        crate::version::VERSION,
+        crate::version::BUILD_KIND
+    );
+    match process_ram_bytes {
+        Some(bytes) => {
+            let _ = writeln!(out, "App RAM (RSS): {:.1} MB", bytes as f64 / 1e6);
+        }
+        None => {
+            let _ = writeln!(out, "App RAM (RSS): unavailable");
+        }
+    }
+    match stats {
+        None => {
+            let _ = writeln!(out, "Audio not running.");
+        }
+        Some(stats) => {
+            let _ = writeln!(out, "Input xruns: {}", stats.input_xruns);
+            let _ = writeln!(
+                out,
+                "Input ring occupancy: {:.0}% (peak {:.0}%)",
+                stats.input_occupancy_frac * 100.0,
+                stats.input_occupancy_peak_frac * 100.0,
+            );
+            let _ = writeln!(
+                out,
+                "I/O buffer size: in {} / out {}",
+                buffer_frames_label(stats.input_buffer_frames),
+                buffer_frames_label(stats.output_buffer_frames),
+            );
+            let _ = writeln!(
+                out,
+                "Output clock slips: {}   underruns: {}",
+                stats.output_slips, stats.output_underruns
+            );
+            let _ = writeln!(
+                out,
+                "Tick load: {:.0}% ({:.2} ms / 5 ms budget)",
+                stats.tick_load_fraction * 100.0,
+                stats.tick_load_last_duration.as_secs_f32() * 1000.0,
+            );
+            let _ = writeln!(out, "{}", drift_summary_line(stats));
+            if let Some(detail) = drift_detail_line(stats) {
+                let _ = writeln!(out, "  {detail}");
+            }
+            if stats.drift_correcting {
+                let _ = writeln!(out, "  (correcting right now)");
+            }
+            let _ = writeln!(
+                out,
+                "Replay RAM: {:.1} MB{}",
+                stats.replay_ram_bytes as f64 / 1e6,
+                if stats.replay_low_memory {
+                    "  [LOW MEMORY at startup — some channels may have lost replay]"
+                } else {
+                    ""
+                },
+            );
+            let _ = writeln!(out, "Sample rate: {} Hz", stats.sample_rate);
+        }
+    }
+    if !log_lines.is_empty() {
+        let _ = writeln!(out, "\n--- log ({} lines) ---", log_lines.len());
+        for line in log_lines {
+            let _ = writeln!(out, "{line}");
+        }
+    }
+    out
+}
+
+/// Diagnostics' one-line drift-correction summary (TODO X.22). Reads as
+/// "nothing has happened" when nothing has, rather than three zeroes an
+/// operator has to interpret.
+fn drift_summary_line(stats: &DiagnosticsStats) -> String {
+    if stats.drift_passes == 0 && !stats.drift_correcting {
+        return "Input drift corrections: none this session".to_string();
+    }
+    let seconds = stats.drift_samples_discarded as f32 / stats.sample_rate.max(1) as f32;
+    format!(
+        "Input drift corrections: {} pass{} · {} samples discarded ({:.1}s of latency recovered)",
+        stats.drift_passes,
+        if stats.drift_passes == 1 { "" } else { "es" },
+        stats.drift_samples_discarded,
+        seconds,
+    )
+}
+
+/// The correlation line: when the last pass ended, on the engine clock alerts
+/// and the timeline share. `None` before any pass completes, so the summary
+/// line stands alone rather than being followed by an em dash and nothing.
+fn drift_detail_line(stats: &DiagnosticsStats) -> Option<String> {
+    let end = stats.drift_last_pass_end?;
+    Some(format!(
+        "Last pass ended {} (engine clock) · {} samples. Passes discard real captured \
+         audio, one sample per 5ms tick — worth checking against FD alerts near that time.",
+        format_engine_clock(end, stats.sample_rate),
+        stats.drift_last_pass_samples,
+    ))
+}
+
+/// Engine-clock sample count rendered as `HH:MM:SS.mmm` since engine start —
+/// the form an operator can line up against alert and timeline times, which
+/// are keyed to the same clock (`transport.rs`). Used for the drift-pass
+/// readout and log line (TODO X.22).
+fn format_engine_clock(samples: u64, sample_rate: u32) -> String {
+    let total_ms = samples.saturating_mul(1000) / u64::from(sample_rate.max(1));
+    let (ms, total_s) = (total_ms % 1000, total_ms / 1000);
+    let (s, total_m) = (total_s % 60, total_s / 60);
+    let (m, h) = (total_m % 60, total_m / 60);
+    format!("{h:02}:{m:02}:{s:02}.{ms:03}")
+}
 
 /// Bounded history of `patched_input_occupancy_frac` samples, oldest first.
 /// Cheap to clone (shares the same underlying ring, same pattern as
@@ -1248,6 +1398,13 @@ pub struct MictraceApp {
     /// Peak of `patched_input_occupancy_frac` since the last reset — see
     /// `DiagnosticsStats::input_occupancy_peak_frac`.
     occupancy_peak_frac: f32,
+    /// Highest `DriftStats::passes()` this thread has already written a log
+    /// line for, so `refresh_diagnostics_stats` emits exactly one line per
+    /// completed drift-correction pass rather than one per 250ms refresh
+    /// (TODO X.22). Not reset by "Reset stats": the counter it tracks is,
+    /// and re-logging passes already written to the ring would be worse than
+    /// the small chance of missing one right after a reset.
+    drift_passes_logged: u64,
     /// This process's own RSS (`mictrace_server::memory::process_ram_bytes`),
     /// refreshed on the same `DIAGNOSTICS_REFRESH_INTERVAL` cadence as
     /// `diagnostics_stats` but independent of it — the app itself occupies
@@ -2422,6 +2579,7 @@ impl MictraceApp {
             diagnostics_last_refresh: Instant::now(),
             occupancy_history: OccupancyHistory::default(),
             occupancy_peak_frac: 0.0,
+            drift_passes_logged: 0,
             process_ram_bytes: None,
             process_ram_last_refresh: Instant::now(),
             channels: Arc::new(Mutex::new(channels)),
@@ -3056,6 +3214,7 @@ impl MictraceApp {
             fd,
             timeline,
             engine_clock,
+            drift_stats,
         ) = engine_thread::spawn(
             host.input_rings().to_vec(),
             self.patch.clone(),
@@ -3196,6 +3355,7 @@ impl MictraceApp {
             capture: host,
             channel_count,
             engine,
+            drift_stats,
             meters,
             tick_load,
             pending_impulse,
@@ -3319,6 +3479,29 @@ impl MictraceApp {
         drop(patch_guard);
         self.occupancy_history.push(input_occupancy_frac);
         self.occupancy_peak_frac = self.occupancy_peak_frac.max(input_occupancy_frac);
+
+        // Drift-correction pass logging (TODO X.22). The tick thread runs at
+        // elevated priority and must not log, so it only publishes atomics —
+        // noticing that a pass completed, and writing the line that lands in
+        // the Diagnostics log ring, is this thread's job. Edge-triggered on
+        // the pass counter rather than on `is_correcting` so a pass that
+        // starts and finishes between two 250ms refreshes still gets a line.
+        let drift = &session.drift_stats;
+        let drift_passes = drift.passes();
+        if drift_passes > self.drift_passes_logged {
+            let samples = drift.last_pass_samples();
+            let rate = session.capture.sample_rate().max(1);
+            tracing::info!(
+                "input drift correction pass ended: {samples} samples \
+                 ({:.1}s of latency recovered) at engine clock {}",
+                samples as f32 / rate as f32,
+                drift
+                    .last_pass_end()
+                    .map_or_else(|| "—".to_string(), |s| format_engine_clock(s, rate)),
+            );
+            self.drift_passes_logged = drift_passes;
+        }
+
         self.diagnostics_stats = Some(DiagnosticsStats {
             input_xruns,
             output_slips: session.capture.output().slips(),
@@ -3332,6 +3515,12 @@ impl MictraceApp {
             spare_input,
             input_occupancy_frac,
             input_occupancy_peak_frac: self.occupancy_peak_frac,
+            drift_passes,
+            drift_samples_discarded: drift.samples_discarded(),
+            drift_last_pass_samples: drift.last_pass_samples(),
+            drift_last_pass_end: drift.last_pass_end(),
+            drift_correcting: drift.is_correcting(),
+            sample_rate: session.capture.sample_rate(),
         });
         self.diagnostics_last_refresh = now;
     }
@@ -3355,6 +3544,11 @@ impl MictraceApp {
             ring.reset_overruns();
         }
         session.capture.output().reset_counters();
+        // Pass/sample tallies clear with everything else; `last_pass_end`
+        // deliberately survives (see `DriftStats::reset`) because it's a
+        // timestamp an operator may still be correlating an alert against,
+        // not a running total.
+        session.drift_stats.reset();
         self.occupancy_history.clear();
         self.occupancy_peak_frac = 0.0;
         self.diagnostics_stats = None;
@@ -10931,11 +11125,11 @@ impl MictraceApp {
                                     stats.input_occupancy_peak_frac * 100.0,
                                 ));
                                 ui.small(
-                                    "Rises when a stall (CPU/network contention from other apps, \
-                                     e.g. video capture) outpaces the tick loop's fixed per-tick \
-                                     drain. Unlike the output ring, nothing here re-centers it \
-                                     automatically — a backlog that builds stays until the audio \
-                                     stream is restarted, even after the stall itself passes.",
+                                    "Rises when clock drift, or a stall (CPU/network contention \
+                                     from other apps, e.g. video capture), outpaces the tick \
+                                     loop's fixed per-tick drain. Past 75% the engine walks the \
+                                     backlog back down to nominal on its own — see the drift \
+                                     corrections line below for whether that has happened.",
                                 );
                                 draw_occupancy_sparkline(ui, &occupancy_history);
                                 ui.label(format!(
@@ -10953,6 +11147,18 @@ impl MictraceApp {
                                     // (common while cpal negotiates buffer
                                     // sizes) without needing to restart
                                     // audio to get a clean baseline.
+                                    // The realistic support path: a tech on
+                                    // site pastes this into a message rather
+                                    // than screenshotting a scrolling panel
+                                    // (which would lose the log lines, where
+                                    // the drift-pass history lives).
+                                    if ui.small_button("Copy diagnostics").clicked() {
+                                        ui.ctx().copy_text(diagnostics_report(
+                                            Some(&stats),
+                                            process_ram_bytes,
+                                            &log_ring.recent(),
+                                        ));
+                                    }
                                     if ui.small_button("Reset stats").clicked() {
                                         pending
                                             .lock()
@@ -10965,6 +11171,22 @@ impl MictraceApp {
                                     stats.tick_load_fraction * 100.0,
                                     stats.tick_load_last_duration.as_secs_f32() * 1000.0
                                 ));
+                                // Drift-correction activity (TODO X.22).
+                                // Sits directly under the occupancy readout's
+                                // subject matter: occupancy says where the
+                                // ring is now, this says what the compensator
+                                // had to throw away to get it there.
+                                ui.label(drift_summary_line(&stats));
+                                if let Some(detail) = drift_detail_line(&stats) {
+                                    ui.small(detail);
+                                }
+                                if stats.drift_correcting {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(255, 179, 0),
+                                        "⟳ correcting now — input backlog is being \
+                                         walked back down to nominal",
+                                    );
+                                }
                                 ui.label(format!(
                                     "Replay RAM: {:.1} MB",
                                     stats.replay_ram_bytes as f64 / 1e6
@@ -11603,6 +11825,119 @@ mod tests {
             ring.push(i as f32);
         }
         ring
+    }
+
+    /// Builds a `DiagnosticsStats` with everything zeroed but the drift
+    /// fields, which is all the helpers under test read.
+    fn drift_stats_fixture(
+        passes: u64,
+        discarded: u64,
+        last_pass: u64,
+        last_end: Option<u64>,
+        correcting: bool,
+    ) -> DiagnosticsStats {
+        DiagnosticsStats {
+            input_xruns: 0,
+            output_slips: 0,
+            output_underruns: 0,
+            input_buffer_frames: None,
+            output_buffer_frames: None,
+            tick_load_fraction: 0.0,
+            tick_load_last_duration: Duration::ZERO,
+            replay_ram_bytes: 0,
+            replay_low_memory: false,
+            spare_input: None,
+            input_occupancy_frac: 0.0,
+            input_occupancy_peak_frac: 0.0,
+            drift_passes: passes,
+            drift_samples_discarded: discarded,
+            drift_last_pass_samples: last_pass,
+            drift_last_pass_end: last_end,
+            drift_correcting: correcting,
+            sample_rate: 48_000,
+        }
+    }
+
+    #[test]
+    fn drift_summary_reads_as_prose_when_nothing_has_happened() {
+        let stats = drift_stats_fixture(0, 0, 0, None, false);
+        assert_eq!(
+            drift_summary_line(&stats),
+            "Input drift corrections: none this session",
+            "three zeroes would make an operator work out that nothing happened"
+        );
+        assert!(
+            drift_detail_line(&stats).is_none(),
+            "no completed pass means no correlation line to show"
+        );
+    }
+
+    #[test]
+    fn drift_summary_reports_passes_samples_and_recovered_latency() {
+        // 5424 samples at 48kHz = 0.113s -- one full 8192-ring recovery.
+        let stats = drift_stats_fixture(2, 5424, 2712, None, false);
+        let line = drift_summary_line(&stats);
+        assert!(line.contains("2 passes"), "got {line}");
+        assert!(line.contains("5424 samples"), "got {line}");
+        assert!(line.contains("0.1s"), "recovered latency shown: {line}");
+
+        // Singular, because "1 passes" reads like a bug report.
+        let one = drift_summary_line(&drift_stats_fixture(1, 240, 240, None, false));
+        assert!(one.contains("1 pass ·"), "got {one}");
+    }
+
+    #[test]
+    fn drift_detail_line_carries_the_engine_clock_for_alert_correlation() {
+        // 48000 * 3723.5s -> 01:02:03.500 on the engine clock.
+        let stats = drift_stats_fixture(1, 5424, 5424, Some(178_728_000), false);
+        let detail = drift_detail_line(&stats).expect("a completed pass has a detail line");
+        assert!(
+            detail.contains("01:02:03.500"),
+            "must be lineable-up against alert times: {detail}"
+        );
+        assert!(detail.contains("5424 samples"), "got {detail}");
+    }
+
+    #[test]
+    fn format_engine_clock_renders_hours_minutes_seconds_millis() {
+        assert_eq!(format_engine_clock(0, 48_000), "00:00:00.000");
+        assert_eq!(format_engine_clock(48_000, 48_000), "00:00:01.000");
+        assert_eq!(format_engine_clock(178_728_000, 48_000), "01:02:03.500");
+        // A three-hour show stays readable rather than rolling over.
+        assert_eq!(format_engine_clock(48_000 * 10_800, 48_000), "03:00:00.000");
+        // A bogus rate clamps to 1 Hz rather than dividing by zero. The
+        // resulting timecode is meaningless (one sample reads as one second),
+        // but it's a value rather than a panic on the UI thread.
+        assert_eq!(format_engine_clock(1, 0), "00:00:01.000");
+    }
+
+    #[test]
+    fn diagnostics_report_includes_drift_and_log_lines() {
+        let stats = drift_stats_fixture(1, 5424, 5424, Some(178_728_000), false);
+        let report = diagnostics_report(
+            Some(&stats),
+            Some(1_268_400_000),
+            &["INFO  something happened".to_string()],
+        );
+        assert!(report.contains("App RAM (RSS): 1268.4 MB"), "{report}");
+        assert!(
+            report.contains("Input drift corrections: 1 pass"),
+            "{report}"
+        );
+        assert!(report.contains("01:02:03.500"), "{report}");
+        assert!(report.contains("Sample rate: 48000 Hz"), "{report}");
+        assert!(
+            report.contains("INFO  something happened"),
+            "log lines are the whole reason to copy rather than screenshot: {report}"
+        );
+    }
+
+    #[test]
+    fn diagnostics_report_still_useful_with_no_audio_session() {
+        let report = diagnostics_report(None, None, &["WARN  device vanished".to_string()]);
+        assert!(report.contains("Audio not running."), "{report}");
+        assert!(report.contains("App RAM (RSS): unavailable"), "{report}");
+        assert!(report.contains("WARN  device vanished"), "{report}");
     }
 
     #[test]
