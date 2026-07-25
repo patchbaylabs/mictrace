@@ -700,9 +700,11 @@ impl TickLoad {
 /// its own thread.
 ///
 /// Exists because a correction pass is otherwise invisible after the fact: it
-/// discards real captured audio, and an operator asking "was the engine
-/// re-centring when FD fired?" — or a tech sending a diagnostics dump to
-/// someone who can answer that — has nothing to point at. `last_pass_end`
+/// removes one sample per tick from every drained ring (resampled away since
+/// TODO X.27, not discarded — see `apply_input_drift_correction`'s doc
+/// comment), and an operator asking "was the engine re-centring when FD
+/// fired?" — or a tech sending a diagnostics dump to someone who can answer
+/// that — has nothing to point at. `last_pass_end`
 /// is on the engine-start sample clock (`EngineClock`, the same clock alerts
 /// and the timeline are keyed to per `transport.rs`), which is what makes a
 /// pass correlatable against an alert rather than merely countable.
@@ -779,8 +781,10 @@ impl DriftStats {
         self.0.passes.load(Ordering::Relaxed)
     }
 
-    /// Samples discarded per channel since the last reset — also exactly the
-    /// input latency recovered, in samples.
+    /// Samples removed per channel since the last reset — also exactly the
+    /// input latency recovered, in samples. Resampled away since TODO X.27,
+    /// not discarded (name kept for API stability — see
+    /// `InputDriftCompensator::samples_discarded`'s own doc comment).
     pub fn samples_discarded(&self) -> u64 {
         self.0.samples_discarded.load(Ordering::Relaxed)
     }
@@ -1038,6 +1042,16 @@ fn fill_replay_block(
 /// buffer nothing else reads. `Patch::set`'s own invariant (a device input
 /// feeds at most one channel) means `drained_device_inputs` never needs
 /// deduplicating — each index it records came from a distinct patch entry.
+///
+/// The third output, `channel_device_index`, is `refs`' own indexing
+/// translated into device-ring space: `channel_device_index[ch]` is
+/// `Some(device_index)` when channel `ch` is patched to a real device ring
+/// (the same `device_index` that would appear in `drained_device_inputs`),
+/// `None` when it falls back to `silent_ring`. `apply_input_drift_correction`
+/// needs this (not just `drained_device_inputs`) to know *which channel* the
+/// one extra sample it pops from a given device ring belongs to, so it can
+/// hand that sample to the right slot of `EngineTick::run_with`'s
+/// `extra_lead` (TODO X.27) rather than the ring itself carrying it.
 fn fan_out_refs<'a>(
     patch: &Patch,
     channel_count: usize,
@@ -1045,9 +1059,11 @@ fn fan_out_refs<'a>(
     silent_ring: &'a SampleRing,
     refs: &mut Vec<&'a SampleRing>,
     drained_device_inputs: &mut Vec<usize>,
+    channel_device_index: &mut Vec<Option<usize>>,
 ) {
     refs.clear();
     drained_device_inputs.clear();
+    channel_device_index.clear();
     for ch in 0..channel_count {
         let mapped = patch.input_for_channel(ch as u16).and_then(|input| {
             device_rings
@@ -1058,15 +1074,20 @@ fn fan_out_refs<'a>(
             Some((device_index, ring)) => {
                 refs.push(ring);
                 drained_device_inputs.push(device_index);
+                channel_device_index.push(Some(device_index));
             }
-            None => refs.push(silent_ring),
+            None => {
+                refs.push(silent_ring);
+                channel_device_index.push(None);
+            }
         }
     }
 }
 
-/// Input-ring drift compensation (TODO X.8), called once per tick *before*
-/// `EngineTick::run_with`'s fixed-size drain, so the correction below is
-/// reflected in what that drain actually reads this tick.
+/// Input-ring drift compensation (TODO X.8, resample mechanism landed under
+/// TODO X.27), called once per tick *before* `EngineTick::run_with`'s
+/// fixed-size drain, so the correction below is reflected in what that drain
+/// actually reads this tick.
 ///
 /// Makes exactly one correction decision per tick — off the single worst-case
 /// (highest occupancy fraction) ring among `drained_device_inputs` — and
@@ -1084,17 +1105,48 @@ fn fan_out_refs<'a>(
 /// it. `compensator` carries that latch across ticks, so it must be the same
 /// instance for the life of the tick thread, not one built per tick.
 ///
-/// Must be called with `drained_device_inputs` from [`fan_out_refs`], not a
-/// walk over `refs` — see that function's doc comment for why (the shared
-/// `silent_ring` trap).
+/// **Mechanism (TODO X.27).** On a correcting tick this used to pop the extra
+/// sample straight off each device ring and throw it away — a hard splice
+/// that measured -28.5 dB THD+N at 1 kHz, almost entirely inharmonic
+/// sidebands at the correction's own ~199 Hz repetition rate rather than
+/// harmonic distortion (TODO.md's X.26 entry). It still pops exactly one
+/// extra sample per drained ring when `InputDriftCompensator::tick` says to —
+/// the rate/latch behavior is unchanged — but now hands each popped sample
+/// into `pending_lead[ch]` instead of discarding it, keyed to the channel
+/// that ring feeds (via `channel_device_index`, from [`fan_out_refs`]) rather
+/// than the ring itself. The caller then passes `pending_lead` straight into
+/// `EngineTick::run_with`'s `extra_lead` parameter, which prepends it to that
+/// channel's normal `block_len` drain and resamples the resulting
+/// `block_len + 1` raw samples down to `block_len` via
+/// [`mictrace_engine::resample::resample_drop_one`] (Catmull-Rom cubic) —
+/// removing the same one sample's worth of time, smoothly, instead of
+/// splicing it out at a single point. `pending_lead[ch]` is `None` on a
+/// non-correcting tick (the overwhelming majority), which reduces to the
+/// original plain `pop_into` path with zero behavior change.
+///
+/// Must be called with `drained_device_inputs`/`channel_device_index` from
+/// [`fan_out_refs`], not a walk over `refs` — see that function's doc comment
+/// for why (the shared `silent_ring` trap).
+//
+// Eight arguments: each is a distinct, individually-owned input/output with
+// exactly one production call site (`spawn`'s tick loop) plus a handful of
+// direct-unit-test call sites that exercise the decision without a whole
+// tick thread — same reasoning as `spawn`'s own `#[allow]` just below in
+// this file. `pending_lead` is an output parameter (not returned) to reuse
+// the caller's pre-allocated `Vec` across ticks, matching `refs`/
+// `drained_device_inputs`/`channel_device_index`'s own convention.
+#[allow(clippy::too_many_arguments)]
 fn apply_input_drift_correction(
     device_rings: &[Arc<SampleRing>],
     drained_device_inputs: &[usize],
+    channel_device_index: &[Option<usize>],
     compensator: &mut InputDriftCompensator,
     block_len: usize,
     stats: &DriftStats,
     live_edge: u64,
+    pending_lead: &mut Vec<Option<f32>>,
 ) {
+    pending_lead.clear();
     let was_correcting = compensator.is_correcting();
     // `get` rather than indexing: these indices come from `fan_out_refs`,
     // which already bounds-checked them, but this runs on the tick thread
@@ -1123,16 +1175,23 @@ fn apply_input_drift_correction(
         stats.record_pass_end(live_edge);
     }
     if discard == 0 {
+        // `pending_lead` stays empty: `run_with`'s `extra_lead.get(ch)`
+        // reads `None` for every channel, which is the original plain-drain
+        // path, unchanged.
         return;
     }
-    // Uniform across every drained ring in this same tick, not just the
-    // worst-case one — see this function's own doc comment for why.
-    for &index in drained_device_inputs {
-        if let Some(ring) = device_rings.get(index) {
-            for _ in 0..discard {
-                ring.pop();
-            }
-        }
+    // `InputDriftCompensator::tick` only ever returns 0 or 1 (see its own
+    // doc comment: "at most one sample per tick"), so this is a single pass
+    // over the channels, uniform across every drained ring in this same
+    // tick, not just the worst-case one — see this function's own doc
+    // comment for why. A channel that fell back to the shared `silent_ring`
+    // (`None` here) gets no lead and no pop, matching
+    // `apply_input_drift_correction_never_multiply_drains_the_shared_silent_ring`.
+    for &dev_index in channel_device_index {
+        let lead = dev_index
+            .and_then(|index| device_rings.get(index))
+            .and_then(|ring| ring.pop());
+        pending_lead.push(lead);
     }
 }
 
@@ -1228,13 +1287,22 @@ pub fn spawn(
             // stand-in ring for any channel with no current patch entry.
             let silent_ring = SampleRing::new(2);
             let mut refs: Vec<&SampleRing> = Vec::with_capacity(channel_count);
-            // Scratch for `fan_out_refs`'s second output — see that
+            // Scratch for `fan_out_refs`'s second/third outputs — see that
             // function's doc comment. Reused every tick, same as `refs`.
             let mut drained_device_inputs: Vec<usize> = Vec::with_capacity(channel_count);
+            let mut channel_device_index: Vec<Option<usize>> = Vec::with_capacity(channel_count);
             // Lives for the whole thread, not per tick: it carries the
             // correction latch that keeps a pass running past the high
             // watermark down to target (see `InputDriftCompensator`).
             let mut drift_compensator = InputDriftCompensator::new();
+            // `apply_input_drift_correction`'s per-channel output (TODO
+            // X.27): the one extra sample it popped from a correcting
+            // channel's ring this tick, to be resampled rather than
+            // discarded — see that function's own doc comment. Reused every
+            // tick like `refs`/`drained_device_inputs`, empty (not merely
+            // all-`None`) on every non-correcting tick, the overwhelming
+            // majority.
+            let mut pending_lead: Vec<Option<f32>> = Vec::with_capacity(channel_count);
 
             let mut writers = replay_writers;
             // Per-channel decimators (spec/02 §2.7), fully sized in `new` so
@@ -1308,6 +1376,7 @@ pub fn spawn(
                         &silent_ring,
                         &mut refs,
                         &mut drained_device_inputs,
+                        &mut channel_device_index,
                     );
                 }
                 // Before the tick's own fixed-size drain, so the correction
@@ -1316,10 +1385,12 @@ pub fn spawn(
                 apply_input_drift_correction(
                     &device_rings,
                     &drained_device_inputs,
+                    &channel_device_index,
                     &mut drift_compensator,
                     block_len,
                     &drift_stats_for_thread,
                     live_edge,
+                    &mut pending_lead,
                 );
 
                 let current_selection = selection.get();
@@ -1339,7 +1410,8 @@ pub fn spawn(
                         MixTap::Replay
                     }
                 };
-                let (frames, mix) = tick.run_with(&refs, &current_selection, tap, plan.fade);
+                let (frames, mix) =
+                    tick.run_with(&refs, &current_selection, tap, plan.fade, &pending_lead);
 
                 // Copies each channel's `rms_db` out of `frames` right away,
                 // before anything below needs to reborrow `tick` (see
@@ -2554,6 +2626,7 @@ mod tests {
         let silent_ring = SampleRing::new(2);
         let mut refs: Vec<&SampleRing> = Vec::new();
         let mut drained_device_inputs: Vec<usize> = Vec::new();
+        let mut channel_device_index: Vec<Option<usize>> = Vec::new();
 
         fan_out_refs(
             &patch,
@@ -2562,6 +2635,7 @@ mod tests {
             &silent_ring,
             &mut refs,
             &mut drained_device_inputs,
+            &mut channel_device_index,
         );
 
         assert_eq!(refs.len(), 3, "one ring reference per logical channel");
@@ -2575,6 +2649,11 @@ mod tests {
             sorted,
             vec![0, 2],
             "only the actually-patched device inputs, no entry standing in for the shared silent_ring"
+        );
+        assert_eq!(
+            channel_device_index,
+            vec![Some(0), None, Some(2)],
+            "per-channel device index must mirror refs' own patched/unpatched split"
         );
     }
 
@@ -2593,7 +2672,9 @@ mod tests {
         let silent_ring = SampleRing::new(2);
         let mut refs: Vec<&SampleRing> = Vec::new();
         let mut drained_device_inputs: Vec<usize> = Vec::new();
+        let mut channel_device_index: Vec<Option<usize>> = Vec::new();
         let mut compensator = InputDriftCompensator::new();
+        let mut pending_lead: Vec<Option<f32>> = Vec::new();
 
         let high =
             (capacity as f32 * mictrace_engine::ring::INPUT_DRIFT_HIGH_WATERMARK_PCT) as usize;
@@ -2607,14 +2688,17 @@ mod tests {
                 &silent_ring,
                 &mut refs,
                 &mut drained_device_inputs,
+                &mut channel_device_index,
             );
             apply_input_drift_correction(
                 &device_rings,
                 &drained_device_inputs,
+                &channel_device_index,
                 &mut compensator,
                 block_len,
                 &DriftStats::default(),
                 0,
+                &mut pending_lead,
             );
             ticks += 1;
             assert!(ticks < 1000, "must terminate");
@@ -2662,6 +2746,8 @@ mod tests {
         let silent_ring = SampleRing::new(2);
         let mut refs: Vec<&SampleRing> = Vec::new();
         let mut drained_device_inputs: Vec<usize> = Vec::new();
+        let mut channel_device_index: Vec<Option<usize>> = Vec::new();
+        let mut pending_lead: Vec<Option<f32>> = Vec::new();
         fan_out_refs(
             &patch,
             3,
@@ -2669,14 +2755,17 @@ mod tests {
             &silent_ring,
             &mut refs,
             &mut drained_device_inputs,
+            &mut channel_device_index,
         );
         apply_input_drift_correction(
             &device_rings,
             &drained_device_inputs,
+            &channel_device_index,
             &mut InputDriftCompensator::new(),
             8,
             &DriftStats::default(),
             0,
+            &mut pending_lead,
         );
 
         let after: Vec<usize> = device_rings.iter().map(|r| r.len()).collect();
@@ -2688,9 +2777,21 @@ mod tests {
             assert_eq!(
                 b - a,
                 1,
-                "channel {channel} must discard exactly one sample this tick, uniformly with the others"
+                "channel {channel} must have exactly one sample popped this tick (now handed to \
+                 pending_lead for resampling, not discarded), uniformly with the others"
             );
         }
+        // TODO X.27: the popped samples must be handed back via
+        // `pending_lead`, keyed by channel, not thrown away.
+        assert_eq!(
+            pending_lead.len(),
+            3,
+            "one pending_lead slot per logical channel"
+        );
+        assert!(
+            pending_lead.iter().all(Option::is_some),
+            "every one of the 3 patched channels must have a real popped sample waiting, got {pending_lead:?}"
+        );
     }
 
     #[test]
@@ -2711,6 +2812,8 @@ mod tests {
         let silent_ring = SampleRing::new(2);
         let mut refs: Vec<&SampleRing> = Vec::new();
         let mut drained_device_inputs: Vec<usize> = Vec::new();
+        let mut channel_device_index: Vec<Option<usize>> = Vec::new();
+        let mut pending_lead: Vec<Option<f32>> = Vec::new();
         fan_out_refs(
             &patch,
             4,
@@ -2718,6 +2821,7 @@ mod tests {
             &silent_ring,
             &mut refs,
             &mut drained_device_inputs,
+            &mut channel_device_index,
         );
         assert_eq!(
             drained_device_inputs,
@@ -2735,15 +2839,27 @@ mod tests {
         apply_input_drift_correction(
             &device_rings,
             &drained_device_inputs,
+            &channel_device_index,
             &mut InputDriftCompensator::new(),
             8,
             &DriftStats::default(),
             0,
+            &mut pending_lead,
         );
 
         // Correction applied exactly once to the one real ring -- not three
         // or four times over.
         assert_eq!(device_rings[0].len(), 119);
+        // TODO X.27: only channel 0 (the one real patched ring) gets a
+        // pending lead sample; the three channels sharing `silent_ring` must
+        // never be resampled -- the exact same trap this test's name is
+        // about, one layer further down the pipeline.
+        assert_eq!(
+            pending_lead,
+            vec![Some(0.0), None, None, None],
+            "only the real patched channel gets a lead sample (the ring's oldest unread sample, \
+             FIFO) -- silent_ring channels get none"
+        );
     }
 
     /// Regression test for the X.22 log-line off-by-one (fixed 2026-07-25).
@@ -2774,6 +2890,8 @@ mod tests {
         let silent_ring = SampleRing::new(2);
         let mut refs: Vec<&SampleRing> = Vec::new();
         let mut drained_device_inputs: Vec<usize> = Vec::new();
+        let mut channel_device_index: Vec<Option<usize>> = Vec::new();
+        let mut pending_lead: Vec<Option<f32>> = Vec::new();
         let mut compensator = InputDriftCompensator::new();
         let stats = DriftStats::default();
 
@@ -2805,14 +2923,17 @@ mod tests {
                 &silent_ring,
                 &mut refs,
                 &mut drained_device_inputs,
+                &mut channel_device_index,
             );
             apply_input_drift_correction(
                 &device_rings,
                 &drained_device_inputs,
+                &channel_device_index,
                 &mut compensator,
                 block_len,
                 &stats,
                 live_edge,
+                &mut pending_lead,
             );
             live_edge += block_len as u64;
             let completed = stats.completed_passes();
@@ -2864,14 +2985,17 @@ mod tests {
                 &silent_ring,
                 &mut refs,
                 &mut drained_device_inputs,
+                &mut channel_device_index,
             );
             apply_input_drift_correction(
                 &device_rings,
                 &drained_device_inputs,
+                &channel_device_index,
                 &mut compensator,
                 block_len,
                 &stats,
                 live_edge,
+                &mut pending_lead,
             );
             live_edge += block_len as u64;
             let completed = stats.completed_passes();
@@ -2904,5 +3028,529 @@ mod tests {
         // reads 2 here since both passes both started and finished this
         // test -- this fix leaves that counter's own semantics untouched.
         assert_eq!(stats.passes(), 2);
+    }
+
+    // === TODO X.26/X.27: THD+N baseline for `apply_input_drift_correction`'s
+    // correction path ===
+    //
+    // Ported from a standalone scratchpad harness (TODO.md's X.26 entry) that
+    // first quantified what the one-sample-per-241 hard splice this path used
+    // to do (a bare `ring.pop()` discard, once per correcting tick) actually
+    // cost in THD+N terms, so a future interpolated replacement would have
+    // committed numbers to beat rather than a vague "it sounds fine". TODO
+    // X.27 is that replacement: `apply_input_drift_correction` now hands the
+    // popped sample to `EngineTick::run_with` instead of discarding it, and
+    // `run_with` resamples via `mictrace_engine::resample::resample_drop_one`
+    // (Catmull-Rom cubic) — so column B below has moved from the splice
+    // numbers to the resampled ones, and the *size of that move* is the
+    // proof X.27 worked. The pre-X.27 splice numbers are preserved in
+    // TODO.md's X.26 entry for the record.
+    //
+    // Four columns, matching the scratchpad:
+    //   A  uncorrected reference          -- this measurement's own numerical
+    //                                         floor, not a real signal path.
+    //   B  the real correction path       -- what ships. Driven through the
+    //                                         *real* `SampleRing` +
+    //                                         `InputDriftCompensator` +
+    //                                         `apply_input_drift_correction`
+    //                                         + `EngineTick::run_with`
+    //                                         (`resampled_via_real_correction`),
+    //                                         not a hand-rolled re-simulation
+    //                                         -- a re-simulation would keep
+    //                                         passing even if the real
+    //                                         mechanism's behavior changed.
+    //   C  linear-interpolation ASRC      -- same 241/240 ratio, cheapest
+    //   D  Catmull-Rom cubic ASRC            possible resampler, both pure
+    //                                         hand-computed references (the
+    //                                         `asrc` helper below) rather
+    //                                         than calling the real
+    //                                         `resample_drop_one` — kept as
+    //                                         an independent model to compare
+    //                                         column B against, not a
+    //                                         wrapper around the same code
+    //                                         under test.
+    //
+    // What "THD+N of -28.5 dB at 1 kHz" (pre-X.27 path B) meant concretely:
+    // THD+N is 10*log10(residual power / fundamental power), so -28.5 dB is a
+    // residual/fundamental power ratio of ~1.4e-3, i.e. an RMS ratio (THD+N
+    // percentage) of sqrt(1.4e-3) ~= 3.8%. For reference, "hi-fi" audio
+    // equipment is typically < 0.01% (-80 dB); 3.8% is squarely in "audibly
+    // distorted" territory. And the artifact was NOT harmonic distortion
+    // (2nd/3rd-harmonic overtones a listener's ear is used to from any real
+    // gear): it was a pair of *inharmonic* sidebands flanking the fundamental
+    // at +-199 Hz -- the 48000/241 = 199.2 Hz deletion rate -- roughly -33 dB
+    // relative to the fundamental at 1 kHz. Inharmonic sidebands read as
+    // buzzy/gritty rather than merely "warm", and don't get masked by the
+    // fundamental the way harmonic distortion does. X.27's resample path
+    // removes the same net sample count on the same cadence, so residual
+    // energy is still expected in the same neighborhood of the spectrum —
+    // see BASELINE's new column B — just far smaller, because it is a smooth
+    // interpolation error each block rather than a discontinuity.
+    //
+    // Methodology notes that are load-bearing and easy to break if this ever
+    // gets refactored:
+    //   - Notch the *actual* fundamental (find the FFT bin with the most
+    //     power), not the nominal test frequency. Every one of these paths
+    //     (B/C/D) shifts pitch by ~7.2 cents (241/240 samples out for 240 in
+    //     is a durationstretch, hence a pitch shift) -- notching at the
+    //     nominal frequency would leave the shifted tone sitting in the
+    //     "residual" bucket and wildly overstate distortion.
+    //   - Blackman-Harris window (-92 dB sidelobes), not Hann. Hann's ~-70 dB
+    //     sidelobe floor sits close enough to some of these artifacts (e.g.
+    //     path D's -55 dB at 8 kHz) to be mistaken for signal.
+    mod thdn {
+        use super::super::*;
+        use mictrace_engine::ring::DEFAULT_CAPACITY_FRAMES;
+        use std::f64::consts::PI;
+
+        const FS: f64 = 48_000.0;
+        /// Engine tick's fixed drain size (matches `DEFAULT_BLOCK_LEN`
+        /// elsewhere in the workspace, duplicated here as a plain `usize`
+        /// since this module works in `f64` throughout and pulling in
+        /// `mictrace_engine::fixture_gate` for one constant isn't worth it).
+        const BLOCK: usize = 240;
+        const NFFT: usize = 8192;
+        /// Bins zeroed either side of the fundamental when computing the
+        /// residual -- wide enough to swallow the ~7.2-cent pitch shift the
+        /// splice/ASRC paths all introduce (see this section's own doc
+        /// comment).
+        const NOTCH: usize = 8;
+        /// -20 dBFS: 10^(-20/20), a realistic program level rather than 0
+        /// dBFS.
+        const AMP: f64 = 0.1;
+
+        fn fft(re: &mut [f64], im: &mut [f64]) {
+            let n = re.len();
+            let mut j = 0usize;
+            for i in 1..n {
+                let mut bit = n >> 1;
+                while j & bit != 0 {
+                    j ^= bit;
+                    bit >>= 1;
+                }
+                j |= bit;
+                if i < j {
+                    re.swap(i, j);
+                    im.swap(i, j);
+                }
+            }
+            let mut len = 2;
+            while len <= n {
+                let ang = -2.0 * std::f64::consts::PI / (len as f64);
+                let (wr, wi) = (ang.cos(), ang.sin());
+                let mut i = 0;
+                while i < n {
+                    let (mut cr, mut ci) = (1.0f64, 0.0f64);
+                    for k in 0..len / 2 {
+                        let ur = re[i + k];
+                        let ui = im[i + k];
+                        let vr = re[i + k + len / 2] * cr - im[i + k + len / 2] * ci;
+                        let vi = re[i + k + len / 2] * ci + im[i + k + len / 2] * cr;
+                        re[i + k] = ur + vr;
+                        im[i + k] = ui + vi;
+                        re[i + k + len / 2] = ur - vr;
+                        im[i + k + len / 2] = ui - vi;
+                        let ncr = cr * wr - ci * wi;
+                        ci = cr * wi + ci * wr;
+                        cr = ncr;
+                    }
+                    i += len;
+                }
+                len <<= 1;
+            }
+        }
+
+        /// 4-term Blackman-Harris: -92 dB sidelobes, so the measurement floor
+        /// sits far below any artifact this module cares about. A Hann
+        /// window would floor out around -70 dB (see this section's own doc
+        /// comment).
+        fn window(n: usize, big_n: usize) -> f64 {
+            let a = [0.35875, 0.48829, 0.14128, 0.01168];
+            let x = 2.0 * std::f64::consts::PI * (n as f64) / (big_n as f64);
+            a[0] - a[1] * x.cos() + a[2] * (2.0 * x).cos() - a[3] * (3.0 * x).cos()
+        }
+
+        fn tone(f: f64, amp: f64, n: usize) -> Vec<f64> {
+            (0..n)
+                .map(|i| amp * (2.0 * PI * f * i as f64 / FS).sin())
+                .collect()
+        }
+
+        /// THD+N: notch the actual fundamental (wherever it landed) and
+        /// ratio the remaining power against it. Returns the THD+N in dB and
+        /// the top spurs (frequency, dB relative to the fundamental) for
+        /// spectrum-shape assertions.
+        fn thdn_db(sig: &[f64]) -> (f64, Vec<(f64, f64)>) {
+            let start = FS as usize / 4;
+            let seg = &sig[start..start + NFFT]; // steady state
+            let mut re: Vec<f64> = seg
+                .iter()
+                .enumerate()
+                .map(|(i, s)| s * window(i, NFFT))
+                .collect();
+            let mut im = vec![0.0; NFFT];
+            fft(&mut re, &mut im);
+
+            let half = NFFT / 2;
+            let pow: Vec<f64> = (0..half).map(|k| re[k] * re[k] + im[k] * im[k]).collect();
+
+            let peak = (NOTCH..half)
+                .max_by(|&a, &b| pow[a].total_cmp(&pow[b]))
+                .expect("half > NOTCH for NFFT=8192");
+            let mut fund = 0.0;
+            let mut resid = 0.0;
+            let mut spurs: Vec<(f64, f64)> = Vec::new();
+            for (k, &p) in pow.iter().enumerate() {
+                let is_fund = (k as i64 - peak as i64).unsigned_abs() as usize <= NOTCH;
+                let is_dc = k <= NOTCH;
+                if is_fund {
+                    fund += p;
+                } else if !is_dc {
+                    resid += p;
+                    spurs.push((k as f64 * FS / NFFT as f64, p));
+                }
+            }
+            spurs.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let peak_pow = pow[peak];
+            let top: Vec<(f64, f64)> = spurs
+                .iter()
+                .take(6)
+                .map(|&(f, p)| (f, 10.0 * (p / peak_pow).log10()))
+                .collect();
+            (10.0 * (resid / fund).log10(), top)
+        }
+
+        /// Path B, driven for real: primes a real `SampleRing` above the
+        /// high watermark, then walks ticks through the actual
+        /// `fan_out_refs` + `apply_input_drift_correction` +
+        /// `EngineTick::run_with` chain the tick thread calls (TODO X.27's
+        /// resample path, not a hand re-simulation of it -- a re-simulation
+        /// would keep passing even if the real mechanism's behavior
+        /// changed), replenishing the ring with fresh input samples after
+        /// each tick to keep occupancy pinned above the watermark -- i.e. a
+        /// correction pass that never finishes, matching the scratchpad's
+        /// "always correcting" model for path B. `input` must be long enough
+        /// to prime the ring and then supply `want_out` kept samples' worth
+        /// of ticks (see `resampled_via_real_correction`'s caller for the
+        /// sizing).
+        fn resampled_via_real_correction(input: &[f64], want_out: usize) -> Vec<f64> {
+            let capacity = DEFAULT_CAPACITY_FRAMES;
+            let block_len = BLOCK;
+            let high =
+                (capacity as f32 * mictrace_engine::ring::INPUT_DRIFT_HIGH_WATERMARK_PCT) as usize;
+            // Comfortably above `high` but far enough under `capacity` that
+            // the constant replenish-after-drain below never wraps into
+            // overwrite-oldest territory.
+            let prime_len = high + 512;
+            assert!(
+                prime_len + block_len < capacity,
+                "prime_len must leave headroom under capacity"
+            );
+
+            let input_f32: Vec<f32> = input.iter().map(|&s| s as f32).collect();
+            assert!(
+                input_f32.len() > prime_len + (want_out / block_len + 2) * (block_len + 1),
+                "caller must supply enough input to prime the ring and run enough ticks"
+            );
+
+            let device_rings: Vec<Arc<SampleRing>> = vec![Arc::new(SampleRing::new(capacity))];
+            for &s in &input_f32[..prime_len] {
+                device_rings[0].push(s);
+            }
+            let mut cursor = prime_len;
+
+            let mut patch = Patch::new();
+            patch.set(0, 0);
+            let silent_ring = SampleRing::new(2);
+            let mut refs: Vec<&SampleRing> = Vec::new();
+            let mut drained_device_inputs: Vec<usize> = Vec::new();
+            let mut channel_device_index: Vec<Option<usize>> = Vec::new();
+            let mut pending_lead: Vec<Option<f32>> = Vec::new();
+            let mut compensator = InputDriftCompensator::new();
+            let stats = DriftStats::default();
+            // The real per-tick drain/resample machinery -- same type,
+            // same `run_with` call, the tick thread uses.
+            let mut tick = EngineTick::new(1, block_len, FS as u32);
+            let selection = ListenSelection::None;
+
+            let mut out: Vec<f32> = Vec::with_capacity(want_out + block_len);
+            let mut live_edge = 0u64;
+            while out.len() < want_out {
+                let discarded_before = compensator.samples_discarded();
+                fan_out_refs(
+                    &patch,
+                    1,
+                    &device_rings,
+                    &silent_ring,
+                    &mut refs,
+                    &mut drained_device_inputs,
+                    &mut channel_device_index,
+                );
+                apply_input_drift_correction(
+                    &device_rings,
+                    &drained_device_inputs,
+                    &channel_device_index,
+                    &mut compensator,
+                    block_len,
+                    &stats,
+                    live_edge,
+                    &mut pending_lead,
+                );
+                let discard = (compensator.samples_discarded() - discarded_before) as usize;
+                assert!(
+                    compensator.is_correcting(),
+                    "priming above the high watermark and replenishing exactly what's \
+                     consumed must keep the pass perpetually active -- if this fails, \
+                     the priming/replenish arithmetic above needs revisiting"
+                );
+
+                // The exact call `engine_thread::spawn`'s tick loop makes:
+                // `pending_lead` carries this tick's one popped-but-not-
+                // discarded sample (TODO X.27), which `run_with` resamples
+                // into `channel_block(0)` alongside the plain block_len
+                // drain.
+                let _ = tick.run_with(&refs, &selection, MixTap::Live, (1.0, 1.0), &pending_lead);
+                out.extend_from_slice(tick.channel_block(0));
+
+                let replenish_n = discard + block_len;
+                for _ in 0..replenish_n {
+                    let Some(&s) = input_f32.get(cursor) else {
+                        break;
+                    };
+                    device_rings[0].push(s);
+                    cursor += 1;
+                }
+                live_edge += block_len as u64;
+            }
+            out.truncate(want_out);
+            out.into_iter().map(f64::from).collect()
+        }
+
+        /// Paths C/D: resample by the identical net ratio (241/240) so the
+        /// same total number of samples is removed -- only the splice method
+        /// differs. Pure math, no real ASRC exists in this codebase to
+        /// drive.
+        fn asrc(input: &[f64], cubic: bool) -> Vec<f64> {
+            let ratio = (BLOCK + 1) as f64 / BLOCK as f64;
+            let n_out = ((input.len() as f64) / ratio) as usize;
+            let mut out = Vec::with_capacity(n_out);
+            for n in 0..n_out {
+                let pos = n as f64 * ratio;
+                let i = pos.floor() as usize;
+                let t = pos - i as f64;
+                if i + 2 >= input.len() || i < 1 {
+                    continue;
+                }
+                let v = if cubic {
+                    let (p0, p1, p2, p3) = (input[i - 1], input[i], input[i + 1], input[i + 2]);
+                    let a0 = -0.5 * p0 + 1.5 * p1 - 1.5 * p2 + 0.5 * p3;
+                    let a1 = p0 - 2.5 * p1 + 2.0 * p2 - 0.5 * p3;
+                    let a2 = -0.5 * p0 + 0.5 * p2;
+                    ((a0 * t + a1) * t + a2) * t + p1
+                } else {
+                    input[i] * (1.0 - t) + input[i + 1] * t
+                };
+                out.push(v);
+            }
+            out
+        }
+
+        /// One row of the committed baseline table: measured (today, 2026-07)
+        /// THD+N in dB for a given tone, all four columns. Regenerated by
+        /// running this module's `print_full_table` test with
+        /// `--nocapture` if the correction mechanism ever legitimately
+        /// changes and these numbers need to move.
+        struct Baseline {
+            freq_hz: f64,
+            a_ref_db: f64,
+            /// TODO X.27: this is the *resampled* path now (Catmull-Rom
+            /// cubic via `resample::resample_drop_one`, driven through the
+            /// real `apply_input_drift_correction` + `EngineTick::run_with`
+            /// chain). The pre-X.27 hard-splice numbers this column replaced
+            /// are preserved in TODO.md's X.26 entry for the historical
+            /// record -- see this test's own delta assertion below for the
+            /// size of the move, which is the proof X.27 worked.
+            b_resampled_db: f64,
+            c_linear_db: f64,
+            d_cubic_db: f64,
+        }
+
+        /// Committed baseline. Columns A/C/D are unchanged from the scratchpad
+        /// harness this module was ported from (TODO.md's X.26 entry);
+        /// column B was remeasured for TODO X.27 (the resample landing) --
+        /// see `Baseline::b_resampled_db`'s own doc comment. `TOLERANCE_DB`
+        /// (below) is how far a measurement may drift from these before the
+        /// test fails -- generous enough to absorb minor floating-point/
+        /// windowing differences between runs, tight enough to still catch a
+        /// real regression in the correction mechanism.
+        const BASELINE: &[Baseline] = &[
+            Baseline {
+                freq_hz: 100.0,
+                a_ref_db: -107.8,
+                b_resampled_db: -101.4,
+                c_linear_db: -100.3,
+                d_cubic_db: -101.6,
+            },
+            Baseline {
+                freq_hz: 440.0,
+                a_ref_db: -102.3,
+                b_resampled_db: -91.6,
+                c_linear_db: -78.1,
+                d_cubic_db: -92.0,
+            },
+            Baseline {
+                freq_hz: 1000.0,
+                a_ref_db: -92.8,
+                b_resampled_db: -87.9,
+                c_linear_db: -63.9,
+                d_cubic_db: -89.0,
+            },
+            Baseline {
+                freq_hz: 2000.0,
+                a_ref_db: -92.8,
+                b_resampled_db: -73.4,
+                c_linear_db: -51.8,
+                d_cubic_db: -73.5,
+            },
+            Baseline {
+                freq_hz: 4000.0,
+                a_ref_db: -92.8,
+                b_resampled_db: -55.0,
+                c_linear_db: -39.5,
+                d_cubic_db: -55.0,
+            },
+            Baseline {
+                freq_hz: 8000.0,
+                a_ref_db: -92.8,
+                b_resampled_db: -35.5,
+                c_linear_db: -26.7,
+                d_cubic_db: -35.5,
+            },
+        ];
+
+        /// A few dB, not exact-float equality: the gap between the old
+        /// hard-splice numbers and the new resampled ones is 25-73 dB (see
+        /// `OLD_SPLICE_B_DB` below), so this is tight enough to catch a real
+        /// regression while absorbing harmless measurement noise (this port
+        /// runs the correction through real ring/tick-count arithmetic
+        /// rather than the scratchpad's direct array slicing, so exact
+        /// bit-for-bit reproduction isn't expected).
+        const TOLERANCE_DB: f64 = 3.0;
+
+        /// TODO X.26's committed hard-splice measurements for column B, kept
+        /// here (not just in TODO.md) so the delta this test prints/asserts
+        /// is self-contained proof that TODO X.27's resample landed, not a
+        /// claim someone has to go cross-reference `TODO.md` to verify.
+        /// Order matches `BASELINE`: 100/440/1000/2000/4000/8000 Hz.
+        const OLD_SPLICE_B_DB: [f64; 6] = [-50.8, -35.9, -28.5, -22.4, -16.4, -10.2];
+
+        #[test]
+        fn input_drift_resample_thdn_matches_committed_baseline() {
+            let n_in = FS as usize * 2;
+            // Comfortably more than enough original samples to prime the
+            // ring and run every tick this test needs across all
+            // frequencies (each frequency re-primes its own fresh ring).
+            let n_for_splice = n_in + (DEFAULT_CAPACITY_FRAMES) + 20_000;
+
+            for (b, &old_splice_db) in BASELINE.iter().zip(OLD_SPLICE_B_DB.iter()) {
+                let clean = tone(b.freq_hz, AMP, n_for_splice.max(n_in));
+                let (a_db, _) = thdn_db(&clean[..n_in]);
+
+                let resampled = resampled_via_real_correction(&clean, n_in);
+                let (b_db, spurs) = thdn_db(&resampled);
+
+                let linear = asrc(&clean, false);
+                let (c_db, _) = thdn_db(&linear);
+                let cubic = asrc(&clean, true);
+                let (d_db, _) = thdn_db(&cubic);
+
+                // THE PROOF: how much X.27's resample improved on X.26's
+                // committed hard-splice measurement, at this tone. THD+N is
+                // negative dB, more negative is better (less residual), so
+                // "old minus new" is positive exactly when the fix helped.
+                let improvement_db = old_splice_db - b_db;
+                println!(
+                    "{:>7.0}Hz  A(ref)={a_db:>7.1}dB  B(resample, real code)={b_db:>7.1}dB  \
+                     [was {old_splice_db:>6.1}dB pre-X.27, {improvement_db:+.1}dB]  \
+                     C(linear)={c_db:>7.1}dB  D(cubic)={d_db:>7.1}dB",
+                    b.freq_hz
+                );
+
+                assert!(
+                    (a_db - b.a_ref_db).abs() < TOLERANCE_DB,
+                    "{}Hz path A (reference floor) drifted from baseline: got {a_db:.1} dB, \
+                     expected ~{:.1} dB",
+                    b.freq_hz,
+                    b.a_ref_db
+                );
+                assert!(
+                    (b_db - b.b_resampled_db).abs() < TOLERANCE_DB,
+                    "{}Hz path B (resampled, real code) drifted from baseline: got {b_db:.1} \
+                     dB, expected ~{:.1} dB -- if `apply_input_drift_correction`/`run_with`'s \
+                     resample mechanism changed on purpose, update BASELINE and this comment, \
+                     don't just widen the tolerance",
+                    b.freq_hz,
+                    b.b_resampled_db
+                );
+                assert!(
+                    improvement_db > 20.0,
+                    "{}Hz: expected the resample path to beat the old hard-splice measurement \
+                     ({old_splice_db:.1} dB) by a wide margin, got only {improvement_db:+.1} dB \
+                     (resampled = {b_db:.1} dB) -- this is the headline proof TODO X.27 worked, \
+                     so a shrinking margin here is a real regression even if the absolute \
+                     BASELINE check above still passes",
+                    b.freq_hz
+                );
+                assert!(
+                    (c_db - b.c_linear_db).abs() < TOLERANCE_DB,
+                    "{}Hz path C (linear ASRC reference) drifted: got {c_db:.1} dB, expected \
+                     ~{:.1} dB",
+                    b.freq_hz,
+                    b.c_linear_db
+                );
+                assert!(
+                    (d_db - b.d_cubic_db).abs() < TOLERANCE_DB,
+                    "{}Hz path D (cubic ASRC reference) drifted: got {d_db:.1} dB, expected \
+                     ~{:.1} dB",
+                    b.freq_hz,
+                    b.d_cubic_db
+                );
+
+                // Spectrum-shape assertion at 1 kHz: with the hard splice
+                // (pre-X.27), the worst spur sat at the ~199.2 Hz deletion
+                // rate (an inharmonic sideband, the splice's own repetition
+                // frequency). TODO X.27's real `resample::resample_drop_one`
+                // path removes the same net sample count over the same
+                // 241-in/240-out cadence, so the dominant spur is still
+                // expected near that same offset -- just far lower (~-79 dB
+                // relative to the fundamental, measured, versus the splice's
+                // ~-33 dB) because it's a smooth interpolation error each
+                // block rather than a discontinuity.
+                if (b.freq_hz - 1000.0).abs() < 1.0 {
+                    let deletion_rate = FS / (BLOCK + 1) as f64;
+                    let worst = spurs
+                        .first()
+                        .expect("resample path must still produce spurs");
+                    let offset_from_fund = (worst.0 - 1000.0).abs();
+                    println!(
+                        "  1kHz worst spur: {:.1} Hz ({:.1} dB rel. fundamental), deletion_rate={:.1} Hz",
+                        worst.0, worst.1, deletion_rate
+                    );
+                    assert!(
+                        (offset_from_fund - deletion_rate).abs() < 20.0,
+                        "expected the worst 1kHz spur ~{deletion_rate:.0} Hz from the \
+                         fundamental (the correction's own repetition rate), got it \
+                         {offset_from_fund:.0} Hz away (spur list: {spurs:?})"
+                    );
+                    assert!(
+                        worst.1 < -60.0,
+                        "expected the resample path's worst 1kHz spur to sit well below the old \
+                         splice's ~-33 dB (relative to the fundamental), got {:.1} dB -- this is \
+                         the spectral-shape half of the THD+N proof above",
+                        worst.1
+                    );
+                }
+            }
+        }
     }
 }

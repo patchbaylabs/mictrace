@@ -30,8 +30,8 @@ use mictrace_engine::transport::TransportCommand;
 use mictrace_server::capture::{self, CaptureHost};
 use mictrace_server::device::{self, DeviceInfo, DeviceKind};
 use mictrace_server::engine_thread::{
-    self, DriftStats, EngineThreadHandle, LatestFd, LatestMeters, LatestTimeline, LatestTransport,
-    LatestWaveforms, PendingImpulse, SharedSelection, TickLoad, TransportControl,
+    self, DriftStats, EngineClock, EngineThreadHandle, LatestFd, LatestMeters, LatestTimeline,
+    LatestTransport, LatestWaveforms, PendingImpulse, SharedSelection, TickLoad, TransportControl,
     TransportSnapshot, CARD_WAVEFORM_COLUMNS,
 };
 use mictrace_server::latency::{self, LatencyResult};
@@ -232,6 +232,14 @@ struct AudioSession {
     /// see those functions' doc comments for why that bound matters.
     channel_count: usize,
     engine: EngineThreadHandle,
+    /// The engine tick thread's own sample clock (`engine_thread::spawn`'s
+    /// `EngineClock`) — "samples since engine start," the same clock
+    /// `DriftStats::last_pass_end` and alerts/timeline are keyed to
+    /// (`transport.rs`). Diagnostics' session-uptime readout divides this by
+    /// `sample_rate` (TODO X.28) so every per-session counter in the panel
+    /// has an actual duration to be read against, not just a raw sample
+    /// count or (worse) nothing at all.
+    engine_clock: EngineClock,
     /// Input-ring drift-correction activity published by the tick thread
     /// (TODO X.22). Read once per Diagnostics refresh; see `DriftStats`'
     /// own doc comment for why the tick thread only publishes atomics and
@@ -937,8 +945,9 @@ struct DiagnosticsStats {
     /// shows up here.
     input_occupancy_peak_frac: f32,
     /// Input-ring drift-correction activity (TODO X.22), snapshotted from
-    /// `DriftStats`. Surfaced because a correction pass discards real
-    /// captured audio — one sample per tick, uniformly across channels — so
+    /// `DriftStats`. Surfaced because a correction pass removes one sample
+    /// per tick from every drained ring — resampled away since TODO X.27,
+    /// not discarded, but still worth an operator being able to see — so
     /// "was the engine re-centring when FD fired?" is a question an operator
     /// (or whoever they send a diagnostics dump to) has to be able to answer.
     drift_passes: u64,
@@ -951,6 +960,19 @@ struct DiagnosticsStats {
     drift_correcting: bool,
     /// Needed to render the sample counts above as seconds/timecode.
     sample_rate: u32,
+    /// How long the *current audio session* has been running, in raw
+    /// samples on the engine clock (TODO X.28) — the exact same quantity
+    /// `drift_last_pass_end` is stamped with, kept as raw samples (not a
+    /// pre-formatted `Duration`) so it renders through `format_engine_clock`
+    /// identically to every other engine-clock timestamp in this panel.
+    /// Every counter in this struct above except `input_occupancy_peak_frac`
+    /// (which can span a "Reset stats" click, not the whole session) is
+    /// session-scoped, so this is their shared denominator — without it, an
+    /// xrun/drift/tick count in a diagnostics dump has no rate (xruns/sec,
+    /// ppm drift) computable from the dump alone. See
+    /// `session_uptime_line`'s doc comment for the field-run gap this
+    /// closed.
+    session_uptime_samples: u64,
 }
 
 /// Diagnostics' client-mode section (TODO M4.8, design decision:
@@ -1113,7 +1135,8 @@ fn patched_input_xruns(rings: &[Arc<SampleRing>], patch: &Patch, channel_count: 
 /// and the cumulative xrun counter alone only tells you about one *once it
 /// overflows the ring*, not that a smaller, still-elevated backlog is quietly
 /// sitting there. The drift-correction counters (X.22) are the other half:
-/// they say what the compensator had to discard to get occupancy back.
+/// they say how much the compensator had to remove (resampled away since
+/// TODO X.27) to get occupancy back.
 fn patched_input_occupancy_frac(
     rings: &[Arc<SampleRing>],
     patch: &Patch,
@@ -1151,6 +1174,7 @@ const OCCUPANCY_HISTORY_CAPACITY: usize = 4800;
 fn diagnostics_report(
     stats: Option<&DiagnosticsStats>,
     process_ram_bytes: Option<u64>,
+    app_uptime: Duration,
     log_lines: &[String],
 ) -> String {
     use std::fmt::Write as _;
@@ -1161,12 +1185,26 @@ fn diagnostics_report(
         crate::version::VERSION,
         crate::version::BUILD_KIND
     );
+    // App uptime sits right next to the RAM figure it's the denominator
+    // for — see `session_uptime_line`'s doc comment for why this pairing
+    // matters (TODO X.28): without it, RSS has no duration to be read
+    // against, and it's easy to mistake it for the (usually shorter, and
+    // differently-scoped) audio session's own denominator below.
     match process_ram_bytes {
         Some(bytes) => {
-            let _ = writeln!(out, "App RAM (RSS): {:.1} MB", bytes as f64 / 1e6);
+            let _ = writeln!(
+                out,
+                "App RAM (RSS): {:.1} MB   ·   App uptime: {} (process lifetime)",
+                bytes as f64 / 1e6,
+                format_duration_hms(app_uptime),
+            );
         }
         None => {
-            let _ = writeln!(out, "App RAM (RSS): unavailable");
+            let _ = writeln!(
+                out,
+                "App RAM (RSS): unavailable   ·   App uptime: {} (process lifetime)",
+                format_duration_hms(app_uptime),
+            );
         }
     }
     match stats {
@@ -1174,6 +1212,11 @@ fn diagnostics_report(
             let _ = writeln!(out, "Audio not running.");
         }
         Some(stats) => {
+            // Session-lifetime denominator for every counter below —
+            // deliberately printed first in this branch so it reads as the
+            // header for "everything from here down is per-session, not
+            // per-process" (see `session_uptime_line`'s doc comment).
+            let _ = writeln!(out, "{} (session lifetime)", session_uptime_line(stats));
             let _ = writeln!(out, "Input xruns: {}", stats.input_xruns);
             let _ = writeln!(
                 out,
@@ -1241,7 +1284,7 @@ fn drift_summary_line(stats: &DiagnosticsStats) -> String {
     }
     let seconds = stats.drift_samples_discarded as f32 / stats.sample_rate.max(1) as f32;
     format!(
-        "Input drift corrections: {} pass{} · {} samples discarded ({:.1}s of latency recovered)",
+        "Input drift corrections: {} pass{} · {} samples resampled ({:.1}s of latency recovered)",
         stats.drift_passes,
         if stats.drift_passes == 1 { "" } else { "es" },
         stats.drift_samples_discarded,
@@ -1255,8 +1298,9 @@ fn drift_summary_line(stats: &DiagnosticsStats) -> String {
 fn drift_detail_line(stats: &DiagnosticsStats) -> Option<String> {
     let end = stats.drift_last_pass_end?;
     Some(format!(
-        "Last pass ended {} (engine clock) · {} samples. Passes discard real captured \
-         audio, one sample per 5ms tick — worth checking against FD alerts near that time.",
+        "Last pass ended {} (engine clock) · {} samples. Passes resample real captured \
+         audio (Catmull-Rom cubic, TODO X.27), one sample removed per 5ms tick — worth \
+         checking against FD alerts near that time.",
         format_engine_clock(end, stats.sample_rate),
         stats.drift_last_pass_samples,
     ))
@@ -1272,6 +1316,39 @@ fn format_engine_clock(samples: u64, sample_rate: u32) -> String {
     let (s, total_m) = (total_s % 60, total_s / 60);
     let (m, h) = (total_m % 60, total_m / 60);
     format!("{h:02}:{m:02}:{s:02}.{ms:03}")
+}
+
+/// Wall-clock `Duration` rendered as `HH:MM:SS` — the App-uptime counterpart
+/// to `format_engine_clock` (TODO X.28). Whole seconds only: this is a
+/// process-lifetime readout ("how long has mictrace been open"), not
+/// something anyone lines up against a sample-accurate alert time, so
+/// `format_engine_clock`'s millisecond precision would be false precision
+/// here.
+fn format_duration_hms(d: Duration) -> String {
+    let total_s = d.as_secs();
+    let (s, total_m) = (total_s % 60, total_s / 60);
+    let (m, h) = (total_m % 60, total_m / 60);
+    format!("{h:02}:{m:02}:{s:02}")
+}
+
+/// Diagnostics' session-vs-process uptime line (TODO X.28). A real 6h app
+/// run containing a ~2h show produced a dump with `App RAM (RSS)` (an
+/// app-lifetime figure) sitting directly above xrun/drift/tick-load counters
+/// (session-lifetime figures) with no duration given for *either* — every
+/// rate anyone might compute from the dump (xruns/sec, ppm drift, percent
+/// over budget) was unrecoverable guesswork unless the two counters happened
+/// to bracket a loggable event (that dump's drift rate was only recoverable
+/// because two drift-pass timestamps happened to be far enough apart to
+/// difference). This line exists so a diagnostics dump is self-contained:
+/// `session_uptime_samples` is on the same engine clock `drift_last_pass_end`
+/// already used (so it costs nothing extra to read, just needed surfacing),
+/// and app uptime is computed by the caller from `MictraceApp::process_start`
+/// (the process-lifetime denominator, same span `App RAM (RSS)` belongs to).
+fn session_uptime_line(stats: &DiagnosticsStats) -> String {
+    format!(
+        "Audio session uptime: {}",
+        format_engine_clock(stats.session_uptime_samples, stats.sample_rate)
+    )
 }
 
 /// Renders a duration in milliseconds to two decimal places, or an em dash
@@ -1496,6 +1573,16 @@ pub struct MictraceApp {
     /// running, unlike `replay_ram_bytes` which only exists while one is.
     process_ram_bytes: Option<u64>,
     process_ram_last_refresh: Instant,
+    /// Wall-clock time this `MictraceApp` was constructed (TODO X.28) —
+    /// process-lifetime denominator for Diagnostics' "App uptime" readout,
+    /// shown beside `App RAM (RSS)` so it's visually obvious that figure
+    /// belongs to the *process* lifetime, not the audio *session* one (see
+    /// `DiagnosticsStats::session_uptime`'s doc comment for why conflating
+    /// the two produced an unanchored field dump: app-lifetime RSS sitting
+    /// next to session-lifetime xrun/drift counters with no duration for
+    /// either, so no rate — xruns/sec, ppm drift — was ever computable
+    /// without externally timestamping the dump).
+    process_start: Instant,
 
     /// Shared with the Patch Editor viewport (`Arc<Mutex<Patch>>`'s own
     /// pattern, right below) so renaming a channel there is visible back
@@ -2666,6 +2753,7 @@ impl MictraceApp {
             drift_passes_logged: 0,
             process_ram_bytes: None,
             process_ram_last_refresh: Instant::now(),
+            process_start: Instant::now(),
             channels: Arc::new(Mutex::new(channels)),
             patch: Arc::new(Mutex::new(patch)),
             telemetry_sources: Arc::new(Mutex::new(telemetry_sources)),
@@ -3439,6 +3527,7 @@ impl MictraceApp {
             capture: host,
             channel_count,
             engine,
+            engine_clock,
             drift_stats,
             meters,
             tick_load,
@@ -3626,6 +3715,7 @@ impl MictraceApp {
             drift_last_pass_end: drift.last_pass_end(),
             drift_correcting: drift.is_correcting(),
             sample_rate: session.capture.sample_rate(),
+            session_uptime_samples: session.engine_clock.samples(),
         });
         self.diagnostics_last_refresh = now;
     }
@@ -11039,6 +11129,11 @@ impl MictraceApp {
             self.refresh_diagnostics_stats();
             let log_ring = self.log_ring.clone();
             let process_ram_bytes = self.process_ram_bytes;
+            // TODO X.28: process-lifetime denominator for `App RAM (RSS)`,
+            // snapshotted here (not inside the deferred closure, which can't
+            // call `&self` methods after the move) same as every other
+            // Diagnostics field above/below it.
+            let app_uptime = self.process_start.elapsed();
             let audio_stats = self.diagnostics_stats;
             // TODO X.4's leftover "client list" slot (spec/05 §5.1) — a
             // plain `Vec` snapshot off `ClientRegistry`, same
@@ -11213,15 +11308,29 @@ impl MictraceApp {
                         }
                         // The app's own footprint — meaningful whether or
                         // not an audio session is running, unlike the
-                        // session-scoped "Replay RAM" figure below.
-                        match process_ram_bytes {
-                            Some(bytes) => {
-                                ui.label(format!("App RAM (RSS): {:.1} MB", bytes as f64 / 1e6));
+                        // session-scoped "Replay RAM" figure below. App
+                        // uptime sits right beside it (TODO X.28) so it's
+                        // visually obvious this pair is process-lifetime,
+                        // not session-lifetime like the "Audio session
+                        // uptime" line the audio-running branch below
+                        // labels its own counters with.
+                        ui.horizontal(|ui| {
+                            match process_ram_bytes {
+                                Some(bytes) => {
+                                    ui.label(format!(
+                                        "App RAM (RSS): {:.1} MB",
+                                        bytes as f64 / 1e6
+                                    ));
+                                }
+                                None => {
+                                    ui.label("App RAM (RSS): unavailable");
+                                }
                             }
-                            None => {
-                                ui.label("App RAM (RSS): unavailable");
-                            }
-                        }
+                            ui.label(format!(
+                                "·  App uptime: {} (process lifetime)",
+                                format_duration_hms(app_uptime)
+                            ));
+                        });
                         // Growth is expected, not a leak: each channel's replay
                         // ring lazily fills its 5-minute window from silence, so
                         // RSS climbs for roughly the first 5 minutes of a session
@@ -11233,6 +11342,17 @@ impl MictraceApp {
                         );
                         match audio_stats {
                             Some(stats) => {
+                                // Session-lifetime denominator, labelled
+                                // explicitly so it's unmistakable that every
+                                // counter below belongs to *this session*,
+                                // not the app-lifetime pair above (TODO
+                                // X.28's field-run gap: a 6h app run
+                                // containing a ~2h show had no duration
+                                // given for either span in its dump).
+                                ui.label(format!(
+                                    "{} (session lifetime)",
+                                    session_uptime_line(&stats)
+                                ));
                                 ui.label(format!("Input xruns: {}", stats.input_xruns));
                                 ui.label(format!(
                                     "Input ring occupancy: {:.0}% (peak {:.0}%)",
@@ -11274,6 +11394,7 @@ impl MictraceApp {
                                         ui.ctx().copy_text(diagnostics_report(
                                             Some(&stats),
                                             process_ram_bytes,
+                                            app_uptime,
                                             &log_ring.recent(),
                                         ));
                                     }
@@ -11989,6 +12110,11 @@ mod tests {
             drift_last_pass_end: last_end,
             drift_correcting: correcting,
             sample_rate: 48_000,
+            // A session's uptime is always at least as long as its last
+            // completed pass's end stamp -- reusing that here keeps this
+            // fixture internally consistent without every call site needing
+            // its own value.
+            session_uptime_samples: last_end.unwrap_or(0),
         }
     }
 
@@ -12051,6 +12177,7 @@ mod tests {
         let report = diagnostics_report(
             Some(&stats),
             Some(1_268_400_000),
+            Duration::from_secs(3_723),
             &["INFO  something happened".to_string()],
         );
         assert!(report.contains("App RAM (RSS): 1268.4 MB"), "{report}");
@@ -12064,14 +12191,37 @@ mod tests {
             report.contains("INFO  something happened"),
             "log lines are the whole reason to copy rather than screenshot: {report}"
         );
+        // TODO X.28: app uptime (process lifetime, 3723s -> 01:02:03) and
+        // session uptime (engine clock, driven by the fixture's own
+        // session_uptime_samples) must both be present and distinguishable.
+        assert!(
+            report.contains("App uptime: 01:02:03 (process lifetime)"),
+            "{report}"
+        );
+        assert!(
+            report.contains("Audio session uptime:") && report.contains("(session lifetime)"),
+            "{report}"
+        );
     }
 
     #[test]
     fn diagnostics_report_still_useful_with_no_audio_session() {
-        let report = diagnostics_report(None, None, &["WARN  device vanished".to_string()]);
+        let report = diagnostics_report(
+            None,
+            None,
+            Duration::from_secs(90),
+            &["WARN  device vanished".to_string()],
+        );
         assert!(report.contains("Audio not running."), "{report}");
         assert!(report.contains("App RAM (RSS): unavailable"), "{report}");
         assert!(report.contains("WARN  device vanished"), "{report}");
+        // App uptime must still show even with no session -- it's a
+        // process-lifetime figure, independent of whether audio is running
+        // (TODO X.28, same convention as `App RAM (RSS)` itself).
+        assert!(
+            report.contains("App uptime: 00:01:30 (process lifetime)"),
+            "{report}"
+        );
     }
 
     #[test]

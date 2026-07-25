@@ -83,7 +83,9 @@ impl Session {
         };
 
         let rings = [&self.ring];
-        let (_frames, mix) = self.tick.run_with(&rings, &self.selection, tap, plan.fade);
+        let (_frames, mix) = self
+            .tick
+            .run_with(&rings, &self.selection, tap, plan.fade, &[]);
         let out: Vec<f32> = mix.iter().map(|f| f[0]).collect();
 
         self.writer.append(self.tick.channel_block(0));
