@@ -18,7 +18,7 @@ use mictrace_core::mic_inventory::{
     FingerprintAccumulator, FingerprintTick, IncidentRule, MicAsset, MicAssetId, MicInventory,
     RawFingerprint,
 };
-use mictrace_core::patch::Patch;
+use mictrace_core::patch::{OutputPatch, Patch};
 use mictrace_core::project::{ChannelEntry, Project};
 use mictrace_core::telemetry_cfg::{BindingTable, TelemetrySourceConfig};
 use mictrace_engine::decimate::{TimelinePoint, WaveformColumn};
@@ -55,6 +55,7 @@ use crate::patch_editor;
 use crate::settings::{self, AudioSettings};
 use crate::show_file::{self, ShowFile};
 use crate::telemetry_history::{self, TelemetryHistory, TelemetrySample};
+use crate::telemetry_scan;
 use crate::telemetry_settings::{self, TelemetryAction, TelemetrySourceForm};
 use crate::timeline_window::{
     fault_class_label, fault_class_options, feature_samples_from_pcm, TimelineDragState,
@@ -88,6 +89,58 @@ const TICK_BLOCK_MS: usize = 5;
 const CARD_SIZE: f32 = 160.0;
 const CARD_MARGIN: f32 = 8.0;
 const CARD_SPACING: f32 = 6.0;
+
+/// Content width/height for a card whose *outer* edge — border stroke
+/// included — has to land exactly on the [`CARD_SIZE`] square `show_card`/
+/// `show_network_card` pre-reserve with `allocate_ui`.
+///
+/// `egui::Frame` draws its stroke with [`egui::StrokeKind::Outside`], so the
+/// rect it occupies on screen is `content + 2 * (inner_margin + stroke
+/// width)`, not `content + 2 * inner_margin`. Budgeting only the margin left
+/// the frame 1 px per side larger than the square, so the card photo/initials
+/// overlay (painted into that square, `Self::paint_card_photo`) stopped just
+/// short of the border it's supposed to fill out to. Reads the width off the
+/// frame rather than assuming 1.0 because the alert-tint branch swaps in a
+/// 2 px stroke (spec/05 §5.2's "alert states tint the whole card") — a tinted
+/// card keeps the same footprint as an untinted one, it just gets 1 px less
+/// content on each side.
+fn card_content_size(frame: &egui::Frame) -> f32 {
+    CARD_SIZE - 2.0 * (CARD_MARGIN + frame.stroke.width)
+}
+
+/// Painted height of the card's three bottom strips — the FD sparkline, the
+/// RF bars and the battery bar (spec/05 §5.2's "FD ▁▁▂▁▆▁", "RF A ▂▄▆...",
+/// "🔋 74%").
+const CARD_ROW_HEIGHT: f32 = 12.0;
+
+/// Height each of those rows actually takes, which is what has to come out of
+/// the half-waveform's budget for the card to stay inside its [`CARD_SIZE`]
+/// square.
+///
+/// A row is an `ui.horizontal` holding a small-text label plus either a
+/// painted bar of [`CARD_ROW_HEIGHT`] or a text placeholder ("—", "74%"), and
+/// a horizontal row is never shorter than the tallest thing in it. The rows
+/// only ever *paint* — nothing on the card has been clickable since M3.16
+/// removed the per-card 🎧/Scrub buttons — so `show_card`/`show_network_card`
+/// drop egui's default 18 px `interact_size.y` floor to [`CARD_ROW_HEIGHT`]
+/// for the card's content (and keep every label in the rows at small text
+/// size) rather than letting a floor meant for hit targets set the height of
+/// three painted strips.
+///
+/// Budgeting the bar height alone, as this used to, under-counted every row by
+/// the 6 px that floor added, so the card's content overflowed the square by
+/// ~20 px: the grid still spaced cards by the square, but each card's border,
+/// group edge and solo ring were drawn around the taller content while the
+/// photo overlay only covered the square — the visible symptom being a card
+/// background that stopped above the bottom border, with the battery row
+/// hanging outside it.
+fn card_row_height(ui: &egui::Ui) -> f32 {
+    ui.spacing()
+        .interact_size
+        .y
+        .max(ui.text_style_height(&egui::TextStyle::Small))
+        .max(CARD_ROW_HEIGHT)
+}
 /// Diagnostics counters/tick-load refresh on their own fixed cadence,
 /// decoupled from how often the Diagnostics *window* actually repaints.
 /// egui repaints reactively on every input event a viewport receives (hover,
@@ -1155,6 +1208,18 @@ pub struct MictraceApp {
     /// here the next frame without a `UiCommand` round trip.
     channels: Arc<Mutex<Vec<ChannelEntry>>>,
     patch: Arc<Mutex<Patch>>,
+    /// Monitor-output routing (spec/05 §5.9's Patch editor → Output tab).
+    /// Shared into the patch-editor viewport like `patch`; pushed to the live
+    /// audio callback via `CaptureHost::routing()` whenever it changes.
+    output_patch: Arc<Mutex<OutputPatch>>,
+    /// Which patch-editor tab is showing.
+    patch_tab: Arc<Mutex<patch_editor::PatchTab>>,
+    /// Settings→Audio's "Active input channels" **Apply** click, as a channel
+    /// count to resize the grid to (spec/05 §5.9). Queued from the Settings
+    /// deferred viewport, which has no `&mut self`, and drained on the next
+    /// `ui()` pass by `apply_pending_channel_resize` — the same convention as
+    /// `pending_telemetry_actions`.
+    pending_channel_resize: Arc<Mutex<Option<u16>>>,
     /// Configured wireless-receiver telemetry sources (spec/04 §4.5/§4.6,
     /// TODO M5.4) — project-persisted, same `Arc<Mutex<>>`-shared-with-
     /// deferred-viewport shape as `channels`/`patch`. Mutated only through
@@ -1239,6 +1304,10 @@ pub struct MictraceApp {
     /// same `Arc<Mutex<>>`-for-the-deferred-viewport-closure reasoning as
     /// `audio_settings`/`network_listen`.
     telemetry_source_form: Arc<Mutex<TelemetrySourceForm>>,
+    /// Settings→Telemetry's Scan sub-panel state (TODO X.17). Shares the
+    /// `Arc<Mutex<_>>` shape `telemetry_source_form` uses for the same
+    /// reason: the Settings deferred viewport can't reach `&mut self`.
+    telemetry_scan_panel: Arc<Mutex<telemetry_scan::ScanPanel>>,
     /// Settings→Telemetry's queued add/remove-source/set-binding clicks
     /// (`telemetry_settings::TelemetryAction`) — same "deferred viewport
     /// can't call `&mut self`, so queue and apply next frame" shape as
@@ -1722,10 +1791,27 @@ fn resize_channels_for_device(
     focused_index: &mut usize,
     device_channel_count: u16,
 ) {
-    if device_channel_count as usize != channels.len() {
-        *channels = build_channel_entries(device_channel_count);
-        *focused_index = (*focused_index).min(channels.len() - 1);
+    let target = usize::from(device_channel_count);
+    if target == channels.len() {
+        return;
     }
+    // Grow/shrink in place rather than rebuilding the list. Rebuilding threw
+    // away every channel's name, actor, mic link and mic-check state, which
+    // was survivable when this only ran once at audio start but is not: the
+    // Active-Input-Channels Apply button (spec/05 §5.9) makes resizing a thing
+    // an operator does repeatedly while setting up, and losing the names they
+    // just typed each time would make the control unusable.
+    if target < channels.len() {
+        channels.truncate(target);
+    } else {
+        let existing = channels.len();
+        channels.extend(
+            build_channel_entries(device_channel_count)
+                .into_iter()
+                .skip(existing),
+        );
+    }
+    *focused_index = (*focused_index).min(channels.len().saturating_sub(1));
 }
 
 /// Applies Settings→Audio's "Active input channels" cap (`AudioSettings::
@@ -1845,7 +1931,10 @@ fn paint_card_rf_row(ui: &mut egui::Ui, card: &ChannelCardVm, row_height: f32) {
     ui.horizontal(|ui| {
         ui.small("RF");
         if card.rf_a_dbm.is_none() && card.rf_b_dbm.is_none() && card.quality.is_none() {
-            ui.weak("—");
+            // Small (not body) text, like every other label in the card's
+            // bottom rows — a body-size placeholder would set the row's
+            // height above what `card_row_height` budgets for it.
+            ui.add(egui::Label::new(egui::RichText::new("—").small().weak()));
             return;
         }
         // Carrier absent (the bound receiver channel currently reports no
@@ -1929,10 +2018,14 @@ fn paint_card_battery_row(ui: &mut egui::Ui, card: &ChannelCardVm, row_height: f
                 let mut filled = rect;
                 filled.set_width(rect.width() * (f32::from(pct.min(100)) / 100.0));
                 ui.painter().rect_filled(filled, 1.0, color);
-                ui.colored_label(color, format!("{pct}%"));
+                // Small text for the same row-height reason `paint_card_rf_row`'s
+                // own placeholder documents.
+                ui.add(egui::Label::new(
+                    egui::RichText::new(format!("{pct}%")).small().color(color),
+                ));
             }
             None => {
-                ui.weak("—");
+                ui.add(egui::Label::new(egui::RichText::new("—").small().weak()));
             }
         }
     });
@@ -2235,6 +2328,9 @@ impl MictraceApp {
             };
 
         Self {
+            output_patch: Arc::new(Mutex::new(OutputPatch::stereo_front())),
+            patch_tab: Arc::new(Mutex::new(patch_editor::PatchTab::default())),
+            pending_channel_resize: Arc::new(Mutex::new(None)),
             devices,
             log_ring,
             replay_window_secs: options.replay_window_secs,
@@ -2290,6 +2386,7 @@ impl MictraceApp {
             actor_edit_target: None,
             actor_edit_form: ActorEditForm::default(),
             telemetry_source_form: Arc::new(Mutex::new(TelemetrySourceForm::default())),
+            telemetry_scan_panel: Arc::new(Mutex::new(telemetry_scan::ScanPanel::default())),
             pending_telemetry_actions: Arc::new(Mutex::new(Vec::new())),
             telemetry_history: HashMap::new(),
             telemetry_now: Vec::new(),
@@ -2352,6 +2449,7 @@ impl MictraceApp {
     fn build_show_file(&self) -> ShowFile {
         ShowFile {
             project: Project {
+                output_patch: OutputPatch::stereo_front(),
                 patch: self.patch.lock().unwrap_or_else(|p| p.into_inner()).clone(),
                 channels: self
                     .channels
@@ -2741,7 +2839,12 @@ impl MictraceApp {
             self.audio_error = Some("No output device available".into());
             return;
         };
-        match capture::start(&input, &output, settings.buffer_frames) {
+        let output_patch = self
+            .output_patch
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        match capture::start(&input, &output, &output_patch, settings.buffer_frames) {
             Ok(host) => {
                 let sample_rate = host.sample_rate();
                 let block_len = (sample_rate as usize * TICK_BLOCK_MS / 1000).max(1);
@@ -6449,6 +6552,36 @@ impl MictraceApp {
     /// remote client's identical `Command` (`dispatch_set_receiver_binding`'s
     /// own doc comment). Same unconditional-every-frame-regardless-of-queue-
     /// or-window-state shape as `apply_pending_network_actions`.
+    /// Resizes the channel grid to a count Settings→Audio's **Apply** button
+    /// asked for, without waiting for the next audio start.
+    ///
+    /// Deliberately does the same two steps `start_audio` does — resize, then
+    /// backfill the patch — because a grown grid whose new channels have no
+    /// patch entry reads as permanent silence, which looks like a bug rather
+    /// than like "you have not patched those yet". Clamped to
+    /// `MAX_CHANNEL_COUNT` here as well as in Settings, since this is the path
+    /// that actually allocates.
+    fn apply_pending_channel_resize(&mut self) {
+        let Some(count) = self
+            .pending_channel_resize
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        else {
+            return;
+        };
+        let count = count.clamp(1, MAX_CHANNEL_COUNT);
+        {
+            let mut channels = self.channels.lock().unwrap_or_else(|p| p.into_inner());
+            resize_channels_for_device(&mut channels, &mut self.focused_index, count);
+        }
+        self.patch
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .ensure_default_mapping(count);
+        tracing::info!(channels = count, "resized channel grid from Settings→Audio");
+    }
+
     fn apply_pending_telemetry_actions(&mut self) {
         let actions: Vec<TelemetryAction> = std::mem::take(
             &mut *self
@@ -6837,11 +6970,16 @@ impl MictraceApp {
                     .fill(egui::Color32::from_rgba_unmultiplied(r, g, b, fill_alpha))
                     .stroke(egui::Stroke::new(2.0, egui::Color32::from_rgb(r, g, b)));
             }
+            let content_size = card_content_size(&frame);
             frame.show(ui, |ui| {
-                let content_size = CARD_SIZE - 2.0 * CARD_MARGIN;
                 ui.set_width(content_size);
                 ui.set_height(content_size);
                 ui.spacing_mut().item_spacing.y = CARD_SPACING;
+                // Nothing inside the card is a hit target (`card_row_height`),
+                // so egui's default interact-size floor would only inflate the
+                // painted FD/RF/battery strips past the height budgeted for
+                // them below.
+                ui.spacing_mut().interact_size.y = CARD_ROW_HEIGHT;
                 ui.vertical(|ui| {
                     ui.add(
                         egui::Label::new(format!("{} — {}", card.channel + 1, card.name))
@@ -6868,19 +7006,14 @@ impl MictraceApp {
                         ui.colored_label(egui::Color32::RED, "CLIP");
                     }
 
-                    // Reserved for the FD sparkline row painted just below
-                    // the half-waveform (spec/05 §5.2's "FD ▁▁▂▁▆▁",
-                    // TODO M3.15) — subtracted from the waveform's own
-                    // height budget up front so both rows fit in the card's
-                    // fixed square footprint.
-                    let fd_sparkline_height: f32 = 12.0;
-                    // Reserved for the RF and battery rows painted below the
-                    // FD sparkline (spec/05 §5.2's "RF A ▂▄▆..." / "🔋 74%",
-                    // TODO M5.4) — same up-front-subtraction discipline as
-                    // `fd_sparkline_height`, so the card's fixed square
-                    // footprint holds regardless of whether this channel
-                    // actually has any telemetry.
-                    let telemetry_row_height: f32 = 12.0;
+                    // `CARD_ROW_HEIGHT` is what the FD sparkline (spec/05
+                    // §5.2's "FD ▁▁▂▁▆▁", TODO M3.15) and the RF/battery bars
+                    // below it (§5.2's "RF A ▂▄▆..." / "🔋 74%", TODO M5.4)
+                    // *paint*; `card_row_height` is what their rows take, and
+                    // reserving the latter up front is what keeps all three
+                    // inside the card's fixed square footprint regardless of
+                    // whether this channel has any telemetry at all.
+                    let row_height = card_row_height(ui);
 
                     // Half-waveform (spec/05 §5.2): the last ~60 s as a unipolar
                     // envelope — baseline at the bottom, flat when silent,
@@ -6895,11 +7028,8 @@ impl MictraceApp {
                     // using. No more reserved button-row height (M3.16
                     // removed the card's 🎧/Scrub buttons) — the waveform
                     // just grows to fill what that row used to take.
-                    let waveform_height = (ui.available_height()
-                        - fd_sparkline_height
-                        - CARD_SPACING
-                        - 2.0 * (telemetry_row_height + CARD_SPACING))
-                        .max(16.0);
+                    let waveform_height =
+                        (ui.available_height() - 3.0 * (row_height + CARD_SPACING)).max(16.0);
                     let (rect, _resp) = ui.allocate_exact_size(
                         egui::vec2(content_size, waveform_height),
                         egui::Sense::hover(),
@@ -6951,7 +7081,7 @@ impl MictraceApp {
                     ui.horizontal(|ui| {
                         ui.small("FD");
                         let (rect, _resp) = ui.allocate_exact_size(
-                            egui::vec2(ui.available_width(), fd_sparkline_height),
+                            egui::vec2(ui.available_width(), CARD_ROW_HEIGHT),
                             egui::Sense::hover(),
                         );
                         ui.painter()
@@ -6989,8 +7119,8 @@ impl MictraceApp {
                     // uniformly scannable; the row itself paints an absent
                     // placeholder when it doesn't (`paint_card_rf_row`/
                     // `paint_card_battery_row`'s own doc comments).
-                    paint_card_rf_row(ui, card, telemetry_row_height);
-                    paint_card_battery_row(ui, card, telemetry_row_height);
+                    paint_card_rf_row(ui, card, CARD_ROW_HEIGHT);
+                    paint_card_battery_row(ui, card, CARD_ROW_HEIGHT);
                 });
             });
         });
@@ -7123,11 +7253,14 @@ impl MictraceApp {
                     .fill(egui::Color32::from_rgba_unmultiplied(r, g, b, fill_alpha))
                     .stroke(egui::Stroke::new(2.0, egui::Color32::from_rgb(r, g, b)));
             }
+            let content_size = card_content_size(&frame);
             frame.show(ui, |ui| {
-                let content_size = CARD_SIZE - 2.0 * CARD_MARGIN;
                 ui.set_width(content_size);
                 ui.set_height(content_size);
                 ui.spacing_mut().item_spacing.y = CARD_SPACING;
+                // Same painted-strips-not-hit-targets row metrics `show_card`
+                // sets (`card_row_height`).
+                ui.spacing_mut().interact_size.y = CARD_ROW_HEIGHT;
                 ui.vertical(|ui| {
                     ui.add(
                         egui::Label::new(format!("{} — {}", card.channel + 1, card.name))
@@ -7172,18 +7305,14 @@ impl MictraceApp {
                     // fed from `client_session.network_waveforms()` instead
                     // of the local session's `LatestWaveforms`, and dimmed
                     // like the meter bar above when `card.stale`.
-                    let fd_sparkline_height: f32 = 12.0;
                     // Same reserved-regardless-of-telemetry rows as
-                    // `show_card`'s own `telemetry_row_height` (that
-                    // field's doc comment) — kept identical between both
-                    // card paths so the grid's card height never differs
-                    // by mode.
-                    let telemetry_row_height: f32 = 12.0;
-                    let waveform_height = (ui.available_height()
-                        - fd_sparkline_height
-                        - CARD_SPACING
-                        - 2.0 * (telemetry_row_height + CARD_SPACING))
-                        .max(16.0);
+                    // `show_card`'s own (that block's comment) — kept
+                    // identical between both card paths so the grid's card
+                    // height never differs by mode, `card_row_height`'s
+                    // row-vs-painted-bar distinction included.
+                    let row_height = card_row_height(ui);
+                    let waveform_height =
+                        (ui.available_height() - 3.0 * (row_height + CARD_SPACING)).max(16.0);
                     let (rect, _resp) = ui.allocate_exact_size(
                         egui::vec2(content_size, waveform_height),
                         egui::Sense::hover(),
@@ -7238,7 +7367,7 @@ impl MictraceApp {
                     ui.horizontal(|ui| {
                         ui.small("FD");
                         let (rect, _resp) = ui.allocate_exact_size(
-                            egui::vec2(ui.available_width(), fd_sparkline_height),
+                            egui::vec2(ui.available_width(), CARD_ROW_HEIGHT),
                             egui::Sense::hover(),
                         );
                         ui.painter()
@@ -7280,8 +7409,8 @@ impl MictraceApp {
                     // network_telemetry` by `viewmodel::
                     // build_network_channel_cards` before this closure ever
                     // runs, spec/05 §5.2's client-mode card parity).
-                    paint_card_rf_row(ui, card, telemetry_row_height);
-                    paint_card_battery_row(ui, card, telemetry_row_height);
+                    paint_card_rf_row(ui, card, CARD_ROW_HEIGHT);
+                    paint_card_battery_row(ui, card, CARD_ROW_HEIGHT);
                 });
             });
         });
@@ -9210,6 +9339,16 @@ fn paint_seven_segment_clock(
 
 impl eframe::App for MictraceApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.render_root(ui);
+    }
+}
+
+impl MictraceApp {
+    /// The whole per-frame UI, split off [`eframe::App::ui`] so tests can
+    /// drive it against a bare `egui::Context` (`Context::run_ui`) — the
+    /// `eframe::Frame` that trait method also takes is unused here and can't
+    /// be constructed outside `eframe`.
+    fn render_root(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         // Show file (channel names/patch/settings, spec/04 §4.6) — pulled
         // forward from its later-milestone home for testing convenience
@@ -9355,6 +9494,9 @@ impl eframe::App for MictraceApp {
         // Settings→Telemetry's add/edit/remove-source and set-binding
         // clicks (see `pending_telemetry_actions`'s doc comment).
         self.apply_pending_telemetry_actions();
+        // Settings→Audio's "Active input channels" Apply click (see
+        // `pending_channel_resize`'s doc comment).
+        self.apply_pending_channel_resize();
         // The Connect window's Connect/SubmitPairingCode/Disconnect clicks
         // (see `pending_connect_actions`'s doc comment).
         self.apply_pending_connect_actions();
@@ -9514,7 +9656,32 @@ impl eframe::App for MictraceApp {
             (alert_badge, cards)
         };
 
-        egui::CentralPanel::default().show(ui, |ui| {
+        // The main content goes into a child `Ui` carrying an *explicit* id,
+        // rather than straight into `ui` (see
+        // `opening_a_sidebar_does_not_renumber_widget_ids`).
+        //
+        // egui seeds every auto-generated widget id under a `Ui` from that
+        // `Ui`'s *unique* id, and a child's unique id is
+        // `parent_id.with(salt).with(parent's auto-id counter)` — so it moves
+        // whenever the parent hands out a different number of child ids
+        // first. The sidebars above (Groups/Notebook/Alerts) dock into this
+        // same `ui` and each takes one when — and only when — it's open, so a
+        // `CentralPanel` docked plainly here would renumber every widget
+        // inside it (each toolbar button, the channel grid's `ScrollArea`,
+        // every text field) on every sidebar toggle. That drops the egui
+        // state keyed on those ids — grid scroll offset, in-progress text
+        // edits, the press you're in the middle of — and, in debug builds,
+        // paints a 2 px red rect over every widget that kept its position
+        // across the change (`Style::debug.warn_if_rect_changes_id`, on by
+        // default under `debug_assertions`): the red flash the toolbar used
+        // to give when Alerts or Notebook was pressed. `UiBuilder::id` sets
+        // both halves of the child's id outright, so nothing about it depends
+        // on what docked before it. A salt (`id_salt`) is *not* enough here —
+        // that only fixes the stable half, and the auto-id seed comes off the
+        // unique one.
+        let mut central =
+            ui.new_child(egui::UiBuilder::new().id(egui::Id::new("mictrace-main-central")));
+        egui::CentralPanel::default().show(&mut central, |ui| {
             ui.heading("mictrace");
             ui.horizontal(|ui| {
                 if client_mode {
@@ -9843,9 +10010,24 @@ impl eframe::App for MictraceApp {
                     });
             }
         });
+        let central_rect = central.min_rect();
+        ui.advance_cursor_after_rect(central_rect);
 
         if self.show_patch_editor {
             let patch = self.patch.clone();
+            let output_patch = self.output_patch.clone();
+            let patch_tab = self.patch_tab.clone();
+            // Applied straight to the live callback's routing table, which is
+            // lock-free and safe to write from here — no command round-trip,
+            // no stream rebuild, no dropout.
+            let output_routing = self.audio.as_ref().map(|a| Arc::clone(a.capture.routing()));
+            // The output device's real channel count — a 64-channel Dante
+            // card must offer 64 rows, not the 2 the callback used to assume.
+            let device_output_count = self
+                .audio
+                .as_ref()
+                .map(|a| a.capture.routing().len() as u16)
+                .unwrap_or(0);
             let channels = self.channels.clone();
             let device_input_count = self
                 .audio
@@ -9893,16 +10075,35 @@ impl eframe::App for MictraceApp {
                     egui::CentralPanel::default().show(ui, |ui| {
                         let mut patch_guard = patch.lock().unwrap_or_else(|p| p.into_inner());
                         let mut channels_guard = channels.lock().unwrap_or_else(|p| p.into_inner());
+                        let mut output_patch_guard =
+                            output_patch.lock().unwrap_or_else(|p| p.into_inner());
+                        let mut tab_guard = patch_tab.lock().unwrap_or_else(|p| p.into_inner());
                         let patch_before = patch_guard.clone();
+                        let output_before = output_patch_guard.clone();
                         let renames = patch_editor::show(
                             ui,
+                            &mut tab_guard,
                             &mut patch_guard,
+                            &mut output_patch_guard,
                             &mut channels_guard,
                             device_input_count,
+                            device_output_count,
                         );
                         let patch_changed = *patch_guard != patch_before;
+                        let output_patch_changed = *output_patch_guard != output_before;
+                        drop(tab_guard);
+                        drop(output_patch_guard);
                         drop(patch_guard);
                         drop(channels_guard);
+                        if output_patch_changed {
+                            if let Some(routing) = &output_routing {
+                                // Picked up by the next callback block — see
+                                // `capture::OutputRouting`.
+                                routing
+                                    .apply(&output_patch.lock().unwrap_or_else(|p| p.into_inner()));
+                            }
+                            ctx.request_repaint_of(egui::ViewportId::ROOT);
+                        }
                         if !renames.is_empty() {
                             let mut queue = pending_server_commands
                                 .lock()
@@ -9993,6 +10194,12 @@ impl eframe::App for MictraceApp {
                 .clone();
             let telemetry_probe = self.telemetry_now.clone();
             let telemetry_source_form = self.telemetry_source_form.clone();
+            let telemetry_scan_panel = self.telemetry_scan_panel.clone();
+            let pending_channel_resize = self.pending_channel_resize.clone();
+            // Scanning enumerates this machine's NICs and talks straight to
+            // receivers, so it's meaningless from a remote client (spec/04
+            // §4.5.1) — hidden in client mode, per the M5.8 precedent.
+            let telemetry_scan_visible = !self.client_mode_active();
             let pending_telemetry_actions = self.pending_telemetry_actions.clone();
             let window_sizes = self.window_sizes.clone();
             let initial_size = window_sizes
@@ -10041,7 +10248,18 @@ impl eframe::App for MictraceApp {
                                 ui.separator();
                                 let mut guard =
                                     audio_settings.lock().unwrap_or_else(|p| p.into_inner());
-                                settings::show(ui, &devices, &mut guard, audio_running);
+                                if let Some(count) =
+                                    settings::show(ui, &devices, &mut guard, audio_running)
+                                {
+                                    *pending_channel_resize
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner()) = Some(count);
+                                    // Applied next `ui()` pass
+                                    // (`apply_pending_channel_resize`), same
+                                    // convention as the other deferred-viewport
+                                    // clicks queued here.
+                                    ctx.request_repaint_of(egui::ViewportId::ROOT);
+                                }
                                 ui.separator();
                                 let mut sound_guard = alert_sound_settings
                                     .lock()
@@ -10095,6 +10313,22 @@ impl eframe::App for MictraceApp {
                                     &mut form_guard,
                                 );
                                 drop(form_guard);
+                                let mut telemetry_actions = telemetry_actions;
+                                if telemetry_scan_visible {
+                                    ui.separator();
+                                    let mut scan_guard = telemetry_scan_panel
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner());
+                                    let channel_ids: Vec<u16> =
+                                        telemetry_channels.iter().map(|c| c.id).collect();
+                                    telemetry_actions.extend(telemetry_scan::show(
+                                        ui,
+                                        &mut scan_guard,
+                                        &telemetry_sources,
+                                        &channel_ids,
+                                        &telemetry_bindings,
+                                    ));
+                                }
                                 if !telemetry_actions.is_empty() {
                                     pending_telemetry_actions
                                         .lock()
@@ -10833,6 +11067,183 @@ impl eframe::App for MictraceApp {
 mod tests {
     use super::*;
 
+    // --- sidebar toggles must not renumber widget ids ----------------------
+
+    /// Drives the whole UI headlessly for `passes` frames, clicking the
+    /// toolbar button labelled `label` partway through, and returns every
+    /// widget rect egui flagged as having changed id while staying put.
+    ///
+    /// egui paints those as a 2 px red stroke
+    /// (`Style::debug.warn_if_rect_changes_id`, on by default under
+    /// `debug_assertions`), which is what this scrapes: no other red-stroked
+    /// rect exists in this UI (card alert tints stroke in the muted
+    /// `AlertTint` colors, never `Color32::RED`).
+    #[cfg(debug_assertions)]
+    fn click_toolbar_button(label: &str) -> (bool, Vec<egui::Rect>) {
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let ctx = egui::Context::default();
+        ctx.set_visuals(egui::Visuals::dark());
+        ctx.all_styles_mut(|style| style.debug.warn_if_rect_changes_id = true);
+        let input = |events: Vec<egui::Event>| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let click = |pos| {
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            }]
+        };
+        let release = |pos| {
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            }]
+        };
+
+        let mut target = egui::Pos2::ZERO;
+        let mut flagged = Vec::new();
+        for pass in 0..6 {
+            let events = match pass {
+                2 => vec![egui::Event::PointerMoved(target)],
+                3 => click(target),
+                4 => release(target),
+                _ => Vec::new(),
+            };
+            let out = ctx.run_ui(input(events), |ui| app.render_root(ui));
+            // The click lands on pass 4; only what follows it is interesting.
+            if pass > 2 {
+                flagged.extend(out.shapes.iter().filter_map(|shape| match &shape.shape {
+                    egui::epaint::Shape::Rect(r) if r.stroke.color == egui::Color32::RED => {
+                        Some(r.rect)
+                    }
+                    _ => None,
+                }));
+            }
+            if pass == 1 {
+                // Locate the button by its own painted label.
+                target = out
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::epaint::Shape::Text(t) if t.galley.text() == label => {
+                            Some(egui::Rect::from_min_size(t.pos, t.galley.size()).center())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("no `{label}` button painted in the toolbar"));
+            }
+        }
+        let opened = match label {
+            "Alerts" => app.show_alerts_panel,
+            "Notebook" => app.show_notebook_panel,
+            "Groups" => app.show_groups_panel,
+            other => panic!("unhandled toolbar button {other}"),
+        };
+        (opened, flagged)
+    }
+
+    /// Opening a sidebar must not renumber the ids of the widgets that stayed
+    /// where they were.
+    ///
+    /// Every sidebar docks into the same parent `Ui` as the main content, and
+    /// egui derives a child `Ui`'s *unique* id (the seed for every
+    /// auto-generated widget id under it) from its parent's auto-id counter —
+    /// so a `CentralPanel` docked after a conditionally-rendered sidebar gets
+    /// a different id for every widget inside it depending on whether that
+    /// sidebar rendered. `render_root` pins the main content's `Ui` to an
+    /// explicit id to keep that from happening; without it, opening Alerts or
+    /// Notebook renumbered the whole toolbar and channel grid, and debug
+    /// builds flashed a red rect over every widget that hadn't moved.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn opening_a_sidebar_does_not_renumber_widget_ids() {
+        for label in ["Alerts", "Notebook", "Groups"] {
+            let (opened, flagged) = click_toolbar_button(label);
+            assert!(opened, "clicking `{label}` did not open its sidebar");
+            assert!(
+                flagged.is_empty(),
+                "opening `{label}` changed the id of {} widget(s) that stayed put, e.g. {:?}",
+                flagged.len(),
+                &flagged[..flagged.len().min(3)]
+            );
+        }
+    }
+
+    // --- the card's fixed square footprint (`card_row_height`) --------------
+
+    /// Both card paths must land *exactly* on the `CARD_SIZE` square they
+    /// reserve with `allocate_ui` — that square is what the grid spaces cards
+    /// by and what the photo/initials overlay is painted into, so content that
+    /// overflows it shows up as a card whose background stops short of its own
+    /// border (with the battery row hanging outside it), and content that
+    /// undershoots it leaves the border floating inside an oversized gap.
+    #[test]
+    fn cards_land_exactly_on_their_fixed_square_footprint() {
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let channels = app
+            .channels
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let mut cards = build_channel_cards(
+            &channels,
+            &[],
+            &ListenSelection::None,
+            &HashMap::new(),
+            &[],
+            &[],
+        );
+        let mut card = cards.remove(0);
+        // A telemetry-less card paints "—" placeholders in the RF/battery
+        // rows; a telemetry-bearing one paints bars, a quality dot row and a
+        // "74%" readout. Both have to fit, and an alert tint additionally
+        // swaps the frame's 1 px border for a 2 px one (`card_content_size`).
+        for (rf, battery, tint) in [
+            (None, None, None),
+            (Some(-70_i16), Some(74_u8), None),
+            (Some(-70), Some(74), Some(alerts_panel::AlertTint::Peak)),
+        ] {
+            card.rf_a_dbm = rf;
+            card.rf_b_dbm = rf;
+            card.quality = rf.map(|_| 4);
+            card.battery = battery;
+            card.alert_tint = tint;
+            for network in [false, true] {
+                let ctx = egui::Context::default();
+                ctx.set_visuals(egui::Visuals::dark());
+                let mut rect = egui::Rect::NOTHING;
+                let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        rect = ui
+                            .scope(|ui| {
+                                if network {
+                                    app.show_network_card(ui, &card);
+                                } else {
+                                    app.show_card(ui, &card);
+                                }
+                            })
+                            .response
+                            .rect;
+                    });
+                });
+                assert_eq!(
+                    (rect.width(), rect.height()),
+                    (CARD_SIZE, CARD_SIZE),
+                    "network={network} rf={rf:?} battery={battery:?} tint={tint:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn buffer_frames_label_distinguishes_known_from_device_default() {
         assert_eq!(buffer_frames_label(Some(240)), "240 frames");
@@ -11334,6 +11745,42 @@ mod tests {
         assert!(
             !wav.exists(),
             "must not write a partial/silence file on rejection"
+        );
+    }
+
+    /// The Apply button makes resizing something an operator does repeatedly
+    /// while setting up, so a resize must not throw away the names, actors or
+    /// mic links they just entered. Growing previously rebuilt the whole list.
+    #[test]
+    fn resize_channels_for_device_preserves_existing_channels_when_growing() {
+        let mut channels = build_channel_entries(4);
+        channels[0].name = "Anna".to_string();
+        channels[2].name = "Lead Vox".to_string();
+        let mut focused_index = 1;
+
+        resize_channels_for_device(&mut channels, &mut focused_index, 16);
+
+        assert_eq!(channels.len(), 16);
+        assert_eq!(channels[0].name, "Anna", "operator's name survived");
+        assert_eq!(channels[2].name, "Lead Vox");
+        assert_eq!(channels[4].name, "Ch 5", "new channels get default names");
+        assert_eq!(channels[15].id, 15, "ids stay contiguous and 0-based");
+        assert_eq!(focused_index, 1, "focus is untouched when the grid grows");
+    }
+
+    #[test]
+    fn resize_channels_for_device_shrinking_drops_only_the_tail() {
+        let mut channels = build_channel_entries(16);
+        channels[1].name = "Anna".to_string();
+        let mut focused_index = 12;
+
+        resize_channels_for_device(&mut channels, &mut focused_index, 4);
+
+        assert_eq!(channels.len(), 4);
+        assert_eq!(channels[1].name, "Anna");
+        assert_eq!(
+            focused_index, 3,
+            "focus is pulled back inside the smaller grid"
         );
     }
 

@@ -111,19 +111,96 @@ Use the template at the bottom.
 ### Shure SLP — Shure (implemented M5.2, pending hardware validation)
 
 - **Module:** src/shure_slp.rs
-- **Protocol:** Shure receiver telemetry protocol ("SLP"), plain-ASCII `< GET/SET/REP >`
-  polling and `< SAMPLE >` push metering over TCP port 2202. Covers the ULX-D/QLX-D,
-  Axient Digital (AD), and SLX-D receiver families.
-- **Source:** OSS reference: `bitfocus/companion-module-shure-wireless`
-  <https://github.com/bitfocus/companion-module-shure-wireless> (MIT). Protocol facts
-  only (message framing, `REP`/`SAMPLE` field layouts, byte offsets, RF-level/quality
-  encodings) were read from that project's source to document the wire format; its code
-  was not copied or translated line-by-line. Black-box validation against our own
-  ULXD4Q hardware is the outstanding ⛔ HUMAN half of M5.2 — until that lands, treat the
-  field offsets/sentinels here as "believed correct per the reference implementation,
-  not yet independently confirmed," most notably the ULX/QLX RF dBm offset (the
-  reference computes `dBm = raw - 128` but its own comment claims `-120`; we followed
-  the code, not the comment, and flagged the discrepancy for hardware validation).
+- **Naming caveat (worth knowing before reading anything else here):** the module name,
+  and `spec/`+`TODO.md`'s "SLP" label, conflate two different Shure protocols. Shure's
+  *SLP* is the UDP-multicast **discovery** protocol (group `239.255.254.253:8427`) — the
+  one implemented in `src/discovery/`, not here. What this module actually speaks is the
+  **command-strings** interface: ASCII `< GET/REP >` over a raw TCP socket on port 2202,
+  documented by Shure as its AMX/Crestron third-party-control interface. The names are
+  backwards; renaming is deferred rather than done silently mid-milestone, but do not
+  read `shure_slp.rs` expecting the discovery protocol.
+- **Protocol:** Shure receiver telemetry protocol ("SLP"), plain-ASCII `< GET/REP >`
+  polling over TCP port 2202, plus the device-pushed `< SAMPLE >` metering messages that
+  the same connection may receive. Covers the ULX-D/QLX-D, Axient Digital (AD), and
+  SLX-D receiver families. mictrace is **read-only** on this protocol — it issues `GET`
+  only and never writes any property, `METER_RATE` included (X.18). `SAMPLE` is still
+  parsed, because another control system on the network may have metering enabled and
+  the receiver pushes to every connected client.
+- **Source:** two independent sources — first-party command-strings documentation for
+  ULX-D, and an OSS reference for the families that documentation does not cover:
+  - *"ULX-D Command Strings"*, Shure Incorporated — official first-party protocol
+    documentation, freely readable with no login, NDA, or click-through:
+    <https://www.shure.com/en-US/docs/commandstrings/ULXD>. That page is client-rendered
+    (the HTML it serves is a JavaScript shell); the readable content it fetches is at
+    <https://pubs2-api.prod.shureweb.eu/documents/public/render/8338.html.twig>.
+    Consulted 2026-07-24. Facts taken from it: TCP port 2202; the `< … >` message
+    framing; the channel-`x` convention (`0` = all channels, `1`–`4` = individual
+    channels); that with the exception of the metered properties a device sends a
+    `REP` whenever a value changes, so most properties need no polling, while the
+    metered ones (`RX_RF_LVL`, `RF_ANTENNA`, `AUDIO_LVL`) do *not* auto-report but
+    remain readable with `GET`; `METER_RATE`'s `00100`–`99999` ms range and that
+    `< SET x METER_RATE 00000 >` is the documented way to turn metering **off**; the
+    `SAMPLE` layout `< SAMPLE x ALL nn aaa eee >` (`nn` the diversity LEDs, `aaa` the
+    RF level on the in-use antenna, `eee` the audio level); the `RF_ANTENNA` value set
+    `AX` / `XB` / `AB` (the latter "not possible on ULXD4") / `XX`; and the `RX_RF_LVL`
+    encoding (see below). `REP ERR` is the documented response to a malformed or
+    out-of-range command.
+  - **Black-box capture on our own hardware**, 2026-07-23: 8 ULX-D receivers on fw
+    2.8.6.0, read-only `GET` polling plus a metering subscription. Raw transcripts,
+    RF-walk traces and analysis are committed under `fixtures/hardware-2026-07-23/`
+    (see that directory's README). This is where the `METER_RATE` persistence finding
+    below comes from, and it supplies the live `SAMPLE` metering format and the paired
+    RF dropout/fade traces M5.6's fusion work builds against.
+  - OSS reference: `bitfocus/companion-module-shure-wireless`
+    <https://github.com/bitfocus/companion-module-shure-wireless> (MIT). Protocol facts
+    only (message framing, `REP`/`SAMPLE` field layouts, byte offsets, RF-level/quality
+    encodings) were read from that project's source to document the wire format; its code
+    was not copied or translated line-by-line. This remains the **only** source for the
+    Axient Digital and SLX-D field layouts.
+- **Resolved by the official doc — the ULX/QLX RF dBm offset.** M5.2 flagged a
+  discrepancy in the OSS reference: its code computes `dBm = raw - 128` while its own
+  comment claims `-120`; we followed the code and flagged it for hardware validation.
+  The Shure documentation settles it for ULX-D, verbatim under `RX_RF_LVL`: *"Numeric,
+  3-character fixed output per antenna / Units: dBm / The actual value = the reported
+  value - 128 / Value range as reported over command strings: 000 - 255 / Value range
+  after conversion to the actual value: -128 - 127 dBm."* `-128` is correct for
+  ULX-D/QLX-D; the reference's comment was wrong. This closes that one item only — it
+  does **not** discharge the ⛔ HUMAN black-box hardware validation that is still the
+  outstanding half of M5.2.
+- **Scope of the official doc: ULX-D only.** It documents no other family. The AD and
+  SLX-D parsers still use `dBm = raw - 120` from the OSS reference, still unvalidated
+  and now the only remaining instance of that discrepancy class. Likewise, whether AD
+  and SLX-D expose `RX_RF_LVL`/`RF_ANTENNA` as GET-able properties at all, and AD's
+  native 0–5 quality and second-antenna field, have no first-party citation — do not
+  assume they mirror ULX-D. Until our own hardware confirms them, treat all AD/SLX-D
+  field offsets and sentinels as "believed correct per the reference implementation,
+  not yet independently confirmed."
+
+  Two consequences of that uncertainty are deliberate choices in the polled path, not
+  oversights. (1) **AD never infers carrier from RF level.** SLX-D has no `RF_ANTENNA`
+  property, so `parse_sample_slx` infers carrier from a level threshold; AD *does*
+  report an antenna, and `parse_sample_ad` has always taken carrier only from it.
+  Extending the SLX threshold to AD would silently change that family's carrier
+  semantics — at AD's `-120` offset our own rig's noise floor (raw 026–034) already
+  clears the threshold, so every idle channel would read carrier-present and suppress
+  the `!carrier` low-RF branch. AD therefore publishes nothing until an antenna value
+  arrives. (2) If AD or SLX-D turn out not to answer the RF `GET`s at all, those
+  families lose RF entirely rather than reporting something invented; the `SAMPLE`
+  parsers are retained intact as a passive fallback for a rack where another control
+  system has metering enabled, and a one-shot `tracing::warn` records the absence.
+- **`METER_RATE` is device-persistent — verified on our own hardware, 2026-07-23.**
+  Setting it is not scoped to your connection: closing the socket does **not** stop
+  metering, the device keeps generating it, and the value reads back over `GET` as
+  authoritative device state. Worse, clearing it proved unreliable — issuing the reset
+  `SET` on the *same* socket that had been metering through a long capture failed both
+  times attempted (the device stayed at `00100`), while a **fresh** connection succeeded
+  3/3. The mechanism was not characterised.
+
+  This is the empirical basis for X.18's rule that mictrace never writes `METER_RATE` in
+  either direction. A tool that enables metering mutates state every other control system
+  on the network sees, may be unable to reliably undo it, and cannot turn it off on
+  disconnect without risking killing metering something else depends on. Not writing it
+  is the only option with no failure mode.
 - **NDA / TPM:** none used — no confidential/NDA material, no circumvention of any
   technical protection measure. The reference project is itself a clean-room/public
   community integration, not derived from Shure NDA material as far as we could
@@ -132,6 +209,53 @@ Use the template at the bottom.
   `companion-module-shure-wireless` was copied, adapted, or translated; only the
   protocol facts enumerated above were used, per this file's "Copying protocol facts is
   fine; copying code pulls in its license" policy.
+
+### Shure device announce (discovery) — Shure (implemented X.14, hardware-validated)
+
+- **Module:** src/discovery/announce.rs
+- **Protocol:** periodic unsolicited device announcement, UDP multicast
+  `239.255.254.253:8427`, ~4.1 s interval (chargers ~4.24 s). Payload is an
+  ESTA/ACN-style datagram: a 20-byte binary header (`u16` big-endian total length at
+  `[3..5]`, ASCII language tag `"en"` at `[14..16]`, `u16` big-endian payload length at
+  `[18..20]`) followed by a NUL-terminated ASCII `(key=value),(key=value),…` list. Keys
+  consumed: `cid` (stable device id; its first 8 hex digits are octets 2–5 of the
+  device's control MAC), `acn-fctn` (device function — `ULXD4_RX`, `ULXD2_RX`,
+  `CH_SBRC`), `acn-uacn` (user/model string, e.g. `ULXD4Q G50 REV3`), and
+  `csl-esta.dmp` (self-reported IP).
+- **Source:** black-box packet capture on our own hardware, 2026-07-24 — a rig of 7×
+  ULXD4Q + 1× ULXD4D receivers and 4× SBRC chargers on a network we control and are
+  authorized to test. Capture was **passive**: the listener joined the multicast group
+  and recorded announcements the devices send unprompted. No probe, poll, or crafted
+  packet was needed or sent to elicit them, and no device setting was written. The
+  header field offsets above were derived by observing that the two length fields hold
+  self-consistent values across three device classes of differing payload length
+  (321 / 316 / 317 bytes); the `(k=v)` body is plain ASCII and needed no derivation.
+  The general ACN/ESTA framing convention this resembles is public
+  (ANSI E1.17 / EPI-19), and no manufacturer document was consulted.
+- **`METER_RATE` is device-persistent — verified on our own hardware, 2026-07-23.**
+  Setting it is not scoped to your connection: closing the socket does **not** stop
+  metering, the device keeps generating it, and the value reads back over `GET` as
+  authoritative device state. Worse, clearing it proved unreliable — issuing the reset
+  `SET` on the *same* socket that had been metering through a long capture failed both
+  times attempted (the device stayed at `00100`), while a **fresh** connection succeeded
+  3/3. The mechanism was not characterised.
+
+  This is the empirical basis for X.18's rule that mictrace never writes `METER_RATE` in
+  either direction. A tool that enables metering mutates state every other control system
+  on the network sees, may be unable to reliably undo it, and cannot turn it off on
+  disconnect without risking killing metering something else depends on. Not writing it
+  is the only option with no failure mode.
+- **NDA / TPM:** none used — no confidential/NDA material, no circumvention of any
+  technical protection measure. Nothing was decrypted, unpacked, or defeated: the
+  announcements are broadcast in cleartext to any listener on the segment.
+- **Copied code:** none — reimplemented from facts in `src/discovery/announce.rs`.
+- **Known non-exhaustiveness:** the observed device set covers ULX-D receivers and SBRC
+  chargers only. `acn-fctn` values for Axient Digital, SLX-D, and Sennheiser gear are
+  unknown; unrecognized values are skipped rather than guessed at. The group is
+  explicitly **not** Shure-only — a Yamaha console on the same segment announces on it
+  too — so classification keys off `acn-fctn`, never off group membership. Channel count
+  is confirmed over TCP :2202 (`< GET 0 ALL >`) rather than inferred from `acn-fctn`,
+  which is only a family hint.
 
 ---
 

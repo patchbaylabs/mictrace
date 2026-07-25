@@ -1542,7 +1542,13 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       (read-only) against the live ULXD rig when its network is up — a first
       attempt found the lab network unreachable. Key open question flagged in
       PROVENANCE.md: ULX/QLX RF offset is raw−128 per the reference's code
-      but raw−120 per its comments; we follow the code pending measurement.)_
+      but raw−120 per its comments; we follow the code pending measurement.
+      **Since superseded on two points:** X.18 removed the `SET METER_RATE`
+      step from the connect sequence (RF is polled with `GET` instead, and the
+      heartbeat rides on that poll), and Shure's official ULX-D command-strings
+      doc resolved the offset question in favour of raw−128 for ULX-D/QLX-D —
+      AD/SLX-D's raw−120 is still unconfirmed. The ⛔ HUMAN hardware validation
+      itself is still outstanding.)_
 - [x] (2026-07-23) **M5.3** Sennheiser SSC source (JSON/UDP :45)
       ⛔ HUMAN validation against real hardware
       _(`sennheiser_ssc.rs`, same architecture as M5.2's `shure_slp.rs`: pure
@@ -2156,3 +2162,219 @@ consistent; snapshot round-trip; fusion + drift tests).
   microscopic amplitudes) rather than a corpus-representative fixture — worth
   revisiting when real fixtures land. Bench: 128-ch tick flat at ~61 µs vs.
   the 1.25 ms ceiling, "no change detected".)_
+
+- [x] (2026-07-24) **X.13** Channel-card layout + sidebar-toggle id churn — two desktop-UI
+      defects found while running `make dev` after M5.
+      _(a) **Card background stopped short of its own border.** `show_card`/
+      `show_network_card` reserve a fixed `CARD_SIZE` square with `allocate_ui` and
+      paint the photo/initials overlay into it, but the content inside the frame
+      didn't fit that square: each of the three bottom rows (FD sparkline, RF,
+      battery) is an `ui.horizontal`, which egui floors at `interact_size.y`
+      (18 px) rather than the 12 px bar height the waveform's budget subtracted for
+      it, and `egui::Frame` draws its border stroke *outside* the margin the
+      content size accounted for. Result: a 162x180 card drawn inside a 160x160
+      slot — border, group edge and solo ring around the taller content, overlay
+      only over the square, battery row hanging outside the frame entirely. Fixed
+      by budgeting the row height that rows actually take (`card_row_height`),
+      dropping the interact-size floor for the card's non-interactive content
+      (nothing on a card has been a hit target since M3.16 removed the 🎧/Scrub
+      buttons), keeping the RF/battery placeholders at small text size, and
+      subtracting the frame's stroke from the content size (`card_content_size`).
+      The half-waveform strip gives up 2 px to pay for it. (b) **Red flash across
+      the toolbar when a sidebar was toggled.** Every sidebar (Groups/Notebook/
+      Alerts) docks into the same parent `Ui` as the main content and takes one of
+      its child ids only when open, and egui seeds every auto-generated widget id
+      under a `Ui` from that `Ui`'s unique id — which includes the parent's
+      child-id counter. So opening a sidebar renumbered every widget in the
+      central panel, dropping the egui state keyed on those ids (grid scroll
+      offset, in-progress text edits) and making debug builds paint egui's
+      `warn_if_rect_changes_id` overlay — a 2 px red rect over each of ~190
+      widgets that hadn't moved — for a frame. Fixed by giving the main content's
+      `Ui` an explicit id (`UiBuilder::id`), which is independent of what docked
+      before it. Both are covered by headless `egui::Context::run_ui` tests
+      (`cards_land_exactly_on_their_fixed_square_footprint`,
+      `opening_a_sidebar_does_not_renumber_widget_ids` — the latter drives real
+      clicks and scrapes egui's own debug overlay); `eframe::App::ui`'s body moved
+      to `MictraceApp::render_root` so a test can drive the whole frame without an
+      `eframe::Frame`.)_
+
+- [x] (2026-07-24) **X.14** `telemetry::discovery`: passive Shure announce listener (04 §4.5.1)
+      _(New `src/discovery/` module: `announce.rs` is the pure, I/O-free parser —
+      `parse_announce(&[u8]) -> Option<Announce>` validating the 20-byte header
+      (total length at `[3..5]`, `"en"` at `[14..16]`, payload length at `[18..20]`)
+      and tokenizing the `(k=v),(k=v)` body, same "pure protocol layer + thin I/O
+      shell" split `shure_slp.rs` established at M5.2. `listen.rs` joins
+      `239.255.254.253:8427` on a caller-chosen interface address, collects for a
+      deadline (6 s — one full ~4.1 s announce interval plus margin), dedups by
+      `cid`. Classification keys off `acn-fctn`: `ULXD4_RX`→4ch hint,
+      `ULXD2_RX`→2ch hint, `CH_SBRC`→charger (addable for M5.7 battery health, not
+      bindable), anything else skipped — the group is shared, and a Yamaha console
+      announces on it too. Nothing is sent. Ships with the PROVENANCE.md entry and
+      the spec/04 §4.5.1 + spec/05 §5.9 amendments this task set is derived from.
+      Test fixtures are four verbatim payloads captured from the lab rig on
+      2026-07-24: ULXD4Q, ULXD4D, SBRC, and the Yamaha console as the
+      must-be-filtered-out negative case. **Hardware-validated 2026-07-24** against
+      the lab rig: all 12 devices found and classified correctly in one 8.5 s window.
+      That run caught a defect no unit test would have — `unrecognized` counted
+      *datagrams*, not devices, so one Yamaha console re-announcing across the window
+      was reported to the operator as "6 other devices". Now deduped by `device_key`
+      (reports 2, the real count of distinct foreign devices on that segment), with a
+      regression test. Results are also sorted by address so a rack doesn't reshuffle
+      between scans based on packet arrival order.)_
+- [x] (2026-07-24) **X.15** `telemetry::discovery`: active subnet sweep + read-only confirm probe
+      (04 §4.5.1), extending X.14
+      _(`sweep.rs`: bounded-concurrency (~32) TCP connect across the selected
+      interface's /24 on :2202 plus UDP :45, for gear passive multicast can't reach
+      (other VLAN, or a switch not forwarding the group). Opt-in — the UI gates it
+      behind an off-by-default checkbox (X.17). `confirm.rs`: one `< GET 0 ALL >`
+      per candidate over TCP :2202, framed with `shure_slp::Framer` and parsed with
+      its `parse_message` rather than new framing code, yielding MODEL, FW_VER,
+      NA_DEVICE_NAME, DEVICE_ID and per-channel CHAN_NAME; channel count comes from
+      the max `REP <ch>` index seen, never from `acn-fctn`'s family hint. Bounded
+      timeouts throughout (connect 1.5 s, read 2 s) under one hard whole-scan
+      deadline, so a wedged device can't hang a scan. **Read-only:** the confirm
+      path must never emit `SET` — asserted by a unit test scraping the outbound
+      byte stream, since at the time the neighbouring `ShureSlpSource::connect`
+      still wrote `SET 0 METER_RATE` and the two paths were easy to conflate later.
+      (X.18 has since removed that write; the whole crate is now read-only, and both
+      paths carry their own no-`SET` test.) **Confirm path hardware-validated 2026-07-24** via
+      `examples/discovery_scan --confirm`: correct model, firmware (including the one
+      receiver on 2.8.7.0 rather than 2.8.6.0), channel counts (7x4ch + 1x2ch, 8 bays
+      per charger), and channel names — which on that rig read "1".."30", so
+      name-match binds all 30 channels with no operator input. The **subnet sweep is
+      still unrun against hardware**: exercising it means probing 254 hosts on a live
+      show network, which is exactly the thing it's opt-in to avoid.)_
+- [x] (2026-07-24) **X.16** `server::telemetry_discovery`: scan wrapper + `DiscoveredSource`
+      (04 §4.5.1), consuming X.14/X.15
+      _(Thin server-side shell, same `tokio::task::spawn_blocking` model
+      `telemetry_poller::spawn` already uses for its poll tick. `ScanState` =
+      `Idle | Running { phase, found } | Done(Vec<DiscoveredSource>) | Failed(String)`
+      behind an `Arc<Mutex<_>>` the UI polls each frame. `DiscoveredSource`
+      (device_id, label, model, firmware, addr, port, protocol, channels,
+      channel_names, method, already_configured) lives here and is consumed by
+      desktop directly — the established pattern for settings-screen data
+      (`network_settings.rs` already takes `net::interfaces::InterfaceInfo`,
+      `settings.rs` takes `device::DeviceInfo`); it is transient UI state, so it
+      belongs in neither `mictrace-core` nor `mictrace-proto`. Landed at the crate
+      root beside `device.rs` rather than under `net/` as this line first said —
+      it enumerates hardware and speaks receiver protocols, and has nothing to do
+      with mictrace's own client/server protocol.
+      `to_source_config()` mints `source_id` from the device's stable hardware
+      identity (`shure-slp:<cid8>`) rather than `SlpConfig`'s existing
+      `shure-slp:{host}:{port}` form, so a DHCP lease change can't orphan every
+      binding in the show file (04 §4.5.1). Existing manually-added sources keep
+      their ids untouched — no migration, no rewrite in place. Unit-tested only; it
+      composes the two paths X.14/X.15 validated rather than adding I/O of its own.)_
+- [x] (2026-07-24) **X.17** Settings→Telemetry **Scan** sub-panel + bulk assign (05 §5.9),
+      consuming X.16
+      _(Extends `desktop/telemetry_settings.rs`, keeping its existing split: pure
+      row/label/assignment logic unit-tested without an `egui::Context`, `show`
+      returning `Vec<TelemetryAction>` for `app.rs`'s
+      `apply_pending_telemetry_actions` to apply next frame. Server-mode only,
+      hidden in client mode per the M5.8 precedent. **No new `Command` and no
+      `mictrace-proto` change:** each checked device emits the M5.4
+      `TelemetryAction::UpsertSource` + `SetBinding` variants that already exist,
+      so persistence to the show file and `telemetry_poller`'s source rebuild both
+      come for free. New pure functions: `assign_bindings(selected, mode, channels)
+      -> Vec<(ChannelId, String, u16)>` for the three assign modes (name-match
+      default, sequential-from-N, leave-unbound) and the name-match resolver, whose
+      unresolvable/colliding/out-of-range cases must fall through to unbound with a
+      per-row warning rather than silently claiming a channel. Two conflict rules
+      worth their own tests, both consequences of existing invariants rather than
+      new ones: `BindingTable::set` is exclusive on both sides, so a bulk add can
+      displace existing bindings — show a confirmation summary first; and a device
+      discovered at an already-configured host/port offers *replace* rather than
+      adding a second source double-polling one receiver. Zero-result scans
+      distinguish "found nothing" from "received no packets at all", the signature
+      of a missing macOS Local Network permission. 13 unit tests cover the planning
+      logic (all three assign modes, name collisions, unresolvable names, displaced
+      bindings, host/port replacement, action ordering); the egui rendering itself has
+      no test coverage, consistent with the other settings panels.)_
+- [x] (2026-07-24) **X.18** Read-only by construction: poll RF instead of writing
+      `SET 0 METER_RATE`
+      _(Not part of the X.14-X.17 discovery set, but adjacent and surfaced by it.
+      **The decisive evidence came from our own 2026-07-23 hardware capture**, merged
+      in from `feature/m5-shure-capture` and now at
+      `crates/mictrace-telemetry/fixtures/hardware-2026-07-23/`: `METER_RATE` is
+      device-persistent, not per-connection — closing the socket does not stop
+      metering — and clearing it proved *unreliable*, with the reset `SET` failing
+      2/2 on the same socket that had been metering while succeeding 3/3 on a fresh
+      connection. So a tool that turns metering on mutates state every other control
+      system sees and may be unable to turn it back off. That closes the design
+      question: not writing is the only option with no failure mode.
+      `shure_slp.rs`'s connect sequence used to write `SET 0 METER_RATE <ms>` to
+      enable push metering — a real device state change, and the only write mictrace
+      made to third-party gear. On house/rental gear an operator may not own, that
+      write is indefensible, so it's gone: mictrace now issues `GET` only, on every
+      code path, and there is **no** write mode to opt into. Not an opt-out flag —
+      the default and only behaviour. The replacement is cheaper than the `GET <ch>
+      ALL` polling this entry originally sketched. Shure's official ULX-D
+      command-strings doc (now cited in `PROVENANCE.md`) establishes that only the
+      *metered* properties — `RX_RF_LVL`, `RF_ANTENNA`, `AUDIO_LVL` — fail to
+      auto-report on change; everything else we consume (battery, names, frequency)
+      already arrives unprompted as `REP` and needs no polling at all. So the poll is
+      two commands per receiver per cycle, `< GET 0 RX_RF_LVL >` and
+      `< GET 0 RF_ANTENNA >`, since channel `0` addresses all channels; their `REP`
+      replies fold into the same `ReceiverState` `SAMPLE` used to feed, so
+      `rf_a_dbm`/`quality`/`carrier` keep working unchanged. ~1 Hz costs mictrace
+      nothing: T3 calls `ReceiverSource::poll()` at 1-4 Hz and only snapshots state,
+      so no resolution we actually consume is lost. Writing `METER_RATE 00000` on
+      disconnect to "clean up after ourselves" is specifically rejected — per the same
+      doc, `00000` is the documented way to **disable** metering, so a tidy-up write
+      would silently kill the metering another control system on that receiver depends
+      on. The rule is neither direction, ever. `SAMPLE` parsing stays as a passive
+      fallback for exactly that case (someone else has metering on, the receiver pushes
+      to all connected clients) and remains the only source of Axient Digital's second
+      antenna level and native 0-5 quality, so the fold is field-wise rather than
+      one-source-wins. The dead-man timer, which previously rode on a
+      `GET 1 METER_RATE` heartbeat, now rides on the RF poll — but resets on *any*
+      well-formed frame, not on an RF reply specifically, so a charger or a family that
+      doesn't implement these properties isn't reconnect-looped forever.)_
+
+- [x] (2026-07-24) **X.19** Patch editor: scrolling + Output patch tab (04 §4.1, 05 §5.9)
+      _(Two defects found running `make dev`. (a) The patch grid had no `ScrollArea` at
+      all, so past ~20 channels the only way to reach the rest was to resize the window —
+      at the 128-channel ceiling it was unusable. Both tabs now scroll with
+      `auto_shrink([false, false])` so the grid fills the window rather than the window
+      having to fit the grid. (b) `capture.rs`'s output callback hardcoded
+      `frame[0] = l; frame[1] = r;` with everything beyond silenced, which pins local
+      monitoring to outputs 1-2 — precisely the pair already spoken for on the
+      interfaces this tool actually runs against (a hardware Dante card, or DVS).
+      New `mictrace_core::patch::OutputPatch` maps device output -> `MonitorBus::{Left,
+      Right}`, persisted on `Project` behind `#[serde(default)]` so existing projects
+      load and fall back to `stereo_front()` — outputs 1-2, exactly what the callback
+      used to do, so nothing changes sound until an operator touches it. Deliberately
+      **not** shaped like `Patch`: that type is exclusive on both sides, whereas fan-out
+      is the point here (one bus feeding a Dante pair *and* a headphone jack), so only
+      the output side is unique. UI is a tab pair in the patch editor rather than a
+      separate screen — input patching is per-show setup, output routing is per-venue,
+      and neither should make the other scroll. Re-routing is **live**: `OutputRouting`
+      is a pre-allocated `Vec<AtomicU8>` shared with the callback, which only indexes
+      and relaxed-loads (AGENTS.md's "the audio callback is sacred"), so the change
+      lands on the next block with no stream rebuild and no dropout — finding the right
+      Dante pair is trial-and-error best done while listening. Two callback-level
+      hazards carry tests rather than comments: a patch saved against a 64-output
+      interface opened on a 2-output one must not index past the frame, and re-routing a
+      bus must silence the output it left instead of feeding both.)_
+
+- [x] (2026-07-24) **X.20** Settings→Audio: Apply button for the active-channel limit (05 §5.9)
+      _(Found running `make dev`. The "Active input channels" slider only took effect at
+      the next `start_audio`, so checking your work meant a Stop/Start cycle — clunky, and
+      needlessly disruptive when audio is already running. `settings::show` now returns
+      `Option<u16>` (the resolved count, clamped to the selected device's ceiling here
+      where that ceiling is already known) and `app.rs` queues it through
+      `pending_channel_resize`, drained next `ui()` pass by
+      `apply_pending_channel_resize` — the same deferred-viewport convention as the
+      telemetry/network action queues, since the Settings viewport has no `&mut self`.
+      Apply does the same two steps `start_audio` does: resize, then
+      `Patch::ensure_default_mapping`. The backfill is not optional — a grown grid whose
+      new channels have no patch entry reads as permanent silence, which looks like a bug
+      rather than like "you haven't patched those yet".
+      **Also fixed a latent destructive bug this surfaced:** `resize_channels_for_device`
+      rebuilt the whole `Vec<ChannelEntry>` from `build_channel_entries`, discarding every
+      channel's name, actor, mic link and mic-check state. That was survivable while it
+      only ran once at audio start (and even then it silently wiped names on a device
+      change), but Apply makes resizing a repeated setup action, so losing the names you
+      just typed each time would have made the control unusable. It now truncates or
+      extends in place, preserving existing entries; three tests cover grow-preserves,
+      shrink-drops-only-the-tail, and focus clamping.)_

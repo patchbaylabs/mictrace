@@ -8,6 +8,7 @@ are plain serde structs, persisted as JSON in the `*.mictrace` project file.
 ```
 Project
  ├─ Patch            physical input → logical channel mapping
+ ├─ OutputPatch      monitor mix → physical device output routing
  ├─ Channel[≤128]
  │    ├─ id, index, name ("Lav 12"), color-inherit-from-group
  │    ├─ actor: ActorProfile?      (name, photo, role, notes ref)
@@ -32,6 +33,22 @@ logical channel 1 can be physical input 37. Unpatched device inputs are ignored;
 channels without a patch entry show "unpatched" and produce silence + no alerts.
 Editing the patch is safe live: rings are indexed by device input, the patch is applied
 at the engine-tick fan-out.
+
+### OutputPatch
+
+`Vec<OutputPatchEntry { device_output: u16, bus: Left | Right }>` — where the stereo
+monitor mix lands on the output device. Any output with no entry is driven to silence.
+
+Unlike `Patch`, this is exclusive on **one** side only: a physical output carries at
+most one signal, but a bus may feed as many outputs as the operator wants (a Dante pair
+plus a local headphone jack). Defaults to outputs 1-2, which is what the output callback
+hardcoded before this existed, so an upgraded project sounds unchanged.
+
+Editing is safe live and takes effect on the next audio callback block: the routing
+reaches the callback as a pre-allocated, lock-free table indexed by output number, sized
+at stream-build time from the device's real channel count. A patch saved against a
+64-output interface and opened on a 2-output one silently ignores the outputs that don't
+exist rather than routing past the end of the buffer.
 
 ### ActorProfile
 
@@ -111,8 +128,45 @@ v1 implementations:
 - **Sennheiser** (`sennheiser_ssc.rs`): SSC, JSON over UDP :45 (EW-DX, 6000 series).
 - **Mock** (`mock.rs`): scripted values for dev/demo mode.
 
+Every source is **read-only with respect to device state**: it may query and listen, but
+never writes a setting to a receiver, on any code path. Receivers are routinely house or
+rental gear the operator does not own, and any setting mictrace changed could be one
+another control system on the same rack depends on. Anything a source needs must be
+obtained by reading — polling if the protocol doesn't push it.
+
 Binding UI maps `ReceiverRef → ChannelId`. Unbound channels simply have no
 RF/battery/quality series or alerts.
+
+### 4.5.1 Source discovery
+
+Receiver sources may be found by scanning the network instead of typed in by hand
+(05 §5.9). Discovery is a **UI-time convenience that produces `TelemetrySourceConfig`
+entries** — it introduces no new persisted entity and no new wire message. Scan results
+live only in the Settings screen's transient state; nothing reaches the project file
+until the operator checks a device and confirms.
+
+Two mechanisms, both read-only with respect to device state — a scan never writes a
+setting to a receiver, per §4.5's invariant:
+
+- **Passive** (default, sends nothing): Shure devices announce themselves unprompted on
+  UDP multicast `239.255.254.253:8427` roughly every 4 s, carrying a stable device id,
+  device function, model/band string, and IP. Listening for one announce interval finds
+  every Shure device on the link.
+- **Active** (opt-in, off by default): a bounded-concurrency sweep of the selected
+  interface's subnet for TCP :2202 (Shure) and UDP :45 (Sennheiser), for gear the
+  multicast can't reach — a different VLAN, or a switch not forwarding the group. The
+  UI must state that this sends packets to every host on the show network before it runs.
+
+Either way, a candidate is **confirmed** by one read-only query on its own protocol
+(Shure: `< GET 0 ALL >`) to establish model, firmware, channel count, and per-channel
+names. Channel count is taken from that reply, never inferred from the announce alone.
+
+`source_id` for a discovered source is derived from the device's own stable hardware
+identity (Shure: its announce `cid`), **not** from `host:port` — an operator's DHCP
+lease change must not orphan every binding in the show file. Manually-added sources
+keep whatever `source_id` they were created with; ids are never rewritten in place.
+
+Scanning is server-mode only. It is not exposed over the client protocol in v1.
 
 ## 4.6 Persistence & sync rules
 
