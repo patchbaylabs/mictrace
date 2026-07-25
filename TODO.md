@@ -1,3 +1,4 @@
+
 # mictrace — Implementation Backlog
 
 Agent-executable task list derived from `spec/` (normative — when this file and the
@@ -3141,3 +3142,90 @@ consistent; snapshot round-trip; fusion + drift tests).
       just typed each time would have made the control unusable. It now truncates or
       extends in place, preserving existing entries; three tests cover grow-preserves,
       shrink-drops-only-the-tail, and focus clamping.)_
+
+- [x] (2026-07-25) **X.21** Diagnostics: bound `patched_input_xruns`/
+      `patched_input_occupancy_frac` (app.rs) by the engine's active
+      `channel_count`, not just the patch
+      \_(Same field show as X.8: `Patch::ensure_default_mapping` is grow-only
+      and `resize_channels_for_device` resizes the channel grid without
+      touching the patch, so whenever the active channel count *shrinks*
+      (Settings→Audio's Active Input Channels cap lowered, a device swap to
+      fewer inputs, or a show file carrying a larger patch than the current
+      device exposes), the patch retains entries for channels the engine's
+      `for ch in 0..channel_count` fan-out never asks for. Those device rings
+      are never drained, so they overflow continuously — the same "no
+      consumer" situation X.7's unpatched-input filtering already handles,
+      reached through a different path. Undetected, this pinned the
+      occupancy readout at 100% (`fold(0.0, f32::max)`) and inflated the
+      xrun counter to ~7x the physical per-ring ceiling for the session (the
+      same show X.8 cites). Both diagnostics functions now take
+      `channel_count` (threaded from `AudioSession`, the same value passed
+      to `engine_thread::spawn`) and additionally filter out any patch entry
+      whose `channel >= channel_count`. Patch-entry pruning on shrink was
+      considered and deliberately skipped — it would contradict
+      `ensure_default_mapping`'s existing "never resets a patch the operator
+      already hand-edited" invariant, discarding a deliberate mapping across
+      what might be a temporary device swap; the diagnostics bound above is
+      sufficient on its own since it stops the over-reporting without
+      touching persisted state.)\_
+
+- [x] (2026-07-25) **X.22** Diagnostics: input drift-correction counters + "Copy
+      diagnostics" (05 §5.1)
+      \_(Follow-on to X.8. A correction pass discards real captured audio — one
+      sample per 5 ms tick, uniformly across channels — so an operator asking
+      "was the engine re-centring when FD fired?" had nothing to point at, and
+      the ~27s a full-ring recovery takes is exactly the window where an FD
+      false positive would be easiest to misattribute. `InputDriftCompensator`
+      now counts passes, samples discarded (per channel — also exactly the
+      latency recovered) and the last pass's size; `engine_thread::DriftStats`
+      publishes those to Diagnostics as plain relaxed atomics, same shape as
+      `TickLoad`, because the tick thread runs at elevated priority
+      (`elevate_to_realtime`) and must not log, allocate or block to report
+      anything. The UI thread does the formatting, and edge-triggers one
+      `tracing` line per completed pass into the log ring.
+
+     `last_pass_end` is stamped on the engine-start sample clock — the one
+      alerts and the timeline share (`transport.rs`) — which is what makes a
+      pass *correlatable* against an alert rather than merely countable; a bare
+      counter would answer "did it happen" but not "was it then". Cleared by
+      Reset stats except `last_pass_end`, which is a timestamp someone may
+      still be working against rather than a running tally.
+
+     Also adds **Copy diagnostics**, since the realistic support path is a
+      tech on site pasting into a message rather than screenshotting a
+      scrolling panel — and a screenshot loses the log lines, which is where
+      the drift-pass history lives.
+
+     Fixes stale text X.8 invalidated: the occupancy readout's help line and
+      `patched_input_occupancy_frac`'s doc comment both still claimed nothing
+      re-centers the input ring and a backlog persists until the stream is
+      restarted.
+
+     **Known limit:** the panel shows only the *most recent* pass. Earlier
+      ones exist solely as log-ring lines, and that ring is 500 entries
+      drop-oldest (`core::diagnostics::RING_CAPACITY`), so on a long show with
+      a chatty log the early passes can age out before anyone clicks Copy
+      diagnostics. A small bounded pass history in `DriftStats` would fix it;
+      not built speculatively, since it's unknown whether more than one pass
+      per show is even typical.)\_
+
+- [ ] **X.23** Tick-loop scheduling deficit: catch up missed ticks instead of
+      forgiving them
+      \_(Split out of X.8, which fixed the *consequence* but not this. When a
+      tick overruns its deadline `engine_thread.rs`'s loop does `next_tick =
+      now`, discarding however much schedule it fell behind by, so ticks that
+      should have run are never made up and the samples they would have
+      drained stay in the ring. X.8's compensator now walks that backlog back
+      down, so it no longer becomes permanent latency — but those samples are
+      *discarded*, not recovered, and the audio the engine metered/recorded
+      over a stall has a gap either way.
+
+     Not urgent on the field evidence: the ~3h/38-channel show that motivated
+      X.8 ran at 1% tick load, and its backlog matched clock drift (15.8ppm)
+      rather than stall behaviour, so this path may be rare in practice.
+      Deliberately left alone rather than fixed blind — a naive catch-up loop
+      would run several ticks back-to-back to close the gap, which is exactly
+      the burst most likely to blow the 5ms budget on the already-loaded
+      machine that caused the overrun. Needs a bounded catch-up budget
+      (at most N extra blocks per tick) and a soak that actually produces
+      stalls to verify against, neither of which X.8 needed.)\_
