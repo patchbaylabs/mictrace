@@ -44,3 +44,4 @@ x509-parser = "0.18"
 mdns-sd = "0.20"
 opus = "0.3.1"
 if-addrs = "0.15"
+socket2 = { version = "0.6", features = ["all"] }  # "all" gates set_reuse_port

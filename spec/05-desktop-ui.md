@@ -212,9 +212,28 @@ listen-through + rights affirmation to include audio) — see
 - **Audio**: independent input and output device pickers (any pairing, e.g. Dante VSC
   in / headphone jack out); output choices are constrained to the input's sample rate,
   with mismatched devices shown greyed-out with the reason. Buffer size, measured
-  round-trip display, clock-slip counter.
-- **Patch editor**: two-column drag mapping (device inputs ↔ channels), bulk tools
-  ("map 1:1", "shift by N").
+  round-trip display, clock-slip counter. An **active input channels** limit ("all", or
+  the first N of the device's inputs) so unused interface/Dante inputs never get a
+  channel card or patch slot, and so can't trip a Silence alert — with an **Apply**
+  button that resizes the channel grid immediately. Applying must not require starting
+  or restarting audio: choosing the right count is trial-and-error against what the
+  grid actually looks like, and a resize must preserve every channel's name, actor,
+  mic link and mic-check state, since an operator will do it repeatedly while setting
+  up.
+- **Patch editor**: two tabs, **Input patch** and **Output patch**. Both scroll
+  independently of the window — at 128 channels, or on a 64-output Dante card, the
+  grid must never require resizing the window to reach the bottom of it.
+  - *Input patch*: two-column drag mapping (device inputs ↔ channels), bulk tools
+    ("map 1:1", "shift by N").
+  - *Output patch*: where the stereo monitor mix lands on the output device (04
+    §4.1). One row per physical output, each carrying monitor L, monitor R, or
+    silence, plus an "outputs 1-2" shortcut for the conventional pair. Enumerating
+    *outputs* rather than buses is what lets one bus feed several destinations — a
+    Dante pair to the booth and a local headphone jack at once — while keeping each
+    physical output unambiguous. Re-routing applies live, without restarting the
+    audio stream: on the interfaces this tool is used with (Dante cards, DVS)
+    outputs 1-2 are usually already spoken for, so finding the right pair is
+    trial-and-error an operator should be able to do while listening.
 - **Network**: server name, port, a "Listen on" interface picker (03 §3.1: an "All
   interfaces" toggle, on by default, that when unchecked reveals a checkbox per
   network interface — checking one or more restricts the QUIC server to binding just
@@ -231,7 +250,32 @@ listen-through + rights affirmation to include audio) — see
   time.
 - **Alerts**: per-kind alert sound (off / soft / loud — §5.8); global thresholds
   with per-group override matrix.
-- **Telemetry**: add/edit receiver sources (type, IP), binding table, live probe.
+- **Telemetry**: add/edit receiver sources (type, IP), binding table, live probe, and a
+  **Scan** sub-panel (04 §4.5.1) — server mode only, hidden in client mode.
+  - Interface picker (defaulting to the interface the server is bound to), a **Scan
+    network** button, and an off-by-default "Also probe this subnet" checkbox carrying
+    an explicit warning that it sends packets to every host on the show network.
+    Progress shows the current phase and a running found-count.
+  - Results table, one row per device: checkbox, name, model, IP, channel count,
+    firmware, and status (*New*, or *Already added* — pre-checked and disabled).
+    Non-receiver devices that answer the same protocol (e.g. networked chargers) are
+    listed in a separate collapsed group: addable for battery health, not bindable.
+  - Checking devices and pressing **Add selected** creates one telemetry source per
+    device and, per the assign mode, its bindings:
+    - **Name-match** (default) — bind each receiver channel to the logical channel its
+      own channel name resolves to; unresolvable or colliding names fall through to
+      unbound with a per-row warning rather than silently claiming a channel.
+    - **Sequential from N** — fill upward from an operator-chosen channel in
+      discovery order.
+    - **Leave unbound** — add sources only.
+  - Because a binding is exclusive on both sides, a bulk add that would displace
+    existing bindings must first show a confirmation summarizing what changes
+    ("adds 8 sources, re-binds 3 channels"). A device already configured at the same
+    host/port offers *replace* rather than adding a second source polling the same
+    receiver.
+  - A scan that receives nothing distinguishes "scanned, found nothing" from "no
+    packets received at all" — the latter is the signature of a missing OS
+    local-network permission, and says so.
 
 ## 5.10 egui implementation notes
 

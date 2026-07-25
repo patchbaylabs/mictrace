@@ -52,8 +52,10 @@ use tokio::time::MissedTickBehavior;
 use crate::net::registry::ClientRegistry;
 
 /// spec/04 §4.5: "1-4 Hz" telemetry polling — this module runs at the slow
-/// end of that range, matching `SlpConfig`/`SscConfig`'s own 500 ms
-/// defaults.
+/// end of that range. Note this is the *consumer* cadence: it snapshots
+/// whatever state a source already holds. Since X.18 `SlpConfig`'s own
+/// socket-level RF poll runs slower still (1000 ms), so an RF value can be
+/// repeated across two consecutive ticks here.
 pub const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 /// The live binding table, shared with whatever else resolves/edits it

@@ -103,9 +103,175 @@ impl Patch {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Output patch (spec/05 §5.9's Patch editor → Output tab)
+// ---------------------------------------------------------------------------
+
+/// Which side of the stereo monitor bus feeds a physical device output.
+///
+/// The monitor mix the engine produces is stereo (`[l, r]` per frame); this
+/// says where each side lands on the output device. Both sides may feed the
+/// same output (a mono feed), and one side may feed several outputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MonitorBus {
+    Left,
+    Right,
+}
+
+/// One routing: physical device output `device_output` carries `bus`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputPatchEntry {
+    pub device_output: u16,
+    pub bus: MonitorBus,
+}
+
+/// Where the monitor mix goes on the output device (spec/05 §5.9).
+///
+/// Exists because "the first two channels" is the wrong default on the
+/// interfaces this tool is actually used with: on a 64-channel Dante card or
+/// a DVS instance, outputs 1-2 are typically already spoken for, and an
+/// operator needs to pick the pair their headphone amp is actually fed from.
+/// Any output with no entry is driven to silence.
+///
+/// Deliberately *not* shaped like [`Patch`]: that one is exclusive on both
+/// sides (an input feeds one channel, a channel is fed by one input), whereas
+/// here fan-out is the point — the same bus can legitimately feed a Dante
+/// pair and a local headphone jack at once. Only `device_output` is unique,
+/// since one physical output can carry only one signal.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct OutputPatch {
+    entries: Vec<OutputPatchEntry>,
+}
+
+impl OutputPatch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The conventional stereo pair — output 1 left, output 2 right. What the
+    /// output callback hardcoded before this type existed, kept as the
+    /// default so an upgraded project sounds the same as it did.
+    pub fn stereo_front() -> Self {
+        let mut patch = Self::new();
+        patch.set(0, MonitorBus::Left);
+        patch.set(1, MonitorBus::Right);
+        patch
+    }
+
+    pub fn entries(&self) -> &[OutputPatchEntry] {
+        &self.entries
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// What this physical output carries, if anything.
+    pub fn bus_for_output(&self, device_output: u16) -> Option<MonitorBus> {
+        self.entries
+            .iter()
+            .find(|e| e.device_output == device_output)
+            .map(|e| e.bus)
+    }
+
+    /// Routes `bus` to `device_output`, replacing whatever that output
+    /// carried. Only the output side is exclusive — see the type's own doc.
+    pub fn set(&mut self, device_output: u16, bus: MonitorBus) {
+        self.entries.retain(|e| e.device_output != device_output);
+        self.entries.push(OutputPatchEntry { device_output, bus });
+        self.entries.sort_by_key(|e| e.device_output);
+    }
+
+    /// Silences `device_output`.
+    pub fn clear_output(&mut self, device_output: u16) {
+        self.entries.retain(|e| e.device_output != device_output);
+    }
+
+    /// A per-output routing table for `device_output_count` outputs, indexed
+    /// by output number — the shape an audio callback can read without
+    /// searching. Entries beyond the device's channel count are dropped: a
+    /// project saved against a 64-channel Dante card must not write past the
+    /// end of a 2-channel laptop output.
+    pub fn routing_table(&self, device_output_count: u16) -> Vec<Option<MonitorBus>> {
+        let mut table = vec![None; usize::from(device_output_count)];
+        for entry in &self.entries {
+            if let Some(slot) = table.get_mut(usize::from(entry.device_output)) {
+                *slot = Some(entry.bus);
+            }
+        }
+        table
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stereo_front_matches_the_pre_output_patch_hardcoding() {
+        let patch = OutputPatch::stereo_front();
+        assert_eq!(patch.bus_for_output(0), Some(MonitorBus::Left));
+        assert_eq!(patch.bus_for_output(1), Some(MonitorBus::Right));
+        assert_eq!(patch.bus_for_output(2), None, "everything else is silent");
+    }
+
+    #[test]
+    fn an_output_carries_one_bus_but_a_bus_may_fan_out() {
+        let mut patch = OutputPatch::new();
+        patch.set(32, MonitorBus::Left);
+        patch.set(33, MonitorBus::Right);
+        // Same bus to a second pair — a headphone amp alongside a Dante feed.
+        patch.set(0, MonitorBus::Left);
+        patch.set(1, MonitorBus::Right);
+        assert_eq!(patch.entries().len(), 4);
+
+        // Re-routing one output replaces it rather than stacking.
+        patch.set(32, MonitorBus::Right);
+        assert_eq!(patch.bus_for_output(32), Some(MonitorBus::Right));
+        assert_eq!(patch.entries().len(), 4);
+    }
+
+    #[test]
+    fn clearing_an_output_silences_only_that_one() {
+        let mut patch = OutputPatch::stereo_front();
+        patch.clear_output(0);
+        assert_eq!(patch.bus_for_output(0), None);
+        assert_eq!(patch.bus_for_output(1), Some(MonitorBus::Right));
+    }
+
+    /// The guard that matters: a project saved against a 64-channel Dante
+    /// card, opened on a 2-channel laptop, must not route past the end of the
+    /// device's actual output buffer.
+    #[test]
+    fn routing_table_drops_outputs_the_device_does_not_have() {
+        let mut patch = OutputPatch::new();
+        patch.set(0, MonitorBus::Left);
+        patch.set(48, MonitorBus::Right);
+        let table = patch.routing_table(2);
+        assert_eq!(table.len(), 2);
+        assert_eq!(table[0], Some(MonitorBus::Left));
+        assert_eq!(table[1], None, "output 48 does not exist here");
+    }
+
+    #[test]
+    fn routing_table_is_indexed_by_output_number() {
+        let table = OutputPatch::stereo_front().routing_table(4);
+        assert_eq!(
+            table,
+            vec![Some(MonitorBus::Left), Some(MonitorBus::Right), None, None]
+        );
+    }
+
+    #[test]
+    fn output_patch_serde_round_trips() {
+        let mut patch = OutputPatch::new();
+        patch.set(33, MonitorBus::Right);
+        let json = serde_json::to_string(&patch).expect("serialize");
+        assert_eq!(
+            serde_json::from_str::<OutputPatch>(&json).expect("deserialize"),
+            patch
+        );
+    }
 
     #[test]
     fn unpatched_channel_and_input_are_none() {

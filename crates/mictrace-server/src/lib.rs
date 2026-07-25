@@ -10,6 +10,7 @@ pub mod engine_thread;
 pub mod latency;
 pub mod memory;
 pub mod net;
+pub mod telemetry_discovery;
 
 pub fn crate_name() -> &'static str {
     env!("CARGO_PKG_NAME")
