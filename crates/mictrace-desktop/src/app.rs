@@ -1214,6 +1214,12 @@ pub struct MictraceApp {
     output_patch: Arc<Mutex<OutputPatch>>,
     /// Which patch-editor tab is showing.
     patch_tab: Arc<Mutex<patch_editor::PatchTab>>,
+    /// Settings→Audio's "Active input channels" **Apply** click, as a channel
+    /// count to resize the grid to (spec/05 §5.9). Queued from the Settings
+    /// deferred viewport, which has no `&mut self`, and drained on the next
+    /// `ui()` pass by `apply_pending_channel_resize` — the same convention as
+    /// `pending_telemetry_actions`.
+    pending_channel_resize: Arc<Mutex<Option<u16>>>,
     /// Configured wireless-receiver telemetry sources (spec/04 §4.5/§4.6,
     /// TODO M5.4) — project-persisted, same `Arc<Mutex<>>`-shared-with-
     /// deferred-viewport shape as `channels`/`patch`. Mutated only through
@@ -1785,10 +1791,27 @@ fn resize_channels_for_device(
     focused_index: &mut usize,
     device_channel_count: u16,
 ) {
-    if device_channel_count as usize != channels.len() {
-        *channels = build_channel_entries(device_channel_count);
-        *focused_index = (*focused_index).min(channels.len() - 1);
+    let target = usize::from(device_channel_count);
+    if target == channels.len() {
+        return;
     }
+    // Grow/shrink in place rather than rebuilding the list. Rebuilding threw
+    // away every channel's name, actor, mic link and mic-check state, which
+    // was survivable when this only ran once at audio start but is not: the
+    // Active-Input-Channels Apply button (spec/05 §5.9) makes resizing a thing
+    // an operator does repeatedly while setting up, and losing the names they
+    // just typed each time would make the control unusable.
+    if target < channels.len() {
+        channels.truncate(target);
+    } else {
+        let existing = channels.len();
+        channels.extend(
+            build_channel_entries(device_channel_count)
+                .into_iter()
+                .skip(existing),
+        );
+    }
+    *focused_index = (*focused_index).min(channels.len().saturating_sub(1));
 }
 
 /// Applies Settings→Audio's "Active input channels" cap (`AudioSettings::
@@ -2307,6 +2330,7 @@ impl MictraceApp {
         Self {
             output_patch: Arc::new(Mutex::new(OutputPatch::stereo_front())),
             patch_tab: Arc::new(Mutex::new(patch_editor::PatchTab::default())),
+            pending_channel_resize: Arc::new(Mutex::new(None)),
             devices,
             log_ring,
             replay_window_secs: options.replay_window_secs,
@@ -6528,6 +6552,36 @@ impl MictraceApp {
     /// remote client's identical `Command` (`dispatch_set_receiver_binding`'s
     /// own doc comment). Same unconditional-every-frame-regardless-of-queue-
     /// or-window-state shape as `apply_pending_network_actions`.
+    /// Resizes the channel grid to a count Settings→Audio's **Apply** button
+    /// asked for, without waiting for the next audio start.
+    ///
+    /// Deliberately does the same two steps `start_audio` does — resize, then
+    /// backfill the patch — because a grown grid whose new channels have no
+    /// patch entry reads as permanent silence, which looks like a bug rather
+    /// than like "you have not patched those yet". Clamped to
+    /// `MAX_CHANNEL_COUNT` here as well as in Settings, since this is the path
+    /// that actually allocates.
+    fn apply_pending_channel_resize(&mut self) {
+        let Some(count) = self
+            .pending_channel_resize
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        else {
+            return;
+        };
+        let count = count.clamp(1, MAX_CHANNEL_COUNT);
+        {
+            let mut channels = self.channels.lock().unwrap_or_else(|p| p.into_inner());
+            resize_channels_for_device(&mut channels, &mut self.focused_index, count);
+        }
+        self.patch
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .ensure_default_mapping(count);
+        tracing::info!(channels = count, "resized channel grid from Settings→Audio");
+    }
+
     fn apply_pending_telemetry_actions(&mut self) {
         let actions: Vec<TelemetryAction> = std::mem::take(
             &mut *self
@@ -9440,6 +9494,9 @@ impl MictraceApp {
         // Settings→Telemetry's add/edit/remove-source and set-binding
         // clicks (see `pending_telemetry_actions`'s doc comment).
         self.apply_pending_telemetry_actions();
+        // Settings→Audio's "Active input channels" Apply click (see
+        // `pending_channel_resize`'s doc comment).
+        self.apply_pending_channel_resize();
         // The Connect window's Connect/SubmitPairingCode/Disconnect clicks
         // (see `pending_connect_actions`'s doc comment).
         self.apply_pending_connect_actions();
@@ -10138,6 +10195,7 @@ impl MictraceApp {
             let telemetry_probe = self.telemetry_now.clone();
             let telemetry_source_form = self.telemetry_source_form.clone();
             let telemetry_scan_panel = self.telemetry_scan_panel.clone();
+            let pending_channel_resize = self.pending_channel_resize.clone();
             // Scanning enumerates this machine's NICs and talks straight to
             // receivers, so it's meaningless from a remote client (spec/04
             // §4.5.1) — hidden in client mode, per the M5.8 precedent.
@@ -10190,7 +10248,18 @@ impl MictraceApp {
                                 ui.separator();
                                 let mut guard =
                                     audio_settings.lock().unwrap_or_else(|p| p.into_inner());
-                                settings::show(ui, &devices, &mut guard, audio_running);
+                                if let Some(count) =
+                                    settings::show(ui, &devices, &mut guard, audio_running)
+                                {
+                                    *pending_channel_resize
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner()) = Some(count);
+                                    // Applied next `ui()` pass
+                                    // (`apply_pending_channel_resize`), same
+                                    // convention as the other deferred-viewport
+                                    // clicks queued here.
+                                    ctx.request_repaint_of(egui::ViewportId::ROOT);
+                                }
                                 ui.separator();
                                 let mut sound_guard = alert_sound_settings
                                     .lock()
@@ -11676,6 +11745,42 @@ mod tests {
         assert!(
             !wav.exists(),
             "must not write a partial/silence file on rejection"
+        );
+    }
+
+    /// The Apply button makes resizing something an operator does repeatedly
+    /// while setting up, so a resize must not throw away the names, actors or
+    /// mic links they just entered. Growing previously rebuilt the whole list.
+    #[test]
+    fn resize_channels_for_device_preserves_existing_channels_when_growing() {
+        let mut channels = build_channel_entries(4);
+        channels[0].name = "Anna".to_string();
+        channels[2].name = "Lead Vox".to_string();
+        let mut focused_index = 1;
+
+        resize_channels_for_device(&mut channels, &mut focused_index, 16);
+
+        assert_eq!(channels.len(), 16);
+        assert_eq!(channels[0].name, "Anna", "operator's name survived");
+        assert_eq!(channels[2].name, "Lead Vox");
+        assert_eq!(channels[4].name, "Ch 5", "new channels get default names");
+        assert_eq!(channels[15].id, 15, "ids stay contiguous and 0-based");
+        assert_eq!(focused_index, 1, "focus is untouched when the grid grows");
+    }
+
+    #[test]
+    fn resize_channels_for_device_shrinking_drops_only_the_tail() {
+        let mut channels = build_channel_entries(16);
+        channels[1].name = "Anna".to_string();
+        let mut focused_index = 12;
+
+        resize_channels_for_device(&mut channels, &mut focused_index, 4);
+
+        assert_eq!(channels.len(), 4);
+        assert_eq!(channels[1].name, "Anna");
+        assert_eq!(
+            focused_index, 3,
+            "focus is pulled back inside the smaller grid"
         );
     }
 
