@@ -231,7 +231,32 @@ listen-through + rights affirmation to include audio) — see
   time.
 - **Alerts**: per-kind alert sound (off / soft / loud — §5.8); global thresholds
   with per-group override matrix.
-- **Telemetry**: add/edit receiver sources (type, IP), binding table, live probe.
+- **Telemetry**: add/edit receiver sources (type, IP), binding table, live probe, and a
+  **Scan** sub-panel (04 §4.5.1) — server mode only, hidden in client mode.
+  - Interface picker (defaulting to the interface the server is bound to), a **Scan
+    network** button, and an off-by-default "Also probe this subnet" checkbox carrying
+    an explicit warning that it sends packets to every host on the show network.
+    Progress shows the current phase and a running found-count.
+  - Results table, one row per device: checkbox, name, model, IP, channel count,
+    firmware, and status (*New*, or *Already added* — pre-checked and disabled).
+    Non-receiver devices that answer the same protocol (e.g. networked chargers) are
+    listed in a separate collapsed group: addable for battery health, not bindable.
+  - Checking devices and pressing **Add selected** creates one telemetry source per
+    device and, per the assign mode, its bindings:
+    - **Name-match** (default) — bind each receiver channel to the logical channel its
+      own channel name resolves to; unresolvable or colliding names fall through to
+      unbound with a per-row warning rather than silently claiming a channel.
+    - **Sequential from N** — fill upward from an operator-chosen channel in
+      discovery order.
+    - **Leave unbound** — add sources only.
+  - Because a binding is exclusive on both sides, a bulk add that would displace
+    existing bindings must first show a confirmation summarizing what changes
+    ("adds 8 sources, re-binds 3 channels"). A device already configured at the same
+    host/port offers *replace* rather than adding a second source polling the same
+    receiver.
+  - A scan that receives nothing distinguishes "scanned, found nothing" from "no
+    packets received at all" — the latter is the signature of a missing OS
+    local-network permission, and says so.
 
 ## 5.10 egui implementation notes
 
