@@ -712,8 +712,29 @@ fn apply_ack_alert(
 /// `channels`, returning the updated channel's wire snapshot for
 /// broadcasting. `None` when neither `name` nor `actor` is set (nothing to
 /// apply) or the channel id is unknown.
+///
+/// ## Why an actor edit writes to the library (TODO X.24)
+///
+/// The command's `ChannelPatch::actor` is a whole-value `ActorProfileEntry`
+/// — it predates the library and is still exactly what a *client* sends
+/// (spec/05 §5.11 keeps the Actor Library window itself server-mode-only,
+/// so a connected client's own "Edit actor…" modal remains its only way to
+/// touch an actor, and that path stayed unchanged rather than growing new
+/// wire messages). Landing it means **upserting the linked library entry**:
+///
+/// - `Some(Some(profile))` on a channel that already has an `actor_link`
+///   overwrites that entry's profile in place — so the edit follows the
+///   person, reaching every channel they're on, which is the whole point of
+///   holding each actor once;
+/// - `Some(Some(profile))` on an *unlinked* channel adds a new library
+///   entry and links it;
+/// - `Some(None)` clears the channel's link but deliberately **leaves the
+///   library entry alone**: "this channel has nobody on it" is not "delete
+///   this person from the show". Removing an actor outright is the Actor
+///   Library window's own explicit action (`Project::remove_actor`).
 fn apply_edit_channel(
     channels: &mut [ChannelEntry],
+    library: &mut mictrace_core::actor::ActorLibrary,
     channel: mictrace_proto::ChannelId,
     patch: mictrace_proto::ChannelPatch,
 ) -> Option<mictrace_proto::ChannelSnapshot> {
@@ -725,11 +746,22 @@ fn apply_edit_channel(
         entry.name = name;
     }
     if let Some(actor) = patch.actor {
-        entry.actor = actor
+        match actor
             .as_ref()
-            .map(mictrace_core::wire::actor_profile_from_proto);
+            .map(mictrace_core::wire::actor_profile_from_proto)
+        {
+            Some(profile) => match entry.actor_link.and_then(|id| library.get_mut(id)) {
+                Some(existing) => existing.profile = profile,
+                None => entry.actor_link = Some(library.add(profile)),
+            },
+            None => entry.actor_link = None,
+        }
     }
-    Some(mictrace_core::wire::channel_snapshot(entry))
+    let resolved = library.profile_for(entry.actor_link).cloned();
+    Some(mictrace_core::wire::channel_snapshot(
+        entry,
+        resolved.as_ref(),
+    ))
 }
 
 /// Wall-clock `HH:MM:SS` for spec/04 §4.2's "Mic check complete 18/18 —
@@ -1460,6 +1492,15 @@ pub struct MictraceApp {
     /// actually runs, all covered by this module's own unit tests plus
     /// `mictrace_core::mic_inventory`'s.
     mic_inventory: Arc<Mutex<MicInventory>>,
+    /// The show's cast (spec/04 §4.1's `ActorLibrary`, spec/05 §5.11, TODO
+    /// X.24) — project-persisted, same `Arc<Mutex<>>`-shared-with-a-
+    /// deferred-viewport shape as `mic_inventory`/`groups`, since the Actor
+    /// Library window is itself a deferred viewport. Every channel's actor
+    /// is a `ChannelEntry::actor_link` into this, resolved for display by
+    /// `ActorLibrary::profile_for` and resolved *before* going on the wire
+    /// (`mictrace_core::wire::channel_snapshot`) — the library itself is
+    /// server-mode-only project state and never rides the network.
+    actor_library: Arc<Mutex<mictrace_core::actor::ActorLibrary>>,
     /// Notebook entries (spec/04 §4.1, spec/05 §5.7, TODO M5.11) —
     /// project-persisted, same `Arc<Mutex<>>`-shared-with-a-future-viewport
     /// shape as `mic_inventory`/`groups`. Mutated through `dispatch_command`'s
@@ -1985,7 +2026,8 @@ fn build_channel_entries(count: u16) -> Vec<ChannelEntry> {
             name: format!("Ch {}", i + 1),
             mic_link: None,
             mic_check: Default::default(),
-            actor: None,
+            actor_link: None,
+            legacy_actor: None,
         })
         .collect()
 }
@@ -2456,6 +2498,7 @@ impl MictraceApp {
         let mut telemetry_sources = Vec::new();
         let mut bindings = BindingTable::default();
         let mut mic_inventory = MicInventory::default();
+        let mut actor_library = mictrace_core::actor::ActorLibrary::default();
         let mut notebook = mictrace_core::notebook::Notebook::default();
         let mut groups: Vec<Group> = Vec::new();
         let mut snapshots: Vec<Snapshot> = Vec::new();
@@ -2479,6 +2522,7 @@ impl MictraceApp {
                         telemetry_sources = show.project.telemetry_sources;
                         bindings = show.project.bindings;
                         mic_inventory = show.project.mic_inventory;
+                        actor_library = show.project.actor_library;
                         notebook = show.project.notebook;
                         groups = show.project.groups;
                         snapshots = show.project.snapshots;
@@ -2587,6 +2631,7 @@ impl MictraceApp {
             telemetry_sources: Arc::new(Mutex::new(telemetry_sources)),
             bindings: Arc::new(Mutex::new(bindings)),
             mic_inventory: Arc::new(Mutex::new(mic_inventory)),
+            actor_library: Arc::new(Mutex::new(actor_library)),
             notebook: Arc::new(Mutex::new(notebook)),
             groups: Arc::new(Mutex::new(groups)),
             snapshots: Arc::new(Mutex::new(snapshots)),
@@ -2683,6 +2728,11 @@ impl MictraceApp {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .clone(),
+                actor_library: self
+                    .actor_library
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone(),
                 notebook: self
                     .notebook
                     .lock()
@@ -2771,6 +2821,7 @@ impl MictraceApp {
             .unwrap_or_else(|p| p.into_inner()) = show.project.telemetry_sources;
         *self.bindings.lock().unwrap_or_else(|p| p.into_inner()) = show.project.bindings;
         *self.mic_inventory.lock().unwrap_or_else(|p| p.into_inner()) = show.project.mic_inventory;
+        *self.actor_library.lock().unwrap_or_else(|p| p.into_inner()) = show.project.actor_library;
         *self.notebook.lock().unwrap_or_else(|p| p.into_inner()) = show.project.notebook;
         *self.groups.lock().unwrap_or_else(|p| p.into_inner()) = show.project.groups;
         *self.snapshots.lock().unwrap_or_else(|p| p.into_inner()) = show.project.snapshots;
@@ -2838,6 +2889,8 @@ impl MictraceApp {
             .unwrap_or_else(|p| p.into_inner()) = Vec::new();
         *self.bindings.lock().unwrap_or_else(|p| p.into_inner()) = BindingTable::default();
         *self.mic_inventory.lock().unwrap_or_else(|p| p.into_inner()) = MicInventory::default();
+        *self.actor_library.lock().unwrap_or_else(|p| p.into_inner()) =
+            mictrace_core::actor::ActorLibrary::default();
         *self.notebook.lock().unwrap_or_else(|p| p.into_inner()) =
             mictrace_core::notebook::Notebook::default();
         *self.groups.lock().unwrap_or_else(|p| p.into_inner()) = Vec::new();
@@ -4180,7 +4233,8 @@ impl MictraceApp {
     ) {
         let updated = {
             let mut channels = self.channels.lock().unwrap_or_else(|p| p.into_inner());
-            apply_edit_channel(&mut channels, channel, patch)
+            let mut library = self.actor_library.lock().unwrap_or_else(|p| p.into_inner());
+            apply_edit_channel(&mut channels, &mut library, channel, patch)
         };
         match updated {
             Some(snapshot) => {
@@ -4224,12 +4278,28 @@ impl MictraceApp {
             .unwrap_or(0);
         let (delta, complete_note) = {
             let mut channels = self.channels.lock().unwrap_or_else(|p| p.into_inner());
+            // Resolved *before* the mutable borrow, and cloned out of the
+            // library guard, so the broadcast snapshot keeps this channel's
+            // actor instead of blanking it on every client's card
+            // (`apply_set_mic_check`'s `bound_actor` doc comment).
+            let bound_actor = self
+                .actor_library
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .profile_for(
+                    channels
+                        .iter()
+                        .find(|c| c.id == channel)
+                        .and_then(|c| c.actor_link),
+                )
+                .cloned();
             let delta = mictrace_server::net::mic_check_commands::apply_set_mic_check(
                 &mut channels,
                 channel,
                 &state,
                 &actor,
                 at,
+                bound_actor.as_ref(),
             );
             let progress =
                 mictrace_core::mic_check::progress(channels.iter().map(|c| &c.mic_check));
@@ -4749,6 +4819,7 @@ impl MictraceApp {
             .find(|g| g.id == snapshot.group)
             .map(|g| g.name.clone())
             .unwrap_or_default();
+        let library_guard = self.actor_library.lock().unwrap_or_else(|p| p.into_inner());
         for change in &changes {
             // `ChannelUpdated` carries the whole channel snapshot, so one
             // delta covers a name restore and/or a mic-check reset (spec/04
@@ -4759,7 +4830,10 @@ impl MictraceApp {
                     broadcast_delta_via_network(
                         session.network.as_ref(),
                         mictrace_proto::DeltaPayload::ChannelUpdated(
-                            mictrace_core::wire::channel_snapshot(entry),
+                            mictrace_core::wire::channel_snapshot(
+                                entry,
+                                library_guard.profile_for(entry.actor_link),
+                            ),
                         ),
                     );
                 }
@@ -4776,6 +4850,7 @@ impl MictraceApp {
         // the end of scope otherwise.
         drop(groups_guard);
         drop(channels_guard);
+        drop(library_guard);
         // Real auto Notebook entry (spec/04 §4.4, TODO M5.11).
         self.add_auto_note(note, mictrace_core::notebook::NoteTarget::Show, None);
     }
@@ -5064,6 +5139,10 @@ impl MictraceApp {
         // sites read/write, so a fresh client's `Welcome.snapshot` and every
         // periodic `StateHash` both reflect the actual notebook contents.
         let notebook_guard = self.notebook.lock().unwrap_or_else(|p| p.into_inner());
+        // The library never rides the wire; it's here purely to resolve each
+        // channel's `actor_link` into the profile the snapshot carries
+        // (`wire::channel_snapshot`'s own doc comment, TODO X.24).
+        let actor_library_guard = self.actor_library.lock().unwrap_or_else(|p| p.into_inner());
         let snapshot = mictrace_core::wire::build_state_snapshot(
             &channels_guard,
             &patch_guard,
@@ -5073,6 +5152,7 @@ impl MictraceApp {
             &bindings_guard,
             &groups_guard,
             notebook_guard.entries(),
+            &actor_library_guard,
         );
         drop(channels_guard);
         drop(patch_guard);
@@ -5080,6 +5160,7 @@ impl MictraceApp {
         drop(bindings_guard);
         drop(groups_guard);
         drop(notebook_guard);
+        drop(actor_library_guard);
         network.latest_snapshot().publish(snapshot.clone());
 
         let now = Instant::now();
@@ -5497,12 +5578,18 @@ impl MictraceApp {
                 .and_then(|c| c.actor)
                 .map(|a| mictrace_core::wire::actor_profile_from_proto(&a))
         } else {
-            self.channels
+            let link = self
+                .channels
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .iter()
                 .find(|c| c.id == channel)
-                .and_then(|c| c.actor.clone())
+                .and_then(|c| c.actor_link);
+            self.actor_library
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .profile_for(link)
+                .cloned()
         };
         self.actor_edit_form = match actor {
             Some(actor) => ActorEditForm {
@@ -6238,12 +6325,18 @@ impl MictraceApp {
                 .get(mic_id)
                 .map(|asset| asset.kind.clone())
         });
+        // Resolved through the library (TODO X.24) — the actor name still
+        // has to reach the sanitizer, since scrubbing a performer's name out
+        // of an exported fixture is exactly what `sanitize_mic` is for.
+        let actor_name = self
+            .actor_library
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .profile_for(entry.as_ref().and_then(|c| c.actor_link))
+            .map(|a| a.name.clone());
         mictrace_core::mtfixture::sanitize_mic(&mictrace_core::mtfixture::ChannelContext {
             channel_name: entry.as_ref().map_or("", |c| c.name.as_str()),
-            actor_name: entry
-                .as_ref()
-                .and_then(|c| c.actor.as_ref())
-                .map(|a| a.name.as_str()),
+            actor_name: actor_name.as_deref(),
             note_text: None,
             mic_model: mic_model.as_deref(),
         })
@@ -9899,6 +9992,7 @@ impl MictraceApp {
             let cards = {
                 let channels_guard = self.channels.lock().unwrap_or_else(|p| p.into_inner());
                 let groups_guard = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+                let library_guard = self.actor_library.lock().unwrap_or_else(|p| p.into_inner());
                 build_channel_cards(
                     &channels_guard,
                     &meters,
@@ -9906,6 +10000,7 @@ impl MictraceApp {
                     &alert_tints,
                     &self.telemetry_now,
                     &groups_guard,
+                    &library_guard,
                 )
             };
             (alert_badge, cards)
@@ -11484,6 +11579,7 @@ mod tests {
             &HashMap::new(),
             &[],
             &[],
+            &mictrace_core::actor::ActorLibrary::default(),
         );
         let mut card = cards.remove(0);
         // A telemetry-less card paints "—" placeholders in the RF/battery
@@ -12622,18 +12718,21 @@ mod tests {
                 name: "Ch 1".into(),
                 mic_link: None,
                 mic_check: Default::default(),
-                actor: None,
+                actor_link: None,
+                legacy_actor: None,
             },
             ChannelEntry {
                 id: 2,
                 name: "Ch 2".into(),
                 mic_link: None,
                 mic_check: Default::default(),
-                actor: None,
+                actor_link: None,
+                legacy_actor: None,
             },
         ];
         let snapshot = apply_edit_channel(
             &mut channels,
+            &mut Default::default(),
             2,
             mictrace_proto::ChannelPatch::new(Some("Lav 12".into())),
         )
@@ -12651,10 +12750,12 @@ mod tests {
             name: "Ch 1".into(),
             mic_link: None,
             mic_check: Default::default(),
-            actor: None,
+            actor_link: None,
+            legacy_actor: None,
         }];
         assert!(apply_edit_channel(
             &mut channels,
+            &mut Default::default(),
             99,
             mictrace_proto::ChannelPatch::new(Some("New name".into())),
         )
@@ -12668,12 +12769,125 @@ mod tests {
             name: "Ch 1".into(),
             mic_link: None,
             mic_check: Default::default(),
-            actor: None,
+            actor_link: None,
+            legacy_actor: None,
         }];
-        assert!(
-            apply_edit_channel(&mut channels, 1, mictrace_proto::ChannelPatch::new(None)).is_none()
-        );
+        assert!(apply_edit_channel(
+            &mut channels,
+            &mut Default::default(),
+            1,
+            mictrace_proto::ChannelPatch::new(None)
+        )
+        .is_none());
         assert_eq!(channels[0].name, "Ch 1");
+    }
+
+    /// A client's `EditChannel` actor edit lands in the **library** (TODO
+    /// X.24), linking the channel to a freshly created entry — this is the
+    /// path that keeps client-mode "Edit actor…" working with no new wire
+    /// messages (`apply_edit_channel`'s own doc comment).
+    #[test]
+    fn apply_edit_channel_adds_a_library_entry_for_an_unlinked_channels_actor() {
+        let mut channels = vec![ChannelEntry {
+            id: 1,
+            name: "Ch 1".into(),
+            ..Default::default()
+        }];
+        let mut library = mictrace_core::actor::ActorLibrary::default();
+
+        let snapshot = apply_edit_channel(
+            &mut channels,
+            &mut library,
+            1,
+            mictrace_proto::ChannelPatch::new(None).with_actor(Some(
+                mictrace_proto::ActorProfileEntry::new(
+                    "Anna".into(),
+                    "Lead".into(),
+                    Some("she/her".into()),
+                    None,
+                ),
+            )),
+        )
+        .expect("known channel");
+
+        assert_eq!(library.actors.len(), 1);
+        assert_eq!(channels[0].actor_link, Some(0));
+        assert_eq!(library.actors[0].profile.name, "Anna");
+        assert_eq!(
+            snapshot.actor.as_ref().map(|a| a.name.as_str()),
+            Some("Anna")
+        );
+    }
+
+    /// Editing an *already linked* channel's actor overwrites that library
+    /// entry in place rather than adding a second one — so the edit follows
+    /// the person to every channel they're on.
+    #[test]
+    fn apply_edit_channel_overwrites_the_linked_actor_across_every_channel() {
+        let mut library = mictrace_core::actor::ActorLibrary::default();
+        let anna = library.add(mictrace_core::actor::ActorProfile::new("Anna", "Lead"));
+        let mut channels = vec![
+            ChannelEntry {
+                id: 1,
+                actor_link: Some(anna),
+                ..Default::default()
+            },
+            ChannelEntry {
+                id: 2,
+                actor_link: Some(anna),
+                ..Default::default()
+            },
+        ];
+
+        apply_edit_channel(
+            &mut channels,
+            &mut library,
+            1,
+            mictrace_proto::ChannelPatch::new(None).with_actor(Some(
+                mictrace_proto::ActorProfileEntry::new(
+                    "Anna Reyes".into(),
+                    "Lead".into(),
+                    None,
+                    None,
+                ),
+            )),
+        )
+        .expect("known channel");
+
+        assert_eq!(library.actors.len(), 1, "must not fork a second copy");
+        assert_eq!(library.actors[0].profile.name, "Anna Reyes");
+        assert_eq!(channels[0].actor_link, Some(anna));
+        assert_eq!(
+            channels[1].actor_link,
+            Some(anna),
+            "the other channel this actor is on must still resolve to them"
+        );
+    }
+
+    /// Clearing a channel's actor unbinds the channel but leaves the person
+    /// in the library — "nobody is on this channel" is not "delete this
+    /// performer from the show" (`apply_edit_channel`'s doc comment).
+    #[test]
+    fn apply_edit_channel_clearing_an_actor_unlinks_without_deleting_them() {
+        let mut library = mictrace_core::actor::ActorLibrary::default();
+        let anna = library.add(mictrace_core::actor::ActorProfile::new("Anna", "Lead"));
+        let mut channels = vec![ChannelEntry {
+            id: 1,
+            actor_link: Some(anna),
+            ..Default::default()
+        }];
+
+        let snapshot = apply_edit_channel(
+            &mut channels,
+            &mut library,
+            1,
+            mictrace_proto::ChannelPatch::new(None).with_actor(None),
+        )
+        .expect("known channel");
+
+        assert_eq!(channels[0].actor_link, None);
+        assert_eq!(library.actors.len(), 1, "the actor stays in the cast");
+        assert_eq!(snapshot.actor, None);
     }
 
     #[test]
@@ -12775,7 +12989,8 @@ mod tests {
             name: "Lav 12".into(),
             mic_link: None,
             mic_check: Default::default(),
-            actor: None,
+            actor_link: None,
+            legacy_actor: None,
         }];
         let mut inventory = MicInventory::default();
         let id = inventory.add("H-14", "DPA 4061");
@@ -12796,7 +13011,8 @@ mod tests {
             name: "Lav 12".into(),
             mic_link: Some(id),
             mic_check: Default::default(),
-            actor: None,
+            actor_link: None,
+            legacy_actor: None,
         }];
 
         let note = apply_mic_link_action(&mut channels, &mut inventory, 1, MicLinkAction::Unlink)
@@ -12813,7 +13029,8 @@ mod tests {
             name: "Lav 12".into(),
             mic_link: None,
             mic_check: Default::default(),
-            actor: None,
+            actor_link: None,
+            legacy_actor: None,
         }];
         let mut inventory = MicInventory::default();
 
@@ -12846,7 +13063,8 @@ mod tests {
             name: "Lav 12".into(),
             mic_link: Some(old_id),
             mic_check: Default::default(),
-            actor: None,
+            actor_link: None,
+            legacy_actor: None,
         }];
 
         let note = apply_mic_link_action(

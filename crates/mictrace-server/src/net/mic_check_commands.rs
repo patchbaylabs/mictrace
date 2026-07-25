@@ -46,12 +46,21 @@ use mictrace_proto::{ChannelId, DeltaPayload, MicCheckResetScope};
 /// an explicit mutation shouldn't apply a state the sender didn't mean.
 /// `actor`/`at` re-stamp `Checked`'s `by`/`at` server-side — this module's
 /// doc comment.
+///
+/// `bound_actor` is this channel's already-resolved `ActorProfile` (TODO
+/// X.24) — `wire::channel_snapshot` needs it to fill the broadcast
+/// snapshot's actor field, and the `ActorLibrary` it comes from is
+/// project-only state this module has no handle on. Passing `None` here
+/// would silently blank the actor on every connected client's card the
+/// moment anyone marked a mic check, so the caller resolves it
+/// (`ActorLibrary::profile_for(entry.actor_link)`) and hands it in.
 pub fn apply_set_mic_check(
     channels: &mut [ChannelEntry],
     channel: ChannelId,
     state: &mictrace_proto::CheckState,
     actor: &str,
     at: u64,
+    bound_actor: Option<&mictrace_core::actor::ActorProfile>,
 ) -> Option<DeltaPayload> {
     let entry = channels.iter_mut().find(|c| c.id == channel)?;
     entry.mic_check = match state {
@@ -65,7 +74,10 @@ pub fn apply_set_mic_check(
         // build predates is skipped outright rather than guessed at.
         _ => return None,
     };
-    Some(DeltaPayload::ChannelUpdated(wire::channel_snapshot(entry)))
+    Some(DeltaPayload::ChannelUpdated(wire::channel_snapshot(
+        entry,
+        bound_actor,
+    )))
 }
 
 /// `Command::ResetMicCheck` (spec/04 §4.2's "Start mic check"): resets every
@@ -178,7 +190,8 @@ mod tests {
             name: format!("Ch {id}"),
             mic_link: None,
             mic_check,
-            actor: None,
+            actor_link: None,
+            legacy_actor: None,
         }
     }
 
@@ -201,6 +214,7 @@ mod tests {
             },
             "Real Client",
             480_000,
+            None,
         )
         .expect("known channel");
         assert_eq!(
@@ -235,6 +249,7 @@ mod tests {
             &mictrace_proto::CheckState::Attention,
             "B",
             0,
+            None,
         )
         .expect("known channel");
         assert_eq!(channels[0].mic_check, CheckState::Attention);
@@ -245,6 +260,7 @@ mod tests {
             &mictrace_proto::CheckState::Unchecked,
             "B",
             0,
+            None,
         )
         .expect("known channel");
         assert_eq!(channels[0].mic_check, CheckState::Unchecked);
@@ -258,10 +274,47 @@ mod tests {
             99,
             &mictrace_proto::CheckState::Attention,
             "B",
-            0
+            0,
+            None
         )
         .is_none());
         assert_eq!(channels[0].mic_check, CheckState::Unchecked);
+    }
+
+    /// The broadcast snapshot must carry the channel's bound actor (TODO
+    /// X.24). Marking a mic check is a mic-check mutation, not an actor
+    /// one — if the resolved profile didn't ride along, every connected
+    /// client's card would lose its actor name the moment anyone tapped a
+    /// check, and only get it back on the next full state sync.
+    #[test]
+    fn apply_set_mic_check_broadcast_keeps_the_channels_bound_actor() {
+        use mictrace_core::actor::{ActorLibrary, ActorProfile};
+
+        let mut library = ActorLibrary::default();
+        let anna = library.add(ActorProfile::new("Anna", "Lead"));
+        let mut channels = vec![channel(1, CheckState::Unchecked)];
+        channels[0].actor_link = Some(anna);
+        let bound = library.profile_for(channels[0].actor_link).cloned();
+
+        let delta = apply_set_mic_check(
+            &mut channels,
+            1,
+            &mictrace_proto::CheckState::Attention,
+            "Cole",
+            0,
+            bound.as_ref(),
+        )
+        .expect("known channel");
+
+        match delta {
+            DeltaPayload::ChannelUpdated(snapshot) => {
+                assert_eq!(
+                    snapshot.actor.as_ref().map(|a| a.name.as_str()),
+                    Some("Anna")
+                );
+            }
+            other => panic!("expected ChannelUpdated, got {other:?}"),
+        }
     }
 
     #[test]
@@ -335,7 +388,7 @@ mod tests {
             ];
             let mut proto_channels: Vec<mictrace_proto::ChannelSnapshot> = core_channels
                 .iter()
-                .map(mictrace_core::wire::channel_snapshot)
+                .map(|c| mictrace_core::wire::channel_snapshot(c, None))
                 .collect();
 
             let core_changed = reset_channels(&mut core_channels, &groups, scope);
@@ -344,7 +397,7 @@ mod tests {
             assert_eq!(core_changed, mirror_changed, "changed count for {scope:?}");
             let core_as_wire: Vec<mictrace_proto::ChannelSnapshot> = core_channels
                 .iter()
-                .map(mictrace_core::wire::channel_snapshot)
+                .map(|c| mictrace_core::wire::channel_snapshot(c, None))
                 .collect();
             assert_eq!(
                 core_as_wire, proto_channels,

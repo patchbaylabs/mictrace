@@ -179,6 +179,11 @@ pub fn join_channel_telemetry(
 /// unpatched channel — read as silence, never panic), this frame's
 /// per-channel alert tint (M3.12, spec/05 §5.2), and its group color (spec/04
 /// §4.1, TODO M5.9 — `None` when ungrouped).
+///
+/// `actor_library` resolves each channel's `actor_link` into the name and
+/// headshot the card renders (spec/04 §4.1, TODO X.24) — this is where
+/// spec/05 §5.2's "actor-first" card composes its two halves: the actor's
+/// name from the library, the channel's own name from the patch editor.
 pub fn build_channel_cards(
     channels: &[ChannelEntry],
     meters: &[MeterFrame],
@@ -186,6 +191,7 @@ pub fn build_channel_cards(
     alert_tints: &HashMap<u32, AlertTint>,
     telemetry: &[mictrace_proto::TelemetryUpdate],
     groups: &[Group],
+    actor_library: &mictrace_core::actor::ActorLibrary,
 ) -> Vec<ChannelCardVm> {
     channels
         .iter()
@@ -202,6 +208,7 @@ pub fn build_channel_cards(
             let group_color = groups::group_for_channel(groups, ch.id)
                 .and_then(|gid| groups.iter().find(|g| g.id == gid))
                 .map(|g| g.color);
+            let actor = actor_library.profile_for(ch.actor_link);
             ChannelCardVm {
                 channel: u32::from(ch.id),
                 name: ch.name.clone(),
@@ -218,8 +225,8 @@ pub fn build_channel_cards(
                 battery: tele.battery,
                 carrier: tele.carrier,
                 mic_check: CardMicCheck::from_core(&ch.mic_check),
-                actor_name: ch.actor.as_ref().map(|a| a.name.clone()),
-                photo_relative: ch.actor.as_ref().and_then(|a| a.photo.clone()),
+                actor_name: actor.map(|a| a.name.clone()),
+                photo_relative: actor.and_then(|a| a.photo.clone()),
             }
         })
         .collect()
@@ -878,20 +885,28 @@ mod tests {
                 name: "Anna".into(),
                 mic_link: None,
                 mic_check: Default::default(),
-                actor: None,
+                actor_link: None,
+                legacy_actor: None,
             },
             ChannelEntry {
                 id: 2,
                 name: "Ben".into(),
                 mic_link: None,
                 mic_check: Default::default(),
-                actor: None,
+                actor_link: None,
+                legacy_actor: None,
             },
         ]
     }
 
     fn no_tints() -> HashMap<u32, AlertTint> {
         HashMap::new()
+    }
+
+    /// An empty cast — what every test that isn't specifically about actor
+    /// resolution wants for `build_channel_cards`'s library argument.
+    fn no_actors() -> mictrace_core::actor::ActorLibrary {
+        mictrace_core::actor::ActorLibrary::default()
     }
 
     /// spec/04 §4.2's tri-state on the card badge (TODO M5.10), both
@@ -906,7 +921,15 @@ mod tests {
             at: 1,
         };
         chans[1].mic_check = mictrace_core::mic_check::CheckState::Attention;
-        let cards = build_channel_cards(&chans, &[], &ListenSelection::None, &no_tints(), &[], &[]);
+        let cards = build_channel_cards(
+            &chans,
+            &[],
+            &ListenSelection::None,
+            &no_tints(),
+            &[],
+            &[],
+            &no_actors(),
+        );
         assert_eq!(cards[0].mic_check, CardMicCheck::Checked);
         assert_eq!(cards[1].mic_check, CardMicCheck::Attention);
 
@@ -948,6 +971,7 @@ mod tests {
             &no_tints(),
             &[],
             &[],
+            &no_actors(),
         );
         assert_eq!(cards.len(), 2);
         assert_eq!(cards[0].rms_db, FLOOR_DB);
@@ -970,6 +994,7 @@ mod tests {
             &no_tints(),
             &[],
             &[],
+            &no_actors(),
         );
         assert_eq!(cards[1].rms_db, -18.2);
         assert_eq!(cards[1].peak_db, -6.1);
@@ -987,12 +1012,21 @@ mod tests {
             &no_tints(),
             &[],
             &[],
+            &no_actors(),
         );
         assert_eq!(cards[0].listen, ListenState::None);
         assert_eq!(cards[1].listen, ListenState::Soloed);
 
         let multi = ListenSelection::multi([(1, 1.0)]);
-        let cards = build_channel_cards(&channels(), &[], &multi, &no_tints(), &[], &[]);
+        let cards = build_channel_cards(
+            &channels(),
+            &[],
+            &multi,
+            &no_tints(),
+            &[],
+            &[],
+            &no_actors(),
+        );
         assert_eq!(cards[0].listen, ListenState::Multi);
         assert_eq!(cards[1].listen, ListenState::None);
     }
@@ -1001,7 +1035,15 @@ mod tests {
     fn card_carries_its_channels_alert_tint() {
         let mut tints = HashMap::new();
         tints.insert(2, AlertTint::Fd);
-        let cards = build_channel_cards(&channels(), &[], &ListenSelection::None, &tints, &[], &[]);
+        let cards = build_channel_cards(
+            &channels(),
+            &[],
+            &ListenSelection::None,
+            &tints,
+            &[],
+            &[],
+            &no_actors(),
+        );
         assert_eq!(cards[0].alert_tint, None);
         assert_eq!(cards[1].alert_tint, Some(AlertTint::Fd));
     }
@@ -1012,20 +1054,78 @@ mod tests {
     /// a channel with no actor bound at all reads as `None`/`None` rather
     /// than panicking or defaulting to some fake value.
     #[test]
-    fn card_carries_its_channels_actor_name_and_relative_photo_path() {
-        let mut chans = channels();
-        chans[1].actor = Some(mictrace_core::actor::ActorProfile {
+    fn card_carries_its_linked_actors_name_and_relative_photo_path() {
+        let mut library = mictrace_core::actor::ActorLibrary::default();
+        let anna = library.add(mictrace_core::actor::ActorProfile {
             name: "Anna".into(),
             role: "Lead".into(),
             photo: Some("actors/anna.jpg".into()),
             pronouns: None,
             notes: Vec::new(),
         });
-        let cards = build_channel_cards(&chans, &[], &ListenSelection::None, &no_tints(), &[], &[]);
+        let mut chans = channels();
+        chans[1].actor_link = Some(anna);
+
+        let cards = build_channel_cards(
+            &chans,
+            &[],
+            &ListenSelection::None,
+            &no_tints(),
+            &[],
+            &[],
+            &library,
+        );
         assert_eq!(cards[0].actor_name, None);
         assert_eq!(cards[0].photo_relative, None);
         assert_eq!(cards[1].actor_name, Some("Anna".to_string()));
         assert_eq!(cards[1].photo_relative, Some("actors/anna.jpg".to_string()));
+    }
+
+    /// One actor's details reach *every* card linked to them — the point of
+    /// holding each person once (TODO X.24). Two channels linked to the same
+    /// library entry must both render that entry, with no second copy of the
+    /// data anywhere to fall out of sync.
+    #[test]
+    fn one_library_entry_feeds_every_channel_linked_to_it() {
+        let mut library = mictrace_core::actor::ActorLibrary::default();
+        let anna = library.add(mictrace_core::actor::ActorProfile::new("Anna", "Lead"));
+        let mut chans = channels();
+        chans[0].actor_link = Some(anna);
+        chans[1].actor_link = Some(anna);
+
+        let cards = build_channel_cards(
+            &chans,
+            &[],
+            &ListenSelection::None,
+            &no_tints(),
+            &[],
+            &[],
+            &library,
+        );
+        assert_eq!(cards[0].actor_name, Some("Anna".to_string()));
+        assert_eq!(cards[1].actor_name, Some("Anna".to_string()));
+    }
+
+    /// A link pointing at a since-removed actor renders as an unbound
+    /// channel (initials placeholder) rather than panicking —
+    /// `ActorLibrary::profile_for`'s forgiving resolution, exercised at the
+    /// surface an operator would actually see it on.
+    #[test]
+    fn a_card_with_a_dangling_actor_link_falls_back_to_no_actor() {
+        let mut chans = channels();
+        chans[0].actor_link = Some(99);
+
+        let cards = build_channel_cards(
+            &chans,
+            &[],
+            &ListenSelection::None,
+            &no_tints(),
+            &[],
+            &[],
+            &no_actors(),
+        );
+        assert_eq!(cards[0].actor_name, None);
+        assert_eq!(cards[0].photo_relative, None);
     }
 
     /// Client mode carries the actor *name* the same way (it's part of
@@ -1095,6 +1195,7 @@ mod tests {
             &no_tints(),
             &telemetry,
             &[],
+            &no_actors(),
         );
         // Unbound channel 1 reads every telemetry field as absent, never a
         // fake zero (spec/05 §5.2 "unbound... reads as silence").
@@ -1120,6 +1221,7 @@ mod tests {
             &no_tints(),
             &[],
             &[],
+            &no_actors(),
         );
         for card in &cards {
             assert_eq!(card.rf_a_dbm, None);

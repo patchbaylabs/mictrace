@@ -3371,7 +3371,8 @@ async fn mic_check_by_two_clients_simultaneously_stays_consistent() {
             name: format!("Ch {}", i + 1),
             mic_link: None,
             mic_check: Default::default(),
-            actor: None,
+            actor_link: None,
+            legacy_actor: None,
         })
         .collect();
     let groups = vec![Group {
@@ -3392,6 +3393,7 @@ async fn mic_check_by_two_clients_simultaneously_stays_consistent() {
             &bindings,
             groups,
             &[],
+            &mictrace_core::actor::ActorLibrary::default(),
         )
     };
     // Seed the Welcome snapshot *before* either client connects, so both
@@ -3478,6 +3480,7 @@ async fn mic_check_by_two_clients_simultaneously_stays_consistent() {
                             &state,
                             &actor,
                             0,
+                            None,
                         ) {
                             server.registry().broadcast_event(Event::Delta(
                                 StateDelta::encode(&delta).expect("encode delta"),
