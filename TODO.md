@@ -1867,7 +1867,21 @@ consistent; snapshot round-trip; fusion + drift tests).
   at one sample/tick throughout: 200 samples/s against ~0.76-0.89 samples/s of
   observed drift overpowers it by two orders of magnitude while taking ~27s to
   walk a full ring back to target — a slow re-centering with no proportional
-  term to hunt or overshoot.)\_
+  term to hunt or overshoot.
+
+  **Deliberately left open** (this entry is closed on the drift mechanism, not
+  on everything the problem statement above names):
+
+  - The tick loop's `next_tick = now` deficit forgiveness is *unchanged* — see
+    X.23. The compensator drains whatever backlog results regardless of cause,
+    so a stall no longer converts into permanent standing latency, but the
+    stall's samples are still discarded rather than caught up.
+  - Correction is one sample/tick (200/s). That beats the ~0.8 samples/s of
+    observed drift by two orders of magnitude, but a single hard stall dumping
+    more than ~2048 samples of backlog at once still reaches the ring's
+    ceiling before the compensator can walk it down. Raising the rate trades
+    against the gradualness that keeps a correction pass inaudible, so it is
+    deliberately not tuned for a case the field evidence doesn't show.)\_
 
 - [x] (2026-07-25) **X.21** Diagnostics: bound `patched_input_xruns`/
       `patched_input_occupancy_frac` (app.rs) by the engine's active
@@ -1925,7 +1939,36 @@ consistent; snapshot round-trip; fusion + drift tests).
       Fixes stale text X.8 invalidated: the occupancy readout's help line and
       `patched_input_occupancy_frac`'s doc comment both still claimed nothing
       re-centers the input ring and a backlog persists until the stream is
-      restarted.)\_
+      restarted.
+
+      **Known limit:** the panel shows only the *most recent* pass. Earlier
+      ones exist solely as log-ring lines, and that ring is 500 entries
+      drop-oldest (`core::diagnostics::RING_CAPACITY`), so on a long show with
+      a chatty log the early passes can age out before anyone clicks Copy
+      diagnostics. A small bounded pass history in `DriftStats` would fix it;
+      not built speculatively, since it's unknown whether more than one pass
+      per show is even typical.)\_
+
+- [ ] **X.23** Tick-loop scheduling deficit: catch up missed ticks instead of
+      forgiving them
+      \_(Split out of X.8, which fixed the *consequence* but not this. When a
+      tick overruns its deadline `engine_thread.rs`'s loop does `next_tick =
+      now`, discarding however much schedule it fell behind by, so ticks that
+      should have run are never made up and the samples they would have
+      drained stay in the ring. X.8's compensator now walks that backlog back
+      down, so it no longer becomes permanent latency — but those samples are
+      *discarded*, not recovered, and the audio the engine metered/recorded
+      over a stall has a gap either way.
+
+      Not urgent on the field evidence: the ~3h/38-channel show that motivated
+      X.8 ran at 1% tick load, and its backlog matched clock drift (15.8ppm)
+      rather than stall behaviour, so this path may be rare in practice.
+      Deliberately left alone rather than fixed blind — a naive catch-up loop
+      would run several ticks back-to-back to close the gap, which is exactly
+      the burst most likely to blow the 5ms budget on the already-loaded
+      machine that caused the overrun. Needs a bounded catch-up budget
+      (at most N extra blocks per tick) and a soak that actually produces
+      stalls to verify against, neither of which X.8 needed.)\_
 
 - [x] (2026-07-18) **X.9** `cargo xtask mine <dir>` — offline FD candidate-mining over existing
       multitrack show recordings, to bootstrap the seed corpus from real audio
