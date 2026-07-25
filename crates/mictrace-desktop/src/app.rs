@@ -63,10 +63,10 @@ use crate::timeline_window::{
 };
 use crate::viewmodel::{
     apply_card_click, apply_solo_mode_click, build_channel_cards, build_network_channel_cards,
-    build_transport_strip, card_waveform_amplitudes, card_window, crosshair_at, drag_select_range,
-    export_range, fd_amplitudes, fd_score_fraction, marker_fraction, resolve_double_click_revert,
-    scrub_seek_sample, scrub_window_amplitudes, timeline_points_from_network_windowed,
-    ChannelCardVm, ListenState,
+    build_transport_strip, card_title, card_waveform_amplitudes, card_window, crosshair_at,
+    drag_select_range, export_range, fd_amplitudes, fd_score_fraction, marker_fraction,
+    resolve_double_click_revert, scrub_seek_sample, scrub_window_amplitudes,
+    timeline_points_from_network_windowed, ChannelCardVm, ListenState,
 };
 
 /// A Timeline window's drag-select "Export selection" Save-As dialog result
@@ -7558,6 +7558,11 @@ impl MictraceApp {
 
     fn show_card(&mut self, ui: &mut egui::Ui, card: &ChannelCardVm) {
         let audio_running = self.audio.is_some();
+        let card_label = self
+            .appearance_settings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .card_label;
         // `egui::Frame::show` positions itself via `available_rect_before_wrap`
         // and allocates its own already-fixed rect afterward — it never goes
         // through the wrap-checking codepath `horizontal_wrapped` relies on,
@@ -7605,10 +7610,15 @@ impl MictraceApp {
                 // them below.
                 ui.spacing_mut().interact_size.y = CARD_ROW_HEIGHT;
                 ui.vertical(|ui| {
-                    ui.add(
-                        egui::Label::new(format!("{} — {}", card.channel + 1, card.name))
-                            .truncate(),
-                    );
+                    // spec/05 §5.2's actor-first header: the actor's name
+                    // (or role — Settings live in the Actor Library window,
+                    // §5.11) ahead of the channel's own name, falling back
+                    // to the channel index for an uncast channel
+                    // (`viewmodel::card_lead_label`). The index moves to the
+                    // tooltip rather than vanishing — it's still how a tech
+                    // finds the strip on the console.
+                    ui.add(egui::Label::new(card_title(card, card_label)).truncate())
+                        .on_hover_text(format!("Ch {} — {}", card.channel + 1, card.name));
 
                     let level = ((card.rms_db + 60.0) / 60.0).clamp(0.0, 1.0);
                     let (rect, _resp) = ui
@@ -7859,6 +7869,14 @@ impl MictraceApp {
     ///   `Command::Listen` over the wire here instead of writing
     ///   `SharedSelection`.
     fn show_network_card(&mut self, ui: &mut egui::Ui, card: &ChannelCardVm) {
+        // Same global toggle as server mode (spec/05 §5.11): a role rides
+        // the wire on `ChannelSnapshot::actor`, so a client's grid can
+        // label itself either way too.
+        let card_label = self
+            .appearance_settings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .card_label;
         let outer = ui.allocate_ui(egui::vec2(CARD_SIZE, CARD_SIZE), |ui| {
             // Card photo overlay (spec/05 §5.2, TODO M5.12) — same
             // painted-before-the-`Frame` ordering as `show_card`'s own
@@ -7892,10 +7910,15 @@ impl MictraceApp {
                 // sets (`card_row_height`).
                 ui.spacing_mut().interact_size.y = CARD_ROW_HEIGHT;
                 ui.vertical(|ui| {
-                    ui.add(
-                        egui::Label::new(format!("{} — {}", card.channel + 1, card.name))
-                            .truncate(),
-                    );
+                    // spec/05 §5.2's actor-first header: the actor's name
+                    // (or role — Settings live in the Actor Library window,
+                    // §5.11) ahead of the channel's own name, falling back
+                    // to the channel index for an uncast channel
+                    // (`viewmodel::card_lead_label`). The index moves to the
+                    // tooltip rather than vanishing — it's still how a tech
+                    // finds the strip on the console.
+                    ui.add(egui::Label::new(card_title(card, card_label)).truncate())
+                        .on_hover_text(format!("Ch {} — {}", card.channel + 1, card.name));
 
                     // Meter bar dims when the batch is stale (spec/05
                     // §5.2's client-mode design decision) rather than
@@ -10818,6 +10841,7 @@ impl MictraceApp {
             let draft = self.actor_library_draft.clone();
             let channels = self.channels.clone();
             let photos = self.actor_library_photos.clone();
+            let appearance = self.appearance_settings.clone();
             let pending = self.pending_ui_commands.clone();
             let window_sizes = self.window_sizes.clone();
             let initial_size = window_sizes
@@ -10861,11 +10885,14 @@ impl MictraceApp {
                             actor_library_view::channel_choices(&channels_guard)
                         };
                         let mut photos_guard = photos.lock().unwrap_or_else(|p| p.into_inner());
+                        let mut appearance_guard =
+                            appearance.lock().unwrap_or_else(|p| p.into_inner());
                         let project_dir = project_dir.clone();
                         let actions = actor_library_view::show(
                             ui,
                             &mut draft_guard,
                             &choices,
+                            &mut appearance_guard.card_label,
                             |ui, actor| {
                                 paint_actor_thumbnail(
                                     ui,
@@ -10876,6 +10903,7 @@ impl MictraceApp {
                             },
                         );
                         drop(draft_guard);
+                        drop(appearance_guard);
                         if !actions.is_empty() {
                             let mut queue = pending.lock().unwrap_or_else(|p| p.into_inner());
                             for action in actions {

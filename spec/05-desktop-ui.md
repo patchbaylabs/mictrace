@@ -34,8 +34,8 @@ Full card contents:
 
 ```
 ┌────────────────────────────┐ ← Headshot/image fills entire card
-│ ANNA                 ● 12 ▌│ ← actor name, channel index,
-│ Lav 12                    ▌│ ← channel name, group color edge
+│ ANNA — Lav 12        ● 12 ▌│ ← actor name (or role) + channel name
+│                           ▌│ ← group color edge
 │                           ▌│
 │ ▐▐▐▐▐▐▐▍  -18.2   ▲ -6.1   │ ← live RMS bar, value, peak-hold
 │ ▁▂▄▆▄▂▁▁▁▃▅▂▁▁▁▂▄▂▁▁▄▆▄▂▁  │ ← half-waveform: last ~60 s, flat when silent
@@ -44,6 +44,15 @@ Full card contents:
 └────────────────────────────┘
 ```
 
+- **Header**: the assigned actor's **name** leads, joined to the channel's own name
+  — "Anna Reyes — Lav 12". A grid-wide toggle in the Actor Library (§5.11) switches
+  that lead to the actor's **role** instead ("Lead — Lav 12") for shows whose
+  operator thinks in parts rather than people. It falls back down a chain rather than
+  ever rendering blank: the chosen field, then the other one if that actor left it
+  empty, then the **channel index** for a channel with no actor at all — which is
+  exactly what every card showed before a cast existed. The index stays reachable as
+  the header's hover tooltip in every case, since it's still how a tech finds the
+  strip on the console.
 - **Headshot** comes from the actor the channel is linked to
   ([04-data-model.md](04-data-model.md) §4.1's `actor_link` → `ActorLibrary`).
   Actors are created, edited and cast in the **Actor Library** (§5.11); a card
@@ -329,3 +338,10 @@ toolbar's **Actors** button, the native Window menu (⌘⇧A), and a card's cont
   says so rather than silently dropping the image.
 - Assignment follows §4.1's rules: picking a channel that another actor holds moves
   them off it, and reassigning an actor clears the channel they came from.
+- A **"Cards show: Actor name / Role"** toggle sets what every card header leads with
+  (§5.2). It lives here rather than in Settings→Appearance because this is where an
+  operator is already deciding which of the two they read the show by, and — unlike
+  everything else in this window — it is a display preference rather than cast data,
+  so it applies to the grid immediately and needs no Save. Like the other appearance
+  settings it is per-machine, not wire-synced: a client can label its own grid either
+  way, since roles ride the wire on the channel snapshot even though headshots don't.

@@ -42,6 +42,8 @@ use mictrace_core::actor::{ActorId, ActorLibrary, ActorProfile};
 use mictrace_core::patch::ChannelId;
 use mictrace_core::project::ChannelEntry;
 
+use crate::card_photo::CardLabel;
+
 // --- Draft buffer ----------------------------------------------------------
 
 /// One editable row in the Actor Library window.
@@ -379,10 +381,17 @@ pub fn channel_label(choices: &[ChannelChoice], channel: Option<ChannelId>) -> S
 /// headshot preview — `app.rs` supplies it, since resolving a relative path
 /// into a texture needs the project directory and the
 /// `card_photo::PhotoTextureCache` it owns.
+///
+/// `card_label` is spec/05 §5.11's grid-wide "Cards show" toggle. Unlike
+/// everything else in this window it is **not** part of the draft and needs
+/// no Save: it's a display preference, not cast data, so it applies to the
+/// grid the moment it's clicked — the same immediate feedback
+/// Settings→Appearance's photo-opacity slider gives.
 pub fn show(
     ui: &mut egui::Ui,
     draft: &mut ActorLibraryDraft,
     choices: &[ChannelChoice],
+    card_label: &mut CardLabel,
     mut photo_thumb: impl FnMut(&mut egui::Ui, &DraftActor),
 ) -> Vec<ActorAction> {
     let mut actions = Vec::new();
@@ -420,6 +429,22 @@ pub fn show(
                 );
             }
         });
+    });
+    ui.horizontal(|ui| {
+        ui.label("Cards show:");
+        for option in [CardLabel::ActorName, CardLabel::ActorRole] {
+            if ui
+                .selectable_label(*card_label == option, option.label())
+                .clicked()
+            {
+                *card_label = option;
+            }
+        }
+        ui.label(
+            egui::RichText::new("(applies immediately — no Save needed)")
+                .color(egui::Color32::from_gray(140))
+                .small(),
+        );
     });
     ui.separator();
 
