@@ -2191,3 +2191,103 @@ consistent; snapshot round-trip; fusion + drift tests).
       clicks and scrapes egui's own debug overlay); `eframe::App::ui`'s body moved
       to `MictraceApp::render_root` so a test can drive the whole frame without an
       `eframe::Frame`.)_
+
+- [x] (2026-07-24) **X.14** `telemetry::discovery`: passive Shure announce listener (04 §4.5.1)
+      _(New `src/discovery/` module: `announce.rs` is the pure, I/O-free parser —
+      `parse_announce(&[u8]) -> Option<Announce>` validating the 20-byte header
+      (total length at `[3..5]`, `"en"` at `[14..16]`, payload length at `[18..20]`)
+      and tokenizing the `(k=v),(k=v)` body, same "pure protocol layer + thin I/O
+      shell" split `shure_slp.rs` established at M5.2. `listen.rs` joins
+      `239.255.254.253:8427` on a caller-chosen interface address, collects for a
+      deadline (6 s — one full ~4.1 s announce interval plus margin), dedups by
+      `cid`. Classification keys off `acn-fctn`: `ULXD4_RX`→4ch hint,
+      `ULXD2_RX`→2ch hint, `CH_SBRC`→charger (addable for M5.7 battery health, not
+      bindable), anything else skipped — the group is shared, and a Yamaha console
+      announces on it too. Nothing is sent. Ships with the PROVENANCE.md entry and
+      the spec/04 §4.5.1 + spec/05 §5.9 amendments this task set is derived from.
+      Test fixtures are four verbatim payloads captured from the lab rig on
+      2026-07-24: ULXD4Q, ULXD4D, SBRC, and the Yamaha console as the
+      must-be-filtered-out negative case. **Hardware-validated 2026-07-24** against
+      the lab rig: all 12 devices found and classified correctly in one 8.5 s window.
+      That run caught a defect no unit test would have — `unrecognized` counted
+      *datagrams*, not devices, so one Yamaha console re-announcing across the window
+      was reported to the operator as "6 other devices". Now deduped by `device_key`
+      (reports 2, the real count of distinct foreign devices on that segment), with a
+      regression test. Results are also sorted by address so a rack doesn't reshuffle
+      between scans based on packet arrival order.)_
+- [x] (2026-07-24) **X.15** `telemetry::discovery`: active subnet sweep + read-only confirm probe
+      (04 §4.5.1), extending X.14
+      _(`sweep.rs`: bounded-concurrency (~32) TCP connect across the selected
+      interface's /24 on :2202 plus UDP :45, for gear passive multicast can't reach
+      (other VLAN, or a switch not forwarding the group). Opt-in — the UI gates it
+      behind an off-by-default checkbox (X.17). `confirm.rs`: one `< GET 0 ALL >`
+      per candidate over TCP :2202, framed with `shure_slp::Framer` and parsed with
+      its `parse_message` rather than new framing code, yielding MODEL, FW_VER,
+      NA_DEVICE_NAME, DEVICE_ID and per-channel CHAN_NAME; channel count comes from
+      the max `REP <ch>` index seen, never from `acn-fctn`'s family hint. Bounded
+      timeouts throughout (connect 1.5 s, read 2 s) under one hard whole-scan
+      deadline, so a wedged device can't hang a scan. **Read-only:** the confirm
+      path must never emit `SET` — asserted by a unit test scraping the outbound
+      byte stream, since the neighbouring `ShureSlpSource::connect` legitimately
+      does write `SET 0 METER_RATE` (see X.18) and the two paths are easy to
+      conflate later. **Confirm path hardware-validated 2026-07-24** via
+      `examples/discovery_scan --confirm`: correct model, firmware (including the one
+      receiver on 2.8.7.0 rather than 2.8.6.0), channel counts (7x4ch + 1x2ch, 8 bays
+      per charger), and channel names — which on that rig read "1".."30", so
+      name-match binds all 30 channels with no operator input. The **subnet sweep is
+      still unrun against hardware**: exercising it means probing 254 hosts on a live
+      show network, which is exactly the thing it's opt-in to avoid.)_
+- [x] (2026-07-24) **X.16** `server::telemetry_discovery`: scan wrapper + `DiscoveredSource`
+      (04 §4.5.1), consuming X.14/X.15
+      _(Thin server-side shell, same `tokio::task::spawn_blocking` model
+      `telemetry_poller::spawn` already uses for its poll tick. `ScanState` =
+      `Idle | Running { phase, found } | Done(Vec<DiscoveredSource>) | Failed(String)`
+      behind an `Arc<Mutex<_>>` the UI polls each frame. `DiscoveredSource`
+      (device_id, label, model, firmware, addr, port, protocol, channels,
+      channel_names, method, already_configured) lives here and is consumed by
+      desktop directly — the established pattern for settings-screen data
+      (`network_settings.rs` already takes `net::interfaces::InterfaceInfo`,
+      `settings.rs` takes `device::DeviceInfo`); it is transient UI state, so it
+      belongs in neither `mictrace-core` nor `mictrace-proto`. Landed at the crate
+      root beside `device.rs` rather than under `net/` as this line first said —
+      it enumerates hardware and speaks receiver protocols, and has nothing to do
+      with mictrace's own client/server protocol.
+      `to_source_config()` mints `source_id` from the device's stable hardware
+      identity (`shure-slp:<cid8>`) rather than `SlpConfig`'s existing
+      `shure-slp:{host}:{port}` form, so a DHCP lease change can't orphan every
+      binding in the show file (04 §4.5.1). Existing manually-added sources keep
+      their ids untouched — no migration, no rewrite in place. Unit-tested only; it
+      composes the two paths X.14/X.15 validated rather than adding I/O of its own.)_
+- [x] (2026-07-24) **X.17** Settings→Telemetry **Scan** sub-panel + bulk assign (05 §5.9),
+      consuming X.16
+      _(Extends `desktop/telemetry_settings.rs`, keeping its existing split: pure
+      row/label/assignment logic unit-tested without an `egui::Context`, `show`
+      returning `Vec<TelemetryAction>` for `app.rs`'s
+      `apply_pending_telemetry_actions` to apply next frame. Server-mode only,
+      hidden in client mode per the M5.8 precedent. **No new `Command` and no
+      `mictrace-proto` change:** each checked device emits the M5.4
+      `TelemetryAction::UpsertSource` + `SetBinding` variants that already exist,
+      so persistence to the show file and `telemetry_poller`'s source rebuild both
+      come for free. New pure functions: `assign_bindings(selected, mode, channels)
+      -> Vec<(ChannelId, String, u16)>` for the three assign modes (name-match
+      default, sequential-from-N, leave-unbound) and the name-match resolver, whose
+      unresolvable/colliding/out-of-range cases must fall through to unbound with a
+      per-row warning rather than silently claiming a channel. Two conflict rules
+      worth their own tests, both consequences of existing invariants rather than
+      new ones: `BindingTable::set` is exclusive on both sides, so a bulk add can
+      displace existing bindings — show a confirmation summary first; and a device
+      discovered at an already-configured host/port offers *replace* rather than
+      adding a second source double-polling one receiver. Zero-result scans
+      distinguish "found nothing" from "received no packets at all", the signature
+      of a missing macOS Local Network permission. 13 unit tests cover the planning
+      logic (all three assign modes, name collisions, unresolvable names, displaced
+      bindings, host/port replacement, action ordering); the egui rendering itself has
+      no test coverage, consistent with the other settings panels.)_
+- [ ] **X.18** Read-only telemetry mode: poll instead of `SET 0 METER_RATE`
+      _(Not part of the X.14-X.17 discovery set, but adjacent and surfaced by it.
+      `shure_slp.rs`'s connect sequence writes `SET 0 METER_RATE <ms>` to enable
+      push metering — a real device state change, and the only write mictrace makes
+      to third-party gear. On house/rental gear an operator may not own, that's a
+      posture worth being able to decline: add an opt-out that falls back to
+      periodic `GET <ch> ALL` polling on the same cadence. Costs more round-trips
+      and gives coarser metering resolution, which is why push stays the default.)_

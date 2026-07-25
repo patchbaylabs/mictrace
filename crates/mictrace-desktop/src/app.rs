@@ -55,6 +55,7 @@ use crate::patch_editor;
 use crate::settings::{self, AudioSettings};
 use crate::show_file::{self, ShowFile};
 use crate::telemetry_history::{self, TelemetryHistory, TelemetrySample};
+use crate::telemetry_scan;
 use crate::telemetry_settings::{self, TelemetryAction, TelemetrySourceForm};
 use crate::timeline_window::{
     fault_class_label, fault_class_options, feature_samples_from_pcm, TimelineDragState,
@@ -1291,6 +1292,10 @@ pub struct MictraceApp {
     /// same `Arc<Mutex<>>`-for-the-deferred-viewport-closure reasoning as
     /// `audio_settings`/`network_listen`.
     telemetry_source_form: Arc<Mutex<TelemetrySourceForm>>,
+    /// Settings→Telemetry's Scan sub-panel state (TODO X.17). Shares the
+    /// `Arc<Mutex<_>>` shape `telemetry_source_form` uses for the same
+    /// reason: the Settings deferred viewport can't reach `&mut self`.
+    telemetry_scan_panel: Arc<Mutex<telemetry_scan::ScanPanel>>,
     /// Settings→Telemetry's queued add/remove-source/set-binding clicks
     /// (`telemetry_settings::TelemetryAction`) — same "deferred viewport
     /// can't call `&mut self`, so queue and apply next frame" shape as
@@ -2349,6 +2354,7 @@ impl MictraceApp {
             actor_edit_target: None,
             actor_edit_form: ActorEditForm::default(),
             telemetry_source_form: Arc::new(Mutex::new(TelemetrySourceForm::default())),
+            telemetry_scan_panel: Arc::new(Mutex::new(telemetry_scan::ScanPanel::default())),
             pending_telemetry_actions: Arc::new(Mutex::new(Vec::new())),
             telemetry_history: HashMap::new(),
             telemetry_now: Vec::new(),
@@ -10085,6 +10091,11 @@ impl MictraceApp {
                 .clone();
             let telemetry_probe = self.telemetry_now.clone();
             let telemetry_source_form = self.telemetry_source_form.clone();
+            let telemetry_scan_panel = self.telemetry_scan_panel.clone();
+            // Scanning enumerates this machine's NICs and talks straight to
+            // receivers, so it's meaningless from a remote client (spec/04
+            // §4.5.1) — hidden in client mode, per the M5.8 precedent.
+            let telemetry_scan_visible = !self.client_mode_active();
             let pending_telemetry_actions = self.pending_telemetry_actions.clone();
             let window_sizes = self.window_sizes.clone();
             let initial_size = window_sizes
@@ -10187,6 +10198,22 @@ impl MictraceApp {
                                     &mut form_guard,
                                 );
                                 drop(form_guard);
+                                let mut telemetry_actions = telemetry_actions;
+                                if telemetry_scan_visible {
+                                    ui.separator();
+                                    let mut scan_guard = telemetry_scan_panel
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner());
+                                    let channel_ids: Vec<u16> =
+                                        telemetry_channels.iter().map(|c| c.id).collect();
+                                    telemetry_actions.extend(telemetry_scan::show(
+                                        ui,
+                                        &mut scan_guard,
+                                        &telemetry_sources,
+                                        &channel_ids,
+                                        &telemetry_bindings,
+                                    ));
+                                }
                                 if !telemetry_actions.is_empty() {
                                     pending_telemetry_actions
                                         .lock()
