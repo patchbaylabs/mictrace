@@ -1,3 +1,13 @@
+# `bench-compare` and `dep-direction` below open with `set -euo pipefail`,
+# which is bash-only: make defaults SHELL to /bin/sh, and /bin/sh is dash on
+# Debian/Ubuntu, which rejects `-o pipefail` outright ("set: Illegal option -o
+# pipefail"). It only works unset on macOS because /bin/sh there is bash in
+# POSIX mode. Make deliberately does *not* import SHELL from the environment
+# (unlike every other variable), so this has to be declared here rather than
+# inherited from whoever's running it -- which is also why none of these
+# recipes are affected by a developer's interactive shell being fish/zsh/etc.
+SHELL := /bin/bash
+
 .PHONY: help build check run dev prod test test-engine bench bench-tick bench-replay bench-compare \
         fmt fmt-check clippy lint miri loom dep-direction \
         fixtures-sync fixtures-new fixtures-import fixtures-gen calibrate mine mine-extract ci clean
@@ -23,7 +33,7 @@ help:
 	@echo "  clippy          cargo clippy --workspace --all-targets -D warnings"
 	@echo "  lint            fmt-check + clippy"
 	@echo "  dep-direction   verify engine/proto stay dependency-light (CI parity)"
-	@echo "  miri            miri test on mictrace-engine, full crate (CI parity)"
+	@echo "  miri            miri test on mictrace-engine's ring.rs only (CI parity)"
 	@echo "  loom            loom concurrency test on ring.rs (opt-in locally, not in CI)"
 	@echo "  fixtures-sync   fetch fixtures.lock's pinned revision into .fixtures/"
 	@echo "  fixtures-new    scaffold a new fixture (CLASS=... SLUG=...)"
@@ -122,10 +132,31 @@ dep-direction:
 	done; \
 	exit $$fail
 
-# Mirrors the miri job in .github/workflows/ci.yml, including the isolation
-# flag replay.rs's export_wav tests need for real file I/O.
+# Mirrors the miri job in .github/workflows/ci.yml, *including its `-- ring`
+# filter* -- which this target previously dropped, silently turning a
+# minutes-long run into an hours-long one. ring.rs is the only file in this
+# workspace with hand-rolled atomics, so it's the only thing Miri has to say
+# anything about; interpreting the crate's FD/LTC/calibrate/fixture-gate
+# workloads through a MIR-level UB detector costs hours for no added UB
+# coverage (that job's own comment says as much). The unfiltered run also
+# needed `-Zmiri-disable-isolation` purely so replay.rs's export_wav tests
+# could do real file I/O -- not needed once those tests aren't in scope, and
+# CI doesn't set it either.
+#
+# `rustup run nightly` rather than `cargo +nightly`: `+toolchain` is a feature
+# of rustup's cargo *shim*, so the target breaks with "no such command:
+# `+nightly`" whenever a real cargo binary (Homebrew's, say) wins the PATH
+# race against ~/.cargo/bin. `rustup run` works either way.
+#
+# Expect ~15 min (measured: 883s on an M-series laptop, 15 tests). Nearly all
+# of that is ring::tests::concurrent_producer_consumer_never_panics driving
+# 20k pushes against a spinning consumer -- it prints nothing while it runs,
+# which looks like a hang and isn't. Note `-- ring` filters on test *name*
+# substrings, not module paths, so a handful of unrelated tests whose names
+# happen to contain "ring" come along too (including "du-ring"); harmless, and
+# CI's filter behaves identically.
 miri:
-	MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-disable-isolation" cargo +nightly miri test -p mictrace-engine
+	MIRIFLAGS="-Zmiri-strict-provenance" rustup run nightly cargo miri test -p mictrace-engine -- ring
 
 # `--lib ring::loom_tests` matters (see ring.rs's loom_tests doc comment):
 # without it, --cfg loom applies to every target in the crate, including
