@@ -221,6 +221,16 @@ fn denial_detail(permission: mictrace_proto::DeniedPermission) -> &'static str {
 
 struct AudioSession {
     capture: CaptureHost,
+    /// The engine tick loop's own `channel_count` (`engine_thread::spawn`'s
+    /// param of the same name) — the logical channel range `0..channel_count`
+    /// it actually fans the patch out over and drains rings for each tick.
+    /// Kept alongside the session (rather than re-derived from
+    /// `capture.input_rings().len()`, which is the *device's* input count and
+    /// can be larger than the active/capped channel count) so
+    /// `refresh_diagnostics_stats` can bound `patched_input_xruns`/
+    /// `patched_input_occupancy_frac` by the same range the engine drains —
+    /// see those functions' doc comments for why that bound matters.
+    channel_count: usize,
     engine: EngineThreadHandle,
     meters: LatestMeters,
     tick_load: TickLoad,
@@ -989,20 +999,44 @@ fn draw_occupancy_sparkline(ui: &mut egui::Ui, history: &[f32]) {
 }
 
 /// Sums `overruns()` only across device inputs `patch` currently has a
-/// channel mapped to. An unpatched input (e.g. the latency test's spare
-/// loopback channel) has no consumer — the engine tick thread only drains
-/// rings a logical channel maps to — so it overflows continuously by design,
-/// not because anything is actually wrong. Counting it toward "xruns" would
-/// make the M1.12 zero-xruns bar unmeetable the moment any input is
-/// intentionally left unpatched, which is exactly what happened before this
-/// was fixed (`rings[i]` indexes by raw device input, matching `Patch`'s
-/// `device_input` field directly — no channel-id translation needed here).
-fn patched_input_xruns(rings: &[Arc<SampleRing>], patch: &Patch) -> u64 {
-    let patched_inputs: HashSet<u16> = patch.entries().iter().map(|e| e.device_input).collect();
+/// channel mapped to, restricted further to entries whose `channel` is
+/// actually inside `0..channel_count`. An unpatched input (e.g. the latency
+/// test's spare loopback channel) has no consumer — the engine tick thread
+/// only drains rings a logical channel maps to — so it overflows continuously
+/// by design, not because anything is actually wrong. Counting it toward
+/// "xruns" would make the M1.12 zero-xruns bar unmeetable the moment any
+/// input is intentionally left unpatched, which is exactly what happened
+/// before this was fixed (`rings[i]` indexes by raw device input, matching
+/// `Patch`'s `device_input` field directly — no channel-id translation
+/// needed here).
+///
+/// `channel_count` bound: `Patch::ensure_default_mapping` is grow-only and
+/// `resize_channels_for_device` resizes the channel grid without touching the
+/// patch, so whenever the active channel count *shrinks* (Settings→Audio's
+/// "Active input channels" cap lowered, a device swap to fewer inputs, or a
+/// show file carrying a larger patch than the current device exposes), the
+/// patch can retain entries whose `channel` is `>= channel_count`. The engine
+/// tick loop (`engine_thread.rs`'s `for ch in 0..channel_count` fan-out) never
+/// asks the patch for those channels, so their device ring is never drained —
+/// exactly the same "no consumer" situation an unpatched input is in, just
+/// reached through a different path (a stale patch entry instead of no entry
+/// at all). Without this bound, such a ring overflows at the full sample rate
+/// for the rest of the session and this counter climbs without bound (a real
+/// 3-hour/38-channel show hit ~7x the physical per-ring overflow ceiling this
+/// way). `channel_count` must be the same value passed to the engine thread
+/// as its own `channel_count` — anything else would disagree with which
+/// rings the tick loop is actually draining.
+fn patched_input_xruns(rings: &[Arc<SampleRing>], patch: &Patch, channel_count: usize) -> u64 {
+    let drained_inputs: HashSet<u16> = patch
+        .entries()
+        .iter()
+        .filter(|e| (e.channel as usize) < channel_count)
+        .map(|e| e.device_input)
+        .collect();
     rings
         .iter()
         .enumerate()
-        .filter(|(i, _)| patched_inputs.contains(&(*i as u16)))
+        .filter(|(i, _)| drained_inputs.contains(&(*i as u16)))
         .map(|(_, r)| r.overruns())
         .sum()
 }
@@ -1010,8 +1044,18 @@ fn patched_input_xruns(rings: &[Arc<SampleRing>], patch: &Patch) -> u64 {
 /// Worst-case (highest) occupancy fraction across patched input rings —
 /// same "only count what's actually monitored" filtering as
 /// `patched_input_xruns`, for the same reason (an intentionally unpatched
-/// spare input has no consumer and sits permanently full by design). `0.0`
+/// spare input has no consumer and sits permanently full by design), *and*
+/// the same `channel_count` bound `patched_input_xruns` applies (see that
+/// function's doc comment for why a patch entry with `channel >=
+/// channel_count` is a stale, un-drained entry rather than a live one). `0.0`
 /// with nothing patched.
+///
+/// The `channel_count` bound matters even more here than for the xrun sum:
+/// this uses `fold(0.0, f32::max)`, so a *single* stale ring — left at 100%
+/// forever because nothing ever drains it — pins the whole readout at 100%
+/// regardless of how healthy every real channel is, which would make the
+/// occupancy sparkline useless for spotting an actual backlog on the
+/// channels that matter.
 ///
 /// This exists because the tick loop only ever pops one fixed-size block per
 /// tick (`tick.rs::run_with`'s `ring.pop_into(buf)`), unlike the *output*
@@ -1024,12 +1068,21 @@ fn patched_input_xruns(rings: &[Arc<SampleRing>], patch: &Patch) -> u64 {
 /// `OccupancyHistory`) is what makes that visible; the cumulative xrun
 /// counter alone only tells you a backlog *once it overflows the ring*, not
 /// that a smaller, still-elevated backlog is quietly sitting there.
-fn patched_input_occupancy_frac(rings: &[Arc<SampleRing>], patch: &Patch) -> f32 {
-    let patched_inputs: HashSet<u16> = patch.entries().iter().map(|e| e.device_input).collect();
+fn patched_input_occupancy_frac(
+    rings: &[Arc<SampleRing>],
+    patch: &Patch,
+    channel_count: usize,
+) -> f32 {
+    let drained_inputs: HashSet<u16> = patch
+        .entries()
+        .iter()
+        .filter(|e| (e.channel as usize) < channel_count)
+        .map(|e| e.device_input)
+        .collect();
     rings
         .iter()
         .enumerate()
-        .filter(|(i, _)| patched_inputs.contains(&(*i as u16)))
+        .filter(|(i, _)| drained_inputs.contains(&(*i as u16)))
         .map(|(_, r)| r.len() as f32 / r.capacity() as f32)
         .fold(0.0_f32, f32::max)
 }
@@ -3141,6 +3194,7 @@ impl MictraceApp {
 
         self.audio = Some(AudioSession {
             capture: host,
+            channel_count,
             engine,
             meters,
             tick_load,
@@ -3252,9 +3306,16 @@ impl MictraceApp {
         let device_input_count = session.capture.input_rings().len() as u16;
         let patch_guard = self.patch.lock().unwrap_or_else(|p| p.into_inner());
         let spare_input = patch_guard.first_unpatched_input(device_input_count);
-        let input_xruns = patched_input_xruns(session.capture.input_rings(), &patch_guard);
-        let input_occupancy_frac =
-            patched_input_occupancy_frac(session.capture.input_rings(), &patch_guard);
+        let input_xruns = patched_input_xruns(
+            session.capture.input_rings(),
+            &patch_guard,
+            session.channel_count,
+        );
+        let input_occupancy_frac = patched_input_occupancy_frac(
+            session.capture.input_rings(),
+            &patch_guard,
+            session.channel_count,
+        );
         drop(patch_guard);
         self.occupancy_history.push(input_occupancy_frac);
         self.occupancy_peak_frac = self.occupancy_peak_frac.max(input_occupancy_frac);
@@ -11552,7 +11613,7 @@ mod tests {
         ];
         let mut patch = Patch::new();
         patch.set(0, 0);
-        assert_eq!(patched_input_xruns(&rings, &patch), rings[0].overruns());
+        assert_eq!(patched_input_xruns(&rings, &patch, 2), rings[0].overruns());
         assert!(
             rings[1].overruns() > 0,
             "sanity: input 1 really did overrun"
@@ -11566,8 +11627,31 @@ mod tests {
         patch.set(0, 0);
         patch.set(1, 1);
         assert_eq!(
-            patched_input_xruns(&rings, &patch),
+            patched_input_xruns(&rings, &patch, 2),
             rings[0].overruns() + rings[1].overruns()
+        );
+    }
+
+    /// Regression coverage for the field bug this bound fixes: a patch entry
+    /// surviving a channel-count shrink (`Patch::ensure_default_mapping` is
+    /// grow-only; `resize_channels_for_device` doesn't touch the patch) maps
+    /// to a device ring the engine's `0..channel_count` fan-out never asks
+    /// for — same "no consumer" situation as an outright unpatched input,
+    /// and must be excluded the same way.
+    #[test]
+    fn patched_input_xruns_ignores_entries_above_channel_count() {
+        let rings = vec![
+            ring_with_overruns(4, 5), // device input 0 -> channel 0: still active
+            ring_with_overruns(4, 9), // device input 1 -> channel 5: stale, above the cap
+        ];
+        let mut patch = Patch::new();
+        patch.set(0, 0);
+        patch.set(1, 5);
+        // channel_count shrunk to 1: only channel 0 is drained by the engine.
+        assert_eq!(patched_input_xruns(&rings, &patch, 1), rings[0].overruns());
+        assert!(
+            rings[1].overruns() > 0,
+            "sanity: the stale ring really did overrun"
         );
     }
 
@@ -11583,7 +11667,7 @@ mod tests {
         ];
         let mut patch = Patch::new();
         patch.set(0, 0);
-        assert_eq!(patched_input_occupancy_frac(&rings, &patch), 0.25);
+        assert_eq!(patched_input_occupancy_frac(&rings, &patch, 2), 0.25);
     }
 
     #[test]
@@ -11592,14 +11676,31 @@ mod tests {
         let mut patch = Patch::new();
         patch.set(0, 0);
         patch.set(1, 1);
-        assert_eq!(patched_input_occupancy_frac(&rings, &patch), 0.75);
+        assert_eq!(patched_input_occupancy_frac(&rings, &patch, 2), 0.75);
     }
 
     #[test]
     fn patched_input_occupancy_frac_is_zero_with_nothing_patched() {
         let rings = vec![ring_with_len(8, 8)];
         let patch = Patch::new();
-        assert_eq!(patched_input_occupancy_frac(&rings, &patch), 0.0);
+        assert_eq!(patched_input_occupancy_frac(&rings, &patch, 1), 0.0);
+    }
+
+    /// Same regression as `patched_input_xruns_ignores_entries_above_
+    /// channel_count`, for the occupancy readout — matters even more here
+    /// since `fold(0.0, f32::max)` means a single stale, permanently-full
+    /// ring would otherwise pin the whole readout at 100% regardless of how
+    /// healthy the real channels are.
+    #[test]
+    fn patched_input_occupancy_frac_ignores_entries_above_channel_count() {
+        let rings = vec![
+            ring_with_len(8, 2), // device input 0 -> channel 0: active, 25% full
+            ring_with_len(8, 8), // device input 1 -> channel 5: stale, 100% full
+        ];
+        let mut patch = Patch::new();
+        patch.set(0, 0);
+        patch.set(1, 5);
+        assert_eq!(patched_input_occupancy_frac(&rings, &patch, 1), 0.25);
     }
 
     #[test]
