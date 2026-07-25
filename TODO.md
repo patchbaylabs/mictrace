@@ -2156,3 +2156,38 @@ consistent; snapshot round-trip; fusion + drift tests).
   microscopic amplitudes) rather than a corpus-representative fixture — worth
   revisiting when real fixtures land. Bench: 128-ch tick flat at ~61 µs vs.
   the 1.25 ms ceiling, "no change detected".)_
+
+- [x] (2026-07-24) **X.13** Channel-card layout + sidebar-toggle id churn — two desktop-UI
+      defects found while running `make dev` after M5.
+      _(a) **Card background stopped short of its own border.** `show_card`/
+      `show_network_card` reserve a fixed `CARD_SIZE` square with `allocate_ui` and
+      paint the photo/initials overlay into it, but the content inside the frame
+      didn't fit that square: each of the three bottom rows (FD sparkline, RF,
+      battery) is an `ui.horizontal`, which egui floors at `interact_size.y`
+      (18 px) rather than the 12 px bar height the waveform's budget subtracted for
+      it, and `egui::Frame` draws its border stroke *outside* the margin the
+      content size accounted for. Result: a 162x180 card drawn inside a 160x160
+      slot — border, group edge and solo ring around the taller content, overlay
+      only over the square, battery row hanging outside the frame entirely. Fixed
+      by budgeting the row height that rows actually take (`card_row_height`),
+      dropping the interact-size floor for the card's non-interactive content
+      (nothing on a card has been a hit target since M3.16 removed the 🎧/Scrub
+      buttons), keeping the RF/battery placeholders at small text size, and
+      subtracting the frame's stroke from the content size (`card_content_size`).
+      The half-waveform strip gives up 2 px to pay for it. (b) **Red flash across
+      the toolbar when a sidebar was toggled.** Every sidebar (Groups/Notebook/
+      Alerts) docks into the same parent `Ui` as the main content and takes one of
+      its child ids only when open, and egui seeds every auto-generated widget id
+      under a `Ui` from that `Ui`'s unique id — which includes the parent's
+      child-id counter. So opening a sidebar renumbered every widget in the
+      central panel, dropping the egui state keyed on those ids (grid scroll
+      offset, in-progress text edits) and making debug builds paint egui's
+      `warn_if_rect_changes_id` overlay — a 2 px red rect over each of ~190
+      widgets that hadn't moved — for a frame. Fixed by giving the main content's
+      `Ui` an explicit id (`UiBuilder::id`), which is independent of what docked
+      before it. Both are covered by headless `egui::Context::run_ui` tests
+      (`cards_land_exactly_on_their_fixed_square_footprint`,
+      `opening_a_sidebar_does_not_renumber_widget_ids` — the latter drives real
+      clicks and scrapes egui's own debug overlay); `eframe::App::ui`'s body moved
+      to `MictraceApp::render_root` so a test can drive the whole frame without an
+      `eframe::Frame`.)_

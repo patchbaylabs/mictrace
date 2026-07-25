@@ -88,6 +88,58 @@ const TICK_BLOCK_MS: usize = 5;
 const CARD_SIZE: f32 = 160.0;
 const CARD_MARGIN: f32 = 8.0;
 const CARD_SPACING: f32 = 6.0;
+
+/// Content width/height for a card whose *outer* edge — border stroke
+/// included — has to land exactly on the [`CARD_SIZE`] square `show_card`/
+/// `show_network_card` pre-reserve with `allocate_ui`.
+///
+/// `egui::Frame` draws its stroke with [`egui::StrokeKind::Outside`], so the
+/// rect it occupies on screen is `content + 2 * (inner_margin + stroke
+/// width)`, not `content + 2 * inner_margin`. Budgeting only the margin left
+/// the frame 1 px per side larger than the square, so the card photo/initials
+/// overlay (painted into that square, `Self::paint_card_photo`) stopped just
+/// short of the border it's supposed to fill out to. Reads the width off the
+/// frame rather than assuming 1.0 because the alert-tint branch swaps in a
+/// 2 px stroke (spec/05 §5.2's "alert states tint the whole card") — a tinted
+/// card keeps the same footprint as an untinted one, it just gets 1 px less
+/// content on each side.
+fn card_content_size(frame: &egui::Frame) -> f32 {
+    CARD_SIZE - 2.0 * (CARD_MARGIN + frame.stroke.width)
+}
+
+/// Painted height of the card's three bottom strips — the FD sparkline, the
+/// RF bars and the battery bar (spec/05 §5.2's "FD ▁▁▂▁▆▁", "RF A ▂▄▆...",
+/// "🔋 74%").
+const CARD_ROW_HEIGHT: f32 = 12.0;
+
+/// Height each of those rows actually takes, which is what has to come out of
+/// the half-waveform's budget for the card to stay inside its [`CARD_SIZE`]
+/// square.
+///
+/// A row is an `ui.horizontal` holding a small-text label plus either a
+/// painted bar of [`CARD_ROW_HEIGHT`] or a text placeholder ("—", "74%"), and
+/// a horizontal row is never shorter than the tallest thing in it. The rows
+/// only ever *paint* — nothing on the card has been clickable since M3.16
+/// removed the per-card 🎧/Scrub buttons — so `show_card`/`show_network_card`
+/// drop egui's default 18 px `interact_size.y` floor to [`CARD_ROW_HEIGHT`]
+/// for the card's content (and keep every label in the rows at small text
+/// size) rather than letting a floor meant for hit targets set the height of
+/// three painted strips.
+///
+/// Budgeting the bar height alone, as this used to, under-counted every row by
+/// the 6 px that floor added, so the card's content overflowed the square by
+/// ~20 px: the grid still spaced cards by the square, but each card's border,
+/// group edge and solo ring were drawn around the taller content while the
+/// photo overlay only covered the square — the visible symptom being a card
+/// background that stopped above the bottom border, with the battery row
+/// hanging outside it.
+fn card_row_height(ui: &egui::Ui) -> f32 {
+    ui.spacing()
+        .interact_size
+        .y
+        .max(ui.text_style_height(&egui::TextStyle::Small))
+        .max(CARD_ROW_HEIGHT)
+}
 /// Diagnostics counters/tick-load refresh on their own fixed cadence,
 /// decoupled from how often the Diagnostics *window* actually repaints.
 /// egui repaints reactively on every input event a viewport receives (hover,
@@ -1845,7 +1897,10 @@ fn paint_card_rf_row(ui: &mut egui::Ui, card: &ChannelCardVm, row_height: f32) {
     ui.horizontal(|ui| {
         ui.small("RF");
         if card.rf_a_dbm.is_none() && card.rf_b_dbm.is_none() && card.quality.is_none() {
-            ui.weak("—");
+            // Small (not body) text, like every other label in the card's
+            // bottom rows — a body-size placeholder would set the row's
+            // height above what `card_row_height` budgets for it.
+            ui.add(egui::Label::new(egui::RichText::new("—").small().weak()));
             return;
         }
         // Carrier absent (the bound receiver channel currently reports no
@@ -1929,10 +1984,14 @@ fn paint_card_battery_row(ui: &mut egui::Ui, card: &ChannelCardVm, row_height: f
                 let mut filled = rect;
                 filled.set_width(rect.width() * (f32::from(pct.min(100)) / 100.0));
                 ui.painter().rect_filled(filled, 1.0, color);
-                ui.colored_label(color, format!("{pct}%"));
+                // Small text for the same row-height reason `paint_card_rf_row`'s
+                // own placeholder documents.
+                ui.add(egui::Label::new(
+                    egui::RichText::new(format!("{pct}%")).small().color(color),
+                ));
             }
             None => {
-                ui.weak("—");
+                ui.add(egui::Label::new(egui::RichText::new("—").small().weak()));
             }
         }
     });
@@ -6837,11 +6896,16 @@ impl MictraceApp {
                     .fill(egui::Color32::from_rgba_unmultiplied(r, g, b, fill_alpha))
                     .stroke(egui::Stroke::new(2.0, egui::Color32::from_rgb(r, g, b)));
             }
+            let content_size = card_content_size(&frame);
             frame.show(ui, |ui| {
-                let content_size = CARD_SIZE - 2.0 * CARD_MARGIN;
                 ui.set_width(content_size);
                 ui.set_height(content_size);
                 ui.spacing_mut().item_spacing.y = CARD_SPACING;
+                // Nothing inside the card is a hit target (`card_row_height`),
+                // so egui's default interact-size floor would only inflate the
+                // painted FD/RF/battery strips past the height budgeted for
+                // them below.
+                ui.spacing_mut().interact_size.y = CARD_ROW_HEIGHT;
                 ui.vertical(|ui| {
                     ui.add(
                         egui::Label::new(format!("{} — {}", card.channel + 1, card.name))
@@ -6868,19 +6932,14 @@ impl MictraceApp {
                         ui.colored_label(egui::Color32::RED, "CLIP");
                     }
 
-                    // Reserved for the FD sparkline row painted just below
-                    // the half-waveform (spec/05 §5.2's "FD ▁▁▂▁▆▁",
-                    // TODO M3.15) — subtracted from the waveform's own
-                    // height budget up front so both rows fit in the card's
-                    // fixed square footprint.
-                    let fd_sparkline_height: f32 = 12.0;
-                    // Reserved for the RF and battery rows painted below the
-                    // FD sparkline (spec/05 §5.2's "RF A ▂▄▆..." / "🔋 74%",
-                    // TODO M5.4) — same up-front-subtraction discipline as
-                    // `fd_sparkline_height`, so the card's fixed square
-                    // footprint holds regardless of whether this channel
-                    // actually has any telemetry.
-                    let telemetry_row_height: f32 = 12.0;
+                    // `CARD_ROW_HEIGHT` is what the FD sparkline (spec/05
+                    // §5.2's "FD ▁▁▂▁▆▁", TODO M3.15) and the RF/battery bars
+                    // below it (§5.2's "RF A ▂▄▆..." / "🔋 74%", TODO M5.4)
+                    // *paint*; `card_row_height` is what their rows take, and
+                    // reserving the latter up front is what keeps all three
+                    // inside the card's fixed square footprint regardless of
+                    // whether this channel has any telemetry at all.
+                    let row_height = card_row_height(ui);
 
                     // Half-waveform (spec/05 §5.2): the last ~60 s as a unipolar
                     // envelope — baseline at the bottom, flat when silent,
@@ -6895,11 +6954,8 @@ impl MictraceApp {
                     // using. No more reserved button-row height (M3.16
                     // removed the card's 🎧/Scrub buttons) — the waveform
                     // just grows to fill what that row used to take.
-                    let waveform_height = (ui.available_height()
-                        - fd_sparkline_height
-                        - CARD_SPACING
-                        - 2.0 * (telemetry_row_height + CARD_SPACING))
-                        .max(16.0);
+                    let waveform_height =
+                        (ui.available_height() - 3.0 * (row_height + CARD_SPACING)).max(16.0);
                     let (rect, _resp) = ui.allocate_exact_size(
                         egui::vec2(content_size, waveform_height),
                         egui::Sense::hover(),
@@ -6951,7 +7007,7 @@ impl MictraceApp {
                     ui.horizontal(|ui| {
                         ui.small("FD");
                         let (rect, _resp) = ui.allocate_exact_size(
-                            egui::vec2(ui.available_width(), fd_sparkline_height),
+                            egui::vec2(ui.available_width(), CARD_ROW_HEIGHT),
                             egui::Sense::hover(),
                         );
                         ui.painter()
@@ -6989,8 +7045,8 @@ impl MictraceApp {
                     // uniformly scannable; the row itself paints an absent
                     // placeholder when it doesn't (`paint_card_rf_row`/
                     // `paint_card_battery_row`'s own doc comments).
-                    paint_card_rf_row(ui, card, telemetry_row_height);
-                    paint_card_battery_row(ui, card, telemetry_row_height);
+                    paint_card_rf_row(ui, card, CARD_ROW_HEIGHT);
+                    paint_card_battery_row(ui, card, CARD_ROW_HEIGHT);
                 });
             });
         });
@@ -7123,11 +7179,14 @@ impl MictraceApp {
                     .fill(egui::Color32::from_rgba_unmultiplied(r, g, b, fill_alpha))
                     .stroke(egui::Stroke::new(2.0, egui::Color32::from_rgb(r, g, b)));
             }
+            let content_size = card_content_size(&frame);
             frame.show(ui, |ui| {
-                let content_size = CARD_SIZE - 2.0 * CARD_MARGIN;
                 ui.set_width(content_size);
                 ui.set_height(content_size);
                 ui.spacing_mut().item_spacing.y = CARD_SPACING;
+                // Same painted-strips-not-hit-targets row metrics `show_card`
+                // sets (`card_row_height`).
+                ui.spacing_mut().interact_size.y = CARD_ROW_HEIGHT;
                 ui.vertical(|ui| {
                     ui.add(
                         egui::Label::new(format!("{} — {}", card.channel + 1, card.name))
@@ -7172,18 +7231,14 @@ impl MictraceApp {
                     // fed from `client_session.network_waveforms()` instead
                     // of the local session's `LatestWaveforms`, and dimmed
                     // like the meter bar above when `card.stale`.
-                    let fd_sparkline_height: f32 = 12.0;
                     // Same reserved-regardless-of-telemetry rows as
-                    // `show_card`'s own `telemetry_row_height` (that
-                    // field's doc comment) — kept identical between both
-                    // card paths so the grid's card height never differs
-                    // by mode.
-                    let telemetry_row_height: f32 = 12.0;
-                    let waveform_height = (ui.available_height()
-                        - fd_sparkline_height
-                        - CARD_SPACING
-                        - 2.0 * (telemetry_row_height + CARD_SPACING))
-                        .max(16.0);
+                    // `show_card`'s own (that block's comment) — kept
+                    // identical between both card paths so the grid's card
+                    // height never differs by mode, `card_row_height`'s
+                    // row-vs-painted-bar distinction included.
+                    let row_height = card_row_height(ui);
+                    let waveform_height =
+                        (ui.available_height() - 3.0 * (row_height + CARD_SPACING)).max(16.0);
                     let (rect, _resp) = ui.allocate_exact_size(
                         egui::vec2(content_size, waveform_height),
                         egui::Sense::hover(),
@@ -7238,7 +7293,7 @@ impl MictraceApp {
                     ui.horizontal(|ui| {
                         ui.small("FD");
                         let (rect, _resp) = ui.allocate_exact_size(
-                            egui::vec2(ui.available_width(), fd_sparkline_height),
+                            egui::vec2(ui.available_width(), CARD_ROW_HEIGHT),
                             egui::Sense::hover(),
                         );
                         ui.painter()
@@ -7280,8 +7335,8 @@ impl MictraceApp {
                     // network_telemetry` by `viewmodel::
                     // build_network_channel_cards` before this closure ever
                     // runs, spec/05 §5.2's client-mode card parity).
-                    paint_card_rf_row(ui, card, telemetry_row_height);
-                    paint_card_battery_row(ui, card, telemetry_row_height);
+                    paint_card_rf_row(ui, card, CARD_ROW_HEIGHT);
+                    paint_card_battery_row(ui, card, CARD_ROW_HEIGHT);
                 });
             });
         });
@@ -9210,6 +9265,16 @@ fn paint_seven_segment_clock(
 
 impl eframe::App for MictraceApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.render_root(ui);
+    }
+}
+
+impl MictraceApp {
+    /// The whole per-frame UI, split off [`eframe::App::ui`] so tests can
+    /// drive it against a bare `egui::Context` (`Context::run_ui`) — the
+    /// `eframe::Frame` that trait method also takes is unused here and can't
+    /// be constructed outside `eframe`.
+    fn render_root(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         // Show file (channel names/patch/settings, spec/04 §4.6) — pulled
         // forward from its later-milestone home for testing convenience
@@ -9514,7 +9579,32 @@ impl eframe::App for MictraceApp {
             (alert_badge, cards)
         };
 
-        egui::CentralPanel::default().show(ui, |ui| {
+        // The main content goes into a child `Ui` carrying an *explicit* id,
+        // rather than straight into `ui` (see
+        // `opening_a_sidebar_does_not_renumber_widget_ids`).
+        //
+        // egui seeds every auto-generated widget id under a `Ui` from that
+        // `Ui`'s *unique* id, and a child's unique id is
+        // `parent_id.with(salt).with(parent's auto-id counter)` — so it moves
+        // whenever the parent hands out a different number of child ids
+        // first. The sidebars above (Groups/Notebook/Alerts) dock into this
+        // same `ui` and each takes one when — and only when — it's open, so a
+        // `CentralPanel` docked plainly here would renumber every widget
+        // inside it (each toolbar button, the channel grid's `ScrollArea`,
+        // every text field) on every sidebar toggle. That drops the egui
+        // state keyed on those ids — grid scroll offset, in-progress text
+        // edits, the press you're in the middle of — and, in debug builds,
+        // paints a 2 px red rect over every widget that kept its position
+        // across the change (`Style::debug.warn_if_rect_changes_id`, on by
+        // default under `debug_assertions`): the red flash the toolbar used
+        // to give when Alerts or Notebook was pressed. `UiBuilder::id` sets
+        // both halves of the child's id outright, so nothing about it depends
+        // on what docked before it. A salt (`id_salt`) is *not* enough here —
+        // that only fixes the stable half, and the auto-id seed comes off the
+        // unique one.
+        let mut central =
+            ui.new_child(egui::UiBuilder::new().id(egui::Id::new("mictrace-main-central")));
+        egui::CentralPanel::default().show(&mut central, |ui| {
             ui.heading("mictrace");
             ui.horizontal(|ui| {
                 if client_mode {
@@ -9843,6 +9933,8 @@ impl eframe::App for MictraceApp {
                     });
             }
         });
+        let central_rect = central.min_rect();
+        ui.advance_cursor_after_rect(central_rect);
 
         if self.show_patch_editor {
             let patch = self.patch.clone();
@@ -10832,6 +10924,183 @@ impl eframe::App for MictraceApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // --- sidebar toggles must not renumber widget ids ----------------------
+
+    /// Drives the whole UI headlessly for `passes` frames, clicking the
+    /// toolbar button labelled `label` partway through, and returns every
+    /// widget rect egui flagged as having changed id while staying put.
+    ///
+    /// egui paints those as a 2 px red stroke
+    /// (`Style::debug.warn_if_rect_changes_id`, on by default under
+    /// `debug_assertions`), which is what this scrapes: no other red-stroked
+    /// rect exists in this UI (card alert tints stroke in the muted
+    /// `AlertTint` colors, never `Color32::RED`).
+    #[cfg(debug_assertions)]
+    fn click_toolbar_button(label: &str) -> (bool, Vec<egui::Rect>) {
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let ctx = egui::Context::default();
+        ctx.set_visuals(egui::Visuals::dark());
+        ctx.all_styles_mut(|style| style.debug.warn_if_rect_changes_id = true);
+        let input = |events: Vec<egui::Event>| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let click = |pos| {
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            }]
+        };
+        let release = |pos| {
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            }]
+        };
+
+        let mut target = egui::Pos2::ZERO;
+        let mut flagged = Vec::new();
+        for pass in 0..6 {
+            let events = match pass {
+                2 => vec![egui::Event::PointerMoved(target)],
+                3 => click(target),
+                4 => release(target),
+                _ => Vec::new(),
+            };
+            let out = ctx.run_ui(input(events), |ui| app.render_root(ui));
+            // The click lands on pass 4; only what follows it is interesting.
+            if pass > 2 {
+                flagged.extend(out.shapes.iter().filter_map(|shape| match &shape.shape {
+                    egui::epaint::Shape::Rect(r) if r.stroke.color == egui::Color32::RED => {
+                        Some(r.rect)
+                    }
+                    _ => None,
+                }));
+            }
+            if pass == 1 {
+                // Locate the button by its own painted label.
+                target = out
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::epaint::Shape::Text(t) if t.galley.text() == label => {
+                            Some(egui::Rect::from_min_size(t.pos, t.galley.size()).center())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("no `{label}` button painted in the toolbar"));
+            }
+        }
+        let opened = match label {
+            "Alerts" => app.show_alerts_panel,
+            "Notebook" => app.show_notebook_panel,
+            "Groups" => app.show_groups_panel,
+            other => panic!("unhandled toolbar button {other}"),
+        };
+        (opened, flagged)
+    }
+
+    /// Opening a sidebar must not renumber the ids of the widgets that stayed
+    /// where they were.
+    ///
+    /// Every sidebar docks into the same parent `Ui` as the main content, and
+    /// egui derives a child `Ui`'s *unique* id (the seed for every
+    /// auto-generated widget id under it) from its parent's auto-id counter —
+    /// so a `CentralPanel` docked after a conditionally-rendered sidebar gets
+    /// a different id for every widget inside it depending on whether that
+    /// sidebar rendered. `render_root` pins the main content's `Ui` to an
+    /// explicit id to keep that from happening; without it, opening Alerts or
+    /// Notebook renumbered the whole toolbar and channel grid, and debug
+    /// builds flashed a red rect over every widget that hadn't moved.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn opening_a_sidebar_does_not_renumber_widget_ids() {
+        for label in ["Alerts", "Notebook", "Groups"] {
+            let (opened, flagged) = click_toolbar_button(label);
+            assert!(opened, "clicking `{label}` did not open its sidebar");
+            assert!(
+                flagged.is_empty(),
+                "opening `{label}` changed the id of {} widget(s) that stayed put, e.g. {:?}",
+                flagged.len(),
+                &flagged[..flagged.len().min(3)]
+            );
+        }
+    }
+
+    // --- the card's fixed square footprint (`card_row_height`) --------------
+
+    /// Both card paths must land *exactly* on the `CARD_SIZE` square they
+    /// reserve with `allocate_ui` — that square is what the grid spaces cards
+    /// by and what the photo/initials overlay is painted into, so content that
+    /// overflows it shows up as a card whose background stops short of its own
+    /// border (with the battery row hanging outside it), and content that
+    /// undershoots it leaves the border floating inside an oversized gap.
+    #[test]
+    fn cards_land_exactly_on_their_fixed_square_footprint() {
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let channels = app
+            .channels
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let mut cards = build_channel_cards(
+            &channels,
+            &[],
+            &ListenSelection::None,
+            &HashMap::new(),
+            &[],
+            &[],
+        );
+        let mut card = cards.remove(0);
+        // A telemetry-less card paints "—" placeholders in the RF/battery
+        // rows; a telemetry-bearing one paints bars, a quality dot row and a
+        // "74%" readout. Both have to fit, and an alert tint additionally
+        // swaps the frame's 1 px border for a 2 px one (`card_content_size`).
+        for (rf, battery, tint) in [
+            (None, None, None),
+            (Some(-70_i16), Some(74_u8), None),
+            (Some(-70), Some(74), Some(alerts_panel::AlertTint::Peak)),
+        ] {
+            card.rf_a_dbm = rf;
+            card.rf_b_dbm = rf;
+            card.quality = rf.map(|_| 4);
+            card.battery = battery;
+            card.alert_tint = tint;
+            for network in [false, true] {
+                let ctx = egui::Context::default();
+                ctx.set_visuals(egui::Visuals::dark());
+                let mut rect = egui::Rect::NOTHING;
+                let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        rect = ui
+                            .scope(|ui| {
+                                if network {
+                                    app.show_network_card(ui, &card);
+                                } else {
+                                    app.show_card(ui, &card);
+                                }
+                            })
+                            .response
+                            .rect;
+                    });
+                });
+                assert_eq!(
+                    (rect.width(), rect.height()),
+                    (CARD_SIZE, CARD_SIZE),
+                    "network={network} rf={rf:?} battery={battery:?} tint={tint:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn buffer_frames_label_distinguishes_known_from_device_default() {
