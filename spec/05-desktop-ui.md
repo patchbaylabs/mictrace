@@ -213,8 +213,20 @@ listen-through + rights affirmation to include audio) — see
   in / headphone jack out); output choices are constrained to the input's sample rate,
   with mismatched devices shown greyed-out with the reason. Buffer size, measured
   round-trip display, clock-slip counter.
-- **Patch editor**: two-column drag mapping (device inputs ↔ channels), bulk tools
-  ("map 1:1", "shift by N").
+- **Patch editor**: two tabs, **Input patch** and **Output patch**. Both scroll
+  independently of the window — at 128 channels, or on a 64-output Dante card, the
+  grid must never require resizing the window to reach the bottom of it.
+  - *Input patch*: two-column drag mapping (device inputs ↔ channels), bulk tools
+    ("map 1:1", "shift by N").
+  - *Output patch*: where the stereo monitor mix lands on the output device (04
+    §4.1). One row per physical output, each carrying monitor L, monitor R, or
+    silence, plus an "outputs 1-2" shortcut for the conventional pair. Enumerating
+    *outputs* rather than buses is what lets one bus feed several destinations — a
+    Dante pair to the booth and a local headphone jack at once — while keeping each
+    physical output unambiguous. Re-routing applies live, without restarting the
+    audio stream: on the interfaces this tool is used with (Dante cards, DVS)
+    outputs 1-2 are usually already spoken for, so finding the right pair is
+    trial-and-error an operator should be able to do while listening.
 - **Network**: server name, port, a "Listen on" interface picker (03 §3.1: an "All
   interfaces" toggle, on by default, that when unchecked reveals a checkbox per
   network interface — checking one or more restricts the QUIC server to binding just

@@ -2330,3 +2330,29 @@ consistent; snapshot round-trip; fusion + drift tests).
       `GET 1 METER_RATE` heartbeat, now rides on the RF poll — but resets on *any*
       well-formed frame, not on an RF reply specifically, so a charger or a family that
       doesn't implement these properties isn't reconnect-looped forever.)_
+
+- [x] (2026-07-24) **X.19** Patch editor: scrolling + Output patch tab (04 §4.1, 05 §5.9)
+      _(Two defects found running `make dev`. (a) The patch grid had no `ScrollArea` at
+      all, so past ~20 channels the only way to reach the rest was to resize the window —
+      at the 128-channel ceiling it was unusable. Both tabs now scroll with
+      `auto_shrink([false, false])` so the grid fills the window rather than the window
+      having to fit the grid. (b) `capture.rs`'s output callback hardcoded
+      `frame[0] = l; frame[1] = r;` with everything beyond silenced, which pins local
+      monitoring to outputs 1-2 — precisely the pair already spoken for on the
+      interfaces this tool actually runs against (a hardware Dante card, or DVS).
+      New `mictrace_core::patch::OutputPatch` maps device output -> `MonitorBus::{Left,
+      Right}`, persisted on `Project` behind `#[serde(default)]` so existing projects
+      load and fall back to `stereo_front()` — outputs 1-2, exactly what the callback
+      used to do, so nothing changes sound until an operator touches it. Deliberately
+      **not** shaped like `Patch`: that type is exclusive on both sides, whereas fan-out
+      is the point here (one bus feeding a Dante pair *and* a headphone jack), so only
+      the output side is unique. UI is a tab pair in the patch editor rather than a
+      separate screen — input patching is per-show setup, output routing is per-venue,
+      and neither should make the other scroll. Re-routing is **live**: `OutputRouting`
+      is a pre-allocated `Vec<AtomicU8>` shared with the callback, which only indexes
+      and relaxed-loads (AGENTS.md's "the audio callback is sacred"), so the change
+      lands on the next block with no stream rebuild and no dropout — finding the right
+      Dante pair is trial-and-error best done while listening. Two callback-level
+      hazards carry tests rather than comments: a patch saved against a 64-output
+      interface opened on a 2-output one must not index past the frame, and re-routing a
+      bus must silence the output it left instead of feeding both.)_

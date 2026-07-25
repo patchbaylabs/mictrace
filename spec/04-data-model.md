@@ -8,6 +8,7 @@ are plain serde structs, persisted as JSON in the `*.mictrace` project file.
 ```
 Project
  ├─ Patch            physical input → logical channel mapping
+ ├─ OutputPatch      monitor mix → physical device output routing
  ├─ Channel[≤128]
  │    ├─ id, index, name ("Lav 12"), color-inherit-from-group
  │    ├─ actor: ActorProfile?      (name, photo, role, notes ref)
@@ -32,6 +33,22 @@ logical channel 1 can be physical input 37. Unpatched device inputs are ignored;
 channels without a patch entry show "unpatched" and produce silence + no alerts.
 Editing the patch is safe live: rings are indexed by device input, the patch is applied
 at the engine-tick fan-out.
+
+### OutputPatch
+
+`Vec<OutputPatchEntry { device_output: u16, bus: Left | Right }>` — where the stereo
+monitor mix lands on the output device. Any output with no entry is driven to silence.
+
+Unlike `Patch`, this is exclusive on **one** side only: a physical output carries at
+most one signal, but a bus may feed as many outputs as the operator wants (a Dante pair
+plus a local headphone jack). Defaults to outputs 1-2, which is what the output callback
+hardcoded before this existed, so an upgraded project sounds unchanged.
+
+Editing is safe live and takes effect on the next audio callback block: the routing
+reaches the callback as a pre-allocated, lock-free table indexed by output number, sized
+at stream-build time from the device's real channel count. A patch saved against a
+64-output interface and opened on a 2-output one silently ignores the outputs that don't
+exist rather than routing past the end of the buffer.
 
 ### ActorProfile
 

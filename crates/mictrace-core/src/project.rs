@@ -15,6 +15,7 @@ use crate::marked_events::MarkedEvent;
 use crate::mic_check::CheckState;
 use crate::mic_inventory::{MicAssetId, MicInventory};
 use crate::notebook::Notebook;
+use crate::patch::OutputPatch;
 use crate::patch::Patch;
 use crate::telemetry_cfg::{BindingTable, TelemetrySourceConfig};
 
@@ -56,6 +57,13 @@ pub struct ChannelEntry {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Project {
     pub patch: Patch,
+    /// Where the stereo monitor mix lands on the output device (spec/05
+    /// §5.9's Patch editor → Output tab). `#[serde(default)]` so projects
+    /// saved before this existed still load — they get an empty patch, which
+    /// `app.rs` fills in with `OutputPatch::stereo_front()`, i.e. exactly the
+    /// output-1/output-2 routing the callback used to hardcode.
+    #[serde(default)]
+    pub output_patch: OutputPatch,
     pub channels: Vec<ChannelEntry>,
     /// Manual fault labels (spec/04 §4.8) — persisted like everything else
     /// in the project file (M3.10).
