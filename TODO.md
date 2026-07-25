@@ -1865,6 +1865,32 @@ consistent; snapshot round-trip; fusion + drift tests).
   while collectively drift-correcting against the audio clock — not 128
   independent watermark state machines.)\_
 
+- [x] (2026-07-25) **X.21** Diagnostics: bound `patched_input_xruns`/
+      `patched_input_occupancy_frac` (app.rs) by the engine's active
+      `channel_count`, not just the patch
+      \_(Same field show as X.8: `Patch::ensure_default_mapping` is grow-only
+      and `resize_channels_for_device` resizes the channel grid without
+      touching the patch, so whenever the active channel count *shrinks*
+      (Settings→Audio's Active Input Channels cap lowered, a device swap to
+      fewer inputs, or a show file carrying a larger patch than the current
+      device exposes), the patch retains entries for channels the engine's
+      `for ch in 0..channel_count` fan-out never asks for. Those device rings
+      are never drained, so they overflow continuously — the same "no
+      consumer" situation X.7's unpatched-input filtering already handles,
+      reached through a different path. Undetected, this pinned the
+      occupancy readout at 100% (`fold(0.0, f32::max)`) and inflated the
+      xrun counter to ~7x the physical per-ring ceiling for the session (the
+      same show X.8 cites). Both diagnostics functions now take
+      `channel_count` (threaded from `AudioSession`, the same value passed
+      to `engine_thread::spawn`) and additionally filter out any patch entry
+      whose `channel >= channel_count`. Patch-entry pruning on shrink was
+      considered and deliberately skipped — it would contradict
+      `ensure_default_mapping`'s existing "never resets a patch the operator
+      already hand-edited" invariant, discarding a deliberate mapping across
+      what might be a temporary device swap; the diagnostics bound above is
+      sufficient on its own since it stops the over-reporting without
+      touching persisted state.)\_
+
 - [x] (2026-07-18) **X.9** `cargo xtask mine <dir>` — offline FD candidate-mining over existing
       multitrack show recordings, to bootstrap the seed corpus from real audio
       (spec/08 §8.8, §8.9) without hours of manual listening. Walks `<dir>` for
