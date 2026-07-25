@@ -1542,7 +1542,13 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       (read-only) against the live ULXD rig when its network is up — a first
       attempt found the lab network unreachable. Key open question flagged in
       PROVENANCE.md: ULX/QLX RF offset is raw−128 per the reference's code
-      but raw−120 per its comments; we follow the code pending measurement.)_
+      but raw−120 per its comments; we follow the code pending measurement.
+      **Since superseded on two points:** X.18 removed the `SET METER_RATE`
+      step from the connect sequence (RF is polled with `GET` instead, and the
+      heartbeat rides on that poll), and Shure's official ULX-D command-strings
+      doc resolved the offset question in favour of raw−128 for ULX-D/QLX-D —
+      AD/SLX-D's raw−120 is still unconfirmed. The ⛔ HUMAN hardware validation
+      itself is still outstanding.)_
 - [x] (2026-07-23) **M5.3** Sennheiser SSC source (JSON/UDP :45)
       ⛔ HUMAN validation against real hardware
       _(`sennheiser_ssc.rs`, same architecture as M5.2's `shure_slp.rs`: pure
@@ -2228,9 +2234,10 @@ consistent; snapshot round-trip; fusion + drift tests).
       timeouts throughout (connect 1.5 s, read 2 s) under one hard whole-scan
       deadline, so a wedged device can't hang a scan. **Read-only:** the confirm
       path must never emit `SET` — asserted by a unit test scraping the outbound
-      byte stream, since the neighbouring `ShureSlpSource::connect` legitimately
-      does write `SET 0 METER_RATE` (see X.18) and the two paths are easy to
-      conflate later. **Confirm path hardware-validated 2026-07-24** via
+      byte stream, since at the time the neighbouring `ShureSlpSource::connect`
+      still wrote `SET 0 METER_RATE` and the two paths were easy to conflate later.
+      (X.18 has since removed that write; the whole crate is now read-only, and both
+      paths carry their own no-`SET` test.) **Confirm path hardware-validated 2026-07-24** via
       `examples/discovery_scan --confirm`: correct model, firmware (including the one
       receiver on 2.8.7.0 rather than 2.8.6.0), channel counts (7x4ch + 1x2ch, 8 bays
       per charger), and channel names — which on that rig read "1".."30", so
@@ -2283,11 +2290,34 @@ consistent; snapshot round-trip; fusion + drift tests).
       logic (all three assign modes, name collisions, unresolvable names, displaced
       bindings, host/port replacement, action ordering); the egui rendering itself has
       no test coverage, consistent with the other settings panels.)_
-- [ ] **X.18** Read-only telemetry mode: poll instead of `SET 0 METER_RATE`
+- [x] (2026-07-24) **X.18** Read-only by construction: poll RF instead of writing
+      `SET 0 METER_RATE`
       _(Not part of the X.14-X.17 discovery set, but adjacent and surfaced by it.
-      `shure_slp.rs`'s connect sequence writes `SET 0 METER_RATE <ms>` to enable
-      push metering — a real device state change, and the only write mictrace makes
-      to third-party gear. On house/rental gear an operator may not own, that's a
-      posture worth being able to decline: add an opt-out that falls back to
-      periodic `GET <ch> ALL` polling on the same cadence. Costs more round-trips
-      and gives coarser metering resolution, which is why push stays the default.)_
+      `shure_slp.rs`'s connect sequence used to write `SET 0 METER_RATE <ms>` to
+      enable push metering — a real device state change, and the only write mictrace
+      made to third-party gear. On house/rental gear an operator may not own, that
+      write is indefensible, so it's gone: mictrace now issues `GET` only, on every
+      code path, and there is **no** write mode to opt into. Not an opt-out flag —
+      the default and only behaviour. The replacement is cheaper than the `GET <ch>
+      ALL` polling this entry originally sketched. Shure's official ULX-D
+      command-strings doc (now cited in `PROVENANCE.md`) establishes that only the
+      *metered* properties — `RX_RF_LVL`, `RF_ANTENNA`, `AUDIO_LVL` — fail to
+      auto-report on change; everything else we consume (battery, names, frequency)
+      already arrives unprompted as `REP` and needs no polling at all. So the poll is
+      two commands per receiver per cycle, `< GET 0 RX_RF_LVL >` and
+      `< GET 0 RF_ANTENNA >`, since channel `0` addresses all channels; their `REP`
+      replies fold into the same `ReceiverState` `SAMPLE` used to feed, so
+      `rf_a_dbm`/`quality`/`carrier` keep working unchanged. ~1 Hz costs mictrace
+      nothing: T3 calls `ReceiverSource::poll()` at 1-4 Hz and only snapshots state,
+      so no resolution we actually consume is lost. Writing `METER_RATE 00000` on
+      disconnect to "clean up after ourselves" is specifically rejected — per the same
+      doc, `00000` is the documented way to **disable** metering, so a tidy-up write
+      would silently kill the metering another control system on that receiver depends
+      on. The rule is neither direction, ever. `SAMPLE` parsing stays as a passive
+      fallback for exactly that case (someone else has metering on, the receiver pushes
+      to all connected clients) and remains the only source of Axient Digital's second
+      antenna level and native 0-5 quality, so the fold is field-wise rather than
+      one-source-wins. The dead-man timer, which previously rode on a
+      `GET 1 METER_RATE` heartbeat, now rides on the RF poll — but resets on *any*
+      well-formed frame, not on an RF reply specifically, so a charger or a family that
+      doesn't implement these properties isn't reconnect-looped forever.)_

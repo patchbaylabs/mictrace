@@ -111,19 +111,69 @@ Use the template at the bottom.
 ### Shure SLP — Shure (implemented M5.2, pending hardware validation)
 
 - **Module:** src/shure_slp.rs
-- **Protocol:** Shure receiver telemetry protocol ("SLP"), plain-ASCII `< GET/SET/REP >`
-  polling and `< SAMPLE >` push metering over TCP port 2202. Covers the ULX-D/QLX-D,
-  Axient Digital (AD), and SLX-D receiver families.
-- **Source:** OSS reference: `bitfocus/companion-module-shure-wireless`
-  <https://github.com/bitfocus/companion-module-shure-wireless> (MIT). Protocol facts
-  only (message framing, `REP`/`SAMPLE` field layouts, byte offsets, RF-level/quality
-  encodings) were read from that project's source to document the wire format; its code
-  was not copied or translated line-by-line. Black-box validation against our own
-  ULXD4Q hardware is the outstanding ⛔ HUMAN half of M5.2 — until that lands, treat the
-  field offsets/sentinels here as "believed correct per the reference implementation,
-  not yet independently confirmed," most notably the ULX/QLX RF dBm offset (the
-  reference computes `dBm = raw - 128` but its own comment claims `-120`; we followed
-  the code, not the comment, and flagged the discrepancy for hardware validation).
+- **Protocol:** Shure receiver telemetry protocol ("SLP"), plain-ASCII `< GET/REP >`
+  polling over TCP port 2202, plus the device-pushed `< SAMPLE >` metering messages that
+  the same connection may receive. Covers the ULX-D/QLX-D, Axient Digital (AD), and
+  SLX-D receiver families. mictrace is **read-only** on this protocol — it issues `GET`
+  only and never writes any property, `METER_RATE` included (X.18). `SAMPLE` is still
+  parsed, because another control system on the network may have metering enabled and
+  the receiver pushes to every connected client.
+- **Source:** two independent sources — first-party command-strings documentation for
+  ULX-D, and an OSS reference for the families that documentation does not cover:
+  - *"ULX-D Command Strings"*, Shure Incorporated — official first-party protocol
+    documentation, freely readable with no login, NDA, or click-through:
+    <https://www.shure.com/en-US/docs/commandstrings/ULXD>. That page is client-rendered
+    (the HTML it serves is a JavaScript shell); the readable content it fetches is at
+    <https://pubs2-api.prod.shureweb.eu/documents/public/render/8338.html.twig>.
+    Consulted 2026-07-24. Facts taken from it: TCP port 2202; the `< … >` message
+    framing; the channel-`x` convention (`0` = all channels, `1`–`4` = individual
+    channels); that with the exception of the metered properties a device sends a
+    `REP` whenever a value changes, so most properties need no polling, while the
+    metered ones (`RX_RF_LVL`, `RF_ANTENNA`, `AUDIO_LVL`) do *not* auto-report but
+    remain readable with `GET`; `METER_RATE`'s `00100`–`99999` ms range and that
+    `< SET x METER_RATE 00000 >` is the documented way to turn metering **off**; the
+    `SAMPLE` layout `< SAMPLE x ALL nn aaa eee >` (`nn` the diversity LEDs, `aaa` the
+    RF level on the in-use antenna, `eee` the audio level); the `RF_ANTENNA` value set
+    `AX` / `XB` / `AB` (the latter "not possible on ULXD4") / `XX`; and the `RX_RF_LVL`
+    encoding (see below). `REP ERR` is the documented response to a malformed or
+    out-of-range command.
+  - OSS reference: `bitfocus/companion-module-shure-wireless`
+    <https://github.com/bitfocus/companion-module-shure-wireless> (MIT). Protocol facts
+    only (message framing, `REP`/`SAMPLE` field layouts, byte offsets, RF-level/quality
+    encodings) were read from that project's source to document the wire format; its code
+    was not copied or translated line-by-line. This remains the **only** source for the
+    Axient Digital and SLX-D field layouts.
+- **Resolved by the official doc — the ULX/QLX RF dBm offset.** M5.2 flagged a
+  discrepancy in the OSS reference: its code computes `dBm = raw - 128` while its own
+  comment claims `-120`; we followed the code and flagged it for hardware validation.
+  The Shure documentation settles it for ULX-D, verbatim under `RX_RF_LVL`: *"Numeric,
+  3-character fixed output per antenna / Units: dBm / The actual value = the reported
+  value - 128 / Value range as reported over command strings: 000 - 255 / Value range
+  after conversion to the actual value: -128 - 127 dBm."* `-128` is correct for
+  ULX-D/QLX-D; the reference's comment was wrong. This closes that one item only — it
+  does **not** discharge the ⛔ HUMAN black-box hardware validation that is still the
+  outstanding half of M5.2.
+- **Scope of the official doc: ULX-D only.** It documents no other family. The AD and
+  SLX-D parsers still use `dBm = raw - 120` from the OSS reference, still unvalidated
+  and now the only remaining instance of that discrepancy class. Likewise, whether AD
+  and SLX-D expose `RX_RF_LVL`/`RF_ANTENNA` as GET-able properties at all, and AD's
+  native 0–5 quality and second-antenna field, have no first-party citation — do not
+  assume they mirror ULX-D. Until our own hardware confirms them, treat all AD/SLX-D
+  field offsets and sentinels as "believed correct per the reference implementation,
+  not yet independently confirmed."
+
+  Two consequences of that uncertainty are deliberate choices in the polled path, not
+  oversights. (1) **AD never infers carrier from RF level.** SLX-D has no `RF_ANTENNA`
+  property, so `parse_sample_slx` infers carrier from a level threshold; AD *does*
+  report an antenna, and `parse_sample_ad` has always taken carrier only from it.
+  Extending the SLX threshold to AD would silently change that family's carrier
+  semantics — at AD's `-120` offset our own rig's noise floor (raw 026–034) already
+  clears the threshold, so every idle channel would read carrier-present and suppress
+  the `!carrier` low-RF branch. AD therefore publishes nothing until an antenna value
+  arrives. (2) If AD or SLX-D turn out not to answer the RF `GET`s at all, those
+  families lose RF entirely rather than reporting something invented; the `SAMPLE`
+  parsers are retained intact as a passive fallback for a rack where another control
+  system has metering enabled, and a one-shot `tracing::warn` records the absence.
 - **NDA / TPM:** none used — no confidential/NDA material, no circumvention of any
   technical protection measure. The reference project is itself a clean-room/public
   community integration, not derived from Shure NDA material as far as we could
