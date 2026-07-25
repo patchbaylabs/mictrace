@@ -11,11 +11,12 @@
 //! thread-local `Vec` on the thread that opened them, never behind an `Arc`.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 
 use cpal::traits::{DeviceTrait, StreamTrait};
 use cpal::{BufferSize, Stream, SupportedBufferSize};
+use mictrace_core::patch::{MonitorBus, OutputPatch};
 use mictrace_engine::ring::{SampleRing, DEFAULT_CAPACITY_FRAMES};
 
 use crate::engine_thread::TICK_INTERVAL;
@@ -195,6 +196,8 @@ pub fn deinterleave_into(interleaved: &[f32], channel_count: usize, rings: &[Arc
 pub struct CaptureHost {
     input_rings: Vec<Arc<SampleRing>>,
     output: Arc<OutputRings>,
+    /// Shared with the live output callback — see [`CaptureHost::routing`].
+    routing: Arc<OutputRouting>,
     sample_rate: u32,
     /// The buffer size cpal actually negotiated for each stream, in frames —
     /// `None` when the device didn't report a supported range and
@@ -206,6 +209,14 @@ pub struct CaptureHost {
 }
 
 impl CaptureHost {
+    /// The live monitor-output routing. Call
+    /// [`OutputRouting::apply`] on it to re-route monitoring while audio is
+    /// running — the change is picked up by the next callback block, with no
+    /// stream rebuild and no dropout.
+    pub fn routing(&self) -> &Arc<OutputRouting> {
+        &self.routing
+    }
+
     pub fn input_rings(&self) -> &[Arc<SampleRing>] {
         &self.input_rings
     }
@@ -234,6 +245,70 @@ fn negotiated_buffer_frames(config: &cpal::StreamConfig) -> Option<u32> {
     }
 }
 
+/// Lock-free monitor-output routing, shared with the output callback.
+///
+/// One `AtomicU8` per physical output: `ROUTE_SILENT` / `ROUTE_LEFT` /
+/// `ROUTE_RIGHT`. The audio callback only indexes and `load`s — no
+/// allocation, no lock, no syscall (AGENTS.md: "the audio callback is
+/// sacred"), so an operator can re-route monitoring live without restarting
+/// the stream or glitching audio the way a device change does.
+///
+/// Sized once at stream-build time from the device's real channel count, so
+/// the callback can never be asked to write past the end of its buffer.
+pub struct OutputRouting {
+    slots: Vec<AtomicU8>,
+}
+
+/// This output carries nothing; the callback writes silence.
+pub const ROUTE_SILENT: u8 = 0;
+/// This output carries the monitor bus's left side.
+pub const ROUTE_LEFT: u8 = 1;
+/// This output carries the monitor bus's right side.
+pub const ROUTE_RIGHT: u8 = 2;
+
+impl OutputRouting {
+    /// A routing for `output_count` outputs, all silent until applied to.
+    pub fn new(output_count: usize) -> Self {
+        Self {
+            slots: (0..output_count)
+                .map(|_| AtomicU8::new(ROUTE_SILENT))
+                .collect(),
+        }
+    }
+
+    /// Overwrites the whole table from a core `OutputPatch`. Safe to call
+    /// from the UI thread while the callback is running: each store is
+    /// independent and relaxed, so a caller mid-update can briefly be heard
+    /// as a partially-applied routing, never as a torn or out-of-bounds one.
+    pub fn apply(&self, patch: &OutputPatch) {
+        let table = patch.routing_table(self.slots.len().min(u16::MAX as usize) as u16);
+        for (slot, bus) in self.slots.iter().zip(table) {
+            let code = match bus {
+                None => ROUTE_SILENT,
+                Some(MonitorBus::Left) => ROUTE_LEFT,
+                Some(MonitorBus::Right) => ROUTE_RIGHT,
+            };
+            slot.store(code, Ordering::Relaxed);
+        }
+    }
+
+    /// How many physical outputs this table covers.
+    pub fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    #[inline]
+    fn route(&self, output: usize) -> u8 {
+        self.slots
+            .get(output)
+            .map_or(ROUTE_SILENT, |s| s.load(Ordering::Relaxed))
+    }
+}
+
 /// Opens independent input and output cpal streams at the input device's
 /// nominal sample rate (v1 requires both devices already support the same
 /// rate — the UI only offers matching output configs, per
@@ -259,6 +334,7 @@ fn negotiated_buffer_frames(config: &cpal::StreamConfig) -> Option<u32> {
 pub fn start(
     input_device: &cpal::Device,
     output_device: &cpal::Device,
+    output_patch: &OutputPatch,
     buffer_frames_override: Option<u32>,
 ) -> Result<CaptureHost, CaptureError> {
     let input_config = input_device.default_input_config()?;
@@ -328,19 +404,24 @@ pub fn start(
     );
     let output_buffer_frames = negotiated_buffer_frames(&output_stream_config);
     let output_for_callback = output.clone();
+    let routing = Arc::new(OutputRouting::new(output_channels));
+    routing.apply(output_patch);
+    let routing_for_callback = Arc::clone(&routing);
     let output_stream = output_device.build_output_stream(
         output_stream_config,
         move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
             for frame in data.chunks_mut(output_channels.max(1)) {
                 let [l, r] = output_for_callback.pop_frame();
-                if let Some(s) = frame.first_mut() {
-                    *s = l;
-                }
-                if let Some(s) = frame.get_mut(1) {
-                    *s = r;
-                }
-                for s in frame.iter_mut().skip(2) {
-                    *s = 0.0;
+                // Every physical output gets whatever the operator routed to
+                // it, defaulting to silence — not "L, R, then silence", which
+                // pinned monitoring to outputs 1-2 on interfaces (Dante cards,
+                // DVS) where that pair is usually already spoken for.
+                for (output, sample) in frame.iter_mut().enumerate() {
+                    *sample = match routing_for_callback.route(output) {
+                        ROUTE_LEFT => l,
+                        ROUTE_RIGHT => r,
+                        _ => 0.0,
+                    };
                 }
             }
         },
@@ -357,6 +438,7 @@ pub fn start(
     Ok(CaptureHost {
         input_rings,
         output,
+        routing,
         sample_rate,
         input_buffer_frames,
         output_buffer_frames,
@@ -384,6 +466,76 @@ pub fn stop_all_on_this_thread() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn routing_defaults_to_silence_so_a_stream_never_starts_loud() {
+        let routing = OutputRouting::new(8);
+        assert_eq!(routing.len(), 8);
+        assert!((0..8).all(|o| routing.route(o) == ROUTE_SILENT));
+    }
+
+    #[test]
+    fn routing_applies_a_patch_by_output_index() {
+        let routing = OutputRouting::new(64);
+        let mut patch = OutputPatch::new();
+        patch.set(32, MonitorBus::Left);
+        patch.set(33, MonitorBus::Right);
+        routing.apply(&patch);
+
+        assert_eq!(routing.route(32), ROUTE_LEFT);
+        assert_eq!(routing.route(33), ROUTE_RIGHT);
+        assert_eq!(
+            routing.route(0),
+            ROUTE_SILENT,
+            "outputs 1-2 no longer assumed"
+        );
+        assert_eq!(routing.route(63), ROUTE_SILENT);
+    }
+
+    #[test]
+    fn re_applying_clears_outputs_dropped_from_the_patch() {
+        let routing = OutputRouting::new(4);
+        routing.apply(&OutputPatch::stereo_front());
+        assert_eq!(routing.route(0), ROUTE_LEFT);
+
+        let mut moved = OutputPatch::new();
+        moved.set(2, MonitorBus::Left);
+        routing.apply(&moved);
+        assert_eq!(routing.route(2), ROUTE_LEFT);
+        assert_eq!(
+            routing.route(0),
+            ROUTE_SILENT,
+            "a re-route must silence the output it left, not leave it feeding"
+        );
+    }
+
+    /// The bounds guard: a patch built against a 64-channel Dante card, applied
+    /// to a 2-channel device, must not be able to index past the callback's
+    /// frame — that would be a write out of bounds in the audio callback.
+    #[test]
+    fn routing_ignores_outputs_beyond_the_device() {
+        let routing = OutputRouting::new(2);
+        let mut patch = OutputPatch::new();
+        patch.set(0, MonitorBus::Left);
+        patch.set(48, MonitorBus::Right);
+        routing.apply(&patch);
+
+        assert_eq!(routing.len(), 2);
+        assert_eq!(routing.route(0), ROUTE_LEFT);
+        assert_eq!(
+            routing.route(48),
+            ROUTE_SILENT,
+            "out of range reads as silent"
+        );
+    }
+
+    #[test]
+    fn an_output_device_reporting_no_channels_is_harmless() {
+        let routing = OutputRouting::new(0);
+        routing.apply(&OutputPatch::stereo_front());
+        assert!(routing.is_empty());
+        assert_eq!(routing.route(0), ROUTE_SILENT);
+    }
 
     #[test]
     fn negotiated_buffer_frames_reads_back_a_fixed_size_and_none_for_default() {

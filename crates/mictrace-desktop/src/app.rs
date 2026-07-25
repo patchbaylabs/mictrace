@@ -18,7 +18,7 @@ use mictrace_core::mic_inventory::{
     FingerprintAccumulator, FingerprintTick, IncidentRule, MicAsset, MicAssetId, MicInventory,
     RawFingerprint,
 };
-use mictrace_core::patch::Patch;
+use mictrace_core::patch::{OutputPatch, Patch};
 use mictrace_core::project::{ChannelEntry, Project};
 use mictrace_core::telemetry_cfg::{BindingTable, TelemetrySourceConfig};
 use mictrace_engine::decimate::{TimelinePoint, WaveformColumn};
@@ -1208,6 +1208,12 @@ pub struct MictraceApp {
     /// here the next frame without a `UiCommand` round trip.
     channels: Arc<Mutex<Vec<ChannelEntry>>>,
     patch: Arc<Mutex<Patch>>,
+    /// Monitor-output routing (spec/05 §5.9's Patch editor → Output tab).
+    /// Shared into the patch-editor viewport like `patch`; pushed to the live
+    /// audio callback via `CaptureHost::routing()` whenever it changes.
+    output_patch: Arc<Mutex<OutputPatch>>,
+    /// Which patch-editor tab is showing.
+    patch_tab: Arc<Mutex<patch_editor::PatchTab>>,
     /// Configured wireless-receiver telemetry sources (spec/04 §4.5/§4.6,
     /// TODO M5.4) — project-persisted, same `Arc<Mutex<>>`-shared-with-
     /// deferred-viewport shape as `channels`/`patch`. Mutated only through
@@ -2299,6 +2305,8 @@ impl MictraceApp {
             };
 
         Self {
+            output_patch: Arc::new(Mutex::new(OutputPatch::stereo_front())),
+            patch_tab: Arc::new(Mutex::new(patch_editor::PatchTab::default())),
             devices,
             log_ring,
             replay_window_secs: options.replay_window_secs,
@@ -2417,6 +2425,7 @@ impl MictraceApp {
     fn build_show_file(&self) -> ShowFile {
         ShowFile {
             project: Project {
+                output_patch: OutputPatch::stereo_front(),
                 patch: self.patch.lock().unwrap_or_else(|p| p.into_inner()).clone(),
                 channels: self
                     .channels
@@ -2806,7 +2815,12 @@ impl MictraceApp {
             self.audio_error = Some("No output device available".into());
             return;
         };
-        match capture::start(&input, &output, settings.buffer_frames) {
+        let output_patch = self
+            .output_patch
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        match capture::start(&input, &output, &output_patch, settings.buffer_frames) {
             Ok(host) => {
                 let sample_rate = host.sample_rate();
                 let block_len = (sample_rate as usize * TICK_BLOCK_MS / 1000).max(1);
@@ -9944,6 +9958,19 @@ impl MictraceApp {
 
         if self.show_patch_editor {
             let patch = self.patch.clone();
+            let output_patch = self.output_patch.clone();
+            let patch_tab = self.patch_tab.clone();
+            // Applied straight to the live callback's routing table, which is
+            // lock-free and safe to write from here — no command round-trip,
+            // no stream rebuild, no dropout.
+            let output_routing = self.audio.as_ref().map(|a| Arc::clone(a.capture.routing()));
+            // The output device's real channel count — a 64-channel Dante
+            // card must offer 64 rows, not the 2 the callback used to assume.
+            let device_output_count = self
+                .audio
+                .as_ref()
+                .map(|a| a.capture.routing().len() as u16)
+                .unwrap_or(0);
             let channels = self.channels.clone();
             let device_input_count = self
                 .audio
@@ -9991,16 +10018,35 @@ impl MictraceApp {
                     egui::CentralPanel::default().show(ui, |ui| {
                         let mut patch_guard = patch.lock().unwrap_or_else(|p| p.into_inner());
                         let mut channels_guard = channels.lock().unwrap_or_else(|p| p.into_inner());
+                        let mut output_patch_guard =
+                            output_patch.lock().unwrap_or_else(|p| p.into_inner());
+                        let mut tab_guard = patch_tab.lock().unwrap_or_else(|p| p.into_inner());
                         let patch_before = patch_guard.clone();
+                        let output_before = output_patch_guard.clone();
                         let renames = patch_editor::show(
                             ui,
+                            &mut tab_guard,
                             &mut patch_guard,
+                            &mut output_patch_guard,
                             &mut channels_guard,
                             device_input_count,
+                            device_output_count,
                         );
                         let patch_changed = *patch_guard != patch_before;
+                        let output_patch_changed = *output_patch_guard != output_before;
+                        drop(tab_guard);
+                        drop(output_patch_guard);
                         drop(patch_guard);
                         drop(channels_guard);
+                        if output_patch_changed {
+                            if let Some(routing) = &output_routing {
+                                // Picked up by the next callback block — see
+                                // `capture::OutputRouting`.
+                                routing
+                                    .apply(&output_patch.lock().unwrap_or_else(|p| p.into_inner()));
+                            }
+                            ctx.request_repaint_of(egui::ViewportId::ROOT);
+                        }
                         if !renames.is_empty() {
                             let mut queue = pending_server_commands
                                 .lock()
