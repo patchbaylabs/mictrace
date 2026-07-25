@@ -111,6 +111,12 @@ v1 implementations:
 - **Sennheiser** (`sennheiser_ssc.rs`): SSC, JSON over UDP :45 (EW-DX, 6000 series).
 - **Mock** (`mock.rs`): scripted values for dev/demo mode.
 
+Every source is **read-only with respect to device state**: it may query and listen, but
+never writes a setting to a receiver, on any code path. Receivers are routinely house or
+rental gear the operator does not own, and any setting mictrace changed could be one
+another control system on the same rack depends on. Anything a source needs must be
+obtained by reading — polling if the protocol doesn't push it.
+
 Binding UI maps `ReceiverRef → ChannelId`. Unbound channels simply have no
 RF/battery/quality series or alerts.
 
@@ -123,7 +129,7 @@ live only in the Settings screen's transient state; nothing reaches the project 
 until the operator checks a device and confirms.
 
 Two mechanisms, both read-only with respect to device state — a scan never writes a
-setting to a receiver:
+setting to a receiver, per §4.5's invariant:
 
 - **Passive** (default, sends nothing): Shure devices announce themselves unprompted on
   UDP multicast `239.255.254.253:8427` roughly every 4 s, carrying a stable device id,

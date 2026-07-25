@@ -21,11 +21,12 @@
 //! gear an operator doesn't own — a scan must be safe to run on someone
 //! else's rack, mid-show.
 //!
-//! Note that this is *not* true of the telemetry sources themselves:
-//! `shure_slp::ShureSlpSource` writes `SET 0 METER_RATE` on connect to
-//! enable push metering. That's a deliberate, separate decision (see TODO
-//! X.18) and is why the confirm probe has its own no-`SET` regression test
-//! rather than trusting proximity to this comment.
+//! As of X.18 this holds for the telemetry sources too:
+//! `shure_slp::ShureSlpSource` no longer writes `SET 0 METER_RATE` on
+//! connect, and polls the metered properties instead. Both modules keep
+//! their own no-`SET` regression tests over the exact bytes they send —
+//! the property is worth asserting mechanically rather than trusting a
+//! comment to stay true, which this one did not.
 
 pub mod announce;
 pub mod confirm;

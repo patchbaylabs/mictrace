@@ -12,11 +12,11 @@
 //! is routinely pointed at house or rental racks an operator doesn't own,
 //! and a scan has to be safe to run mid-show on someone else's gear.
 //!
-//! The neighbouring [`crate::shure_slp::ShureSlpSource`] *does* write
-//! (`SET 0 METER_RATE`, to turn on push metering — see TODO X.18), so the
-//! two paths are easy to conflate during a later edit. That's why
-//! [`probe_bytes_sent`] exists and is asserted on in this module's tests
-//! rather than the no-write property being left to a comment.
+//! [`crate::shure_slp::ShureSlpSource`] used to write `SET 0 METER_RATE` on
+//! connect to enable push metering; X.18 removed that, so no path in this
+//! crate writes to a device any more. [`probe_bytes_sent`] still exists and
+//! is still asserted on, because a no-write property that lives only in
+//! prose is one edit away from being false.
 //!
 //! ## Channel count comes from here, not from the announce
 //!
