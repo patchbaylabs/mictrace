@@ -43,15 +43,25 @@ pub struct ChannelEntry {
     /// convention `mic_link` above already established at M5.7.
     #[serde(default)]
     pub mic_check: CheckState,
-    /// spec/04 §4.1's `actor: ActorProfile?` — this channel's bound
-    /// actor/performer, edited via the card context menu's "Edit actor…"
-    /// (spec/05 §5.2, TODO M5.11). `#[serde(default)]` so projects saved
-    /// before this task (no `actor` key at all) still load, every channel
-    /// defaulting to unbound — same "legacy save loads as if the field had
-    /// always held its default" convention `mic_link`/`mic_check` above
-    /// already established.
+    /// spec/04 §4.1's `actor_link: ActorId?` — which
+    /// `crate::actor::ActorLibrary` entry is bound to this channel (spec/05
+    /// §5.11, TODO X.24), resolved for display by
+    /// `ActorLibrary::profile_for`. Exactly the shape `mic_link` above
+    /// already uses for the mic inventory. `#[serde(default)]` so projects
+    /// saved before X.24 still load; [`Project::migrate`] then fills it in
+    /// from [`Self::legacy_actor`].
     #[serde(default)]
-    pub actor: Option<crate::actor::ActorProfile>,
+    pub actor_link: Option<crate::actor::ActorId>,
+    /// M5.11's per-channel embedded `actor: ActorProfile?`, kept **only**
+    /// so projects saved before X.24 still carry their actors into
+    /// [`Project::migrate`], which folds each one into the library and
+    /// clears this. `skip_serializing_if` means the key disappears from the
+    /// file on the first save after migrating rather than lingering as a
+    /// second, silently-diverging copy of what the library now owns — so
+    /// this is a read-once upgrade path, not a live field. Nothing outside
+    /// `migrate` should ever read it.
+    #[serde(default, rename = "actor", skip_serializing_if = "Option::is_none")]
+    pub legacy_actor: Option<crate::actor::ActorProfile>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -104,6 +114,15 @@ pub struct Project {
     /// the same command path.
     #[serde(default)]
     pub notebook: Notebook,
+    /// spec/04 §4.1's `ActorLibrary` (TODO X.24) — the show's cast, each
+    /// person held once, pointed at by `ChannelEntry::actor_link`.
+    /// Project-only, like `mic_inventory`/`snapshots`: clients receive
+    /// each channel's *resolved* profile in its `ChannelSnapshot`
+    /// (`crate::wire::channel_snapshot`), never the library itself, so
+    /// nothing on the wire had to change for X.24 (spec/05 §5.11's
+    /// server-mode-only scope).
+    #[serde(default)]
+    pub actor_library: crate::actor::ActorLibrary,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -127,7 +146,63 @@ fn backup_path(path: &Path) -> PathBuf {
 impl Project {
     pub fn load(path: &Path) -> Result<Self, ProjectError> {
         let data = fs::read_to_string(path)?;
-        Ok(serde_json::from_str(&data)?)
+        let mut project: Self = serde_json::from_str(&data)?;
+        project.migrate();
+        Ok(project)
+    }
+
+    /// Brings a just-deserialized project up to the current data model.
+    /// Idempotent — safe to call on an already-migrated project, and safe
+    /// to call twice.
+    ///
+    /// Today that means exactly one thing (TODO X.24): folding M5.11's
+    /// per-channel `ChannelEntry::legacy_actor` profiles into
+    /// `actor_library` and replacing them with an `actor_link`. Two
+    /// channels carrying the same person's name collapse to one library
+    /// entry (a name is how an operator identifies a performer, and the
+    /// M5.11 UI gave no way to express "same actor, two packs" other than
+    /// typing the name twice) — but a profile with a **blank** name always
+    /// gets its own entry, since "" is not evidence that two role- or
+    /// photo-only cards describe the same person.
+    ///
+    /// The first matching library entry wins; a second channel's
+    /// same-named profile is dropped rather than merged field-by-field,
+    /// so a de-duplicated actor keeps whichever role/pronouns/headshot the
+    /// lowest-numbered channel carried. Merging non-empty fields across
+    /// copies was considered and rejected: it would silently manufacture a
+    /// profile that never existed on any card.
+    ///
+    /// Must be called on **every** load path. `Self::load` does it, and so
+    /// does the desktop crate's `show_file::ShowFile::load`, which
+    /// deserializes its own wrapper struct and therefore never goes
+    /// through `Self::load`.
+    pub fn migrate(&mut self) {
+        for index in 0..self.channels.len() {
+            let Some(profile) = self.channels[index].legacy_actor.take() else {
+                continue;
+            };
+            // An all-default profile left behind by clearing every field in
+            // M5.11's edit modal carries no identity to preserve
+            // (`ActorProfile::is_empty`'s own doc comment) — drop it rather
+            // than seeding the library with a blank row the operator would
+            // have to notice and delete.
+            if profile.is_empty() {
+                continue;
+            }
+            let id = match self.actor_library.find_by_name(&profile.name) {
+                Some(existing) => existing.id,
+                None => self.actor_library.add(profile),
+            };
+            self.channels[index].actor_link = Some(id);
+        }
+    }
+
+    /// Removes a library actor and clears every channel link pointing at
+    /// it, so a removal can never leave a dangling `actor_link` behind
+    /// (`crate::actor::ActorLibrary::remove`'s own doc comment).
+    pub fn remove_actor(&mut self, id: crate::actor::ActorId) {
+        self.actor_library.remove(id);
+        crate::actor::unlink_actor(&mut self.channels, id);
     }
 
     /// Writes the project as pretty JSON via a temp-file + rename (atomic on
@@ -219,7 +294,8 @@ mod tests {
             name: "Lav 12".into(),
             mic_link: None,
             mic_check: Default::default(),
-            actor: None,
+            actor_link: None,
+            legacy_actor: None,
         });
         project.save(&path).expect("save");
         let loaded = Project::load(&path).expect("load");
@@ -242,7 +318,8 @@ mod tests {
             name: "Lav 12".into(),
             mic_link: None,
             mic_check: Default::default(),
-            actor: None,
+            actor_link: None,
+            legacy_actor: None,
         });
         project.marked_events.push(MarkedEvent::create(
             1,
@@ -321,7 +398,8 @@ mod tests {
             name: "Lav 12".into(),
             mic_link: None,
             mic_check: Default::default(),
-            actor: None,
+            actor_link: None,
+            legacy_actor: None,
         });
         project.notebook.add_manual(
             480_000,
@@ -344,37 +422,47 @@ mod tests {
         let _ = fs::remove_file(backup_path(&path));
     }
 
-    /// A channel's bound `ActorProfile` (spec/04 §4.1, TODO M5.11) round-
-    /// trips through save/load exactly like every other channel field.
+    /// The actor library (spec/04 §4.1, TODO X.24) and each channel's
+    /// `actor_link` into it round-trip through save/load exactly like every
+    /// other project field.
     #[test]
-    fn actor_profile_persists_in_project_file() {
+    fn actor_library_and_link_persist_in_project_file() {
         use crate::actor::ActorProfile;
 
         let path = temp_path("actor-round-trip.mictrace");
         let mut project = Project::default();
+        let id = project.actor_library.add(ActorProfile {
+            name: "Anna".into(),
+            role: "Lead".into(),
+            photo: Some("actors/anna.jpg".into()),
+            pronouns: Some("she/her".into()),
+            notes: vec![],
+        });
         project.channels.push(ChannelEntry {
             id: 1,
             name: "Lav 12".into(),
             mic_link: None,
             mic_check: Default::default(),
-            actor: Some(ActorProfile {
-                name: "Anna".into(),
-                role: "Lead".into(),
-                photo: Some("actors/anna.jpg".into()),
-                pronouns: Some("she/her".into()),
-                notes: vec![],
-            }),
+            actor_link: Some(id),
+            legacy_actor: None,
         });
 
         project.save(&path).expect("save");
         let loaded = Project::load(&path).expect("load");
         assert_eq!(project, loaded);
-        assert_eq!(loaded.channels[0].actor.as_ref().unwrap().name, "Anna");
+        assert_eq!(loaded.channels[0].actor_link, Some(id));
+        assert_eq!(
+            loaded
+                .actor_library
+                .profile_for(loaded.channels[0].actor_link)
+                .map(|p| p.name.as_str()),
+            Some("Anna")
+        );
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(backup_path(&path));
     }
 
-    /// A channel entry saved before this task (no `actor` key at all) must
+    /// A channel entry saved before M5.11 (no `actor` key at all) must
     /// still load, defaulting to unbound — same legacy-load convention as
     /// [`channel_entry_without_mic_link_field_loads_as_unlinked`].
     #[test]
@@ -386,8 +474,165 @@ mod tests {
         )
         .expect("write legacy json");
         let loaded = Project::load(&path).expect("load");
-        assert_eq!(loaded.channels[0].actor, None);
+        assert_eq!(loaded.channels[0].actor_link, None);
+        assert!(loaded.actor_library.actors.is_empty());
         let _ = fs::remove_file(&path);
+    }
+
+    /// An M5.11-era project whose channels carry embedded `actor` profiles
+    /// loads with those folded into the library and replaced by links
+    /// (TODO X.24) — nothing an operator already typed is lost.
+    #[test]
+    fn a_pre_x24_project_migrates_inline_actors_into_the_library_on_load() {
+        let path = temp_path("legacy-inline-actor.mictrace");
+        fs::write(
+            &path,
+            r#"{"patch":{"entries":[]},"channels":[
+                {"id":1,"name":"Lav 12","actor":{"name":"Anna","role":"Lead",
+                 "photo":"actors/anna.jpg","pronouns":"she/her"}},
+                {"id":2,"name":"Lav 13","actor":{"name":"Bo","role":"Ensemble"}}
+            ]}"#,
+        )
+        .expect("write legacy json");
+
+        let loaded = Project::load(&path).expect("load");
+        assert_eq!(loaded.actor_library.actors.len(), 2);
+        let anna = loaded
+            .actor_library
+            .profile_for(loaded.channels[0].actor_link)
+            .expect("channel 1 linked");
+        assert_eq!(anna.name, "Anna");
+        assert_eq!(anna.photo.as_deref(), Some("actors/anna.jpg"));
+        assert_eq!(anna.pronouns.as_deref(), Some("she/her"));
+        assert_eq!(
+            loaded
+                .actor_library
+                .profile_for(loaded.channels[1].actor_link)
+                .map(|p| p.name.as_str()),
+            Some("Bo")
+        );
+        // Drained, so the next save writes the library as the single source
+        // of truth rather than leaving a second diverging copy behind.
+        assert!(loaded.channels.iter().all(|c| c.legacy_actor.is_none()));
+        let _ = fs::remove_file(&path);
+    }
+
+    /// Two channels carrying the same performer's name collapse to one
+    /// library entry, both linking to it ([`Project::migrate`]'s own doc
+    /// comment) — the M5.11 UI had no way to say "same actor, two packs"
+    /// other than typing the name twice.
+    #[test]
+    fn migrate_de_duplicates_inline_actors_sharing_a_name() {
+        use crate::actor::ActorProfile;
+
+        let mut project = Project::default();
+        for (id, name) in [(1u16, "Lav 12"), (2, "Lav 13")] {
+            project.channels.push(ChannelEntry {
+                id,
+                name: name.into(),
+                legacy_actor: Some(ActorProfile::new("anna  ", "Lead")),
+                ..Default::default()
+            });
+        }
+
+        project.migrate();
+
+        assert_eq!(project.actor_library.actors.len(), 1);
+        let linked: Vec<_> = project.channels.iter().map(|c| c.actor_link).collect();
+        assert_eq!(linked, vec![Some(0), Some(0)]);
+    }
+
+    /// ...but a *blank*-named profile always gets its own entry: "" is no
+    /// evidence that two role- or photo-only cards describe one person.
+    #[test]
+    fn migrate_keeps_nameless_inline_actors_distinct() {
+        use crate::actor::ActorProfile;
+
+        let mut project = Project::default();
+        project.channels.push(ChannelEntry {
+            id: 1,
+            legacy_actor: Some(ActorProfile::new("", "Swing")),
+            ..Default::default()
+        });
+        project.channels.push(ChannelEntry {
+            id: 2,
+            legacy_actor: Some(ActorProfile::new("", "Understudy")),
+            ..Default::default()
+        });
+
+        project.migrate();
+
+        assert_eq!(project.actor_library.actors.len(), 2);
+        assert_eq!(project.channels[0].actor_link, Some(0));
+        assert_eq!(project.channels[1].actor_link, Some(1));
+    }
+
+    /// An all-default inline profile (every field cleared from M5.11's edit
+    /// modal without removing the actor outright) carries no identity worth
+    /// migrating — it must not seed a blank library row.
+    #[test]
+    fn migrate_drops_an_all_default_inline_actor() {
+        let mut project = Project::default();
+        project.channels.push(ChannelEntry {
+            id: 1,
+            legacy_actor: Some(crate::actor::ActorProfile::default()),
+            ..Default::default()
+        });
+
+        project.migrate();
+
+        assert!(project.actor_library.actors.is_empty());
+        assert_eq!(project.channels[0].actor_link, None);
+    }
+
+    /// [`Project::migrate`] is idempotent — a second call (a re-save, or a
+    /// load path that ends up invoking it twice) must not duplicate the
+    /// library or re-point any link.
+    #[test]
+    fn migrate_is_idempotent() {
+        use crate::actor::ActorProfile;
+
+        let mut project = Project::default();
+        project.channels.push(ChannelEntry {
+            id: 1,
+            legacy_actor: Some(ActorProfile::new("Anna", "Lead")),
+            ..Default::default()
+        });
+
+        project.migrate();
+        let once = project.clone();
+        project.migrate();
+
+        assert_eq!(project, once);
+        assert_eq!(project.actor_library.actors.len(), 1);
+    }
+
+    /// Removing an actor clears every link pointing at it, so a removal can
+    /// never leave a channel holding a dangling id
+    /// ([`Project::remove_actor`]).
+    #[test]
+    fn remove_actor_clears_the_channels_that_linked_to_it() {
+        use crate::actor::ActorProfile;
+
+        let mut project = Project::default();
+        let anna = project.actor_library.add(ActorProfile::new("Anna", "Lead"));
+        let bo = project.actor_library.add(ActorProfile::new("Bo", "Swing"));
+        project.channels.push(ChannelEntry {
+            id: 1,
+            actor_link: Some(anna),
+            ..Default::default()
+        });
+        project.channels.push(ChannelEntry {
+            id: 2,
+            actor_link: Some(bo),
+            ..Default::default()
+        });
+
+        project.remove_actor(anna);
+
+        assert_eq!(project.channels[0].actor_link, None);
+        assert_eq!(project.channels[1].actor_link, Some(bo));
+        assert_eq!(project.actor_library.actors.len(), 1);
     }
 
     /// Groups (spec/04 §4.1) and their snapshots (spec/04 §4.4) round-trip
@@ -403,7 +648,8 @@ mod tests {
             name: "Lav 12".into(),
             mic_link: None,
             mic_check: Default::default(),
-            actor: None,
+            actor_link: None,
+            legacy_actor: None,
         });
         project.groups.push(Group {
             id: 0,
@@ -480,7 +726,8 @@ mod tests {
                 by: "Cole".into(),
                 at: 480_000,
             },
-            actor: None,
+            actor_link: None,
+            legacy_actor: None,
         });
         project.save(&path).expect("save");
         let loaded = Project::load(&path).expect("load");
@@ -523,7 +770,8 @@ mod tests {
             name: "Lav 12".into(),
             mic_link: Some(mic_id),
             mic_check: Default::default(),
-            actor: None,
+            actor_link: None,
+            legacy_actor: None,
         });
 
         project.save(&path).expect("save");
@@ -545,7 +793,8 @@ mod tests {
             name: "First".into(),
             mic_link: None,
             mic_check: Default::default(),
-            actor: None,
+            actor_link: None,
+            legacy_actor: None,
         });
         first.save(&path).expect("first save");
 
