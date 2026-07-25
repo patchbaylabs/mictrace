@@ -189,15 +189,36 @@ fn bind_multicast(interface: Ipv4Addr) -> Result<UdpSocket, ListenError> {
         })?;
     socket
         .join_multicast_v4(&ANNOUNCE_GROUP, &interface)
-        .map_err(|error| match error.kind() {
-            // The kernel rejects a group join against an address no
-            // interface holds. Observed for real by unplugging the rig
-            // mid-development, which is exactly how an operator hits it.
-            io::ErrorKind::AddrNotAvailable => ListenError::InterfaceUnavailable { interface },
-            _ => ListenError::Io(error),
+        .map_err(|error| {
+            if is_interface_unavailable(&error) {
+                ListenError::InterfaceUnavailable { interface }
+            } else {
+                ListenError::Io(error)
+            }
         })?;
     socket.set_read_timeout(Some(POLL_TIMEOUT))?;
     Ok(socket.into())
+}
+
+/// Whether a failed group join means "no interface holds that address".
+///
+/// Observed for real by unplugging the rig mid-development, which is exactly
+/// how an operator hits it — but the kernels disagree on how to say it.
+/// macOS and Windows return `EADDRNOTAVAIL`, which `std` classifies as
+/// [`io::ErrorKind::AddrNotAvailable`]. Linux returns `ENODEV`, which `std`
+/// leaves `Uncategorized`, so matching on `ErrorKind` alone degrades to a
+/// bare "No such device" on the platform most likely to be running headless
+/// in a rack.
+fn is_interface_unavailable(error: &io::Error) -> bool {
+    // `ENODEV`, hardcoded rather than pulled from `libc`: this crate is a
+    // dependency-light leaf (see AGENTS.md) and the value is 19 on every Unix
+    // we build for.
+    #[cfg(unix)]
+    let no_such_device = error.raw_os_error() == Some(19);
+    #[cfg(not(unix))]
+    let no_such_device = false;
+
+    error.kind() == io::ErrorKind::AddrNotAvailable || no_such_device
 }
 
 fn is_timeout(error: &io::Error) -> bool {
@@ -283,9 +304,31 @@ mod tests {
         }
     }
 
+    /// Each kernel reports "no interface holds that address" its own way, and
+    /// the booth-friendly message has to survive all of them. This is the
+    /// socket-free half of the check below, so a regression names the mapping
+    /// rather than blaming the network.
+    #[test]
+    fn every_platforms_no_such_interface_errno_maps_to_the_actionable_error() {
+        // macOS/Windows: EADDRNOTAVAIL, which `std` categorizes for us.
+        assert!(is_interface_unavailable(&io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            "can't assign requested address"
+        )));
+        // Linux: ENODEV, which `std` leaves Uncategorized.
+        #[cfg(unix)]
+        assert!(is_interface_unavailable(&io::Error::from_raw_os_error(19)));
+        // Anything else is a genuine I/O failure and must stay one.
+        assert!(!is_interface_unavailable(&io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "denied"
+        )));
+    }
+
     /// An address no interface holds must produce the actionable error, not
-    /// a bare "Can't assign requested address". `203.0.113.0/24` is
-    /// TEST-NET-3 (RFC 5737) and is never assigned to a real interface.
+    /// a bare "Can't assign requested address" (macOS) or "No such device"
+    /// (Linux). `203.0.113.0/24` is TEST-NET-3 (RFC 5737) and is never
+    /// assigned to a real interface.
     #[test]
     fn an_unassigned_interface_address_names_the_problem() {
         let unassigned = Ipv4Addr::new(203, 0, 113, 1);
