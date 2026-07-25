@@ -2293,6 +2293,15 @@ consistent; snapshot round-trip; fusion + drift tests).
 - [x] (2026-07-24) **X.18** Read-only by construction: poll RF instead of writing
       `SET 0 METER_RATE`
       _(Not part of the X.14-X.17 discovery set, but adjacent and surfaced by it.
+      **The decisive evidence came from our own 2026-07-23 hardware capture**, merged
+      in from `feature/m5-shure-capture` and now at
+      `crates/mictrace-telemetry/fixtures/hardware-2026-07-23/`: `METER_RATE` is
+      device-persistent, not per-connection — closing the socket does not stop
+      metering — and clearing it proved *unreliable*, with the reset `SET` failing
+      2/2 on the same socket that had been metering while succeeding 3/3 on a fresh
+      connection. So a tool that turns metering on mutates state every other control
+      system sees and may be unable to turn it back off. That closes the design
+      question: not writing is the only option with no failure mode.
       `shure_slp.rs`'s connect sequence used to write `SET 0 METER_RATE <ms>` to
       enable push metering — a real device state change, and the only write mictrace
       made to third-party gear. On house/rental gear an operator may not own, that

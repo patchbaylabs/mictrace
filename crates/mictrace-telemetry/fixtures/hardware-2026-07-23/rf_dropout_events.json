@@ -1,0 +1,23 @@
+{
+  "source": "rf_walk2.log",
+  "channel": 1,
+  "tx": "ULXD1",
+  "description": "Two TX power-off events: instantaneous RF collapse to noise floor (~29), antenna->XX, TX_TYPE->UNKN. Clean M5.6 RfLink positives.",
+  "noise_floor_rf": 29,
+  "events": [
+    {
+      "drop_at_s": 73.2,
+      "recover_at_s": 91.8,
+      "duration_s": 18.6,
+      "rf_before": 84,
+      "rf_floor": 28
+    },
+    {
+      "drop_at_s": 109.5,
+      "recover_at_s": 122.0,
+      "duration_s": 12.5,
+      "rf_before": 86,
+      "rf_floor": 28
+    }
+  ]
+}

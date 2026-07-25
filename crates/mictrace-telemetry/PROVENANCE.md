@@ -111,6 +111,14 @@ Use the template at the bottom.
 ### Shure SLP — Shure (implemented M5.2, pending hardware validation)
 
 - **Module:** src/shure_slp.rs
+- **Naming caveat (worth knowing before reading anything else here):** the module name,
+  and `spec/`+`TODO.md`'s "SLP" label, conflate two different Shure protocols. Shure's
+  *SLP* is the UDP-multicast **discovery** protocol (group `239.255.254.253:8427`) — the
+  one implemented in `src/discovery/`, not here. What this module actually speaks is the
+  **command-strings** interface: ASCII `< GET/REP >` over a raw TCP socket on port 2202,
+  documented by Shure as its AMX/Crestron third-party-control interface. The names are
+  backwards; renaming is deferred rather than done silently mid-milestone, but do not
+  read `shure_slp.rs` expecting the discovery protocol.
 - **Protocol:** Shure receiver telemetry protocol ("SLP"), plain-ASCII `< GET/REP >`
   polling over TCP port 2202, plus the device-pushed `< SAMPLE >` metering messages that
   the same connection may receive. Covers the ULX-D/QLX-D, Axient Digital (AD), and
@@ -137,6 +145,12 @@ Use the template at the bottom.
     `AX` / `XB` / `AB` (the latter "not possible on ULXD4") / `XX`; and the `RX_RF_LVL`
     encoding (see below). `REP ERR` is the documented response to a malformed or
     out-of-range command.
+  - **Black-box capture on our own hardware**, 2026-07-23: 8 ULX-D receivers on fw
+    2.8.6.0, read-only `GET` polling plus a metering subscription. Raw transcripts,
+    RF-walk traces and analysis are committed under `fixtures/hardware-2026-07-23/`
+    (see that directory's README). This is where the `METER_RATE` persistence finding
+    below comes from, and it supplies the live `SAMPLE` metering format and the paired
+    RF dropout/fade traces M5.6's fusion work builds against.
   - OSS reference: `bitfocus/companion-module-shure-wireless`
     <https://github.com/bitfocus/companion-module-shure-wireless> (MIT). Protocol facts
     only (message framing, `REP`/`SAMPLE` field layouts, byte offsets, RF-level/quality
@@ -174,6 +188,19 @@ Use the template at the bottom.
   families lose RF entirely rather than reporting something invented; the `SAMPLE`
   parsers are retained intact as a passive fallback for a rack where another control
   system has metering enabled, and a one-shot `tracing::warn` records the absence.
+- **`METER_RATE` is device-persistent — verified on our own hardware, 2026-07-23.**
+  Setting it is not scoped to your connection: closing the socket does **not** stop
+  metering, the device keeps generating it, and the value reads back over `GET` as
+  authoritative device state. Worse, clearing it proved unreliable — issuing the reset
+  `SET` on the *same* socket that had been metering through a long capture failed both
+  times attempted (the device stayed at `00100`), while a **fresh** connection succeeded
+  3/3. The mechanism was not characterised.
+
+  This is the empirical basis for X.18's rule that mictrace never writes `METER_RATE` in
+  either direction. A tool that enables metering mutates state every other control system
+  on the network sees, may be unable to reliably undo it, and cannot turn it off on
+  disconnect without risking killing metering something else depends on. Not writing it
+  is the only option with no failure mode.
 - **NDA / TPM:** none used — no confidential/NDA material, no circumvention of any
   technical protection measure. The reference project is itself a clean-room/public
   community integration, not derived from Shure NDA material as far as we could
@@ -205,6 +232,19 @@ Use the template at the bottom.
   (321 / 316 / 317 bytes); the `(k=v)` body is plain ASCII and needed no derivation.
   The general ACN/ESTA framing convention this resembles is public
   (ANSI E1.17 / EPI-19), and no manufacturer document was consulted.
+- **`METER_RATE` is device-persistent — verified on our own hardware, 2026-07-23.**
+  Setting it is not scoped to your connection: closing the socket does **not** stop
+  metering, the device keeps generating it, and the value reads back over `GET` as
+  authoritative device state. Worse, clearing it proved unreliable — issuing the reset
+  `SET` on the *same* socket that had been metering through a long capture failed both
+  times attempted (the device stayed at `00100`), while a **fresh** connection succeeded
+  3/3. The mechanism was not characterised.
+
+  This is the empirical basis for X.18's rule that mictrace never writes `METER_RATE` in
+  either direction. A tool that enables metering mutates state every other control system
+  on the network sees, may be unable to reliably undo it, and cannot turn it off on
+  disconnect without risking killing metering something else depends on. Not writing it
+  is the only option with no failure mode.
 - **NDA / TPM:** none used — no confidential/NDA material, no circumvention of any
   technical protection measure. Nothing was decrypted, unpacked, or defeated: the
   announcements are broadcast in cleartext to any listener on the segment.
