@@ -3005,15 +3005,34 @@ impl MictraceApp {
         }
     }
 
+    /// File → "Save As…": the operator names the show in the macOS save
+    /// panel and gets a **folder** of that name holding the `.mictrace`,
+    /// its `.bak`, and `actors/` (`show_file::bundle_show_path`'s own doc
+    /// comment on why a show is a bundle rather than a loose file).
     fn save_show_as(&mut self) {
-        if let Some(path) = rfd::FileDialog::new()
+        let Some(picked) = rfd::FileDialog::new()
             .set_title("Save Show")
-            .set_file_name("show.mictrace")
+            // No extension in the suggested name: what the operator types
+            // here becomes the folder's name, and "show.mictrace" would
+            // invite a folder called that.
+            .set_file_name("show")
             .add_filter("mictrace show", &["mictrace"])
             .save_file()
-        {
-            self.write_show_to(&path);
+        else {
+            return;
+        };
+        let Some(path) = show_file::bundle_show_path(&picked) else {
+            self.show_file_error = Some(format!(
+                "Couldn't use that name for a show folder: {}",
+                picked.display()
+            ));
+            return;
+        };
+        if let Err(e) = show_file::create_bundle_dirs(&path) {
+            self.show_file_error = Some(format!("Failed to create the show folder: {e}"));
+            return;
         }
+        self.write_show_to(&path);
     }
 
     fn write_show_to(&mut self, path: &Path) {

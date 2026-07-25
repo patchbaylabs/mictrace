@@ -2534,6 +2534,25 @@ consistent; snapshot round-trip; fusion + drift tests).
       survived a desktop GPU only because that backend allows well above the
       floor, so it would have crashed on a different machine.
 
+      Two more fixes on the same operator-feedback pass. A saved show is now
+      a **folder** (`show_file::bundle_show_path`/`create_bundle_dirs`,
+      spec/04 §4.6): the name typed into the macOS save panel becomes a
+      directory holding `<name>.mictrace`, its `.bak`, and `actors/`.
+      Headshots are stored relative to the show file's directory, so before
+      this a save littered whatever folder was picked with a loose `actors/`
+      and `.bak`, and a show couldn't be moved or handed off in one piece.
+      Re-saving into an existing bundle doesn't nest a second one. Shows
+      saved flat by earlier builds keep working — their directory is simply
+      the bundle.
+
+      And test isolation: `MictraceApp::new()` reads
+      `show_file::last_show_path()`, so every test constructing an app was
+      loading whatever show the developer last had open —
+      `last_show_pointer_path` is now a per-process temp file under
+      `cfg(test)`. This was how the oversized-headshot panic above surfaced:
+      as a failure in an unrelated widget-id test, which had no business
+      reading that file at all.
+
       Two things this deliberately left open: an actor holds at most one
       channel, because spec/05 §5.11's picker is a single-value control — the
       data model (link on the channel) would support one-actor-many-channels
