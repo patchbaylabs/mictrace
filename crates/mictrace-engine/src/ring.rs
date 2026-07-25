@@ -159,6 +159,165 @@ impl SampleRing {
     }
 }
 
+/// Input-side counterpart to `mictrace-server::capture::HIGH_WATERMARK_PCT`
+/// (0.75) — kept as its own constant here rather than shared, because this
+/// crate must stay dependency-light and reusable outside mictrace (see this
+/// module's own doc comment); depending on `mictrace-server` to share one
+/// float would invert the workspace's dependency direction (`engine <- core
+/// <- server`, never the reverse). Same value, same reasoning: above this
+/// fraction the ring is backing up rather than sitting in its normal,
+/// mostly-empty steady state.
+pub const INPUT_DRIFT_HIGH_WATERMARK_PCT: f32 = 0.75;
+
+/// Where a correction pass stops, expressed in engine tick blocks of slack
+/// left in the ring. Correcting all the way to empty would leave nothing to
+/// absorb ordinary arrival jitter and turn every late callback into an
+/// underrun (silence, via `tick.rs::run_with`'s zero-fill); X.7's field
+/// occupancy readouts put a healthy ring at roughly 1-3 blocks, so three is
+/// the top of normal rather than an aggressive floor.
+pub const INPUT_DRIFT_TARGET_BLOCKS: usize = 3;
+
+/// Input-ring drift compensation (TODO X.8, `capture.rs` module doc's "two
+/// crystals" problem applied to the input side): decides how many *extra*
+/// samples — beyond a tick's normal fixed-size `pop_into` drain — to discard,
+/// walking an accumulated backlog back down toward the ring's normal
+/// near-empty steady state.
+///
+/// **Latching, not a bare threshold.** Correction starts when occupancy
+/// reaches [`INPUT_DRIFT_HIGH_WATERMARK_PCT`] of capacity and then continues
+/// every tick until occupancy is back down to [`INPUT_DRIFT_TARGET_BLOCKS`]
+/// blocks, at which point it stops until the high watermark is crossed again.
+/// The latch is the whole point: a stateless "discard while above the high
+/// watermark" rule stops the instant occupancy dips one sample below it, so
+/// drift immediately pushes it back up and the ring settles into a limit
+/// cycle parked *at* the watermark — on the 8192-sample rings this engine
+/// uses that is ~6144 samples, ~128ms of standing latency that never
+/// recovers. Stopping the sample loss but leaving the latency is only half of
+/// what X.8 exists to fix, since everything downstream (meters, replay, FD,
+/// LTC) is reading that stale.
+///
+/// **One-directional by design**, unlike `capture::watermark_action`, which
+/// both drops *and* duplicates. The input ring only ever needs correcting in
+/// the "too full" direction. Field evidence from a real 3h/38-channel show
+/// (TODO.md's X.8 entry has the ppm arithmetic) showed it filling steadily
+/// toward its ceiling and sticking there — the engine tick thread's own timer
+/// running very slightly slow relative to the input device's sample clock, so
+/// real audio arrives fractionally faster than the fixed per-tick drain
+/// removes it; ordinary two-crystal drift rather than a stall. There is also
+/// no sound reason to add a "low watermark, duplicate a sample" side even if
+/// it did run dry: `SlipAction::DuplicateOne` replays a real, already-mixed
+/// *output* frame that is simply held a moment longer, but fabricating an
+/// *input* sample would inject audio that was never captured into the
+/// meters/replay/FD pipeline — those treat the input ring's contents as
+/// ground truth in a way nothing downstream of the output ring does.
+///
+/// **Deliberately slow:** at most one sample per tick, never "however far
+/// past the watermark we are right now." At the engine's ~5ms tick that is a
+/// 200 samples/s correction budget against field-observed drift of roughly
+/// 0.76-0.89 samples/s (X.8's arithmetic, input and output rings agreeing to
+/// within ~15%), so it overpowers drift by more than two orders of magnitude
+/// while taking ~27s to walk a full 8192-sample ring back to target — far
+/// too gradual to be audible as anything but a slow re-centering, and with no
+/// proportional term to hunt or overshoot.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct InputDriftCompensator {
+    /// Whether a correction pass is currently under way — see the type's doc
+    /// comment for why this has to be remembered across ticks.
+    correcting: bool,
+    /// Counters below are diagnostics only — nothing about the correction
+    /// decision reads them. They exist because a pass is otherwise invisible
+    /// after the fact: it discards real captured audio (one sample per tick,
+    /// uniformly across channels), and an operator correlating an FD alert or
+    /// a dismissal against "was the engine re-centring right then?" has no
+    /// other way to tell. Counting in samples rather than seconds keeps them
+    /// exact; the UI converts using the sample rate it already knows.
+    passes: u64,
+    samples_discarded: u64,
+    current_pass_samples: u64,
+    last_pass_samples: u64,
+}
+
+impl InputDriftCompensator {
+    pub const fn new() -> Self {
+        Self {
+            correcting: false,
+            passes: 0,
+            samples_discarded: 0,
+            current_pass_samples: 0,
+            last_pass_samples: 0,
+        }
+    }
+
+    /// True while a correction pass is running. Diagnostics-only.
+    pub fn is_correcting(&self) -> bool {
+        self.correcting
+    }
+
+    /// Correction passes started since the last [`reset_stats`](Self::reset_stats).
+    pub fn passes(&self) -> u64 {
+        self.passes
+    }
+
+    /// Samples discarded *per channel* since the last reset — the correction
+    /// drops the same count from every drained ring, so this is also exactly
+    /// the input latency recovered, in samples.
+    pub fn samples_discarded(&self) -> u64 {
+        self.samples_discarded
+    }
+
+    /// Samples discarded by the most recently *completed* pass (0 before the
+    /// first one finishes).
+    pub fn last_pass_samples(&self) -> u64 {
+        self.last_pass_samples
+    }
+
+    /// Clears the diagnostics counters without disturbing an in-flight pass —
+    /// same "since I last reset" semantics as
+    /// [`SampleRing::reset_overruns`], driven by the same Diagnostics button.
+    pub fn reset_stats(&mut self) {
+        self.passes = 0;
+        self.samples_discarded = 0;
+        self.last_pass_samples = 0;
+    }
+
+    /// One tick's decision. `occupancy` is the worst case across the rings
+    /// this tick is about to drain, `capacity` that ring's capacity, and
+    /// `block_len` the tick's fixed drain size. Returns the number of extra
+    /// samples to discard from *every* drained ring this tick (0 or 1) — the
+    /// caller must apply it uniformly, never per-ring, or channels drift out
+    /// of phase with each other (see `engine_thread.rs`'s
+    /// `apply_input_drift_correction`).
+    pub fn tick(&mut self, occupancy: usize, capacity: usize, block_len: usize) -> usize {
+        if capacity == 0 {
+            self.correcting = false;
+            return 0;
+        }
+        let high = (capacity as f32 * INPUT_DRIFT_HIGH_WATERMARK_PCT) as usize;
+        // Clamped below `high` so a ring too small to hold the nominal slack
+        // (only reachable in tests — real rings are `DEFAULT_CAPACITY_FRAMES`)
+        // can still finish a pass instead of latching on forever.
+        let target = block_len
+            .saturating_mul(INPUT_DRIFT_TARGET_BLOCKS)
+            .min(high.saturating_sub(1));
+        if self.correcting {
+            if occupancy <= target {
+                self.correcting = false;
+                self.last_pass_samples = self.current_pass_samples;
+                return 0;
+            }
+        } else if occupancy >= high {
+            self.correcting = true;
+            self.passes = self.passes.saturating_add(1);
+            self.current_pass_samples = 0;
+        } else {
+            return 0;
+        }
+        self.samples_discarded = self.samples_discarded.saturating_add(1);
+        self.current_pass_samples = self.current_pass_samples.saturating_add(1);
+        1
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,6 +376,125 @@ mod tests {
         // Unread samples are untouched by a reset — it only clears the
         // counter, not the ring's actual contents.
         assert_eq!(ring.pop(), Some(4.0));
+    }
+
+    /// Mirrors `mictrace-server::capture::watermark_action_boundaries`'
+    /// shape, minus the low-watermark case — the compensator is
+    /// one-directional (see [`InputDriftCompensator`]'s doc comment).
+    #[test]
+    fn input_drift_compensator_boundaries() {
+        // block_len 8 -> target 24, high 75.
+        let mut c = InputDriftCompensator::new();
+        assert_eq!(c.tick(74, 100, 8), 0, "just under high: don't start");
+        assert!(!c.is_correcting());
+        assert_eq!(c.tick(75, 100, 8), 1, "exactly at high: start correcting");
+        assert!(c.is_correcting());
+        assert_eq!(c.tick(80, 100, 8), 1, "above high: keep correcting");
+
+        let mut c = InputDriftCompensator::new();
+        assert_eq!(c.tick(0, 100, 8), 0, "empty ring: nothing to discard");
+        assert_eq!(c.tick(0, 0, 8), 0, "zero capacity never discards");
+    }
+
+    /// The regression this type exists for: a bare "discard while above the
+    /// high watermark" rule stops one sample under it, so drift parks the
+    /// ring at ~75% of capacity forever (~128ms of standing latency on the
+    /// real 8192-sample rings). The latch must keep correcting all the way
+    /// down to the block-based target.
+    #[test]
+    fn input_drift_compensator_corrects_past_the_watermark_down_to_target() {
+        let capacity = 8192;
+        let block_len = 240;
+        let target = block_len * INPUT_DRIFT_TARGET_BLOCKS; // 720
+        let high = (capacity as f32 * INPUT_DRIFT_HIGH_WATERMARK_PCT) as usize; // 6144
+        let mut c = InputDriftCompensator::new();
+
+        // Simulate the field backlog, draining one sample per correcting tick.
+        let mut occupancy = capacity;
+        let mut ticks = 0;
+        while c.tick(occupancy, capacity, block_len) == 1 {
+            occupancy -= 1;
+            ticks += 1;
+            assert!(ticks < capacity * 2, "must terminate");
+        }
+        assert_eq!(occupancy, target, "must land on target, not the watermark");
+        assert!(
+            occupancy < high,
+            "must not park at the high watermark ({occupancy} vs {high})"
+        );
+        assert!(!c.is_correcting(), "pass must latch off once at target");
+
+        // Idle below the watermark: drift can push occupancy back up well
+        // past the target without restarting a pass, so ordinary jitter in
+        // the normal operating band never costs samples.
+        assert_eq!(c.tick(target + 1, capacity, block_len), 0);
+        assert_eq!(c.tick(high - 1, capacity, block_len), 0);
+        // ...until it reaches the high watermark again.
+        assert_eq!(c.tick(high, capacity, block_len), 1);
+    }
+
+    /// The diagnostics counters an operator correlates an FD alert against —
+    /// they must account for every discarded sample exactly, since "how much
+    /// real audio did the compensator throw away, and when" is the whole
+    /// question they exist to answer.
+    #[test]
+    fn input_drift_compensator_counts_passes_and_discarded_samples() {
+        let capacity = 8192;
+        let block_len = 240;
+        let target = block_len * INPUT_DRIFT_TARGET_BLOCKS;
+        let mut c = InputDriftCompensator::new();
+        assert_eq!(c.passes(), 0);
+        assert_eq!(c.samples_discarded(), 0);
+        assert_eq!(c.last_pass_samples(), 0);
+
+        let run_pass = |c: &mut InputDriftCompensator| {
+            let mut occupancy = capacity;
+            let mut discarded = 0u64;
+            while c.tick(occupancy, capacity, block_len) == 1 {
+                occupancy -= 1;
+                discarded += 1;
+            }
+            discarded
+        };
+
+        let first = run_pass(&mut c);
+        assert_eq!(first, (capacity - target) as u64, "walked the full backlog");
+        assert_eq!(c.passes(), 1);
+        assert_eq!(c.samples_discarded(), first);
+        assert_eq!(
+            c.last_pass_samples(),
+            first,
+            "last-pass figure is what the log line reports"
+        );
+
+        // A second pass adds to the cumulative total but replaces last-pass.
+        let second = run_pass(&mut c);
+        assert_eq!(c.passes(), 2);
+        assert_eq!(c.samples_discarded(), first + second);
+        assert_eq!(c.last_pass_samples(), second);
+
+        // Reset clears the counters, matching `reset_overruns`' semantics.
+        c.reset_stats();
+        assert_eq!(c.passes(), 0);
+        assert_eq!(c.samples_discarded(), 0);
+        assert_eq!(c.last_pass_samples(), 0);
+    }
+
+    /// A ring too small to hold `INPUT_DRIFT_TARGET_BLOCKS` blocks (only
+    /// reachable in tests) must still be able to finish a pass rather than
+    /// latching on forever with an unreachable target.
+    #[test]
+    fn input_drift_compensator_terminates_when_target_exceeds_capacity() {
+        let mut c = InputDriftCompensator::new();
+        let (capacity, block_len) = (16, 240);
+        let mut occupancy = capacity;
+        let mut ticks = 0;
+        while c.tick(occupancy, capacity, block_len) == 1 {
+            occupancy -= 1;
+            ticks += 1;
+            assert!(ticks <= capacity, "must terminate, got {ticks} ticks");
+        }
+        assert!(!c.is_correcting());
     }
 
     #[test]
@@ -306,5 +584,78 @@ mod loom_tests {
                 assert!(v == 1.0 || v == 2.0);
             }
         });
+    }
+
+    /// Covers the one branch `spsc_push_pop_has_no_data_race` above can never
+    /// reach: its producer pushes exactly `capacity` samples, so
+    /// `write - read` never *equals* capacity and `push`'s overwrite-oldest
+    /// `compare_exchange_weak` — the only place producer and consumer race to
+    /// advance the same `read` index, and the subtlest code in this file — is
+    /// dead under loom. Pushing one past capacity while the consumer is
+    /// concurrently popping is exactly that contention.
+    ///
+    /// Deliberately still tiny (3 pushes against a 2-slot ring, one
+    /// concurrent pop) — loom explores every interleaving, so each extra
+    /// atomic operation multiplies the state space. The post-join drain is
+    /// single-threaded and costs nothing to explore.
+    #[test]
+    fn spsc_overwrite_oldest_races_the_consumer_without_ub() {
+        // Proves this test actually reaches the branch it exists for. The
+        // invariant asserted inside the model holds just as well when the
+        // ring never fills, so without this the test could silently stop
+        // covering the CAS path (a capacity tweak, a push count change) and
+        // still pass — which is precisely how the gap it closes went
+        // unnoticed. A plain `std` atomic, not a loom one: it is a side
+        // channel for observing the exploration, not part of the modelled
+        // state loom is permuting.
+        static SAW_OVERRUN: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+
+        loom::model(|| {
+            let ring = Arc::new(SampleRing::new(2));
+            let producer = ring.clone();
+            let t = thread::spawn(move || {
+                // The third push finds the ring full — and so takes the
+                // CAS-overwrite branch — unless the consumer got in first and
+                // made room, so both sides of that branch get explored.
+                producer.push(1.0);
+                producer.push(2.0);
+                producer.push(3.0);
+            });
+
+            let mut received = 0u64;
+            if ring.pop().is_some() {
+                received += 1;
+            }
+            // `join()` (not `is_finished()`) is what carries the
+            // happens-before needed to observe the producer's last write —
+            // same reasoning as `concurrent_producer_consumer_never_panics`.
+            if t.join().is_err() {
+                panic!("producer thread panicked");
+            }
+            while ring.pop().is_some() {
+                received += 1;
+            }
+            // The invariant overwrite-oldest has to preserve on every
+            // interleaving: each pushed sample was either handed to the
+            // consumer or counted as an overrun — never silently dropped
+            // without being counted, never counted twice, and never both.
+            assert_eq!(
+                received + ring.overruns(),
+                3,
+                "received {received} + overruns {} must account for all 3 pushes",
+                ring.overruns()
+            );
+            if ring.overruns() > 0 {
+                SAW_OVERRUN.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+
+        assert!(
+            SAW_OVERRUN.load(std::sync::atomic::Ordering::Relaxed),
+            "no explored interleaving ever filled the ring, so push's \
+             overwrite-oldest CAS was never exercised — this test is not \
+             covering what it claims to"
+        );
     }
 }
