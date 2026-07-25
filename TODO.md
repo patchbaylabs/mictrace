@@ -1947,7 +1947,127 @@ consistent; snapshot round-trip; fusion + drift tests).
       a chatty log the early passes can age out before anyone clicks Copy
       diagnostics. A small bounded pass history in `DriftStats` would fix it;
       not built speculatively, since it's unknown whether more than one pass
-      per show is even typical.)\_
+      per show is even typical.
+
+      **Fix (2026-07-25): the log-line edge trigger fired one pass late.**
+      Field evidence from a real 2h run: the panel correctly read "2 passes ·
+      14198 samples discarded, last pass 8438 samples ending 01:20:38.840",
+      but the log ring held only two lines — "0 samples ... at engine clock
+      —" and "5760 samples ... at 00:43:22.285" (5760 + 8438 = 14198, so the
+      *counters* were right and the *log lines* were shifted). Root cause:
+      `passes` increments when a pass *latches* (starts), but
+      `last_pass_samples`/`last_pass_end` are only written when a pass
+      *unlatches* (finishes) — the UI was edge-triggering its log line on
+      `passes` changing, i.e. at the START of the next pass, which reads the
+      PREVIOUS pass's completion fields. The first pass logged 0 samples and
+      the `NO_PASS_YET` em-dash sentinel; a session's final pass never got a
+      line at all, since nothing ever started a next pass to trigger the
+      read. Fixed by adding `DriftStats::completed_passes` — an `AtomicU64`
+      incremented in `record_pass_end`, the same call already made exactly
+      once per completed pass, on the tick it completes — and edge-triggering
+      the UI log on that instead of on `passes` (which keeps its original
+      "passes started" meaning for the panel's in-flight count, unaffected).
+      `DriftStats::reset` now also zeroes `completed_passes`, and
+      `app.rs`'s own `drift_passes_logged` high-water mark resets to 0
+      alongside it — the pre-fix code left that mark untouched across a
+      reset, which (independently of the edge-trigger bug) could silently
+      swallow every pass logged after a reset until the fresh count climbed
+      back past the stale mark. Regression test:
+      `engine_thread::tests::drift_stats_edge_triggers_one_line_per_completed_pass_with_real_data`
+      drives two full latch/unlatch cycles and asserts the log sequence a UI
+      would produce — one line per completed pass, the first pass reporting
+      its real sample count rather than 0/the sentinel, and a completed pass
+      reported without waiting for a next one to start.)\_
+
+- [x] (2026-07-25) **X.24** Diagnostics: split the output clock-slip counter
+      by direction (05 §5.1)
+      \_(The same 2h field run behind X.22 also showed 14658 output clock
+      slips (~2.04/s, ~42ppm) — plausible ordinary two-crystal drift on its
+      own, but the combined `OutputRings::slips` counter couldn't say which
+      *direction*: the ring backing up (`SlipAction::DropOne`, the device
+      draining slower than fed, or the input device running fast) and the
+      ring running dry (`SlipAction::DuplicateOne`, the opposite) are two
+      different root causes that happened to share one counter. Split into
+      `OutputRings::drops`/`duplicates`, each its own relaxed `AtomicU64`
+      exactly like the counter they replace; `slips()` survives as
+      `drops + duplicates` so its two call sites (the panel's headline
+      figure, `reset_diagnostics_counters`) needed no restructuring, just
+      that one method's body. `reset_counters` clears both. Diagnostics now
+      reads `Output clock slips: 14658 (drop 14655 / dup 3)   underruns: 351`
+      instead of a bare total, in both the panel and Copy diagnostics.)\_
+
+- [x] (2026-07-25) **X.25** Diagnostics: tick-load peak, average, approximate
+      percentiles, and exact over-budget count (05 §5.1)
+      \_(`TickLoad` used to store only the last tick's duration — one
+      instantaneous sample. The same field run behind X.22/X.24 had 5304
+      input xruns with the tick thread reading 1% load the whole time, and
+      the input ring had peaked at 97% occupancy: whatever caused that
+      backlog was invisible in a single-sample readout, because a transient
+      stall self-heals (the next tick reads normal again) long before anyone
+      is watching. A plain mean has the same blind spot at scale, just
+      dressed up: over a 2h show at 5ms ticks (~1.44M ticks), a handful of
+      multi-ms stalls dilute to an unreadable ~1% average forever — the
+      average genuinely is what the tick thread mostly does, it just can't
+      *also* say "and there were rare bad ones." So this adds four things
+      side by side, not just an average:
+
+      - **Peak** (`fetch_max` in `record`) — the single highest tick,
+        deliberately NOT cold-start-adjusted. The very first tick after
+        stream start (device negotiation, warmup) is unrepresentative, but
+        with percentiles alongside it one outlier sample can't move p99/p99.9
+        (one entry out of ~1.44M), so `peak` stays exactly what its name
+        says and an operator seeing `peak ≫ p99.9` gets the "that was a
+        one-off" signal directly, rather than it being silently discarded by
+        a special case.
+      - **Average** — `sum_ns`/`tick_count` as two relaxed `AtomicU64`s,
+        divided on read (never in `record`, which stays a single
+        `fetch_add` on the tick thread). u64 nanosecond overflow isn't a
+        practical concern (documented at the accumulator's definition): even
+        a pathological 20h show averaging 100ms/tick sums to ~1.4e15ns,
+        nowhere near u64::MAX.
+      - **Approximate p50/p99/p99.9** — a fixed-size, statically-sized
+        log-scale (HDR-histogram-style) bucket histogram: 27 octaves (2^27ns
+        ≈ 134ms covers anything worth distinguishing) × 4 linear sub-buckets
+        each, 108 `AtomicU64`s total, no allocation, no growth, ever.
+        `record` does one `fetch_add` on the bucket a tick's duration maps
+        to via `u64::leading_zeros` (branch-free); reads walk the buckets
+        (O(108), only from the ~4Hz UI refresh, never the tick thread)
+        accumulating counts until the target fraction is crossed and report
+        that bucket's UPPER bound, so a percentile reading can only ever
+        *overstate* latency, never understate it. Worst-case relative error
+        is `1/SUBBUCKETS` (25% at 4) — labelled "percentages approximate" in
+        both the panel and Copy diagnostics, never presented as precise.
+        Durations at or beyond the top octave clamp into the last bucket
+        rather than indexing out of bounds (same "no panics on an RT-adjacent
+        path" discipline `mictrace-engine` enforces via clippy, applied here
+        even though this is `mictrace-server`, because `record` runs on the
+        tick thread).
+      - **Exact ticks-over-budget count** — a plain relaxed `AtomicU64`,
+        incremented in `record` by a direct `elapsed > TICK_INTERVAL`
+        compare, deliberately never derived from the histogram (whose bucket
+        boundaries don't land on exactly 5ms, so a derived count would only
+        be approximate) — this is the headline actionable number and has to
+        be exact. A tick landing exactly on the budget does not count as
+        over it (the budget is a ceiling the tick is allowed to reach, not a
+        floor it must stay strictly under). Presented as a rate, not a bare
+        integer: `Ticks over budget: 347 / 1443210 (0.024%)`.
+
+      All of it resets with the existing "Reset stats" button, same as every
+      other Diagnostics counter. Panel gained two new lines under the
+      existing instantaneous "Tick load: N%" readout rather than cramming
+      onto it:
+      ```
+      Tick load: 1% (0.03 ms / 5 ms budget)
+        avg 0.03 ms · p50 0.04 ms · p99 0.10 ms · p99.9 2.40 ms · peak 8.10 ms  (percentiles approximate)
+        Ticks over budget: 347 / 1443210 (0.024%)
+      ```
+      and both lines are in Copy diagnostics too. Unit tests feed a known
+      990-fast/10-slow-tick distribution and assert the reported percentiles
+      land in the expected buckets (p50 among the fast ticks, p99.9 surfacing
+      the rare 8ms stall a mean alone hides), assert clamping of an absurd
+      duration, assert the over-budget count against a hand-counted
+      expectation straddling `TICK_INTERVAL` exactly, and assert reset zeroes
+      every field including the histogram.)\_
 
 - [ ] **X.23** Tick-loop scheduling deficit: catch up missed ticks instead of
       forgiving them
@@ -1956,18 +2076,66 @@ consistent; snapshot round-trip; fusion + drift tests).
       now`, discarding however much schedule it fell behind by, so ticks that
       should have run are never made up and the samples they would have
       drained stay in the ring. X.8's compensator now walks that backlog back
-      down, so it no longer becomes permanent latency — but those samples are
-      *discarded*, not recovered, and the audio the engine metered/recorded
-      over a stall has a gap either way.
+      down, so it no longer becomes permanent latency — but it gets there by
+      *discarding* those samples (`apply_input_drift_correction`'s bare
+      `ring.pop()`), so they never reach meters/replay/FD.
 
-      Not urgent on the field evidence: the ~3h/38-channel show that motivated
-      X.8 ran at 1% tick load, and its backlog matched clock drift (15.8ppm)
-      rather than stall behaviour, so this path may be rare in practice.
-      Deliberately left alone rather than fixed blind — a naive catch-up loop
-      would run several ticks back-to-back to close the gap, which is exactly
-      the burst most likely to blow the 5ms budget on the already-loaded
-      machine that caused the overrun. Needs a bounded catch-up budget
-      (at most N extra blocks per tick) and a soak that actually produces
+      **Three paths, only one of them lossless.** Worth being precise about,
+      because an earlier revision of this entry claimed the recorded audio
+      "has a gap either way," and that is only true of the discard path:
+
+      - *Forgive* (today): nothing is lost. Every sample is still popped,
+        metered, appended and FD'd — just permanently late. The cost is
+        standing latency, not a hole in the recording.
+      - *Discard* (X.8, ≥75% watermark): a genuine hole in what was
+        metered/recorded.
+      - *Catch up* (this task): nothing is lost, **and** the latency closes.
+
+      So catch-up is what stops the loss rather than causing it; the risk to
+      design around is CPU burst, not dropped capture.
+
+      **Do not push catch-up blocks to the output ring.** The tick loop's
+      `output.push_frame` loop is the one place where extra blocks per tick
+      *would* cost audio: the output device drains at a fixed hardware rate,
+      so pushing N blocks per tick walks occupancy up to
+      `capture::HIGH_WATERMARK_PCT` and `SlipAction::DropOne` discards the
+      incoming frame outright. It would also be wrong on its own terms —
+      `OutputRings`' low-watermark duplication has already covered the stall
+      (see `elevate_to_realtime`'s doc comment), so replaying the backlog into
+      it re-sends audio the monitor already substituted for *and* pushes the
+      live monitor further behind. The monitor bus wants the live edge;
+      replay/FD/meters want every sample. Splitting those two removes this
+      risk entirely.
+
+      **Everything downstream of the drain is already block-clocked**, which
+      is what makes a catch-up loop tractable at all: `dt_s` is
+      `block_len / sample_rate`, not wall clock, so `FdFusion::process`
+      integrates correctly across N blocks; `live_edge` advances per block, so
+      catch-up genuinely closes the skew instead of hiding it; decimators are
+      block-driven. The 30 Hz `next_meter_emit` gate *is* wall-clocked, so
+      extra blocks simply won't publish meters — correct, that's a display
+      rate.
+
+      **Budget arithmetic.** One block at 128 channels is ~25% of the 5ms tick
+      (the bench-compare ceiling), so two blocks ≈ 50%, three ≈ 75% — the cap
+      likely wants to be 1–2 extra blocks per tick. Even 1 recovers 240
+      samples per 5ms (48k/s) against the compensator's 200/s, so a ten-tick
+      deficit closes in ~10 ticks rather than ~12s. Ceiling on what is
+      recoverable at all: the ring's 8192 samples (~170ms/channel) — past that
+      the overruns already happened. Ideally catch-up keeps occupancy from
+      ever reaching 75%, leaving X.8's discard path for actual clock drift
+      rather than scheduling deficits.
+
+      Field evidence: the ~3h/38-channel show that motivated X.8 ran at 1%
+      tick load with a backlog matching clock drift (15.8ppm) rather than
+      stall behaviour. But this reproduces trivially on a dev machine
+      (2026-07-25, macOS, release build, 240-frame buffers): launching another
+      app mid-session took input occupancy 0% → 29% (~2376 samples ≈ 49.5ms,
+      ~10 forgiven ticks) where it stayed for the rest of the session — 0
+      xruns and 0 drift corrections, since 29% never reaches the 75%
+      watermark. That is ~50ms of standing input latency, silently over the
+      M1.12 ≤10ms budget, invisible to every counter that currently exists.
+      Still needs a bounded catch-up budget and a soak that actually produces
       stalls to verify against, neither of which X.8 needed.)\_
 
 - [x] (2026-07-18) **X.9** `cargo xtask mine <dir>` — offline FD candidate-mining over existing

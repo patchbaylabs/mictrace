@@ -882,7 +882,19 @@ struct PendingAudioStart {
 #[derive(Clone, Copy)]
 struct DiagnosticsStats {
     input_xruns: u64,
+    /// Combined clock-slip total (`output_drops + output_duplicates`) — see
+    /// those fields' doc comments for the direction split
+    /// `OutputRings::drops`/`duplicates` exist to make diagnosable.
     output_slips: u64,
+    /// Output ring backing up (dropped a frame) — device draining slower
+    /// than fed, or the input device running fast.
+    output_drops: u64,
+    /// Output ring running dry (duplicated a frame) — device draining
+    /// faster than fed, or the input device running slow. A combined
+    /// `output_slips` total alone can't tell these two opposite root causes
+    /// apart (TODO.md's X.22 field run: 14658 slips over 2h, ~42ppm,
+    /// plausible ordinary drift either way — but which way was invisible).
+    output_duplicates: u64,
     output_underruns: u64,
     /// The I/O buffer size cpal actually negotiated for each stream, in
     /// frames (spec/05 §5.9's "Buffer size" readout — `None` when the
@@ -892,6 +904,20 @@ struct DiagnosticsStats {
     output_buffer_frames: Option<u32>,
     tick_load_fraction: f32,
     tick_load_last_duration: Duration,
+    /// Peak/average/percentile/over-budget tick-load stats (TODO X.25) —
+    /// see `engine_thread::TickLoad`'s own doc comment for why a single
+    /// instantaneous sample (the two fields above) can't catch a transient
+    /// stall: a field run showed 1% average tick load with 5304 input
+    /// xruns and the input ring peaked at 97% occupancy, and nothing in the
+    /// old readout could show it. Percentiles are approximate (bucketed —
+    /// see `TickLoad::percentile_duration`); everything else is exact.
+    tick_load_peak: Duration,
+    tick_load_average: Duration,
+    tick_load_p50: Option<Duration>,
+    tick_load_p99: Option<Duration>,
+    tick_load_p999: Option<Duration>,
+    tick_load_over_budget_count: u64,
+    tick_load_tick_count: u64,
     /// Total replay RAM occupied by this session's rings (spec/01 §memory
     /// budget, M2.2).
     replay_ram_bytes: u64,
@@ -1163,8 +1189,11 @@ fn diagnostics_report(
             );
             let _ = writeln!(
                 out,
-                "Output clock slips: {}   underruns: {}",
-                stats.output_slips, stats.output_underruns
+                "Output clock slips: {} (drop {} / dup {})   underruns: {}",
+                stats.output_slips,
+                stats.output_drops,
+                stats.output_duplicates,
+                stats.output_underruns
             );
             let _ = writeln!(
                 out,
@@ -1172,6 +1201,8 @@ fn diagnostics_report(
                 stats.tick_load_fraction * 100.0,
                 stats.tick_load_last_duration.as_secs_f32() * 1000.0,
             );
+            let _ = writeln!(out, "  {}", tick_load_percentiles_line(stats));
+            let _ = writeln!(out, "  {}", tick_load_over_budget_line(stats));
             let _ = writeln!(out, "{}", drift_summary_line(stats));
             if let Some(detail) = drift_detail_line(stats) {
                 let _ = writeln!(out, "  {detail}");
@@ -1241,6 +1272,57 @@ fn format_engine_clock(samples: u64, sample_rate: u32) -> String {
     let (s, total_m) = (total_s % 60, total_s / 60);
     let (m, h) = (total_m % 60, total_m / 60);
     format!("{h:02}:{m:02}:{s:02}.{ms:03}")
+}
+
+/// Renders a duration in milliseconds to two decimal places, or an em dash
+/// if there's no reading yet (`TickLoad::percentile_duration` returns `None`
+/// before any tick has been recorded — a brief window right after audio
+/// starts).
+fn tick_load_ms(duration: Option<Duration>) -> String {
+    match duration {
+        Some(d) => format!("{:.2} ms", d.as_secs_f64() * 1000.0),
+        None => "—".to_string(),
+    }
+}
+
+/// Tick load's avg/percentile/peak detail line (TODO X.25). Sits under the
+/// existing instantaneous "Tick load: N% (x ms / 5ms budget)" line — that
+/// one line was all Diagnostics had before, and a single instantaneous
+/// sample can't distinguish a healthy session from one with rare
+/// multi-millisecond stalls (a field run read 1% average tick load with
+/// 5304 input xruns and the input ring at 97% peak occupancy — nothing in
+/// the old readout could show it). Percentiles come from `TickLoad`'s
+/// fixed-size log-scale histogram and are approximate — labelled as such
+/// here rather than presented as a precise measurement; see
+/// `TickLoad::percentile_duration`'s doc comment for the bucket-boundary
+/// error bound.
+fn tick_load_percentiles_line(stats: &DiagnosticsStats) -> String {
+    format!(
+        "avg {} · p50 {} · p99 {} · p99.9 {} · peak {}  (percentiles approximate)",
+        tick_load_ms(Some(stats.tick_load_average)),
+        tick_load_ms(stats.tick_load_p50),
+        tick_load_ms(stats.tick_load_p99),
+        tick_load_ms(stats.tick_load_p999),
+        tick_load_ms(Some(stats.tick_load_peak)),
+    )
+}
+
+/// Tick load's exact over-budget rate (TODO X.25). Kept exact and computed
+/// directly by `TickLoad::record`, never derived from the percentile
+/// histogram above (bucket boundaries don't land on exactly the 5ms budget,
+/// so a histogram-derived count would only be approximate) — this is the
+/// headline actionable number, a bare count would be meaningless without
+/// its denominator.
+fn tick_load_over_budget_line(stats: &DiagnosticsStats) -> String {
+    let rate = if stats.tick_load_tick_count > 0 {
+        stats.tick_load_over_budget_count as f64 / stats.tick_load_tick_count as f64 * 100.0
+    } else {
+        0.0
+    };
+    format!(
+        "Ticks over budget: {} / {} ({:.3}%)",
+        stats.tick_load_over_budget_count, stats.tick_load_tick_count, rate
+    )
 }
 
 /// Bounded history of `patched_input_occupancy_frac` samples, oldest first.
@@ -1398,12 +1480,14 @@ pub struct MictraceApp {
     /// Peak of `patched_input_occupancy_frac` since the last reset — see
     /// `DiagnosticsStats::input_occupancy_peak_frac`.
     occupancy_peak_frac: f32,
-    /// Highest `DriftStats::passes()` this thread has already written a log
-    /// line for, so `refresh_diagnostics_stats` emits exactly one line per
-    /// completed drift-correction pass rather than one per 250ms refresh
-    /// (TODO X.22). Not reset by "Reset stats": the counter it tracks is,
-    /// and re-logging passes already written to the ring would be worse than
-    /// the small chance of missing one right after a reset.
+    /// Highest `DriftStats::completed_passes()` this thread has already
+    /// written a log line for, so `refresh_diagnostics_stats` emits exactly
+    /// one line per completed drift-correction pass rather than one per
+    /// 250ms refresh (TODO X.22). MUST be reset alongside "Reset stats" —
+    /// `DriftStats::reset` zeroes `completed_passes` back to 0, and a stale
+    /// high-water mark left above that would silently swallow every pass
+    /// logged until the fresh count climbed back past the old mark (this was
+    /// a real bug: fixed 2026-07-25, see TODO.md's X.22 entry).
     drift_passes_logged: u64,
     /// This process's own RSS (`mictrace_server::memory::process_ram_bytes`),
     /// refreshed on the same `DIAGNOSTICS_REFRESH_INTERVAL` cadence as
@@ -3480,15 +3564,27 @@ impl MictraceApp {
         self.occupancy_history.push(input_occupancy_frac);
         self.occupancy_peak_frac = self.occupancy_peak_frac.max(input_occupancy_frac);
 
-        // Drift-correction pass logging (TODO X.22). The tick thread runs at
-        // elevated priority and must not log, so it only publishes atomics —
-        // noticing that a pass completed, and writing the line that lands in
-        // the Diagnostics log ring, is this thread's job. Edge-triggered on
-        // the pass counter rather than on `is_correcting` so a pass that
-        // starts and finishes between two 250ms refreshes still gets a line.
+        // Drift-correction pass logging (TODO X.22, fixed 2026-07-25 — see
+        // TODO.md's X.22 entry). The tick thread runs at elevated priority
+        // and must not log, so it only publishes atomics — noticing that a
+        // pass completed, and writing the line that lands in the Diagnostics
+        // log ring, is this thread's job. Edge-triggered on
+        // `completed_passes` (passes that have *finished*, i.e. their
+        // `last_pass_samples`/`last_pass_end` are valid to read), NOT on
+        // `passes` (which moves at pass *start* and would read the
+        // *previous* pass's stale completion data — that was the bug: the
+        // first pass logged zeros/the `NO_PASS_YET` sentinel and the final
+        // pass of a session never got a line at all). A pass that starts and
+        // finishes between two 250ms refreshes still gets exactly one line.
         let drift = &session.drift_stats;
+        // `passes()` (started-count, this refresh's panel figure — X.22's
+        // original semantics, untouched by the X.22 fix-up) is distinct from
+        // `completed_passes()` (finished-count, used only for the log-line
+        // edge trigger just below) — see `DriftStats::completed_passes`'s
+        // doc comment for why the two diverge.
         let drift_passes = drift.passes();
-        if drift_passes > self.drift_passes_logged {
+        let drift_completed = drift.completed_passes();
+        if drift_completed > self.drift_passes_logged {
             let samples = drift.last_pass_samples();
             let rate = session.capture.sample_rate().max(1);
             tracing::info!(
@@ -3499,17 +3595,26 @@ impl MictraceApp {
                     .last_pass_end()
                     .map_or_else(|| "—".to_string(), |s| format_engine_clock(s, rate)),
             );
-            self.drift_passes_logged = drift_passes;
+            self.drift_passes_logged = drift_completed;
         }
 
         self.diagnostics_stats = Some(DiagnosticsStats {
             input_xruns,
             output_slips: session.capture.output().slips(),
+            output_drops: session.capture.output().drops(),
+            output_duplicates: session.capture.output().duplicates(),
             output_underruns: session.capture.output().underruns(),
             input_buffer_frames: session.capture.input_buffer_frames(),
             output_buffer_frames: session.capture.output_buffer_frames(),
             tick_load_fraction: session.tick_load.load_fraction(),
             tick_load_last_duration: session.tick_load.last_duration(),
+            tick_load_peak: session.tick_load.peak_duration(),
+            tick_load_average: session.tick_load.average_duration(),
+            tick_load_p50: session.tick_load.percentile_duration(0.50),
+            tick_load_p99: session.tick_load.percentile_duration(0.99),
+            tick_load_p999: session.tick_load.percentile_duration(0.999),
+            tick_load_over_budget_count: session.tick_load.over_budget_count(),
+            tick_load_tick_count: session.tick_load.tick_count(),
             replay_ram_bytes: session.replay_ram_bytes,
             replay_low_memory: session.replay_low_memory,
             spare_input,
@@ -3526,10 +3631,11 @@ impl MictraceApp {
     }
 
     /// Diagnostics' "Reset stats" button: zeroes the input-ring overrun
-    /// counters, the output slip/underrun counters, and the occupancy
-    /// history/peak, so a one-time startup burst (common while cpal
-    /// negotiates buffer sizes) doesn't have to be explained away for the
-    /// rest of the session — restarting audio isn't required. Note this
+    /// counters, the output drop/duplicate/underrun counters, the tick-load
+    /// peak/average/percentile-histogram/over-budget stats, and the
+    /// occupancy history/peak, so a one-time startup burst (common while
+    /// cpal negotiates buffer sizes) doesn't have to be explained away for
+    /// the rest of the session — restarting audio isn't required. Note this
     /// only clears the *counters*; it can't drain an actual backlog sitting
     /// in an input ring (see `patched_input_occupancy_frac`'s doc comment) —
     /// only a stream restart does that. Forces an immediate recompute rather
@@ -3549,6 +3655,15 @@ impl MictraceApp {
         // timestamp an operator may still be correlating an alert against,
         // not a running total.
         session.drift_stats.reset();
+        // `DriftStats::reset` just zeroed `completed_passes` — this
+        // high-water mark must follow it back to 0, or the next completed
+        // pass won't log until the fresh count climbs back past whatever it
+        // was before the reset (see `drift_passes_logged`'s own doc comment).
+        self.drift_passes_logged = 0;
+        // Peak/average/percentile histogram/over-budget count (TODO X.25) —
+        // all "since reset" like everything else here, unlike
+        // `DriftStats::last_pass_end`'s deliberate timestamp exception.
+        session.tick_load.reset();
         self.occupancy_history.clear();
         self.occupancy_peak_frac = 0.0;
         self.diagnostics_stats = None;
@@ -11140,8 +11255,11 @@ impl MictraceApp {
                                 ));
                                 ui.horizontal(|ui| {
                                     ui.label(format!(
-                                        "Output clock slips: {}   underruns: {}",
-                                        stats.output_slips, stats.output_underruns
+                                        "Output clock slips: {} (drop {} / dup {})   underruns: {}",
+                                        stats.output_slips,
+                                        stats.output_drops,
+                                        stats.output_duplicates,
+                                        stats.output_underruns
                                     ));
                                     // Clears a one-time startup burst
                                     // (common while cpal negotiates buffer
@@ -11171,6 +11289,13 @@ impl MictraceApp {
                                     stats.tick_load_fraction * 100.0,
                                     stats.tick_load_last_duration.as_secs_f32() * 1000.0
                                 ));
+                                // Peak/average/percentiles/over-budget rate
+                                // (TODO X.25) — the single instantaneous
+                                // reading above can't catch a transient
+                                // stall diluted across a long session; see
+                                // `tick_load_percentiles_line`'s doc comment.
+                                ui.small(tick_load_percentiles_line(&stats));
+                                ui.small(tick_load_over_budget_line(&stats));
                                 // Drift-correction activity (TODO X.22).
                                 // Sits directly under the occupancy readout's
                                 // subject matter: occupancy says where the
@@ -11839,11 +11964,20 @@ mod tests {
         DiagnosticsStats {
             input_xruns: 0,
             output_slips: 0,
+            output_drops: 0,
+            output_duplicates: 0,
             output_underruns: 0,
             input_buffer_frames: None,
             output_buffer_frames: None,
             tick_load_fraction: 0.0,
             tick_load_last_duration: Duration::ZERO,
+            tick_load_peak: Duration::ZERO,
+            tick_load_average: Duration::ZERO,
+            tick_load_p50: None,
+            tick_load_p99: None,
+            tick_load_p999: None,
+            tick_load_over_budget_count: 0,
+            tick_load_tick_count: 0,
             replay_ram_bytes: 0,
             replay_low_memory: false,
             spare_input: None,

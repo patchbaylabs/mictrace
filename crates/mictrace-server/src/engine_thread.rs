@@ -432,21 +432,166 @@ impl EngineClock {
     }
 }
 
-/// Live tick-timing stat for the Diagnostics window (X.4: "xruns, tick load,
-/// client list, log ring"). Stores the last tick's wall-clock processing time
-/// (ring drain + `EngineTick::run` + output push, *not* including the
-/// end-of-tick sleep) as nanoseconds in a single `AtomicU64` — one writer (the
-/// tick thread), any number of readers, no lock.
+/// Octaves in the tick-load histogram's log-scale bucketing (TODO X.25) —
+/// `2^27` ns ≈ 134 ms comfortably covers any tick worth distinguishing from
+/// any other (the 5 ms budget itself sits around octave 22); a tick that
+/// stalls into the hundreds of milliseconds is a different class of problem
+/// entirely and simply lands in the clamped top bucket rather than growing
+/// the table to give it its own precise slot.
+const TICK_LOAD_HISTOGRAM_OCTAVES: u32 = 27;
+/// Linear subdivisions within each octave (HDR-histogram style), trading a
+/// few more `AtomicU64`s (27 × 4 = 108 total, ~864 bytes) for tighter
+/// percentile boundaries than a bare power-of-two scale would give. Must be
+/// a power of two — [`tick_load_bucket_index`] extracts the sub-bucket via a
+/// bit mask, not a division.
+const TICK_LOAD_HISTOGRAM_SUBBUCKETS: u32 = 4;
+const TICK_LOAD_HISTOGRAM_SUB_BITS: u32 = 2; // log2(TICK_LOAD_HISTOGRAM_SUBBUCKETS)
+const TICK_LOAD_HISTOGRAM_BUCKETS: usize =
+    (TICK_LOAD_HISTOGRAM_OCTAVES * TICK_LOAD_HISTOGRAM_SUBBUCKETS) as usize;
+
+/// Maps a tick duration in nanoseconds to its histogram bucket. Log-scale,
+/// HDR-histogram-style: `octave = floor(log2(ns))` via `u64::leading_zeros`
+/// (a single branch-free instruction on every target that matters here),
+/// then the `TICK_LOAD_HISTOGRAM_SUB_BITS` bits directly below the leading
+/// one select which of `TICK_LOAD_HISTOGRAM_SUBBUCKETS` equal-width linear
+/// steps within that octave `ns` falls into. Never allocates, never panics,
+/// never indexes out of bounds — durations at or beyond the top octave clamp
+/// into the last bucket instead, same "no panics on an RT path" discipline
+/// `mictrace-engine` enforces via its clippy lints, applied here even though
+/// this crate isn't `mictrace-engine` itself (this runs from `record`, on
+/// the tick thread).
+fn tick_load_bucket_index(ns: u64) -> usize {
+    if ns == 0 {
+        return 0;
+    }
+    let octave = 63 - ns.leading_zeros(); // floor(log2(ns)); ns >= 1 here
+    if octave >= TICK_LOAD_HISTOGRAM_OCTAVES {
+        return TICK_LOAD_HISTOGRAM_BUCKETS - 1;
+    }
+    let sub = if octave >= TICK_LOAD_HISTOGRAM_SUB_BITS {
+        (ns >> (octave - TICK_LOAD_HISTOGRAM_SUB_BITS))
+            & u64::from((1u32 << TICK_LOAD_HISTOGRAM_SUB_BITS) - 1)
+    } else {
+        0
+    };
+    (octave * TICK_LOAD_HISTOGRAM_SUBBUCKETS) as usize + sub as usize
+}
+
+/// Inverse of [`tick_load_bucket_index`]: the UPPER bound (in ns) of the
+/// range a bucket index covers, i.e. the smallest value that would NOT map
+/// into this bucket. Percentile reads report this rather than the bucket's
+/// midpoint or lower bound specifically so the figure is conservative —
+/// bucketing can only make a percentile read *higher* than the true value,
+/// never lower, which is the safer direction to be wrong in for a latency
+/// readout.
+///
+/// Worst-case relative error of the reported bound vs. the true value inside
+/// that bucket is `1 / TICK_LOAD_HISTOGRAM_SUBBUCKETS` (25% at the current
+/// value of 4), hit when the true value sits just above the bucket's own
+/// lower edge. Callers must present this as approximate/bucketed, never as a
+/// precise measurement.
+///
+/// The one exception: the clamp bucket (index
+/// `TICK_LOAD_HISTOGRAM_BUCKETS - 1`) also catches every duration at or
+/// beyond the top octave, so its reported bound (~134 ms) is a floor, not a
+/// true ceiling, for whatever pathological stall actually landed there —
+/// acceptable since a percentile landing in that bucket at all already means
+/// the tick thread is having a very bad time regardless of the exact number.
+fn tick_load_bucket_upper_bound_ns(index: usize) -> u64 {
+    let octave = (index / TICK_LOAD_HISTOGRAM_SUBBUCKETS as usize) as u32;
+    let sub = (index % TICK_LOAD_HISTOGRAM_SUBBUCKETS as usize) as u64;
+    let base = 1u64 << octave;
+    base + (base * (sub + 1)) / u64::from(TICK_LOAD_HISTOGRAM_SUBBUCKETS)
+}
+
+struct TickLoadInner {
+    /// The last tick's own duration — the original, still-instantaneous
+    /// reading the panel's headline "Tick load: N%" line uses.
+    last_ns: AtomicU64,
+    /// Highest tick duration observed since the last reset. Deliberately
+    /// NOT special-cased for the cold-start outlier (the very first tick
+    /// after stream start — device negotiation/first-block warmup, not
+    /// representative of steady state): with the percentile histogram
+    /// alongside it, a single outlier sample can't meaningfully move p99 or
+    /// p99.9 (one sample out of ~1.44M ticks in a 2h show), so the
+    /// percentiles already give a robust, outlier-resistant read even
+    /// though `peak` keeps its plain meaning — the literal highest tick,
+    /// cold start included. An operator who sees `peak` far above `p99.9`
+    /// has exactly the signal that *is* a one-off outlier, which is more
+    /// useful than an elaborate warm-up special case silently discarding it.
+    peak_ns: AtomicU64,
+    /// Nanosecond sum for the running mean — see `TickLoad::average_duration`
+    /// for why the division happens on read, not here.
+    sum_ns: AtomicU64,
+    tick_count: AtomicU64,
+    /// Exact count of ticks whose elapsed duration exceeded `TICK_INTERVAL`
+    /// (strictly greater than — a tick landing exactly on the budget is not
+    /// "over" it; the budget is a ceiling the tick is allowed to reach, not
+    /// a floor it must stay under). Computed directly from the raw duration
+    /// right here in `record`, deliberately never derived from `histogram`
+    /// below: that histogram's bucket boundaries don't land on exactly
+    /// `TICK_INTERVAL`, so a count derived from it would only be
+    /// approximate — and this is the headline actionable number ("how many
+    /// times did we actually blow the budget"), which should not be fuzzy.
+    over_budget_count: AtomicU64,
+    /// Log-scale bucket counts backing the approximate p50/p99/p99.9 reads —
+    /// see [`tick_load_bucket_index`]/[`tick_load_bucket_upper_bound_ns`].
+    /// A mean alone (`sum_ns`/`tick_count`) hides the exact failure mode
+    /// this exists to catch: over a 2h show at 5ms ticks (~1.44M ticks), a
+    /// handful of multi-millisecond stalls dilute to nothing in an average —
+    /// field evidence had the tick thread reading 1% average load while the
+    /// input ring had peaked at 97% occupancy and 5304 xruns had happened,
+    /// with nothing in the old single-sample/mean readout able to show it.
+    histogram: [AtomicU64; TICK_LOAD_HISTOGRAM_BUCKETS],
+}
+
+impl Default for TickLoadInner {
+    fn default() -> Self {
+        Self {
+            last_ns: AtomicU64::new(0),
+            peak_ns: AtomicU64::new(0),
+            sum_ns: AtomicU64::new(0),
+            tick_count: AtomicU64::new(0),
+            over_budget_count: AtomicU64::new(0),
+            histogram: std::array::from_fn(|_| AtomicU64::new(0)),
+        }
+    }
+}
+
+/// Live tick-timing stats for the Diagnostics window (X.4: "xruns, tick
+/// load, client list, log ring"; extended by TODO X.25 with peak/average/
+/// percentiles/over-budget count). Stores the last tick's wall-clock
+/// processing time (ring drain + `EngineTick::run` + output push, *not*
+/// including the end-of-tick sleep) plus the running aggregates above —
+/// plain relaxed atomics throughout, one writer (the tick thread), any
+/// number of readers, no lock, matching [`DriftStats`]'s own shape and
+/// reasoning: the tick thread runs at elevated priority
+/// (`elevate_to_realtime`) and must not allocate, lock, or block to report
+/// any of this.
 #[derive(Clone, Default)]
-pub struct TickLoad(Arc<AtomicU64>);
+pub struct TickLoad(Arc<TickLoadInner>);
 
 impl TickLoad {
     fn record(&self, elapsed: Duration) {
-        self.0.store(elapsed.as_nanos() as u64, Ordering::Relaxed);
+        // `Duration::as_nanos` returns u128; every tick duration that will
+        // ever actually occur (even a multi-second stall) fits a u64
+        // nanosecond count many times over, so the truncating cast is safe
+        // in practice — `Duration` doesn't offer a nanos-as-u64 accessor
+        // directly.
+        let ns = elapsed.as_nanos() as u64;
+        self.0.last_ns.store(ns, Ordering::Relaxed);
+        self.0.peak_ns.fetch_max(ns, Ordering::Relaxed);
+        self.0.sum_ns.fetch_add(ns, Ordering::Relaxed);
+        self.0.tick_count.fetch_add(1, Ordering::Relaxed);
+        if ns > TICK_INTERVAL.as_nanos() as u64 {
+            self.0.over_budget_count.fetch_add(1, Ordering::Relaxed);
+        }
+        let bucket = tick_load_bucket_index(ns);
+        self.0.histogram[bucket].fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn last_duration(&self) -> Duration {
-        Duration::from_nanos(self.0.load(Ordering::Relaxed))
+        Duration::from_nanos(self.0.last_ns.load(Ordering::Relaxed))
     }
 
     /// Fraction of the ~5 ms tick budget the last tick actually used
@@ -454,6 +599,95 @@ impl TickLoad {
     /// falling behind and resyncing rather than sleeping at all.
     pub fn load_fraction(&self) -> f32 {
         self.last_duration().as_secs_f32() / TICK_INTERVAL.as_secs_f32()
+    }
+
+    /// Highest tick duration since the last reset — see
+    /// [`TickLoadInner::peak_ns`]'s doc comment for why this isn't
+    /// cold-start-adjusted.
+    pub fn peak_duration(&self) -> Duration {
+        Duration::from_nanos(self.0.peak_ns.load(Ordering::Relaxed))
+    }
+
+    /// Running mean tick duration since the last reset. The division
+    /// happens here, on read, never in `record` on the tick thread (a
+    /// division per tick is unnecessary RT-path cost when only Diagnostics'
+    /// ~4 Hz refresh ever needs the result). `sum_ns` is a plain `u64`
+    /// nanosecond accumulator: even a pathological 20h show at 5ms ticks
+    /// averaging 100ms/tick sums to ~1.4e15 ns, nowhere near `u64::MAX`
+    /// (~1.8e19) — overflow isn't a practical concern here and isn't
+    /// guarded against. Integer division truncates any sub-nanosecond
+    /// remainder, which is immaterial at the millisecond scale this is
+    /// displayed at.
+    pub fn average_duration(&self) -> Duration {
+        let count = self.0.tick_count.load(Ordering::Relaxed);
+        if count == 0 {
+            return Duration::ZERO;
+        }
+        let sum = self.0.sum_ns.load(Ordering::Relaxed);
+        Duration::from_nanos(sum / count)
+    }
+
+    /// Ticks recorded since the last reset — the denominator for
+    /// [`Self::over_budget_count`]'s rate and [`Self::average_duration`].
+    pub fn tick_count(&self) -> u64 {
+        self.0.tick_count.load(Ordering::Relaxed)
+    }
+
+    /// Exact count of ticks that exceeded `TICK_INTERVAL` since the last
+    /// reset — see [`TickLoadInner::over_budget_count`]'s doc comment for
+    /// why this is exact rather than histogram-derived.
+    pub fn over_budget_count(&self) -> u64 {
+        self.0.over_budget_count.load(Ordering::Relaxed)
+    }
+
+    /// Approximate percentile tick duration from the log-scale histogram.
+    /// `fraction` is e.g. `0.99` for p99. `None` before any tick has been
+    /// recorded. Walks buckets low-to-high accumulating counts until the
+    /// running total reaches `ceil(tick_count * fraction)`, then returns
+    /// that bucket's UPPER bound — see [`tick_load_bucket_upper_bound_ns`]
+    /// for why the upper bound and its worst-case error bound. O(buckets)
+    /// (108 iterations at current sizing), cheap enough for a ~4 Hz UI-side
+    /// refresh; never called from the tick thread.
+    ///
+    /// `tick_count`/`histogram` are read as separate atomics with no shared
+    /// transaction, so a refresh racing `record` can (harmlessly) see a
+    /// `tick_count` slightly ahead of the histogram counts that back it —
+    /// same "best-effort snapshot" convention as `SampleRing::len`. If that
+    /// race ever left every bucket's cumulative count short of the target,
+    /// the loop falls through to the top bucket's bound rather than
+    /// panicking or returning a false `None`.
+    pub fn percentile_duration(&self, fraction: f64) -> Option<Duration> {
+        let total = self.tick_count();
+        if total == 0 {
+            return None;
+        }
+        let target = ((total as f64) * fraction).ceil().max(1.0) as u64;
+        let mut cumulative = 0u64;
+        for (index, bucket) in self.0.histogram.iter().enumerate() {
+            cumulative += bucket.load(Ordering::Relaxed);
+            if cumulative >= target {
+                return Some(Duration::from_nanos(tick_load_bucket_upper_bound_ns(index)));
+            }
+        }
+        Some(Duration::from_nanos(tick_load_bucket_upper_bound_ns(
+            TICK_LOAD_HISTOGRAM_BUCKETS - 1,
+        )))
+    }
+
+    /// Diagnostics' "Reset stats" button. Every field here is a running
+    /// tally since some starting point, unlike `DriftStats::last_pass_end`
+    /// (a correlatable timestamp that deliberately survives its own type's
+    /// reset) — there's nothing here worth preserving across a reset, so
+    /// this clears all of it, `last_ns` included.
+    pub fn reset(&self) {
+        self.0.last_ns.store(0, Ordering::Relaxed);
+        self.0.peak_ns.store(0, Ordering::Relaxed);
+        self.0.sum_ns.store(0, Ordering::Relaxed);
+        self.0.tick_count.store(0, Ordering::Relaxed);
+        self.0.over_budget_count.store(0, Ordering::Relaxed);
+        for bucket in &self.0.histogram {
+            bucket.store(0, Ordering::Relaxed);
+        }
     }
 }
 
@@ -484,6 +718,15 @@ struct DriftStatsInner {
     /// `Option`, since these have to be plain atomics.
     last_pass_end: AtomicU64,
     correcting: AtomicBool,
+    /// Passes that have *finished* (unlatched) since the last reset —
+    /// incremented once, in [`DriftStats::record_pass_end`], on the same
+    /// tick that call is made. Deliberately distinct from `passes` (which
+    /// counts passes *starting*, for the panel's in-flight count): the UI's
+    /// edge-triggered log line needs to fire when a pass's completion data
+    /// (`last_pass_samples`/`last_pass_end`) actually becomes valid, not one
+    /// tick earlier when the *next* pass starts and stamps over it. See
+    /// TODO.md's X.22 fix-up note for the bug this replaced.
+    completed_passes: AtomicU64,
 }
 
 // Hand-written rather than derived: `last_pass_end` must start at the
@@ -497,6 +740,7 @@ impl Default for DriftStatsInner {
             last_pass_samples: AtomicU64::new(0),
             last_pass_end: AtomicU64::new(NO_PASS_YET),
             correcting: AtomicBool::new(false),
+            completed_passes: AtomicU64::new(0),
         }
     }
 }
@@ -519,9 +763,16 @@ impl DriftStats {
     }
 
     /// Called by the tick thread on the tick a pass finishes, with the engine
-    /// clock at that moment.
+    /// clock at that moment. This is the single call site that means "a
+    /// pass's completion data — `last_pass_samples`/`last_pass_end`, both
+    /// already stored by [`Self::publish`]/this call before
+    /// `completed_passes` moves — is now valid to read," so it's also where
+    /// `completed_passes` increments; the UI edge-triggers its one-line-per-
+    /// completed-pass log off that counter rather than off `passes` (which
+    /// moves a tick earlier, at pass *start*).
     fn record_pass_end(&self, live_edge: u64) {
         self.0.last_pass_end.store(live_edge, Ordering::Relaxed);
+        self.0.completed_passes.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn passes(&self) -> u64 {
@@ -551,13 +802,29 @@ impl DriftStats {
         self.0.correcting.load(Ordering::Relaxed)
     }
 
+    /// Passes that have *finished* since the last reset — see
+    /// [`Self::record_pass_end`] for why this, not [`Self::passes`], is what
+    /// the UI's log-line edge-trigger reads.
+    pub fn completed_passes(&self) -> u64 {
+        self.0.completed_passes.load(Ordering::Relaxed)
+    }
+
     /// Diagnostics' "Reset stats" button. Clears the counters but leaves
     /// `last_pass_end` alone — that one is a timestamp an operator may still
     /// be correlating an alert against, not a running tally.
+    ///
+    /// `completed_passes` clears along with `passes`/`samples_discarded`
+    /// (it's a running tally too, not a timestamp) — callers that
+    /// edge-trigger off it (the UI's `drift_passes_logged` high-water mark)
+    /// must reset their own mark to match, or a completed pass after reset
+    /// can silently fail to log until `completed_passes` climbs back past
+    /// the old mark. See `refresh_diagnostics_stats`/
+    /// `reset_diagnostics_counters` in `mictrace-desktop::app`.
     pub fn reset(&self) {
         self.0.passes.store(0, Ordering::Relaxed);
         self.0.samples_discarded.store(0, Ordering::Relaxed);
         self.0.last_pass_samples.store(0, Ordering::Relaxed);
+        self.0.completed_passes.store(0, Ordering::Relaxed);
     }
 }
 
@@ -1228,6 +1495,179 @@ mod tests {
         assert_eq!(load.last_duration(), Duration::ZERO);
         load.record(TICK_INTERVAL / 2);
         assert!((load.load_fraction() - 0.5).abs() < 1e-6);
+    }
+
+    // --- TODO X.25: tick-load peak/average/percentiles/over-budget count.
+    // These test the histogram/aggregate machinery directly (not through the
+    // UI, which only formats what `TickLoad` already computed) — same
+    // rationale as the X.8 `apply_input_drift_correction` tests above.
+
+    #[test]
+    fn tick_load_bucket_index_and_upper_bound_are_inverse_and_conservative() {
+        // A handful of known nanosecond values, checked against the bucket
+        // they land in and that the bucket's reported upper bound is (a)
+        // strictly greater than the value that produced it (conservative:
+        // never understates) and (b) within the documented worst-case 25%
+        // relative error (`1 / TICK_LOAD_HISTOGRAM_SUBBUCKETS`).
+        for &ns in &[1u64, 2, 1_000, 5_000_000, 5_000_001, 134_217_727] {
+            let bucket = tick_load_bucket_index(ns);
+            assert!(bucket < TICK_LOAD_HISTOGRAM_BUCKETS);
+            let upper = tick_load_bucket_upper_bound_ns(bucket);
+            assert!(
+                upper >= ns,
+                "bucket upper bound must never understate the value that produced it \
+                 (ns={ns}, upper={upper})"
+            );
+            // Worst case (subbucket 0 of an octave): lower = upper * N/(N+1),
+            // i.e. (upper-lower)/lower = 1/N = 25% at N=4. `0.99` is slack
+            // for integer-division rounding, not a looser bound.
+            let n = f64::from(TICK_LOAD_HISTOGRAM_SUBBUCKETS);
+            let lower = upper as f64 * n / (n + 1.0);
+            assert!(
+                ns as f64 >= lower * 0.99,
+                "value {ns} fell further than the documented ~25% bucket width below \
+                 its reported upper bound {upper}"
+            );
+        }
+    }
+
+    #[test]
+    fn tick_load_bucket_index_clamps_absurdly_large_durations_into_the_top_bucket() {
+        let top = TICK_LOAD_HISTOGRAM_BUCKETS - 1;
+        assert_eq!(tick_load_bucket_index(u64::MAX), top);
+        assert_eq!(tick_load_bucket_index(1_000_000_000_000), top); // 1000s, absurd for a tick
+                                                                    // Sanity: the *last valid, non-clamped* octave (26) must NOT clamp
+                                                                    // early -- only octave 27 and beyond should hit the top bucket.
+        let last_valid_octave_start = 1u64 << (TICK_LOAD_HISTOGRAM_OCTAVES - 1); // 2^26
+        assert_ne!(
+            tick_load_bucket_index(last_valid_octave_start),
+            top,
+            "the last real octave must still get its own bucket, not clamp early"
+        );
+        let first_clamped_octave_start = 1u64 << TICK_LOAD_HISTOGRAM_OCTAVES; // 2^27
+        assert_eq!(
+            tick_load_bucket_index(first_clamped_octave_start),
+            top,
+            "the first out-of-range octave must clamp into the top bucket"
+        );
+    }
+
+    #[test]
+    fn tick_load_bucket_index_never_panics_on_zero() {
+        // `ns == 0` is the one input that can't take `leading_zeros`-based
+        // log2 (undefined for 0) — must be handled explicitly, not just
+        // happen not to panic today.
+        assert_eq!(tick_load_bucket_index(0), 0);
+    }
+
+    #[test]
+    fn tick_load_over_budget_count_is_exact_and_boundary_equal_does_not_count() {
+        let load = TickLoad::default();
+        load.record(TICK_INTERVAL - Duration::from_nanos(1)); // just under: not over
+        load.record(TICK_INTERVAL); // exactly on the budget: not over -- the
+                                    // budget is a ceiling the tick is
+                                    // allowed to reach, not a floor it must
+                                    // stay strictly under.
+        load.record(TICK_INTERVAL + Duration::from_nanos(1)); // just over: over
+        load.record(TICK_INTERVAL * 3); // way over: over
+        assert_eq!(
+            load.over_budget_count(),
+            2,
+            "only the two ticks that strictly exceeded TICK_INTERVAL must count"
+        );
+        assert_eq!(load.tick_count(), 4);
+    }
+
+    #[test]
+    fn tick_load_average_and_peak_track_a_known_distribution() {
+        let load = TickLoad::default();
+        // 990 fast ticks at 0.05ms, 10 slow ones at 8ms -- mirrors the field
+        // scenario this exists for: rare multi-ms stalls diluted to near
+        // nothing by an average over mostly-healthy ticks.
+        for _ in 0..990 {
+            load.record(Duration::from_micros(50));
+        }
+        for _ in 0..10 {
+            load.record(Duration::from_millis(8));
+        }
+        assert_eq!(load.tick_count(), 1000);
+        assert_eq!(load.peak_duration(), Duration::from_millis(8));
+        let avg_ms = load.average_duration().as_secs_f64() * 1000.0;
+        // (990*0.05 + 10*8) / 1000 = 0.1295 ms -- reads as "basically
+        // nothing," which is exactly the blind spot a mean alone has.
+        assert!(
+            (avg_ms - 0.1295).abs() < 0.001,
+            "average should be ~0.13ms, got {avg_ms}"
+        );
+        assert!(
+            avg_ms < 1.0,
+            "average must stay far below the 8ms stall size -- that's the whole point of also \
+             having percentiles"
+        );
+    }
+
+    #[test]
+    fn tick_load_percentiles_surface_a_rare_stall_a_mean_would_hide() {
+        let load = TickLoad::default();
+        for _ in 0..990 {
+            load.record(Duration::from_micros(50)); // fast, healthy ticks
+        }
+        for _ in 0..10 {
+            load.record(Duration::from_millis(8)); // rare stalls: exactly 1%
+        }
+        // p50 must land among the 990 fast ticks -- nowhere near the stalls.
+        let p50 = load
+            .percentile_duration(0.50)
+            .expect("must have data after 1000 recorded ticks");
+        assert!(
+            p50 < Duration::from_millis(1),
+            "p50 should read from the fast 99%, got {p50:?}"
+        );
+        // The slow ticks are exactly the top 1% (indices 991..1000 of 1000),
+        // so p99 (target = ceil(1000*0.99) = 990) sits right at the
+        // boundary and may land on either side depending on ordering within
+        // the target bucket; p99.9 (target = 999) must land in the slow
+        // bucket -- one of only 10/1000 = 1% of ticks, comfortably past the
+        // 99.9th.
+        let p999 = load
+            .percentile_duration(0.999)
+            .expect("must have data after 1000 recorded ticks");
+        assert!(
+            p999 >= Duration::from_millis(8),
+            "p99.9 must surface the rare 8ms stall a plain mean hides entirely, got {p999:?}"
+        );
+        // Reported value is a bucket upper bound, so it must never
+        // understate the true 8ms stall it's reporting on.
+        assert!(p999.as_nanos() as u64 >= 8_000_000);
+    }
+
+    #[test]
+    fn tick_load_percentile_duration_is_none_before_any_tick_recorded() {
+        let load = TickLoad::default();
+        assert_eq!(load.percentile_duration(0.5), None);
+    }
+
+    #[test]
+    fn tick_load_reset_zeroes_everything() {
+        let load = TickLoad::default();
+        load.record(TICK_INTERVAL * 2); // one over-budget, high-load tick
+        assert_eq!(load.tick_count(), 1);
+        assert!(load.peak_duration() > Duration::ZERO);
+        assert_eq!(load.over_budget_count(), 1);
+        assert!(load.percentile_duration(0.5).is_some());
+
+        load.reset();
+
+        assert_eq!(load.tick_count(), 0);
+        assert_eq!(load.last_duration(), Duration::ZERO);
+        assert_eq!(load.peak_duration(), Duration::ZERO);
+        assert_eq!(load.average_duration(), Duration::ZERO);
+        assert_eq!(load.over_budget_count(), 0);
+        assert_eq!(
+            load.percentile_duration(0.5),
+            None,
+            "histogram must be zeroed too, not just the scalar counters"
+        );
     }
 
     // Regression coverage for the output-ring producer race fix: the
@@ -2304,5 +2744,165 @@ mod tests {
         // Correction applied exactly once to the one real ring -- not three
         // or four times over.
         assert_eq!(device_rings[0].len(), 119);
+    }
+
+    /// Regression test for the X.22 log-line off-by-one (fixed 2026-07-25).
+    ///
+    /// The bug: the UI used to edge-trigger its one-tracing-line-per-pass log
+    /// on `DriftStats::passes()`, which increments the moment a pass
+    /// *latches* (i.e. the next pass starting) rather than when the previous
+    /// one's completion fields (`last_pass_samples`/`last_pass_end`) actually
+    /// became valid. That fired the log line one pass late: the first pass
+    /// of a session printed 0 samples and the `NO_PASS_YET` em-dash
+    /// sentinel (nothing had completed yet), and the final pass of a session
+    /// never got a line at all (nothing ever started a next pass to trigger
+    /// the read). `completed_passes` fixes this by incrementing on the same
+    /// tick `record_pass_end` stamps the completion fields.
+    ///
+    /// This drives the same `fan_out_refs`/`apply_input_drift_correction`
+    /// pair the tick thread calls, through two full latch/unlatch cycles,
+    /// and mirrors `app.rs::refresh_diagnostics_stats`'s own edge-trigger
+    /// (`drift_passes_logged`) to assert the *observable log sequence* a UI
+    /// would produce, not just the underlying counters.
+    #[test]
+    fn drift_stats_edge_triggers_one_line_per_completed_pass_with_real_data() {
+        let capacity = 128; // power of two, matches SampleRing::new's own rounding
+        let block_len = 8;
+        let device_rings: Vec<Arc<SampleRing>> = vec![Arc::new(SampleRing::new(capacity))];
+        let mut patch = Patch::new();
+        patch.set(0, 0);
+        let silent_ring = SampleRing::new(2);
+        let mut refs: Vec<&SampleRing> = Vec::new();
+        let mut drained_device_inputs: Vec<usize> = Vec::new();
+        let mut compensator = InputDriftCompensator::new();
+        let stats = DriftStats::default();
+
+        let high =
+            (capacity as f32 * mictrace_engine::ring::INPUT_DRIFT_HIGH_WATERMARK_PCT) as usize; // 96
+        let target = block_len * mictrace_engine::ring::INPUT_DRIFT_TARGET_BLOCKS; // 24
+
+        // Mirrors `app.rs`'s `drift_passes_logged` high-water mark: one
+        // recorded "log line" per observed increase in `completed_passes`,
+        // each carrying whatever `last_pass_samples`/`last_pass_end` read at
+        // that exact instant -- the same data a real `tracing::info!` line
+        // would embed.
+        let mut logged = 0u64;
+        let mut log_lines: Vec<(u64, u64)> = Vec::new(); // (samples, engine-clock end)
+        let mut live_edge: u64 = 0;
+
+        // --- Pass 1: fill well above the high watermark, then drive ticks
+        // until the compensator latches and fully unlatches.
+        let pass1_fill = high + 20;
+        for i in 0..pass1_fill {
+            device_rings[0].push(i as f32);
+        }
+        let mut ticks = 0;
+        while compensator.is_correcting() || ticks == 0 {
+            fan_out_refs(
+                &patch,
+                1,
+                &device_rings,
+                &silent_ring,
+                &mut refs,
+                &mut drained_device_inputs,
+            );
+            apply_input_drift_correction(
+                &device_rings,
+                &drained_device_inputs,
+                &mut compensator,
+                block_len,
+                &stats,
+                live_edge,
+            );
+            live_edge += block_len as u64;
+            let completed = stats.completed_passes();
+            if completed > logged {
+                let end = stats
+                    .last_pass_end()
+                    .expect("a just-completed pass must have a real end stamp, not NO_PASS_YET");
+                log_lines.push((stats.last_pass_samples(), end));
+                logged = completed;
+            }
+            ticks += 1;
+            assert!(ticks < 1000, "must terminate");
+        }
+        assert_eq!(device_rings[0].len(), target, "pass 1 must land on target");
+
+        // Exactly one line so far, produced the instant the pass finished --
+        // not deferred until a second pass starts.
+        assert_eq!(
+            log_lines.len(),
+            1,
+            "the first completed pass must be reported without waiting for a second pass to start"
+        );
+        let pass1_samples = (pass1_fill - target) as u64;
+        assert_eq!(
+            log_lines[0].0, pass1_samples,
+            "first pass must report its own real sample count"
+        );
+        assert_ne!(
+            log_lines[0].0, 0,
+            "must not be the 0-samples reading the old passes()-triggered log produced for pass 1"
+        );
+
+        // --- Pass 2: push the ring back over the watermark (this overflows
+        // capacity, which is fine -- only occupancy re-crossing `high`
+        // matters here) and run a second full latch/unlatch cycle. This half
+        // covers the other symptom: under the old logic, a session's *final*
+        // pass never got a line because nothing started a third pass to
+        // trigger the read.
+        for i in 0..(high + 20) {
+            device_rings[0].push(i as f32);
+        }
+        let pass2_fill = device_rings[0].len(); // capped at capacity by overwrite-oldest
+        let mut ticks2 = 0;
+        while compensator.is_correcting() || ticks2 == 0 {
+            fan_out_refs(
+                &patch,
+                1,
+                &device_rings,
+                &silent_ring,
+                &mut refs,
+                &mut drained_device_inputs,
+            );
+            apply_input_drift_correction(
+                &device_rings,
+                &drained_device_inputs,
+                &mut compensator,
+                block_len,
+                &stats,
+                live_edge,
+            );
+            live_edge += block_len as u64;
+            let completed = stats.completed_passes();
+            if completed > logged {
+                let end = stats
+                    .last_pass_end()
+                    .expect("a just-completed pass must have a real end stamp");
+                log_lines.push((stats.last_pass_samples(), end));
+                logged = completed;
+            }
+            ticks2 += 1;
+            assert!(ticks2 < 1000, "must terminate");
+        }
+
+        assert_eq!(
+            log_lines.len(),
+            2,
+            "the second completed pass must be reported the moment it finishes, without a third \
+             pass needing to start -- this is the case the old passes()-triggered log dropped \
+             entirely for a session's final pass"
+        );
+        let pass2_samples = (pass2_fill - target) as u64;
+        assert_eq!(log_lines[1].0, pass2_samples);
+        assert!(
+            log_lines[1].1 > log_lines[0].1,
+            "second pass's engine-clock end must be later than the first's"
+        );
+        assert_eq!(stats.completed_passes(), 2);
+        // `passes()` (started-count, the panel's in-flight number) also
+        // reads 2 here since both passes both started and finished this
+        // test -- this fix leaves that counter's own semantics untouched.
+        assert_eq!(stats.passes(), 2);
     }
 }
