@@ -89,6 +89,13 @@ pub struct ChannelCardVm {
     /// the initials placeholder' vs. 'this channel has a real actor
     /// bound'").
     pub actor_name: Option<String>,
+    /// The actor's role (spec/04 §4.1's `ActorProfile::role`) — what the
+    /// card header leads with under `CardLabel::ActorRole`. Carried in both
+    /// modes: unlike the headshot, a role is plain text that rides the wire
+    /// on `ChannelSnapshot::actor`, so the toggle works identically on a
+    /// client. `Some("")` for an actor who has one but left it blank —
+    /// `card_title` treats that the same as absent.
+    pub actor_role: Option<String>,
     /// The actor's headshot, relative to the project directory (spec/04
     /// §4.6's `ActorProfile::photo`) — resolved to an absolute,
     /// texture-cache-ready path by `app.rs` at paint time (it, not this
@@ -174,6 +181,41 @@ pub fn join_channel_telemetry(
     }
 }
 
+/// A card header's leading label, ahead of the channel name (spec/05
+/// §5.2's "**actor-first** — techs think 'Anna's mic', not 'input 37'").
+///
+/// Falls back down a chain rather than ever rendering blank, since a card
+/// with no header is unusable in a booth:
+///
+/// 1. the actor's name or role, per `label` — whichever the operator chose;
+/// 2. **the other one**, if the chosen field is blank on this actor (an
+///    actor entered as a name with no role must not produce an empty header
+///    just because the grid is in Role mode);
+/// 3. the channel index, for a channel with no actor at all — which is
+///    exactly what every card showed before actors could be assigned.
+pub fn card_lead_label(card: &ChannelCardVm, label: crate::card_photo::CardLabel) -> String {
+    let name = card.actor_name.as_deref().map(str::trim).unwrap_or("");
+    let role = card.actor_role.as_deref().map(str::trim).unwrap_or("");
+    let (preferred, fallback) = match label {
+        crate::card_photo::CardLabel::ActorName => (name, role),
+        crate::card_photo::CardLabel::ActorRole => (role, name),
+    };
+    if !preferred.is_empty() {
+        return preferred.to_string();
+    }
+    if !fallback.is_empty() {
+        return fallback.to_string();
+    }
+    (card.channel + 1).to_string()
+}
+
+/// The card's full header line: [`card_lead_label`] joined to the channel's
+/// own name — spec/05 §5.2's two halves, "the actor's name from the
+/// library, the channel's name from the patch editor".
+pub fn card_title(card: &ChannelCardVm, label: crate::card_photo::CardLabel) -> String {
+    format!("{} — {}", card_lead_label(card, label), card.name)
+}
+
 /// Snapshots the channel grid: one card per configured channel, joined
 /// against the latest meter frame for that channel (missing meters — e.g. an
 /// unpatched channel — read as silence, never panic), this frame's
@@ -226,6 +268,7 @@ pub fn build_channel_cards(
                 carrier: tele.carrier,
                 mic_check: CardMicCheck::from_core(&ch.mic_check),
                 actor_name: actor.map(|a| a.name.clone()),
+                actor_role: actor.map(|a| a.role.clone()),
                 photo_relative: actor.and_then(|a| a.photo.clone()),
             }
         })
@@ -324,6 +367,7 @@ pub fn build_network_channel_cards(
                 carrier: tele.carrier,
                 mic_check: CardMicCheck::from_proto(&ch.mic_check),
                 actor_name: ch.actor.as_ref().map(|a| a.name.clone()),
+                actor_role: ch.actor.as_ref().map(|a| a.role.clone()),
                 // Never resolvable client-side -- see `ChannelCardVm::
                 // photo_relative`'s doc comment.
                 photo_relative: None,
@@ -907,6 +951,136 @@ mod tests {
     /// resolution wants for `build_channel_cards`'s library argument.
     fn no_actors() -> mictrace_core::actor::ActorLibrary {
         mictrace_core::actor::ActorLibrary::default()
+    }
+
+    /// A card carrying whatever actor identity a title test needs. Channel
+    /// 0 (so the index fallback reads "1") named "ULXD 1".
+    fn titled_card(name: Option<&str>, role: Option<&str>) -> ChannelCardVm {
+        ChannelCardVm {
+            channel: 0,
+            name: "ULXD 1".into(),
+            rms_db: FLOOR_DB,
+            peak_db: FLOOR_DB,
+            clip: false,
+            listen: ListenState::None,
+            alert_tint: None,
+            stale: false,
+            rf_a_dbm: None,
+            rf_b_dbm: None,
+            quality: None,
+            group_color: None,
+            battery: None,
+            carrier: None,
+            mic_check: CardMicCheck::Unchecked,
+            actor_name: name.map(str::to_string),
+            actor_role: role.map(str::to_string),
+            photo_relative: None,
+        }
+    }
+
+    /// spec/05 §5.2's actor-first header: an assigned actor's name leads,
+    /// ahead of the channel's own name.
+    #[test]
+    fn card_title_leads_with_the_actor_name() {
+        let card = titled_card(Some("Cole Drolet"), Some("Stage Manager"));
+        assert_eq!(
+            card_title(&card, crate::card_photo::CardLabel::ActorName),
+            "Cole Drolet — ULXD 1"
+        );
+    }
+
+    #[test]
+    fn card_title_leads_with_the_role_when_the_grid_is_set_to_roles() {
+        let card = titled_card(Some("Cole Drolet"), Some("Stage Manager"));
+        assert_eq!(
+            card_title(&card, crate::card_photo::CardLabel::ActorRole),
+            "Stage Manager — ULXD 1"
+        );
+    }
+
+    /// An uncast channel keeps exactly the header it had before actors
+    /// existed — the channel index.
+    #[test]
+    fn card_title_falls_back_to_the_channel_index_with_no_actor() {
+        let card = titled_card(None, None);
+        for label in [
+            crate::card_photo::CardLabel::ActorName,
+            crate::card_photo::CardLabel::ActorRole,
+        ] {
+            assert_eq!(card_title(&card, label), "1 — ULXD 1");
+        }
+    }
+
+    /// Role mode must not blank the header for an actor entered with a name
+    /// and no role — it falls through to the other field rather than
+    /// rendering a card nobody can identify.
+    #[test]
+    fn card_title_falls_back_to_the_other_field_when_the_chosen_one_is_blank() {
+        let name_only = titled_card(Some("Cole Drolet"), Some(""));
+        assert_eq!(
+            card_title(&name_only, crate::card_photo::CardLabel::ActorRole),
+            "Cole Drolet — ULXD 1"
+        );
+
+        let role_only = titled_card(Some("   "), Some("Stage Manager"));
+        assert_eq!(
+            card_title(&role_only, crate::card_photo::CardLabel::ActorName),
+            "Stage Manager — ULXD 1"
+        );
+    }
+
+    /// An actor bound but left entirely blank is indistinguishable from no
+    /// actor for header purposes — the index is all that's left to show.
+    #[test]
+    fn card_title_falls_back_to_the_index_for_an_all_blank_actor() {
+        let card = titled_card(Some(""), Some(""));
+        assert_eq!(
+            card_title(&card, crate::card_photo::CardLabel::ActorName),
+            "1 — ULXD 1"
+        );
+    }
+
+    /// Whitespace an operator leaves in a field must not produce a header
+    /// that looks mis-indented against its neighbours in the grid.
+    #[test]
+    fn card_title_trims_the_lead_label() {
+        let card = titled_card(Some("  Cole Drolet  "), None);
+        assert_eq!(
+            card_title(&card, crate::card_photo::CardLabel::ActorName),
+            "Cole Drolet — ULXD 1"
+        );
+    }
+
+    /// The toggle works in client mode too — a role is plain text on
+    /// `ChannelSnapshot::actor`, unlike the headshot.
+    #[test]
+    fn client_mode_cards_carry_the_actor_role_for_the_toggle() {
+        let snapshot = mictrace_proto::ChannelSnapshot::new(
+            0,
+            "ULXD 1".into(),
+            mictrace_proto::CheckState::Unchecked,
+        )
+        .with_actor(Some(mictrace_proto::ActorProfileEntry::new(
+            "Cole Drolet".into(),
+            "Stage Manager".into(),
+            None,
+            None,
+        )));
+        let cards = build_network_channel_cards(
+            &[snapshot],
+            None,
+            None,
+            48_000,
+            &ListenSelection::None,
+            &no_tints(),
+            &[],
+            &[],
+        );
+        assert_eq!(cards[0].actor_role.as_deref(), Some("Stage Manager"));
+        assert_eq!(
+            card_title(&cards[0], crate::card_photo::CardLabel::ActorRole),
+            "Stage Manager — ULXD 1"
+        );
     }
 
     /// spec/04 §4.2's tri-state on the card badge (TODO M5.10), both

@@ -2521,6 +2521,19 @@ consistent; snapshot round-trip; fusion + drift tests).
       persists the show when one is open, since this build still has no
       autosave (see `finalize_mic_fingerprints`' note on that gap).
 
+      Follow-up in the same task (operator feedback on the first build): the
+      card header now leads with the actor's **name** instead of the channel
+      index (`viewmodel::card_lead_label`, spec/05 §5.2), with a grid-wide
+      "Cards show: Actor name / Role" toggle in the library window
+      (`card_photo::CardLabel`, persisted in `AppearanceSettings`). The index
+      falls back in for uncast channels and stays in the header's tooltip
+      otherwise. Fixed while testing that: a headshot straight off a phone
+      camera roll (1737x3088) panics `egui::Context::load_texture`, whose
+      guaranteed max texture side is 2048 — `card_photo::downscale_to_limit`
+      now scales any upload to 1024 on its longest side first. It had
+      survived a desktop GPU only because that backend allows well above the
+      floor, so it would have crashed on a different machine.
+
       Two things this deliberately left open: an actor holds at most one
       channel, because spec/05 §5.11's picker is a single-value control — the
       data model (link on the channel) would support one-actor-many-channels
