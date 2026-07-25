@@ -89,6 +89,25 @@ pub enum UiCommand {
     /// Closes the mic-asset history viewport. Not key-bound — same
     /// `close_requested` path as `ClosePatchEditor`.
     CloseMicHistory,
+    /// Closes the Actor Library viewport (spec/05 §5.11, X.24). Not
+    /// key-bound — same `close_requested` path as `ClosePatchEditor`.
+    /// Closing does **not** discard the draft: an operator mid-typing who
+    /// hits ⌘W by reflex gets their work back when they reopen, and
+    /// throwing edits away is only ever the explicit Revert button.
+    CloseActorLibrary,
+    /// Commits the Actor Library's draft (its Save button, spec/05 §5.11).
+    /// Not key-bound — the deferred-viewport closure can't call
+    /// `save_actor_library` on `self`, so it queues this.
+    SaveActorLibrary,
+    /// Discards the Actor Library's draft and rebuilds it from live project
+    /// state (its Revert button). Not key-bound, same queueing reason as
+    /// `SaveActorLibrary`.
+    RevertActorLibrary,
+    /// Opens the headshot file picker for the Actor Library draft row at
+    /// this index (its "Choose photo…" button). Not key-bound — the file
+    /// dialog is I/O the painting closure has no business doing, and
+    /// `rfd::FileDialog` is already queued this way everywhere else.
+    PickActorPhoto(usize),
     /// Mic check mode (spec/05 §5.6, M5.10): "space = check" — toggles the
     /// focused channel's mic-check state (Unchecked/Attention -> Checked,
     /// Checked -> Unchecked; `mictrace_core::mic_check::toggle_checked`'s

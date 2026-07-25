@@ -37,6 +37,7 @@ use mictrace_server::engine_thread::{
 use mictrace_server::latency::{self, LatencyResult};
 use mictrace_server::net::telemetry_poller::{LatestTelemetry, TelemetryPollerHandle};
 
+use crate::actor_library_view;
 use crate::actor_photo;
 use crate::alerts_panel::{self, AlertSoundSettings};
 use crate::card_photo::{self, AppearanceSettings, PhotoTextureCache};
@@ -707,6 +708,66 @@ fn apply_ack_alert(
     engine.event(alert).cloned()
 }
 
+/// Side of the Actor Library's per-row headshot preview, in points.
+const ACTOR_THUMB_SIZE: f32 = 72.0;
+
+/// Paints one Actor Library row's headshot thumbnail (spec/05 §5.11): the
+/// stored image if it resolves, otherwise the same initials placeholder a
+/// card without a headshot shows (`card_photo::initials_for`), so a row
+/// always reads as a person rather than an empty box.
+///
+/// A *picked-but-not-yet-saved* photo is previewed straight from its source
+/// path — the operator has to see what they just chose, and the copy into
+/// the project directory deliberately doesn't happen until Save
+/// (`actor_library_view`'s doc comment).
+fn paint_actor_thumbnail(
+    ui: &mut egui::Ui,
+    textures: &mut card_photo::PhotoTextureCache,
+    project_dir: Option<&Path>,
+    actor: &actor_library_view::DraftActor,
+) {
+    let size = egui::vec2(ACTOR_THUMB_SIZE, ACTOR_THUMB_SIZE);
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+
+    let path = if let Some(picked) = &actor.picked_photo {
+        Some(picked.clone())
+    } else if actor.remove_photo {
+        None
+    } else {
+        actor
+            .existing_photo
+            .as_ref()
+            .zip(project_dir)
+            .map(|(relative, dir)| dir.join(relative))
+    };
+    let texture = path.and_then(|p| textures.get_or_load(ui.ctx(), &p));
+
+    match texture {
+        Some(texture) => {
+            painter.image(
+                texture.id(),
+                rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                egui::Color32::WHITE,
+            );
+        }
+        None => {
+            painter.rect_filled(rect, 4.0, egui::Color32::from_gray(48));
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                // No channel name to fall back on here — a library row is
+                // an actor, not a channel — so an unnamed row shows "?"
+                // rather than borrowing some other identity.
+                card_photo::initials_for(Some(actor.name.as_str()), "?"),
+                egui::FontId::proportional(24.0),
+                egui::Color32::from_gray(190),
+            );
+        }
+    }
+}
+
 /// `Command::EditChannel`'s name and/or actor change (spec/03 §3.3, spec/05
 /// §5.2's card context menu "Edit actor…", TODO M5.11) applied to
 /// `channels`, returning the updated channel's wire snapshot for
@@ -1329,6 +1390,10 @@ struct WindowSizes {
     connect: egui::Vec2,
     /// Mic-asset history view (spec/05 §5.3, M5.8).
     mic_history: egui::Vec2,
+    /// Actor Library (spec/05 §5.11, X.24) — wider than most: each row
+    /// carries a headshot thumbnail beside a four-field form plus a channel
+    /// picker.
+    actor_library: egui::Vec2,
 }
 
 impl Default for WindowSizes {
@@ -1345,6 +1410,7 @@ impl Default for WindowSizes {
             big_ltc: egui::vec2(560.0, 220.0),
             connect: egui::vec2(520.0, 480.0),
             mic_history: egui::vec2(480.0, 460.0),
+            actor_library: egui::vec2(620.0, 560.0),
         }
     }
 }
@@ -1397,6 +1463,20 @@ pub struct MictraceApp {
     show_diagnostics: bool,
     show_about: bool,
     show_patch_editor: bool,
+    /// Actor Library window toggle (spec/05 §5.11, TODO X.24) — a deferred
+    /// viewport like the Patch Editor, opened from the toolbar's "Actors"
+    /// button, the native Window menu, or a card's "Edit actor…".
+    show_actor_library: bool,
+    /// The Actor Library's edit buffer (`actor_library_view`'s doc comment
+    /// on why casting gets an explicit Save rather than write-through).
+    /// Shared with the deferred viewport, and deliberately **not** cleared
+    /// when the window closes — see `UiCommand::CloseActorLibrary`.
+    actor_library_draft: Arc<Mutex<actor_library_view::ActorLibraryDraft>>,
+    /// Headshot textures for the Actor Library's row thumbnails. Separate
+    /// from `photo_textures` (the card grid's own cache) because the
+    /// deferred viewport closure is `'static` and can't borrow `self` —
+    /// same reason every other window here gets `Arc<Mutex<..>>` handles.
+    actor_library_photos: Arc<Mutex<card_photo::PhotoTextureCache>>,
     show_settings: bool,
     /// Settings→Audio's device pickers/buffer-size choice (spec/05 §5.9,
     /// TODO X.6). `Arc<Mutex<>>` for the same reason `patch` is: the
@@ -2614,6 +2694,9 @@ impl MictraceApp {
             show_diagnostics: false,
             show_about: false,
             show_patch_editor: false,
+            show_actor_library: false,
+            actor_library_draft: Arc::new(Mutex::new(Default::default())),
+            actor_library_photos: Arc::new(Mutex::new(Default::default())),
             show_settings: false,
             audio_settings: Arc::new(Mutex::new(audio_settings)),
             network_listen: Arc::new(Mutex::new(network_listen)),
@@ -5559,10 +5642,183 @@ impl MictraceApp {
         }
     }
 
+    /// Rebuilds the Actor Library's draft from live project state — the
+    /// window's Revert button, and what runs whenever it's opened fresh
+    /// (spec/05 §5.11).
+    fn rebuild_actor_library_draft(&mut self) {
+        let channels = self.channels.lock().unwrap_or_else(|p| p.into_inner());
+        let library = self.actor_library.lock().unwrap_or_else(|p| p.into_inner());
+        *self
+            .actor_library_draft
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) =
+            actor_library_view::build_draft(&library, &channels);
+    }
+
+    /// Opens the Actor Library window (spec/05 §5.11). A dirty draft is
+    /// left alone — reopening after an accidental close must not throw the
+    /// operator's typing away (`UiCommand::CloseActorLibrary`'s doc
+    /// comment); only a clean draft is re-snapshotted, so the window can't
+    /// open showing state that's since gone stale.
+    ///
+    /// `focus_channel` pre-casts a row for the channel a card context menu
+    /// was opened from: if that channel already has an actor the window
+    /// simply shows it, and if it doesn't, a fresh row is added already
+    /// assigned to it, so "Edit actor…" on an empty card lands the operator
+    /// exactly where they meant to type.
+    fn open_actor_library(&mut self, focus_channel: Option<mictrace_proto::ChannelId>) {
+        let dirty = self
+            .actor_library_draft
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_dirty();
+        if !dirty {
+            self.rebuild_actor_library_draft();
+        }
+        if let Some(channel) = focus_channel {
+            let mut draft = self
+                .actor_library_draft
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if draft.index_for_channel(channel).is_none() {
+                draft.add_actor(Some(channel));
+            }
+        }
+        self.show_actor_library = true;
+    }
+
+    /// The Actor Library's "Choose photo…" (spec/05 §5.11): picks a source
+    /// image into the draft row at `index`. Only records the path — the
+    /// copy into the project directory happens at Save
+    /// (`actor_library_view`'s "copied only on Save" doc comment), so
+    /// cancelling leaves nothing behind.
+    fn pick_actor_photo(&mut self, index: usize) {
+        // Same `rfd::FileDialog` convention as `open_show`/`save_show_as`
+        // and M5.11's own actor-edit modal.
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Choose headshot")
+            .add_filter("Image", &["png", "jpg", "jpeg", "gif", "bmp"])
+            .pick_file()
+        else {
+            return;
+        };
+        let mut draft = self
+            .actor_library_draft
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(actor) = draft.actors.get_mut(index) {
+            actor.pick_photo(path);
+            draft.mark_dirty();
+        }
+    }
+
+    /// The Actor Library's Save (spec/05 §5.11): copies any freshly picked
+    /// headshots into the project directory, commits the draft into the
+    /// live library + channel links, and broadcasts the resulting card
+    /// changes to connected clients.
+    ///
+    /// Server-mode-only, like the window itself — a client never reaches
+    /// here (the toolbar button is disabled in client mode), so this writes
+    /// project state directly rather than going through `dispatch_command`,
+    /// the same scope cut `mic_asset_view`'s own `mic_link`/`MicInventory`
+    /// writes already document.
+    fn save_actor_library(&mut self) {
+        let draft = self
+            .actor_library_draft
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+
+        let mut photos = actor_library_view::resolved_photos(&draft);
+        let project_dir = self.current_show_path.as_ref().and_then(|p| p.parent());
+        for (index, source) in actor_library_view::pending_photo_copies(&draft) {
+            match project_dir {
+                Some(dir) => match actor_photo::copy_into_project_dir(dir, &source) {
+                    Ok(relative) => photos[index] = Some(relative),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed to copy headshot into project directory");
+                    }
+                },
+                // spec/04 §4.6: photos live beside the project *file*, so
+                // with no saved show there is no directory to copy into.
+                // Same documented v1 rough edge M5.11's `save_actor_edit`
+                // already had — the rest of the actor (name/role/pronouns/
+                // channel) still saves; only the image is dropped.
+                None => {
+                    self.show_file_error = Some(
+                        "Save the show once before uploading headshots — actor photos are stored \
+                         beside the show file."
+                            .to_string(),
+                    );
+                    tracing::warn!(
+                        "no saved show path; headshot upload dropped (save the show first)"
+                    );
+                }
+            }
+        }
+
+        let changed = {
+            let mut channels = self.channels.lock().unwrap_or_else(|p| p.into_inner());
+            let mut library = self.actor_library.lock().unwrap_or_else(|p| p.into_inner());
+            let before = channels.clone();
+            actor_library_view::apply_draft(&draft, &photos, &mut library, &mut channels);
+            // Which channels' rendered identity actually moved — either the
+            // link changed, or the actor they still point at was edited.
+            // Only those need a `ChannelUpdated` broadcast.
+            channels
+                .iter()
+                .zip(before.iter())
+                .filter(|(now, was)| {
+                    now.actor_link != was.actor_link
+                        || library.profile_for(now.actor_link)
+                            != library.profile_for(was.actor_link)
+                })
+                .map(|(now, _)| {
+                    mictrace_core::wire::channel_snapshot(now, library.profile_for(now.actor_link))
+                })
+                .collect::<Vec<_>>()
+        };
+        for snapshot in changed {
+            let network = self.audio.as_ref().and_then(|s| s.network.as_ref());
+            broadcast_delta_via_network(
+                network,
+                mictrace_proto::DeltaPayload::ChannelUpdated(snapshot),
+            );
+        }
+
+        // A committed headshot replaces whatever was cached for the same
+        // relative path, and a removed one must stop rendering.
+        *self
+            .actor_library_photos
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = card_photo::PhotoTextureCache::default();
+        self.photo_textures = PhotoTextureCache::default();
+
+        self.rebuild_actor_library_draft();
+
+        // This desktop build has no autosave (`finalize_mic_fingerprints`'s
+        // own note on that app-wide gap), so committing to in-memory project
+        // state alone would leave "Save" meaning something weaker than it
+        // says — the cast would be gone on the next launch. With a show file
+        // open, persist it here; without one, the edits are live and File→
+        // Save As will write them, which is the same deal every other
+        // project edit in the app already has.
+        if let Some(path) = self.current_show_path.clone() {
+            self.write_show_to(&path);
+        }
+    }
+
     /// Opens the card context menu's "Edit actor…" modal (spec/05 §5.2,
     /// TODO M5.11) for `channel`, prefilling every field from that channel's
     /// current `ActorProfile` (server mode's live `self.channels`; client
     /// mode's mirror, same per-mode resolution `mic_check_channels` uses).
+    ///
+    /// **Client mode only** as of X.24: in server mode the card's menu
+    /// opens the Actor Library window instead (`open_actor_library`), so
+    /// there's exactly one place actors are created and edited. A connected
+    /// client has no library of its own (spec/05 §5.11 is server-mode-only),
+    /// so it keeps this modal, and the server folds the resulting
+    /// `Command::EditChannel` into its library (`apply_edit_channel`).
     fn open_actor_edit(&mut self, channel: mictrace_proto::ChannelId) {
         let actor = if self.client_mode_active() {
             self.client_session
@@ -6620,6 +6876,22 @@ impl MictraceApp {
                 self.show_settings = false;
                 return;
             }
+            UiCommand::CloseActorLibrary => {
+                self.show_actor_library = false;
+                return;
+            }
+            UiCommand::SaveActorLibrary => {
+                self.save_actor_library();
+                return;
+            }
+            UiCommand::RevertActorLibrary => {
+                self.rebuild_actor_library_draft();
+                return;
+            }
+            UiCommand::PickActorPhoto(index) => {
+                self.pick_actor_photo(index);
+                return;
+            }
             UiCommand::CloseBigLtcWindow => {
                 self.show_big_ltc = false;
                 return;
@@ -6748,6 +7020,10 @@ impl MictraceApp {
             | UiCommand::TransportTogglePlay
             | UiCommand::TransportSeek(_)
             | UiCommand::ClosePatchEditor
+            | UiCommand::CloseActorLibrary
+            | UiCommand::SaveActorLibrary
+            | UiCommand::RevertActorLibrary
+            | UiCommand::PickActorPhoto(_)
             | UiCommand::CloseDiagnostics
             | UiCommand::CloseAbout
             | UiCommand::CloseSettings
@@ -7504,7 +7780,13 @@ impl MictraceApp {
             }
         });
         if let Some(channel) = open_actor_edit {
-            self.open_actor_edit(channel);
+            // X.24: this card grid is the server-mode one, so "Edit actor…"
+            // now jumps to the Actor Library window focused on this channel
+            // rather than opening M5.11's per-channel modal — one place
+            // actors are created, edited and cast. (`show_network_card`,
+            // the client-mode grid, still opens the modal — a client has no
+            // library window to jump to.)
+            self.open_actor_library(Some(channel));
         }
         if audio_running {
             let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -7773,6 +8055,24 @@ impl MictraceApp {
         let response = ui
             .interact(outer.response.rect, card_id, egui::Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand);
+        // Card context menu → "Edit actor…" (spec/05 §5.2, M5.11). This is
+        // the *client-mode* home of M5.11's per-channel modal as of X.24:
+        // the server-mode grid now jumps to the Actor Library window
+        // instead, but a client holds no library to open (spec/05 §5.11 is
+        // server-mode-only), so it edits the one channel in front of it and
+        // lets the server fold that into its library
+        // (`apply_edit_channel`'s own doc comment). Same "the menu closure
+        // can't hold `&mut self`" workaround `show_card` uses.
+        let mut open_actor_edit = None;
+        response.context_menu(|ui| {
+            if ui.button("Edit actor…").clicked() {
+                open_actor_edit = Some(card.channel as u16);
+                ui.close();
+            }
+        });
+        if let Some(channel) = open_actor_edit {
+            self.open_actor_edit(channel);
+        }
         // Moded identically to `show_card`'s click handling (TODO M4.13,
         // spec/05 §5.2's "client-mode interaction parity") — no
         // `audio_running`-style gate here, a client-mode card is always
@@ -9754,6 +10054,16 @@ impl MictraceApp {
                 crate::native_menu::FileMenuAction::Save => self.save_show(),
                 crate::native_menu::FileMenuAction::SaveAs => self.save_show_as(),
                 crate::native_menu::FileMenuAction::About => self.show_about = true,
+                // Server-mode-only, same as the toolbar's "Actors" button
+                // (spec/05 §5.11) — a native menu item can't be greyed out
+                // conditionally here without rebuilding the menu, so the
+                // click is simply ignored in client mode rather than
+                // opening a window with nothing behind it.
+                crate::native_menu::FileMenuAction::ActorLibrary => {
+                    if !self.client_mode_active() {
+                        self.open_actor_library(None);
+                    }
+                }
             }
         }
         // `mic_check_mode` remaps Space/`a`/Escape while the Mic Check
@@ -10154,6 +10464,24 @@ impl MictraceApp {
                 {
                     self.show_groups_panel = !self.show_groups_panel;
                 }
+                // Actor Library (spec/05 §5.11, TODO X.24) — server-mode-
+                // only, same disabled-not-hidden convention as the Patch
+                // Editor/Groups buttons above: the library is project state
+                // a client holds no copy of, so there'd be nothing for the
+                // window to edit there (a client edits actors from the card
+                // context menu instead, `open_actor_edit`).
+                if ui
+                    .add_enabled(!client_mode, egui::Button::new("Actors"))
+                    .on_disabled_hover_text("Server-mode only.")
+                    .on_hover_text("Actor Library — the show's cast, and which channel each is on.")
+                    .clicked()
+                {
+                    if self.show_actor_library {
+                        self.show_actor_library = false;
+                    } else {
+                        self.open_actor_library(None);
+                    }
+                }
                 // Mic Check mode toggle (spec/05 §5.6, TODO M5.10) —
                 // available in **both** modes (spec/04 §4.2: "Any client
                 // with `mark` permission can check"; spec/05 §5.6's "two
@@ -10475,6 +10803,94 @@ impl MictraceApp {
                             // deferred-viewport-can't-call-`&mut self`
                             // convention as every other queued action here —
                             // a root repaint gets that pass running promptly.
+                            ctx.request_repaint_of(egui::ViewportId::ROOT);
+                        }
+                    });
+                },
+            );
+        }
+
+        // Actor Library (spec/05 §5.11, TODO X.24) — same deferred-viewport
+        // shape as the Patch Editor above: `Arc<Mutex<..>>` handles cloned
+        // into a `'static` closure, every click that needs `&mut self`
+        // queued as a `UiCommand`.
+        if self.show_actor_library {
+            let draft = self.actor_library_draft.clone();
+            let channels = self.channels.clone();
+            let photos = self.actor_library_photos.clone();
+            let pending = self.pending_ui_commands.clone();
+            let window_sizes = self.window_sizes.clone();
+            let initial_size = window_sizes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .actor_library;
+            // Headshots are stored relative to the project directory
+            // (spec/04 §4.6), so rendering a thumbnail needs that directory
+            // to resolve against — `None` before the show has ever been
+            // saved, in which case rows fall back to the initials
+            // placeholder exactly like a card does.
+            let project_dir = self
+                .current_show_path
+                .as_ref()
+                .and_then(|p| p.parent())
+                .map(|p| p.to_path_buf());
+            ctx.show_viewport_deferred(
+                egui::ViewportId::from_hash_of("actor-library"),
+                egui::ViewportBuilder::default()
+                    .with_title("Actor Library")
+                    .with_inner_size(initial_size),
+                move |ui, _class| {
+                    let ctx = ui.ctx().clone();
+                    if let Some(rect) = ctx.input(|i| i.viewport().inner_rect) {
+                        window_sizes
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .actor_library = rect.size();
+                    }
+                    if ctx.input(|i| i.viewport().close_requested()) {
+                        pending
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push(UiCommand::CloseActorLibrary);
+                        ctx.request_repaint_of(egui::ViewportId::ROOT);
+                    }
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let mut draft_guard = draft.lock().unwrap_or_else(|p| p.into_inner());
+                        let choices = {
+                            let channels_guard = channels.lock().unwrap_or_else(|p| p.into_inner());
+                            actor_library_view::channel_choices(&channels_guard)
+                        };
+                        let mut photos_guard = photos.lock().unwrap_or_else(|p| p.into_inner());
+                        let project_dir = project_dir.clone();
+                        let actions = actor_library_view::show(
+                            ui,
+                            &mut draft_guard,
+                            &choices,
+                            |ui, actor| {
+                                paint_actor_thumbnail(
+                                    ui,
+                                    &mut photos_guard,
+                                    project_dir.as_deref(),
+                                    actor,
+                                );
+                            },
+                        );
+                        drop(draft_guard);
+                        if !actions.is_empty() {
+                            let mut queue = pending.lock().unwrap_or_else(|p| p.into_inner());
+                            for action in actions {
+                                queue.push(match action {
+                                    actor_library_view::ActorAction::Save => {
+                                        UiCommand::SaveActorLibrary
+                                    }
+                                    actor_library_view::ActorAction::Revert => {
+                                        UiCommand::RevertActorLibrary
+                                    }
+                                    actor_library_view::ActorAction::PickPhoto(index) => {
+                                        UiCommand::PickActorPhoto(index)
+                                    }
+                                });
+                            }
                             ctx.request_repaint_of(egui::ViewportId::ROOT);
                         }
                     });
