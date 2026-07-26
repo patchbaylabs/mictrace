@@ -1,18 +1,18 @@
 //! Actor identity and the project-level **Actor Library** (spec/04-data-model.md
 //! §4.1's `ActorProfile`/`ActorLibrary`, spec/05-desktop-ui.md §5.11's Actor
-//! Library window, TODO M5.11 + X.24).
+//! Library window, TODO M5.11 + X.31).
 //!
 //! > `ActorProfile`: `{ name, photo: Option<PathBuf /* copied into project
 //! > dir */>, role, pronouns?, notes: Vec<NotebookEntryId> }`. The timeline
 //! > window header renders photo + name + latest note. (spec/04 §4.1)
 //!
-//! ## Library, not per-channel copies (X.24)
+//! ## Library, not per-channel copies (X.31)
 //!
 //! M5.11 landed `ActorProfile` embedded directly on each channel
 //! (`crate::project::ChannelEntry`'s then-`actor` field), which made a cast
 //! a set of disconnected per-channel copies: re-patching a performer to a
 //! different pack meant retyping name/role/pronouns and re-uploading the
-//! headshot. X.24 replaces that with the same library-plus-link shape
+//! headshot. X.31 replaces that with the same library-plus-link shape
 //! `crate::mic_inventory::MicInventory` + `ChannelEntry::mic_link` already
 //! established — [`ActorLibrary`] holds each person exactly once, and
 //! `ChannelEntry::actor_link` points into it. Existing projects migrate
@@ -276,7 +276,7 @@ mod tests {
         assert!(loaded.notes.is_empty());
     }
 
-    // --- ActorLibrary (X.24) ------------------------------------------
+    // --- ActorLibrary (X.31) ------------------------------------------
 
     fn channel(id: ChannelId) -> ChannelEntry {
         ChannelEntry {

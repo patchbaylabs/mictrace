@@ -89,7 +89,7 @@ pub enum UiCommand {
     /// Closes the mic-asset history viewport. Not key-bound — same
     /// `close_requested` path as `ClosePatchEditor`.
     CloseMicHistory,
-    /// Closes the Actor Library viewport (spec/05 §5.11, X.24). Not
+    /// Closes the Actor Library viewport (spec/05 §5.11, X.31). Not
     /// key-bound — same `close_requested` path as `ClosePatchEditor`.
     /// Closing does **not** discard the draft: an operator mid-typing who
     /// hits ⌘W by reflex gets their work back when they reopen, and

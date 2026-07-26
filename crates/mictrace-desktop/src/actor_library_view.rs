@@ -1,5 +1,5 @@
 //! Actor Library window (spec/05-desktop-ui.md §5.11, spec/04 §4.1's
-//! `ActorLibrary`, TODO X.24): the show's cast, each person held once, with
+//! `ActorLibrary`, TODO X.31): the show's cast, each person held once, with
 //! "+ Add new actor", Name/Role/Pronouns/headshot fields, a per-actor
 //! channel assignment picker, and an explicit **Save**.
 //!

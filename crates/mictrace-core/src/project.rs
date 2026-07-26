@@ -45,15 +45,15 @@ pub struct ChannelEntry {
     pub mic_check: CheckState,
     /// spec/04 §4.1's `actor_link: ActorId?` — which
     /// `crate::actor::ActorLibrary` entry is bound to this channel (spec/05
-    /// §5.11, TODO X.24), resolved for display by
+    /// §5.11, TODO X.31), resolved for display by
     /// `ActorLibrary::profile_for`. Exactly the shape `mic_link` above
     /// already uses for the mic inventory. `#[serde(default)]` so projects
-    /// saved before X.24 still load; [`Project::migrate`] then fills it in
+    /// saved before X.31 still load; [`Project::migrate`] then fills it in
     /// from [`Self::legacy_actor`].
     #[serde(default)]
     pub actor_link: Option<crate::actor::ActorId>,
     /// M5.11's per-channel embedded `actor: ActorProfile?`, kept **only**
-    /// so projects saved before X.24 still carry their actors into
+    /// so projects saved before X.31 still carry their actors into
     /// [`Project::migrate`], which folds each one into the library and
     /// clears this. `skip_serializing_if` means the key disappears from the
     /// file on the first save after migrating rather than lingering as a
@@ -114,12 +114,12 @@ pub struct Project {
     /// the same command path.
     #[serde(default)]
     pub notebook: Notebook,
-    /// spec/04 §4.1's `ActorLibrary` (TODO X.24) — the show's cast, each
+    /// spec/04 §4.1's `ActorLibrary` (TODO X.31) — the show's cast, each
     /// person held once, pointed at by `ChannelEntry::actor_link`.
     /// Project-only, like `mic_inventory`/`snapshots`: clients receive
     /// each channel's *resolved* profile in its `ChannelSnapshot`
     /// (`crate::wire::channel_snapshot`), never the library itself, so
-    /// nothing on the wire had to change for X.24 (spec/05 §5.11's
+    /// nothing on the wire had to change for X.31 (spec/05 §5.11's
     /// server-mode-only scope).
     #[serde(default)]
     pub actor_library: crate::actor::ActorLibrary,
@@ -155,7 +155,7 @@ impl Project {
     /// Idempotent — safe to call on an already-migrated project, and safe
     /// to call twice.
     ///
-    /// Today that means exactly one thing (TODO X.24): folding M5.11's
+    /// Today that means exactly one thing (TODO X.31): folding M5.11's
     /// per-channel `ChannelEntry::legacy_actor` profiles into
     /// `actor_library` and replacing them with an `actor_link`. Two
     /// channels carrying the same person's name collapse to one library
@@ -422,7 +422,7 @@ mod tests {
         let _ = fs::remove_file(backup_path(&path));
     }
 
-    /// The actor library (spec/04 §4.1, TODO X.24) and each channel's
+    /// The actor library (spec/04 §4.1, TODO X.31) and each channel's
     /// `actor_link` into it round-trip through save/load exactly like every
     /// other project field.
     #[test]
@@ -481,7 +481,7 @@ mod tests {
 
     /// An M5.11-era project whose channels carry embedded `actor` profiles
     /// loads with those folded into the library and replaced by links
-    /// (TODO X.24) — nothing an operator already typed is lost.
+    /// (TODO X.31) — nothing an operator already typed is lost.
     #[test]
     fn a_pre_x24_project_migrates_inline_actors_into_the_library_on_load() {
         let path = temp_path("legacy-inline-actor.mictrace");
