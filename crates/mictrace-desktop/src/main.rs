@@ -5,6 +5,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod about_window;
+mod actor_library_view;
 mod actor_photo;
 mod alerts_panel;
 mod app;

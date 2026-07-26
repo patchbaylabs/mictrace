@@ -294,13 +294,25 @@ pub fn actor_profile_from_proto(entry: &proto::ActorProfileEntry) -> crate::acto
 }
 
 /// `mictrace_core::project::ChannelEntry` -> its wire mirror.
-pub fn channel_snapshot(entry: &project::ChannelEntry) -> proto::ChannelSnapshot {
+///
+/// `actor` is the **already-resolved** profile for this channel's
+/// `actor_link`, passed in rather than looked up here (TODO X.31): the
+/// `ActorLibrary` itself is project-only and never rides the wire (spec/05
+/// §5.11's server-mode-only scope), so what a client receives is the
+/// rendered identity, not a library id it has no table to resolve. Callers
+/// holding a library get this from
+/// `crate::actor::ActorLibrary::profile_for(entry.actor_link)`;
+/// [`build_state_snapshot`] does it for every channel at once.
+pub fn channel_snapshot(
+    entry: &project::ChannelEntry,
+    actor: Option<&crate::actor::ActorProfile>,
+) -> proto::ChannelSnapshot {
     proto::ChannelSnapshot::new(
         entry.id,
         entry.name.clone(),
         mic_check_state_to_proto(&entry.mic_check),
     )
-    .with_actor(entry.actor.as_ref().map(actor_profile_to_proto))
+    .with_actor(actor.map(actor_profile_to_proto))
 }
 
 pub fn patch_entry_to_proto(entry: patch::PatchEntry) -> proto::PatchEntry {
@@ -317,13 +329,23 @@ pub fn patch_entry_to_proto(entry: patch::PatchEntry) -> proto::PatchEntry {
 /// syncing it to clients over the network stayed out of scope at M5.7's
 /// data-model-plus-drift-detection task, so a client-side `ChannelEntry`
 /// built from a snapshot is always unlinked.
+///
+/// `actor_link` is unset for the same reason as of TODO X.31: a link is an
+/// index into the server's project-only `ActorLibrary`, which no client
+/// holds, so there is nothing here to point it at. The actor identity
+/// itself is *not* lost -- it rides the snapshot as a resolved
+/// `ActorProfileEntry` and every client-mode surface renders straight from
+/// that (`viewmodel::build_network_cards`, `app.rs::open_actor_edit`'s
+/// client branch), never from this converted entry, whose consumers
+/// (`app.rs::mic_check_channels`) only need id/name/mic_check.
 pub fn channel_entry_from_proto(snapshot: &proto::ChannelSnapshot) -> project::ChannelEntry {
     project::ChannelEntry {
         id: snapshot.id,
         name: snapshot.name.clone(),
         mic_link: None,
         mic_check: mic_check_state_from_proto(&snapshot.mic_check),
-        actor: snapshot.actor.as_ref().map(actor_profile_from_proto),
+        actor_link: None,
+        legacy_actor: None,
     }
 }
 
@@ -619,9 +641,12 @@ pub fn build_state_snapshot<'a>(
     bindings: &telemetry_cfg::BindingTable,
     groups: &[groups::Group],
     notebook: &[crate::notebook::NotebookEntry],
+    actor_library: &crate::actor::ActorLibrary,
 ) -> proto::StateSnapshot {
-    let mut channel_snapshots: Vec<proto::ChannelSnapshot> =
-        channels.iter().map(channel_snapshot).collect();
+    let mut channel_snapshots: Vec<proto::ChannelSnapshot> = channels
+        .iter()
+        .map(|entry| channel_snapshot(entry, actor_library.profile_for(entry.actor_link)))
+        .collect();
     channel_snapshots.sort_by_key(|c| c.id);
 
     let mut patch_entries: Vec<proto::PatchEntry> = patch
@@ -708,7 +733,8 @@ mod tests {
             name: name.to_string(),
             mic_link: None,
             mic_check: Default::default(),
-            actor: None,
+            actor_link: None,
+            legacy_actor: None,
         }
     }
 
@@ -915,7 +941,7 @@ mod tests {
     #[test]
     fn channel_snapshot_defaults_mic_check_to_unchecked() {
         let entry = sample_channel(4, "Lav 12");
-        let wire = channel_snapshot(&entry);
+        let wire = channel_snapshot(&entry, None);
         assert_eq!(wire.id, 4);
         assert_eq!(wire.name, "Lav 12");
         assert_eq!(wire.mic_check, proto::CheckState::Unchecked);
@@ -928,7 +954,7 @@ mod tests {
             by: "Cole".into(),
             at: 480_000,
         };
-        let wire = channel_snapshot(&entry);
+        let wire = channel_snapshot(&entry, None);
         assert_eq!(
             wire.mic_check,
             proto::CheckState::Checked {
@@ -1008,6 +1034,7 @@ mod tests {
             &bindings,
             &groups,
             &[],
+            &crate::actor::ActorLibrary::default(),
         );
         let ids: Vec<u32> = snapshot.groups.iter().map(|g| g.id).collect();
         assert_eq!(ids, vec![1, 2]);
@@ -1036,6 +1063,7 @@ mod tests {
             &bindings,
             &no_groups,
             &[],
+            &crate::actor::ActorLibrary::default(),
         );
         let snap_b = build_state_snapshot(
             &[],
@@ -1046,6 +1074,7 @@ mod tests {
             &bindings,
             &with_group,
             &[],
+            &crate::actor::ActorLibrary::default(),
         );
         assert_ne!(state_hash(&snap_a), state_hash(&snap_b));
     }
@@ -1067,6 +1096,7 @@ mod tests {
             &bindings,
             &[],
             notebook.entries(),
+            &crate::actor::ActorLibrary::default(),
         );
         notebook.add_auto(
             0,
@@ -1083,19 +1113,23 @@ mod tests {
             &bindings,
             &[],
             notebook.entries(),
+            &crate::actor::ActorLibrary::default(),
         );
         assert_ne!(state_hash(&empty), state_hash(&with_entry));
     }
 
     /// Same lock-in as the notebook test above, for a channel's bound
-    /// `ActorProfile` (spec/04 §4.1, TODO M5.11) — an actor edit with every
-    /// other field held constant must still flip the hash.
+    /// actor (spec/04 §4.1, TODO M5.11/X.31) — binding one with every other
+    /// field held constant must still flip the hash. Post-X.31 the binding
+    /// is a library link, so this drives it the way the app now does.
     #[test]
     fn state_hash_changes_when_a_channels_actor_changes() {
         let patch = patch::Patch::new();
         let (sources, bindings) = no_telemetry();
+        let mut library = crate::actor::ActorLibrary::default();
+        let id = library.add(crate::actor::ActorProfile::new("Anna", "Lead"));
         let mut with_actor = sample_channel(1, "Lav 12");
-        with_actor.actor = Some(crate::actor::ActorProfile::new("Anna", "Lead"));
+        with_actor.actor_link = Some(id);
         let snap_a = build_state_snapshot(
             &[sample_channel(1, "Lav 12")],
             &patch,
@@ -1105,6 +1139,7 @@ mod tests {
             &bindings,
             &[],
             &[],
+            &library,
         );
         let snap_b = build_state_snapshot(
             &[with_actor],
@@ -1115,8 +1150,56 @@ mod tests {
             &bindings,
             &[],
             &[],
+            &library,
         );
         assert_ne!(state_hash(&snap_a), state_hash(&snap_b));
+    }
+
+    /// The X.31 load-bearing case: the library is project-only and never
+    /// rides the wire, so a *library-side* profile edit (renaming an actor
+    /// every channel link stays pointed at) has to reach clients purely by
+    /// changing what `channel_snapshot` resolves to. If it didn't move the
+    /// hash, a reconnecting client would keep rendering the stale name.
+    #[test]
+    fn state_hash_changes_when_a_linked_actors_profile_is_edited() {
+        let patch = patch::Patch::new();
+        let (sources, bindings) = no_telemetry();
+        let mut library = crate::actor::ActorLibrary::default();
+        let id = library.add(crate::actor::ActorProfile::new("Anna", "Lead"));
+        let mut channel = sample_channel(1, "Lav 12");
+        channel.actor_link = Some(id);
+        let channels = [channel];
+
+        let before = build_state_snapshot(
+            &channels,
+            &patch,
+            std::iter::empty(),
+            &[],
+            &sources,
+            &bindings,
+            &[],
+            &[],
+            &library,
+        );
+        library
+            .get_mut(id)
+            .expect("the actor just added")
+            .profile
+            .name = "Anna Reyes".into();
+        let after = build_state_snapshot(
+            &channels,
+            &patch,
+            std::iter::empty(),
+            &[],
+            &sources,
+            &bindings,
+            &[],
+            &[],
+            &library,
+        );
+
+        assert_ne!(state_hash(&before), state_hash(&after));
+        assert_eq!(after.channels[0].actor.as_ref().unwrap().name, "Anna Reyes");
     }
 
     #[test]
@@ -1152,6 +1235,7 @@ mod tests {
             &bindings,
             &[],
             &entries,
+            &crate::actor::ActorLibrary::default(),
         );
         let ids: Vec<u64> = snapshot.notebook_entries.iter().map(|e| e.id).collect();
         assert_eq!(ids, vec![0, 1]);
@@ -1181,14 +1265,50 @@ mod tests {
         assert!(back.notes.is_empty());
     }
 
+    /// A channel's actor reaches the wire as the profile its `actor_link`
+    /// resolves to in the library (TODO X.31) — the client never sees the
+    /// link itself, so the *rendered* identity is what must survive.
     #[test]
-    fn channel_snapshot_carries_the_channels_actor() {
+    fn channel_snapshot_carries_the_linked_actors_profile() {
+        let mut library = crate::actor::ActorLibrary::default();
+        let id = library.add(crate::actor::ActorProfile::new("Anna", "Lead"));
         let mut entry = sample_channel(4, "Lav 12");
-        entry.actor = Some(crate::actor::ActorProfile::new("Anna", "Lead"));
-        let wire = channel_snapshot(&entry);
+        entry.actor_link = Some(id);
+
+        let wire = channel_snapshot(&entry, library.profile_for(entry.actor_link));
         assert_eq!(wire.actor.as_ref().unwrap().name, "Anna");
+        assert_eq!(wire.actor.as_ref().unwrap().role, "Lead");
+    }
+
+    /// The inverse conversion drops `actor_link` deliberately — a client
+    /// holds no library to resolve one against (`channel_entry_from_proto`'s
+    /// own doc comment). The identity itself is still on the snapshot,
+    /// which is what every client-mode surface actually renders from.
+    #[test]
+    fn channel_entry_from_proto_leaves_actor_link_unset_but_keeps_the_snapshots_profile() {
+        let mut library = crate::actor::ActorLibrary::default();
+        let id = library.add(crate::actor::ActorProfile::new("Anna", "Lead"));
+        let mut entry = sample_channel(4, "Lav 12");
+        entry.actor_link = Some(id);
+
+        let wire = channel_snapshot(&entry, library.profile_for(entry.actor_link));
         let back = channel_entry_from_proto(&wire);
-        assert_eq!(back.actor.unwrap().name, "Anna");
+        assert_eq!(back.actor_link, None);
+        assert_eq!(back.legacy_actor, None);
+        assert_eq!(wire.actor.as_ref().unwrap().name, "Anna");
+    }
+
+    /// A channel whose link points at a since-removed actor renders as "no
+    /// actor" rather than panicking (`ActorLibrary::profile_for`'s own doc
+    /// comment) — a dangling link must never take the wire path down.
+    #[test]
+    fn a_dangling_actor_link_sends_no_actor_rather_than_panicking() {
+        let library = crate::actor::ActorLibrary::default();
+        let mut entry = sample_channel(4, "Lav 12");
+        entry.actor_link = Some(99);
+
+        let wire = channel_snapshot(&entry, library.profile_for(entry.actor_link));
+        assert_eq!(wire.actor, None);
     }
 
     #[test]
@@ -1227,6 +1347,7 @@ mod tests {
             &bindings,
             &[],
             &[],
+            &crate::actor::ActorLibrary::default(),
         );
         let ids: Vec<u16> = snapshot.channels.iter().map(|c| c.id).collect();
         assert_eq!(ids, vec![1, 2, 3]);
@@ -1248,6 +1369,7 @@ mod tests {
             &bindings,
             &[],
             &[],
+            &crate::actor::ActorLibrary::default(),
         );
         let inputs: Vec<u16> = snapshot.patch.iter().map(|e| e.device_input).collect();
         assert_eq!(inputs, vec![1, 3, 5]);
@@ -1278,6 +1400,7 @@ mod tests {
             &bindings,
             &[],
             &[],
+            &crate::actor::ActorLibrary::default(),
         );
         let ids: Vec<u64> = snapshot.alerts.iter().map(|e| e.id).collect();
         assert_eq!(ids, vec![1, 5]);
@@ -1311,6 +1434,7 @@ mod tests {
             &bindings,
             &[],
             &[],
+            &crate::actor::ActorLibrary::default(),
         );
         let ids: Vec<u64> = snapshot.marked_events.iter().map(|e| e.id).collect();
         assert_eq!(ids, vec![2, 9]);
@@ -1343,6 +1467,7 @@ mod tests {
             &bindings,
             &[],
             &[],
+            &crate::actor::ActorLibrary::default(),
         );
         let source_ids: Vec<&str> = snapshot
             .telemetry_sources
@@ -1369,6 +1494,7 @@ mod tests {
             &bindings,
             &[],
             &[],
+            &crate::actor::ActorLibrary::default(),
         );
         let snap_b = build_state_snapshot(
             &b_channels,
@@ -1379,6 +1505,7 @@ mod tests {
             &bindings,
             &[],
             &[],
+            &crate::actor::ActorLibrary::default(),
         );
         assert_eq!(
             postcard::to_allocvec(&snap_a).unwrap(),
@@ -1401,6 +1528,7 @@ mod tests {
             &bindings,
             &[],
             &[],
+            &crate::actor::ActorLibrary::default(),
         );
         assert_eq!(state_hash(&snapshot), state_hash(&snapshot));
     }
@@ -1418,6 +1546,7 @@ mod tests {
             &bindings,
             &[],
             &[],
+            &crate::actor::ActorLibrary::default(),
         );
         let b = build_state_snapshot(
             &[sample_channel(1, "A-renamed")],
@@ -1428,6 +1557,7 @@ mod tests {
             &bindings,
             &[],
             &[],
+            &crate::actor::ActorLibrary::default(),
         );
         assert_ne!(state_hash(&a), state_hash(&b));
     }
@@ -1454,6 +1584,7 @@ mod tests {
             &bindings,
             &[],
             &[],
+            &crate::actor::ActorLibrary::default(),
         );
         let b = build_state_snapshot(
             &[checked],
@@ -1464,6 +1595,7 @@ mod tests {
             &bindings,
             &[],
             &[],
+            &crate::actor::ActorLibrary::default(),
         );
         assert_ne!(state_hash(&a), state_hash(&b));
     }
@@ -1493,6 +1625,7 @@ mod tests {
             &bindings,
             &[],
             &[],
+            &crate::actor::ActorLibrary::default(),
         );
         let snap_acked = build_state_snapshot(
             &[],
@@ -1503,6 +1636,7 @@ mod tests {
             &bindings,
             &[],
             &[],
+            &crate::actor::ActorLibrary::default(),
         );
         assert_ne!(state_hash(&snap_active), state_hash(&snap_acked));
     }
@@ -1533,6 +1667,7 @@ mod tests {
             &unbound,
             &[],
             &[],
+            &crate::actor::ActorLibrary::default(),
         );
         let snap_bound = build_state_snapshot(
             &[],
@@ -1543,6 +1678,7 @@ mod tests {
             &bound,
             &[],
             &[],
+            &crate::actor::ActorLibrary::default(),
         );
         assert_ne!(state_hash(&snap_unbound), state_hash(&snap_bound));
 
@@ -1559,6 +1695,7 @@ mod tests {
             &unbound,
             &[],
             &[],
+            &crate::actor::ActorLibrary::default(),
         );
         assert_eq!(state_hash(&snap_unbound), state_hash(&snap_unbound_again));
     }
@@ -1585,6 +1722,7 @@ mod tests {
             &bindings,
             &[],
             &[],
+            &crate::actor::ActorLibrary::default(),
         );
         assert_eq!(state_hash(&snapshot), 0x8bf261210e5d8425_u64);
     }

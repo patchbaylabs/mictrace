@@ -18,6 +18,7 @@ Main Window
 Timeline Window        (per channel, at most one open at a time)
 Big LTC Window         (borderless, resizable to projector-size)
 Mic Check Overlay      (modal mode over the grid)
+Actor Library          (the show's cast — add/edit actors, assign them to channels; §5.11)
 Settings               (device, patch editor, network, alerts, telemetry sources)
 Diagnostics            (xruns, tick load, client list, log ring, mDNS announce status)
 Connect                (mDNS browse + manual host:port, client-mode connect — 03 §3.1, M4.4)
@@ -33,8 +34,8 @@ Full card contents:
 
 ```
 ┌────────────────────────────┐ ← Headshot/image fills entire card
-│ ANNA                 ● 12 ▌│ ← actor name, channel index,
-│ Lav 12                    ▌│ ← channel name, group color edge
+│ ANNA — Lav 12        ● 12 ▌│ ← actor name (or role) + channel name
+│                           ▌│ ← group color edge
 │                           ▌│
 │ ▐▐▐▐▐▐▐▍  -18.2   ▲ -6.1   │ ← live RMS bar, value, peak-hold
 │ ▁▂▄▆▄▂▁▁▁▃▅▂▁▁▁▂▄▂▁▁▄▆▄▂▁  │ ← half-waveform: last ~60 s, flat when silent
@@ -43,11 +44,24 @@ Full card contents:
 └────────────────────────────┘
 ```
 
-- **Headshot** comes from the channel's `ActorProfile` photo
-  ([04-data-model.md](04-data-model.md) §4.1); a card context menu → "Edit actor…"
-  sets name/role and uploads the headshot (copied into the project dir). Channels
-  without an actor show an initials placeholder. This is an overlay on the entire card
-  that has a global adjustable opacity
+- **Header**: the assigned actor's **name** leads, joined to the channel's own name
+  — "Anna Reyes — Lav 12". A grid-wide toggle in the Actor Library (§5.11) switches
+  that lead to the actor's **role** instead ("Lead — Lav 12") for shows whose
+  operator thinks in parts rather than people. It falls back down a chain rather than
+  ever rendering blank: the chosen field, then the other one if that actor left it
+  empty, then the **channel index** for a channel with no actor at all — which is
+  exactly what every card showed before a cast existed. The index stays reachable as
+  the header's hover tooltip in every case, since it's still how a tech finds the
+  strip on the console.
+- **Headshot** comes from the actor the channel is linked to
+  ([04-data-model.md](04-data-model.md) §4.1's `actor_link` → `ActorLibrary`).
+  Actors are created, edited and cast in the **Actor Library** (§5.11); a card
+  context menu → "Edit actor…" opens it focused on that channel (on a client, which
+  has no library, that menu item opens a per-channel edit dialog instead and the
+  server folds the result into its library). So a card reads as two joined halves:
+  the **actor's name** from the library, the **channel's name** from the patch
+  editor. Channels without an actor show an initials placeholder. This is an overlay
+  on the entire card that has a global adjustable opacity
 - **Card photo style** (global appearance setting): **thumbnail** (default, as
   drawn above) or **full-bleed** — the headshot fills the whole card and every
   metric paints on top. Full-bleed rules: opacity/dim is one _global_ slider (never
@@ -300,3 +314,34 @@ listen-through + rights affirmation to include audio) — see
   keys, clicks, and (future) OSC/stream-deck control share one path.
 - Accessibility comes via egui's built-in AccessKit integration; keep widgets labeled
   (`.labelled_by`) as they're added, not retrofitted.
+
+## 5.11 Actor Library
+
+The show's cast, in one place — **server mode only** (like Groups and the patch
+editor: the library is project state a client holds no copy of). Reachable from the
+toolbar's **Actors** button, the native Window menu (⌘⇧A), and a card's context menu
+→ "Edit actor…".
+
+- A **"+ Add new actor"** button at the top of the window; each row carries a
+  headshot thumbnail (initials placeholder until one is uploaded) beside **Name**,
+  **Role**, **Pronouns**, a headshot **Choose photo… / Remove photo** pair, and a
+  **Channel** picker binding that actor to an input channel. A **Delete** button per
+  row removes them from the cast.
+- **Save** and **Revert** sit at the top beside "+", with an unsaved-changes marker.
+  Unlike the rest of the app, edits here are buffered rather than written through: a
+  cast entry is typed as one action, and its intermediate states ("Ann", "Anna R")
+  should never reach connected clients' cards. Revert discards; closing the window
+  keeps the draft, so a stray ⌘W costs nothing.
+- A picked headshot is copied into the project directory ([04-data-model.md](04-data-model.md)
+  §4.6) **only on Save**, so a cancelled edit never leaves an orphan image in the show
+  folder. With no show saved yet there is no directory to copy into, and the window
+  says so rather than silently dropping the image.
+- Assignment follows §4.1's rules: picking a channel that another actor holds moves
+  them off it, and reassigning an actor clears the channel they came from.
+- A **"Cards show: Actor name / Role"** toggle sets what every card header leads with
+  (§5.2). It lives here rather than in Settings→Appearance because this is where an
+  operator is already deciding which of the two they read the show by, and — unlike
+  everything else in this window — it is a display preference rather than cast data,
+  so it applies to the grid immediately and needs no Save. Like the other appearance
+  settings it is per-machine, not wire-synced: a client can label its own grid either
+  way, since roles ride the wire on the channel snapshot even though headshots don't.

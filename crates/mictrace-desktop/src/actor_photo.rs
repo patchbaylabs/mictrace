@@ -10,9 +10,11 @@ use std::io;
 use std::path::Path;
 
 /// Subdirectory (beside the project file) headshots live in — keeps the
-/// project directory tidy rather than dropping images next to the
-/// `.mictrace`/`.bak` files themselves.
-const ACTORS_DIR: &str = "actors";
+/// show bundle tidy rather than dropping images next to the
+/// `.mictrace`/`.bak` files themselves. `show_file::create_bundle_dirs`
+/// creates it up front so every saved show has the same shape whether or
+/// not a headshot has been uploaded yet.
+pub const ACTORS_DIR: &str = "actors";
 
 /// Copies `source` into `project_dir/actors/`, returning the resulting
 /// path relative to `project_dir` (e.g. `"actors/anna.jpg"`) for storage in
