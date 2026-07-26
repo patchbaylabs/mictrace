@@ -1088,6 +1088,35 @@ fn buffer_frames_label(frames: Option<u32>) -> String {
     }
 }
 
+/// The toolbar's Connect button (spec/03 §3.1, TODO M4.4). Its connected
+/// state rides on the *label colour*, never on `Button::stroke` — and that
+/// is load-bearing, not taste.
+///
+/// egui 0.35 keeps a button's footprint at `content + 2 * button_padding`
+/// across every widget state only because `Style::button_style` subtracts
+/// that state's `bg_stroke.width` back out of the frame's inner margin
+/// (`egui/src/widget_style.rs`), and a `Frame` measures as
+/// `content + inner_margin + 2 * stroke.width`. `Button::stroke` replaces the
+/// stroke *after* that compensation is computed, so the two no longer cancel
+/// and the button grows or shrinks by `2 * (override - state_width)` px as
+/// the pointer crosses it. This theme sets `inactive.bg_stroke = NONE` and
+/// `hovered.bg_stroke = 1.0`, so the swing was a full 2 px — and because the
+/// window group is laid out `right_to_left`, every button left of Connect
+/// slid sideways on hover. `connect_button_footprint_does_not_move_on_hover`
+/// pins this.
+///
+/// Extracted from the toolbar body so that test can measure the real widget.
+fn connect_button(connected: bool) -> egui::Button<'static> {
+    // `Visuals::override_text_color` is set theme-wide, so a plain label is
+    // already `theme::TEXT` in every state; only the connected case needs to
+    // say anything, and OK-green matches the LTC readout's "locked" colour.
+    egui::Button::new(if connected {
+        egui::RichText::new("Connect").color(theme::OK)
+    } else {
+        egui::RichText::new("Connect")
+    })
+}
+
 /// Renders `history` (oldest → newest, values in `0.0..=1.0`) as a small
 /// filled sparkline — a coarse but immediate "is a backlog building and
 /// staying elevated" view that a bare cumulative xrun counter can't give
@@ -10384,14 +10413,8 @@ impl MictraceApp {
                             ..
                         })
                     );
-                    let connect_button = egui::Button::new("Connect")
-                        .stroke(if connected {
-                            egui::Stroke::new(1.0, theme::OK)
-                        } else {
-                            egui::Stroke::NONE
-                        });
                     if ui
-                        .add(connect_button)
+                        .add(connect_button(connected))
                         .on_hover_text(if connected {
                             "Connected to a server"
                         } else {
@@ -11994,6 +12017,52 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// Toolbar buttons must not resize under the pointer. The window group
+    /// is laid out `right_to_left`, so a single button changing width drags
+    /// every button left of it sideways — the whole strip twitches as the
+    /// mouse passes over. See `connect_button`'s doc comment for the egui
+    /// mechanism that made this happen (a `Button::stroke` override
+    /// defeating `Style::button_style`'s per-state stroke compensation).
+    #[test]
+    fn connect_button_footprint_does_not_move_on_hover() {
+        /// Lays the button out for three frames — egui derives a widget's
+        /// state from the *previous* frame's response, so the first hovered
+        /// frame still sizes itself as Inactive — and returns
+        /// `(width, actually_hovered)` from the last one.
+        fn measure(connected: bool, hover: bool) -> (f32, bool) {
+            let ctx = egui::Context::default();
+            crate::theme::apply(&ctx);
+            let mut rect = egui::Rect::NOTHING;
+            let mut hovered = false;
+            for _ in 0..3 {
+                let mut input = egui::RawInput::default();
+                if hover && rect.is_finite() {
+                    input.events.push(egui::Event::PointerMoved(rect.center()));
+                }
+                let _ = ctx.run_ui(input, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let response = ui.add(connect_button(connected));
+                        rect = response.rect;
+                        hovered = response.hovered();
+                    });
+                });
+            }
+            (rect.width(), hovered)
+        }
+
+        for connected in [false, true] {
+            let (at_rest, _) = measure(connected, false);
+            let (under_pointer, hovered) = measure(connected, true);
+            // Guards against the test going vacuous if the synthetic
+            // pointer ever stops landing on the button.
+            assert!(hovered, "connected={connected}: pointer never hovered");
+            assert_eq!(
+                at_rest, under_pointer,
+                "connected={connected}: Connect resized on hover"
+            );
         }
     }
 
