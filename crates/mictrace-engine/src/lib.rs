@@ -15,6 +15,7 @@ pub mod meters;
 pub mod mine;
 pub mod mixbus;
 pub mod replay;
+pub mod resample;
 pub mod ring;
 pub mod tick;
 pub mod transport;

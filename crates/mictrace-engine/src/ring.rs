@@ -179,9 +179,15 @@ pub const INPUT_DRIFT_TARGET_BLOCKS: usize = 3;
 
 /// Input-ring drift compensation (TODO X.8, `capture.rs` module doc's "two
 /// crystals" problem applied to the input side): decides how many *extra*
-/// samples — beyond a tick's normal fixed-size `pop_into` drain — to discard,
+/// samples — beyond a tick's normal fixed-size `pop_into` drain — to remove,
 /// walking an accumulated backlog back down toward the ring's normal
-/// near-empty steady state.
+/// near-empty steady state. This type only makes the *decision* (0 or 1 extra
+/// sample this tick); how that sample is removed is the caller's concern —
+/// originally a bare discard, now (TODO X.27) resampled away via
+/// `mictrace-server::engine_thread::apply_input_drift_correction` and
+/// `EngineTick::run_with`'s `extra_lead` (`crate::resample::
+/// resample_drop_one`), so real captured audio no longer has to be thrown
+/// away to make this correction.
 ///
 /// **Latching, not a bare threshold.** Correction starts when occupancy
 /// reaches [`INPUT_DRIFT_HIGH_WATERMARK_PCT`] of capacity and then continues
@@ -226,8 +232,9 @@ pub struct InputDriftCompensator {
     correcting: bool,
     /// Counters below are diagnostics only — nothing about the correction
     /// decision reads them. They exist because a pass is otherwise invisible
-    /// after the fact: it discards real captured audio (one sample per tick,
-    /// uniformly across channels), and an operator correlating an FD alert or
+    /// after the fact: it removes one sample per tick, uniformly across
+    /// channels (TODO X.27: resampled away rather than discarded — see this
+    /// type's own doc comment), and an operator correlating an FD alert or
     /// a dismissal against "was the engine re-centring right then?" has no
     /// other way to tell. Counting in samples rather than seconds keeps them
     /// exact; the UI converts using the sample rate it already knows.
@@ -258,14 +265,17 @@ impl InputDriftCompensator {
         self.passes
     }
 
-    /// Samples discarded *per channel* since the last reset — the correction
-    /// drops the same count from every drained ring, so this is also exactly
-    /// the input latency recovered, in samples.
+    /// Samples removed *per channel* since the last reset — the correction
+    /// removes the same count from every drained ring, so this is also
+    /// exactly the input latency recovered, in samples. The name predates
+    /// TODO X.27 and is kept for API stability; since then the samples this
+    /// counts are resampled away (`crate::resample::resample_drop_one`), not
+    /// thrown out — see [`InputDriftCompensator`]'s own doc comment.
     pub fn samples_discarded(&self) -> u64 {
         self.samples_discarded
     }
 
-    /// Samples discarded by the most recently *completed* pass (0 before the
+    /// Samples removed by the most recently *completed* pass (0 before the
     /// first one finishes).
     pub fn last_pass_samples(&self) -> u64 {
         self.last_pass_samples
@@ -283,10 +293,11 @@ impl InputDriftCompensator {
     /// One tick's decision. `occupancy` is the worst case across the rings
     /// this tick is about to drain, `capacity` that ring's capacity, and
     /// `block_len` the tick's fixed drain size. Returns the number of extra
-    /// samples to discard from *every* drained ring this tick (0 or 1) — the
+    /// samples to remove from *every* drained ring this tick (0 or 1) — the
     /// caller must apply it uniformly, never per-ring, or channels drift out
     /// of phase with each other (see `engine_thread.rs`'s
-    /// `apply_input_drift_correction`).
+    /// `apply_input_drift_correction`). This only says *how many*; the
+    /// caller decides *how* (TODO X.27: resampled, not discarded).
     pub fn tick(&mut self, occupancy: usize, capacity: usize, block_len: usize) -> usize {
         if capacity == 0 {
             self.correcting = false;

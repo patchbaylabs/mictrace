@@ -101,6 +101,52 @@ fn engine_tick_run_allocates_nothing_after_init() {
     );
 }
 
+/// TODO X.27's RT contract: the input-drift-correction resample path
+/// (`run_with`'s `extra_lead` argument, driving `block_len + 1`-in/
+/// `block_len`-out Catmull-Rom resampling on a correcting tick) must be as
+/// allocation-free as the plain drain path above — `raw_drain_scratch` is
+/// sized once in `EngineTick::new`, so a correcting tick must not touch the
+/// allocator either.
+#[test]
+fn engine_tick_run_with_extra_lead_allocates_nothing_after_init() {
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let channel_count = 8;
+    let block_len = 240;
+    let sample_rate = 48_000;
+
+    let rings: Vec<SampleRing> = (0..channel_count).map(|_| SampleRing::new(1024)).collect();
+    // `block_len` fresh samples per channel per tick: `run_with` drains
+    // exactly that many more when a lead sample is supplied (see this
+    // module's doc comment on the correcting path).
+    let refill = |rings: &[SampleRing]| {
+        for ring in rings {
+            for i in 0..block_len {
+                ring.push((i as f32 * 0.001).sin());
+            }
+        }
+    };
+    let refs: Vec<&SampleRing> = rings.iter().collect();
+
+    let mut tick = EngineTick::new(channel_count, block_len, sample_rate);
+    let selection = ListenSelection::multi((0..channel_count as u32).map(|c| (c, 0.5)));
+    let extra_lead: Vec<Option<f32>> = (0..channel_count).map(|_| Some(0.5f32)).collect();
+
+    // Warm-up tick on the correcting path, same reasoning as the plain-path
+    // test above.
+    refill(&rings);
+    let _ = tick.run_with(&refs, &selection, MixTap::Live, (1.0, 1.0), &extra_lead);
+
+    refill(&rings);
+    let (allocs, _) = allocations_during(|| {
+        tick.run_with(&refs, &selection, MixTap::Live, (1.0, 1.0), &extra_lead)
+    });
+
+    assert_eq!(
+        allocs, 0,
+        "EngineTick::run_with's correcting/resample path must not allocate once warmed up"
+    );
+}
+
 /// M2.5's RT contract: the decimator runs on the tick path per spec/02 §2.1,
 /// so `process_block` must be pure compares/stores into the buffers sized in
 /// `new` — including on ticks that complete and emit columns and timeline
@@ -260,7 +306,7 @@ fn replay_playback_tick_allocates_nothing_after_init() {
                 MixTap::Replay
             }
         };
-        let _ = tick.run_with(&refs, &selection, tap, plan.fade);
+        let _ = tick.run_with(&refs, &selection, tap, plan.fade, &[]);
         writer.append(tick.channel_block(0));
         *live_edge += block_len as u64;
     };

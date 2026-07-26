@@ -4,3 +4,4 @@ target/
 *.mictrace.bak
 mineable/*.txt
 mineable/*.wav
+mineable/*.pkf
