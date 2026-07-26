@@ -3225,6 +3225,57 @@ running `make dev` against real hardware.
       wired into the client grid before this task; `apply_edit_channel`'s
       upsert path was previously only reachable from tests.)_
 
+### Embedded chat: sidestage (no spec section yet — X.32)
+
+In-app booth comms: A2 ↔ deck ↔ FOH text without alt-tabbing out of mictrace mid-show.
+[sidestage](https://github.com/patchbaylabs/sidestage) is a TheatreChat-compatible LAN
+chat that ships an embeddable client plus egui widgets — see its
+[EMBEDDING.md](https://github.com/patchbaylabs/sidestage/blob/main/EMBEDDING.md), whose
+"depth 2" path (`sidestage-client` + `sidestage-egui`, `ChatPanel::{new,pump,show}`)
+is exactly what mictrace wants, and whose sidestage-side TODO 7.1/7.2 name mictrace as
+the dry-run embedder. **None of this is in `spec/` yet**, so X.32 lands first: per
+AGENTS.md the spec is normative and this file is derived from it.
+
+- [ ] **X.32** spec/05 §5.12 "Comms panel" (+ §5.1 window map row): where chat docks
+      (right `SidePanel` in the main window vs. its own deferred viewport, 05 §5.10),
+      whether it is server-mode-only or also present in client mode, what a remote
+      `/flash` is allowed to cover, and the standing rule that **chat never occludes,
+      delays, or steals focus from an alert** (05 §5.8) — an incoming message must not
+      be able to hide a mic going down. Also state that chat is deliberately *not*
+      mictrace protocol (spec/03): it is a separate TheatreChat service on the same
+      LAN, with its own peers, so `proto_ver` and the QUIC session are untouched.
+
+- [ ] **X.33** ⛔ HUMAN `patchbaylabs/sidestage` is currently a **private** repo — a git
+      dependency on it would break `cargo build` for every outside contributor and for
+      CI on all three OSes, which mictrace (GPL-3.0-or-later, public) can't ship.
+      Decide the distribution story before X.34: publish the repo / publish
+      `sidestage-client` + `sidestage-egui` to crates.io, or vendor them. License side
+      is already clear — sidestage is Apache-2.0, one-way compatible into GPL-3.0
+      apps — and so is the toolchain side: sidestage pins egui/eframe 0.35, matching
+      this workspace, and its edition-2024 crates build fine on the pinned 1.97.0.
+
+- [ ] **X.34** Depth-2 embed in `mictrace-desktop` only (never `-engine`/`-proto`/`-core`
+      — dependency direction, AGENTS.md), behind a default-on `chat` cargo feature so
+      the dep footprint stays opt-out. `Client::new` with `app_id = "mictrace"` (lands
+      in the mDNS TXT `app=` record); `ChatPanel::pump` + `show` driven from the normal
+      egui frame. Two things to verify while wiring it: the `Client`'s own mDNS
+      responder coexisting with mictrace's discovery (spec/03) in one process on one
+      interface, and that its background threads stay clear of the audio callback —
+      `Client` owns its threads and is `Drop`-safe, but nothing chat-related may ever
+      be touched from an RT thread.
+
+- [ ] **X.35** `PanelEvent` policy — the part sidestage deliberately doesn't decide for
+      us: unread badge on the toolbar chat toggle, flash routed to the panel rather
+      than full-window while any alert is active (X.32's rule), and whether messages
+      also land in the Notebook (05 §5.7) or in a chat-local log. Config persistence
+      is likewise ours: chat identity/channel belong in desktop app settings, **not**
+      in `ShowFile` (X.10) — they're venue/network scoped, not show scoped.
+
+- [ ] **X.36** Report embedding friction back to sidestage (its TODO 7.2): anything that
+      needed a workaround in `mictrace-desktop` gets fixed in
+      `sidestage-client`/`sidestage-egui` upstream instead of being papered over here.
+      Note the outcome in the X.34 PR even when the answer is "none".
+
 ### Working agreements
 
 Standing rules that apply to any PR that trips them, rather than one-off tasks.
