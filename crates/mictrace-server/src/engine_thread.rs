@@ -432,21 +432,166 @@ impl EngineClock {
     }
 }
 
-/// Live tick-timing stat for the Diagnostics window (X.4: "xruns, tick load,
-/// client list, log ring"). Stores the last tick's wall-clock processing time
-/// (ring drain + `EngineTick::run` + output push, *not* including the
-/// end-of-tick sleep) as nanoseconds in a single `AtomicU64` — one writer (the
-/// tick thread), any number of readers, no lock.
+/// Octaves in the tick-load histogram's log-scale bucketing (TODO X.25) —
+/// `2^27` ns ≈ 134 ms comfortably covers any tick worth distinguishing from
+/// any other (the 5 ms budget itself sits around octave 22); a tick that
+/// stalls into the hundreds of milliseconds is a different class of problem
+/// entirely and simply lands in the clamped top bucket rather than growing
+/// the table to give it its own precise slot.
+const TICK_LOAD_HISTOGRAM_OCTAVES: u32 = 27;
+/// Linear subdivisions within each octave (HDR-histogram style), trading a
+/// few more `AtomicU64`s (27 × 4 = 108 total, ~864 bytes) for tighter
+/// percentile boundaries than a bare power-of-two scale would give. Must be
+/// a power of two — [`tick_load_bucket_index`] extracts the sub-bucket via a
+/// bit mask, not a division.
+const TICK_LOAD_HISTOGRAM_SUBBUCKETS: u32 = 4;
+const TICK_LOAD_HISTOGRAM_SUB_BITS: u32 = 2; // log2(TICK_LOAD_HISTOGRAM_SUBBUCKETS)
+const TICK_LOAD_HISTOGRAM_BUCKETS: usize =
+    (TICK_LOAD_HISTOGRAM_OCTAVES * TICK_LOAD_HISTOGRAM_SUBBUCKETS) as usize;
+
+/// Maps a tick duration in nanoseconds to its histogram bucket. Log-scale,
+/// HDR-histogram-style: `octave = floor(log2(ns))` via `u64::leading_zeros`
+/// (a single branch-free instruction on every target that matters here),
+/// then the `TICK_LOAD_HISTOGRAM_SUB_BITS` bits directly below the leading
+/// one select which of `TICK_LOAD_HISTOGRAM_SUBBUCKETS` equal-width linear
+/// steps within that octave `ns` falls into. Never allocates, never panics,
+/// never indexes out of bounds — durations at or beyond the top octave clamp
+/// into the last bucket instead, same "no panics on an RT path" discipline
+/// `mictrace-engine` enforces via its clippy lints, applied here even though
+/// this crate isn't `mictrace-engine` itself (this runs from `record`, on
+/// the tick thread).
+fn tick_load_bucket_index(ns: u64) -> usize {
+    if ns == 0 {
+        return 0;
+    }
+    let octave = 63 - ns.leading_zeros(); // floor(log2(ns)); ns >= 1 here
+    if octave >= TICK_LOAD_HISTOGRAM_OCTAVES {
+        return TICK_LOAD_HISTOGRAM_BUCKETS - 1;
+    }
+    let sub = if octave >= TICK_LOAD_HISTOGRAM_SUB_BITS {
+        (ns >> (octave - TICK_LOAD_HISTOGRAM_SUB_BITS))
+            & u64::from((1u32 << TICK_LOAD_HISTOGRAM_SUB_BITS) - 1)
+    } else {
+        0
+    };
+    (octave * TICK_LOAD_HISTOGRAM_SUBBUCKETS) as usize + sub as usize
+}
+
+/// Inverse of [`tick_load_bucket_index`]: the UPPER bound (in ns) of the
+/// range a bucket index covers, i.e. the smallest value that would NOT map
+/// into this bucket. Percentile reads report this rather than the bucket's
+/// midpoint or lower bound specifically so the figure is conservative —
+/// bucketing can only make a percentile read *higher* than the true value,
+/// never lower, which is the safer direction to be wrong in for a latency
+/// readout.
+///
+/// Worst-case relative error of the reported bound vs. the true value inside
+/// that bucket is `1 / TICK_LOAD_HISTOGRAM_SUBBUCKETS` (25% at the current
+/// value of 4), hit when the true value sits just above the bucket's own
+/// lower edge. Callers must present this as approximate/bucketed, never as a
+/// precise measurement.
+///
+/// The one exception: the clamp bucket (index
+/// `TICK_LOAD_HISTOGRAM_BUCKETS - 1`) also catches every duration at or
+/// beyond the top octave, so its reported bound (~134 ms) is a floor, not a
+/// true ceiling, for whatever pathological stall actually landed there —
+/// acceptable since a percentile landing in that bucket at all already means
+/// the tick thread is having a very bad time regardless of the exact number.
+fn tick_load_bucket_upper_bound_ns(index: usize) -> u64 {
+    let octave = (index / TICK_LOAD_HISTOGRAM_SUBBUCKETS as usize) as u32;
+    let sub = (index % TICK_LOAD_HISTOGRAM_SUBBUCKETS as usize) as u64;
+    let base = 1u64 << octave;
+    base + (base * (sub + 1)) / u64::from(TICK_LOAD_HISTOGRAM_SUBBUCKETS)
+}
+
+struct TickLoadInner {
+    /// The last tick's own duration — the original, still-instantaneous
+    /// reading the panel's headline "Tick load: N%" line uses.
+    last_ns: AtomicU64,
+    /// Highest tick duration observed since the last reset. Deliberately
+    /// NOT special-cased for the cold-start outlier (the very first tick
+    /// after stream start — device negotiation/first-block warmup, not
+    /// representative of steady state): with the percentile histogram
+    /// alongside it, a single outlier sample can't meaningfully move p99 or
+    /// p99.9 (one sample out of ~1.44M ticks in a 2h show), so the
+    /// percentiles already give a robust, outlier-resistant read even
+    /// though `peak` keeps its plain meaning — the literal highest tick,
+    /// cold start included. An operator who sees `peak` far above `p99.9`
+    /// has exactly the signal that *is* a one-off outlier, which is more
+    /// useful than an elaborate warm-up special case silently discarding it.
+    peak_ns: AtomicU64,
+    /// Nanosecond sum for the running mean — see `TickLoad::average_duration`
+    /// for why the division happens on read, not here.
+    sum_ns: AtomicU64,
+    tick_count: AtomicU64,
+    /// Exact count of ticks whose elapsed duration exceeded `TICK_INTERVAL`
+    /// (strictly greater than — a tick landing exactly on the budget is not
+    /// "over" it; the budget is a ceiling the tick is allowed to reach, not
+    /// a floor it must stay under). Computed directly from the raw duration
+    /// right here in `record`, deliberately never derived from `histogram`
+    /// below: that histogram's bucket boundaries don't land on exactly
+    /// `TICK_INTERVAL`, so a count derived from it would only be
+    /// approximate — and this is the headline actionable number ("how many
+    /// times did we actually blow the budget"), which should not be fuzzy.
+    over_budget_count: AtomicU64,
+    /// Log-scale bucket counts backing the approximate p50/p99/p99.9 reads —
+    /// see [`tick_load_bucket_index`]/[`tick_load_bucket_upper_bound_ns`].
+    /// A mean alone (`sum_ns`/`tick_count`) hides the exact failure mode
+    /// this exists to catch: over a 2h show at 5ms ticks (~1.44M ticks), a
+    /// handful of multi-millisecond stalls dilute to nothing in an average —
+    /// field evidence had the tick thread reading 1% average load while the
+    /// input ring had peaked at 97% occupancy and 5304 xruns had happened,
+    /// with nothing in the old single-sample/mean readout able to show it.
+    histogram: [AtomicU64; TICK_LOAD_HISTOGRAM_BUCKETS],
+}
+
+impl Default for TickLoadInner {
+    fn default() -> Self {
+        Self {
+            last_ns: AtomicU64::new(0),
+            peak_ns: AtomicU64::new(0),
+            sum_ns: AtomicU64::new(0),
+            tick_count: AtomicU64::new(0),
+            over_budget_count: AtomicU64::new(0),
+            histogram: std::array::from_fn(|_| AtomicU64::new(0)),
+        }
+    }
+}
+
+/// Live tick-timing stats for the Diagnostics window (X.4: "xruns, tick
+/// load, client list, log ring"; extended by TODO X.25 with peak/average/
+/// percentiles/over-budget count). Stores the last tick's wall-clock
+/// processing time (ring drain + `EngineTick::run` + output push, *not*
+/// including the end-of-tick sleep) plus the running aggregates above —
+/// plain relaxed atomics throughout, one writer (the tick thread), any
+/// number of readers, no lock, matching [`DriftStats`]'s own shape and
+/// reasoning: the tick thread runs at elevated priority
+/// (`elevate_to_realtime`) and must not allocate, lock, or block to report
+/// any of this.
 #[derive(Clone, Default)]
-pub struct TickLoad(Arc<AtomicU64>);
+pub struct TickLoad(Arc<TickLoadInner>);
 
 impl TickLoad {
     fn record(&self, elapsed: Duration) {
-        self.0.store(elapsed.as_nanos() as u64, Ordering::Relaxed);
+        // `Duration::as_nanos` returns u128; every tick duration that will
+        // ever actually occur (even a multi-second stall) fits a u64
+        // nanosecond count many times over, so the truncating cast is safe
+        // in practice — `Duration` doesn't offer a nanos-as-u64 accessor
+        // directly.
+        let ns = elapsed.as_nanos() as u64;
+        self.0.last_ns.store(ns, Ordering::Relaxed);
+        self.0.peak_ns.fetch_max(ns, Ordering::Relaxed);
+        self.0.sum_ns.fetch_add(ns, Ordering::Relaxed);
+        self.0.tick_count.fetch_add(1, Ordering::Relaxed);
+        if ns > TICK_INTERVAL.as_nanos() as u64 {
+            self.0.over_budget_count.fetch_add(1, Ordering::Relaxed);
+        }
+        let bucket = tick_load_bucket_index(ns);
+        self.0.histogram[bucket].fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn last_duration(&self) -> Duration {
-        Duration::from_nanos(self.0.load(Ordering::Relaxed))
+        Duration::from_nanos(self.0.last_ns.load(Ordering::Relaxed))
     }
 
     /// Fraction of the ~5 ms tick budget the last tick actually used
@@ -454,6 +599,95 @@ impl TickLoad {
     /// falling behind and resyncing rather than sleeping at all.
     pub fn load_fraction(&self) -> f32 {
         self.last_duration().as_secs_f32() / TICK_INTERVAL.as_secs_f32()
+    }
+
+    /// Highest tick duration since the last reset — see
+    /// [`TickLoadInner::peak_ns`]'s doc comment for why this isn't
+    /// cold-start-adjusted.
+    pub fn peak_duration(&self) -> Duration {
+        Duration::from_nanos(self.0.peak_ns.load(Ordering::Relaxed))
+    }
+
+    /// Running mean tick duration since the last reset. The division
+    /// happens here, on read, never in `record` on the tick thread (a
+    /// division per tick is unnecessary RT-path cost when only Diagnostics'
+    /// ~4 Hz refresh ever needs the result). `sum_ns` is a plain `u64`
+    /// nanosecond accumulator: even a pathological 20h show at 5ms ticks
+    /// averaging 100ms/tick sums to ~1.4e15 ns, nowhere near `u64::MAX`
+    /// (~1.8e19) — overflow isn't a practical concern here and isn't
+    /// guarded against. Integer division truncates any sub-nanosecond
+    /// remainder, which is immaterial at the millisecond scale this is
+    /// displayed at.
+    pub fn average_duration(&self) -> Duration {
+        let count = self.0.tick_count.load(Ordering::Relaxed);
+        if count == 0 {
+            return Duration::ZERO;
+        }
+        let sum = self.0.sum_ns.load(Ordering::Relaxed);
+        Duration::from_nanos(sum / count)
+    }
+
+    /// Ticks recorded since the last reset — the denominator for
+    /// [`Self::over_budget_count`]'s rate and [`Self::average_duration`].
+    pub fn tick_count(&self) -> u64 {
+        self.0.tick_count.load(Ordering::Relaxed)
+    }
+
+    /// Exact count of ticks that exceeded `TICK_INTERVAL` since the last
+    /// reset — see [`TickLoadInner::over_budget_count`]'s doc comment for
+    /// why this is exact rather than histogram-derived.
+    pub fn over_budget_count(&self) -> u64 {
+        self.0.over_budget_count.load(Ordering::Relaxed)
+    }
+
+    /// Approximate percentile tick duration from the log-scale histogram.
+    /// `fraction` is e.g. `0.99` for p99. `None` before any tick has been
+    /// recorded. Walks buckets low-to-high accumulating counts until the
+    /// running total reaches `ceil(tick_count * fraction)`, then returns
+    /// that bucket's UPPER bound — see [`tick_load_bucket_upper_bound_ns`]
+    /// for why the upper bound and its worst-case error bound. O(buckets)
+    /// (108 iterations at current sizing), cheap enough for a ~4 Hz UI-side
+    /// refresh; never called from the tick thread.
+    ///
+    /// `tick_count`/`histogram` are read as separate atomics with no shared
+    /// transaction, so a refresh racing `record` can (harmlessly) see a
+    /// `tick_count` slightly ahead of the histogram counts that back it —
+    /// same "best-effort snapshot" convention as `SampleRing::len`. If that
+    /// race ever left every bucket's cumulative count short of the target,
+    /// the loop falls through to the top bucket's bound rather than
+    /// panicking or returning a false `None`.
+    pub fn percentile_duration(&self, fraction: f64) -> Option<Duration> {
+        let total = self.tick_count();
+        if total == 0 {
+            return None;
+        }
+        let target = ((total as f64) * fraction).ceil().max(1.0) as u64;
+        let mut cumulative = 0u64;
+        for (index, bucket) in self.0.histogram.iter().enumerate() {
+            cumulative += bucket.load(Ordering::Relaxed);
+            if cumulative >= target {
+                return Some(Duration::from_nanos(tick_load_bucket_upper_bound_ns(index)));
+            }
+        }
+        Some(Duration::from_nanos(tick_load_bucket_upper_bound_ns(
+            TICK_LOAD_HISTOGRAM_BUCKETS - 1,
+        )))
+    }
+
+    /// Diagnostics' "Reset stats" button. Every field here is a running
+    /// tally since some starting point, unlike `DriftStats::last_pass_end`
+    /// (a correlatable timestamp that deliberately survives its own type's
+    /// reset) — there's nothing here worth preserving across a reset, so
+    /// this clears all of it, `last_ns` included.
+    pub fn reset(&self) {
+        self.0.last_ns.store(0, Ordering::Relaxed);
+        self.0.peak_ns.store(0, Ordering::Relaxed);
+        self.0.sum_ns.store(0, Ordering::Relaxed);
+        self.0.tick_count.store(0, Ordering::Relaxed);
+        self.0.over_budget_count.store(0, Ordering::Relaxed);
+        for bucket in &self.0.histogram {
+            bucket.store(0, Ordering::Relaxed);
+        }
     }
 }
 
@@ -466,9 +700,11 @@ impl TickLoad {
 /// its own thread.
 ///
 /// Exists because a correction pass is otherwise invisible after the fact: it
-/// discards real captured audio, and an operator asking "was the engine
-/// re-centring when FD fired?" — or a tech sending a diagnostics dump to
-/// someone who can answer that — has nothing to point at. `last_pass_end`
+/// removes one sample per tick from every drained ring (resampled away since
+/// TODO X.27, not discarded — see `apply_input_drift_correction`'s doc
+/// comment), and an operator asking "was the engine re-centring when FD
+/// fired?" — or a tech sending a diagnostics dump to someone who can answer
+/// that — has nothing to point at. `last_pass_end`
 /// is on the engine-start sample clock (`EngineClock`, the same clock alerts
 /// and the timeline are keyed to per `transport.rs`), which is what makes a
 /// pass correlatable against an alert rather than merely countable.
@@ -484,6 +720,15 @@ struct DriftStatsInner {
     /// `Option`, since these have to be plain atomics.
     last_pass_end: AtomicU64,
     correcting: AtomicBool,
+    /// Passes that have *finished* (unlatched) since the last reset —
+    /// incremented once, in [`DriftStats::record_pass_end`], on the same
+    /// tick that call is made. Deliberately distinct from `passes` (which
+    /// counts passes *starting*, for the panel's in-flight count): the UI's
+    /// edge-triggered log line needs to fire when a pass's completion data
+    /// (`last_pass_samples`/`last_pass_end`) actually becomes valid, not one
+    /// tick earlier when the *next* pass starts and stamps over it. See
+    /// TODO.md's X.22 fix-up note for the bug this replaced.
+    completed_passes: AtomicU64,
 }
 
 // Hand-written rather than derived: `last_pass_end` must start at the
@@ -497,6 +742,7 @@ impl Default for DriftStatsInner {
             last_pass_samples: AtomicU64::new(0),
             last_pass_end: AtomicU64::new(NO_PASS_YET),
             correcting: AtomicBool::new(false),
+            completed_passes: AtomicU64::new(0),
         }
     }
 }
@@ -519,17 +765,26 @@ impl DriftStats {
     }
 
     /// Called by the tick thread on the tick a pass finishes, with the engine
-    /// clock at that moment.
+    /// clock at that moment. This is the single call site that means "a
+    /// pass's completion data — `last_pass_samples`/`last_pass_end`, both
+    /// already stored by [`Self::publish`]/this call before
+    /// `completed_passes` moves — is now valid to read," so it's also where
+    /// `completed_passes` increments; the UI edge-triggers its one-line-per-
+    /// completed-pass log off that counter rather than off `passes` (which
+    /// moves a tick earlier, at pass *start*).
     fn record_pass_end(&self, live_edge: u64) {
         self.0.last_pass_end.store(live_edge, Ordering::Relaxed);
+        self.0.completed_passes.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn passes(&self) -> u64 {
         self.0.passes.load(Ordering::Relaxed)
     }
 
-    /// Samples discarded per channel since the last reset — also exactly the
-    /// input latency recovered, in samples.
+    /// Samples removed per channel since the last reset — also exactly the
+    /// input latency recovered, in samples. Resampled away since TODO X.27,
+    /// not discarded (name kept for API stability — see
+    /// `InputDriftCompensator::samples_discarded`'s own doc comment).
     pub fn samples_discarded(&self) -> u64 {
         self.0.samples_discarded.load(Ordering::Relaxed)
     }
@@ -551,13 +806,29 @@ impl DriftStats {
         self.0.correcting.load(Ordering::Relaxed)
     }
 
+    /// Passes that have *finished* since the last reset — see
+    /// [`Self::record_pass_end`] for why this, not [`Self::passes`], is what
+    /// the UI's log-line edge-trigger reads.
+    pub fn completed_passes(&self) -> u64 {
+        self.0.completed_passes.load(Ordering::Relaxed)
+    }
+
     /// Diagnostics' "Reset stats" button. Clears the counters but leaves
     /// `last_pass_end` alone — that one is a timestamp an operator may still
     /// be correlating an alert against, not a running tally.
+    ///
+    /// `completed_passes` clears along with `passes`/`samples_discarded`
+    /// (it's a running tally too, not a timestamp) — callers that
+    /// edge-trigger off it (the UI's `drift_passes_logged` high-water mark)
+    /// must reset their own mark to match, or a completed pass after reset
+    /// can silently fail to log until `completed_passes` climbs back past
+    /// the old mark. See `refresh_diagnostics_stats`/
+    /// `reset_diagnostics_counters` in `mictrace-desktop::app`.
     pub fn reset(&self) {
         self.0.passes.store(0, Ordering::Relaxed);
         self.0.samples_discarded.store(0, Ordering::Relaxed);
         self.0.last_pass_samples.store(0, Ordering::Relaxed);
+        self.0.completed_passes.store(0, Ordering::Relaxed);
     }
 }
 
@@ -771,6 +1042,16 @@ fn fill_replay_block(
 /// buffer nothing else reads. `Patch::set`'s own invariant (a device input
 /// feeds at most one channel) means `drained_device_inputs` never needs
 /// deduplicating — each index it records came from a distinct patch entry.
+///
+/// The third output, `channel_device_index`, is `refs`' own indexing
+/// translated into device-ring space: `channel_device_index[ch]` is
+/// `Some(device_index)` when channel `ch` is patched to a real device ring
+/// (the same `device_index` that would appear in `drained_device_inputs`),
+/// `None` when it falls back to `silent_ring`. `apply_input_drift_correction`
+/// needs this (not just `drained_device_inputs`) to know *which channel* the
+/// one extra sample it pops from a given device ring belongs to, so it can
+/// hand that sample to the right slot of `EngineTick::run_with`'s
+/// `extra_lead` (TODO X.27) rather than the ring itself carrying it.
 fn fan_out_refs<'a>(
     patch: &Patch,
     channel_count: usize,
@@ -778,9 +1059,11 @@ fn fan_out_refs<'a>(
     silent_ring: &'a SampleRing,
     refs: &mut Vec<&'a SampleRing>,
     drained_device_inputs: &mut Vec<usize>,
+    channel_device_index: &mut Vec<Option<usize>>,
 ) {
     refs.clear();
     drained_device_inputs.clear();
+    channel_device_index.clear();
     for ch in 0..channel_count {
         let mapped = patch.input_for_channel(ch as u16).and_then(|input| {
             device_rings
@@ -791,15 +1074,20 @@ fn fan_out_refs<'a>(
             Some((device_index, ring)) => {
                 refs.push(ring);
                 drained_device_inputs.push(device_index);
+                channel_device_index.push(Some(device_index));
             }
-            None => refs.push(silent_ring),
+            None => {
+                refs.push(silent_ring);
+                channel_device_index.push(None);
+            }
         }
     }
 }
 
-/// Input-ring drift compensation (TODO X.8), called once per tick *before*
-/// `EngineTick::run_with`'s fixed-size drain, so the correction below is
-/// reflected in what that drain actually reads this tick.
+/// Input-ring drift compensation (TODO X.8, resample mechanism landed under
+/// TODO X.27), called once per tick *before* `EngineTick::run_with`'s
+/// fixed-size drain, so the correction below is reflected in what that drain
+/// actually reads this tick.
 ///
 /// Makes exactly one correction decision per tick — off the single worst-case
 /// (highest occupancy fraction) ring among `drained_device_inputs` — and
@@ -817,17 +1105,48 @@ fn fan_out_refs<'a>(
 /// it. `compensator` carries that latch across ticks, so it must be the same
 /// instance for the life of the tick thread, not one built per tick.
 ///
-/// Must be called with `drained_device_inputs` from [`fan_out_refs`], not a
-/// walk over `refs` — see that function's doc comment for why (the shared
-/// `silent_ring` trap).
+/// **Mechanism (TODO X.27).** On a correcting tick this used to pop the extra
+/// sample straight off each device ring and throw it away — a hard splice
+/// that measured -28.5 dB THD+N at 1 kHz, almost entirely inharmonic
+/// sidebands at the correction's own ~199 Hz repetition rate rather than
+/// harmonic distortion (TODO.md's X.26 entry). It still pops exactly one
+/// extra sample per drained ring when `InputDriftCompensator::tick` says to —
+/// the rate/latch behavior is unchanged — but now hands each popped sample
+/// into `pending_lead[ch]` instead of discarding it, keyed to the channel
+/// that ring feeds (via `channel_device_index`, from [`fan_out_refs`]) rather
+/// than the ring itself. The caller then passes `pending_lead` straight into
+/// `EngineTick::run_with`'s `extra_lead` parameter, which prepends it to that
+/// channel's normal `block_len` drain and resamples the resulting
+/// `block_len + 1` raw samples down to `block_len` via
+/// [`mictrace_engine::resample::resample_drop_one`] (Catmull-Rom cubic) —
+/// removing the same one sample's worth of time, smoothly, instead of
+/// splicing it out at a single point. `pending_lead[ch]` is `None` on a
+/// non-correcting tick (the overwhelming majority), which reduces to the
+/// original plain `pop_into` path with zero behavior change.
+///
+/// Must be called with `drained_device_inputs`/`channel_device_index` from
+/// [`fan_out_refs`], not a walk over `refs` — see that function's doc comment
+/// for why (the shared `silent_ring` trap).
+//
+// Eight arguments: each is a distinct, individually-owned input/output with
+// exactly one production call site (`spawn`'s tick loop) plus a handful of
+// direct-unit-test call sites that exercise the decision without a whole
+// tick thread — same reasoning as `spawn`'s own `#[allow]` just below in
+// this file. `pending_lead` is an output parameter (not returned) to reuse
+// the caller's pre-allocated `Vec` across ticks, matching `refs`/
+// `drained_device_inputs`/`channel_device_index`'s own convention.
+#[allow(clippy::too_many_arguments)]
 fn apply_input_drift_correction(
     device_rings: &[Arc<SampleRing>],
     drained_device_inputs: &[usize],
+    channel_device_index: &[Option<usize>],
     compensator: &mut InputDriftCompensator,
     block_len: usize,
     stats: &DriftStats,
     live_edge: u64,
+    pending_lead: &mut Vec<Option<f32>>,
 ) {
+    pending_lead.clear();
     let was_correcting = compensator.is_correcting();
     // `get` rather than indexing: these indices come from `fan_out_refs`,
     // which already bounds-checked them, but this runs on the tick thread
@@ -856,16 +1175,23 @@ fn apply_input_drift_correction(
         stats.record_pass_end(live_edge);
     }
     if discard == 0 {
+        // `pending_lead` stays empty: `run_with`'s `extra_lead.get(ch)`
+        // reads `None` for every channel, which is the original plain-drain
+        // path, unchanged.
         return;
     }
-    // Uniform across every drained ring in this same tick, not just the
-    // worst-case one — see this function's own doc comment for why.
-    for &index in drained_device_inputs {
-        if let Some(ring) = device_rings.get(index) {
-            for _ in 0..discard {
-                ring.pop();
-            }
-        }
+    // `InputDriftCompensator::tick` only ever returns 0 or 1 (see its own
+    // doc comment: "at most one sample per tick"), so this is a single pass
+    // over the channels, uniform across every drained ring in this same
+    // tick, not just the worst-case one — see this function's own doc
+    // comment for why. A channel that fell back to the shared `silent_ring`
+    // (`None` here) gets no lead and no pop, matching
+    // `apply_input_drift_correction_never_multiply_drains_the_shared_silent_ring`.
+    for &dev_index in channel_device_index {
+        let lead = dev_index
+            .and_then(|index| device_rings.get(index))
+            .and_then(|ring| ring.pop());
+        pending_lead.push(lead);
     }
 }
 
@@ -961,13 +1287,22 @@ pub fn spawn(
             // stand-in ring for any channel with no current patch entry.
             let silent_ring = SampleRing::new(2);
             let mut refs: Vec<&SampleRing> = Vec::with_capacity(channel_count);
-            // Scratch for `fan_out_refs`'s second output — see that
+            // Scratch for `fan_out_refs`'s second/third outputs — see that
             // function's doc comment. Reused every tick, same as `refs`.
             let mut drained_device_inputs: Vec<usize> = Vec::with_capacity(channel_count);
+            let mut channel_device_index: Vec<Option<usize>> = Vec::with_capacity(channel_count);
             // Lives for the whole thread, not per tick: it carries the
             // correction latch that keeps a pass running past the high
             // watermark down to target (see `InputDriftCompensator`).
             let mut drift_compensator = InputDriftCompensator::new();
+            // `apply_input_drift_correction`'s per-channel output (TODO
+            // X.27): the one extra sample it popped from a correcting
+            // channel's ring this tick, to be resampled rather than
+            // discarded — see that function's own doc comment. Reused every
+            // tick like `refs`/`drained_device_inputs`, empty (not merely
+            // all-`None`) on every non-correcting tick, the overwhelming
+            // majority.
+            let mut pending_lead: Vec<Option<f32>> = Vec::with_capacity(channel_count);
 
             let mut writers = replay_writers;
             // Per-channel decimators (spec/02 §2.7), fully sized in `new` so
@@ -1041,6 +1376,7 @@ pub fn spawn(
                         &silent_ring,
                         &mut refs,
                         &mut drained_device_inputs,
+                        &mut channel_device_index,
                     );
                 }
                 // Before the tick's own fixed-size drain, so the correction
@@ -1049,10 +1385,12 @@ pub fn spawn(
                 apply_input_drift_correction(
                     &device_rings,
                     &drained_device_inputs,
+                    &channel_device_index,
                     &mut drift_compensator,
                     block_len,
                     &drift_stats_for_thread,
                     live_edge,
+                    &mut pending_lead,
                 );
 
                 let current_selection = selection.get();
@@ -1072,7 +1410,8 @@ pub fn spawn(
                         MixTap::Replay
                     }
                 };
-                let (frames, mix) = tick.run_with(&refs, &current_selection, tap, plan.fade);
+                let (frames, mix) =
+                    tick.run_with(&refs, &current_selection, tap, plan.fade, &pending_lead);
 
                 // Copies each channel's `rms_db` out of `frames` right away,
                 // before anything below needs to reborrow `tick` (see
@@ -1228,6 +1567,179 @@ mod tests {
         assert_eq!(load.last_duration(), Duration::ZERO);
         load.record(TICK_INTERVAL / 2);
         assert!((load.load_fraction() - 0.5).abs() < 1e-6);
+    }
+
+    // --- TODO X.25: tick-load peak/average/percentiles/over-budget count.
+    // These test the histogram/aggregate machinery directly (not through the
+    // UI, which only formats what `TickLoad` already computed) — same
+    // rationale as the X.8 `apply_input_drift_correction` tests above.
+
+    #[test]
+    fn tick_load_bucket_index_and_upper_bound_are_inverse_and_conservative() {
+        // A handful of known nanosecond values, checked against the bucket
+        // they land in and that the bucket's reported upper bound is (a)
+        // strictly greater than the value that produced it (conservative:
+        // never understates) and (b) within the documented worst-case 25%
+        // relative error (`1 / TICK_LOAD_HISTOGRAM_SUBBUCKETS`).
+        for &ns in &[1u64, 2, 1_000, 5_000_000, 5_000_001, 134_217_727] {
+            let bucket = tick_load_bucket_index(ns);
+            assert!(bucket < TICK_LOAD_HISTOGRAM_BUCKETS);
+            let upper = tick_load_bucket_upper_bound_ns(bucket);
+            assert!(
+                upper >= ns,
+                "bucket upper bound must never understate the value that produced it \
+                 (ns={ns}, upper={upper})"
+            );
+            // Worst case (subbucket 0 of an octave): lower = upper * N/(N+1),
+            // i.e. (upper-lower)/lower = 1/N = 25% at N=4. `0.99` is slack
+            // for integer-division rounding, not a looser bound.
+            let n = f64::from(TICK_LOAD_HISTOGRAM_SUBBUCKETS);
+            let lower = upper as f64 * n / (n + 1.0);
+            assert!(
+                ns as f64 >= lower * 0.99,
+                "value {ns} fell further than the documented ~25% bucket width below \
+                 its reported upper bound {upper}"
+            );
+        }
+    }
+
+    #[test]
+    fn tick_load_bucket_index_clamps_absurdly_large_durations_into_the_top_bucket() {
+        let top = TICK_LOAD_HISTOGRAM_BUCKETS - 1;
+        assert_eq!(tick_load_bucket_index(u64::MAX), top);
+        assert_eq!(tick_load_bucket_index(1_000_000_000_000), top); // 1000s, absurd for a tick
+                                                                    // Sanity: the *last valid, non-clamped* octave (26) must NOT clamp
+                                                                    // early -- only octave 27 and beyond should hit the top bucket.
+        let last_valid_octave_start = 1u64 << (TICK_LOAD_HISTOGRAM_OCTAVES - 1); // 2^26
+        assert_ne!(
+            tick_load_bucket_index(last_valid_octave_start),
+            top,
+            "the last real octave must still get its own bucket, not clamp early"
+        );
+        let first_clamped_octave_start = 1u64 << TICK_LOAD_HISTOGRAM_OCTAVES; // 2^27
+        assert_eq!(
+            tick_load_bucket_index(first_clamped_octave_start),
+            top,
+            "the first out-of-range octave must clamp into the top bucket"
+        );
+    }
+
+    #[test]
+    fn tick_load_bucket_index_never_panics_on_zero() {
+        // `ns == 0` is the one input that can't take `leading_zeros`-based
+        // log2 (undefined for 0) — must be handled explicitly, not just
+        // happen not to panic today.
+        assert_eq!(tick_load_bucket_index(0), 0);
+    }
+
+    #[test]
+    fn tick_load_over_budget_count_is_exact_and_boundary_equal_does_not_count() {
+        let load = TickLoad::default();
+        load.record(TICK_INTERVAL - Duration::from_nanos(1)); // just under: not over
+        load.record(TICK_INTERVAL); // exactly on the budget: not over -- the
+                                    // budget is a ceiling the tick is
+                                    // allowed to reach, not a floor it must
+                                    // stay strictly under.
+        load.record(TICK_INTERVAL + Duration::from_nanos(1)); // just over: over
+        load.record(TICK_INTERVAL * 3); // way over: over
+        assert_eq!(
+            load.over_budget_count(),
+            2,
+            "only the two ticks that strictly exceeded TICK_INTERVAL must count"
+        );
+        assert_eq!(load.tick_count(), 4);
+    }
+
+    #[test]
+    fn tick_load_average_and_peak_track_a_known_distribution() {
+        let load = TickLoad::default();
+        // 990 fast ticks at 0.05ms, 10 slow ones at 8ms -- mirrors the field
+        // scenario this exists for: rare multi-ms stalls diluted to near
+        // nothing by an average over mostly-healthy ticks.
+        for _ in 0..990 {
+            load.record(Duration::from_micros(50));
+        }
+        for _ in 0..10 {
+            load.record(Duration::from_millis(8));
+        }
+        assert_eq!(load.tick_count(), 1000);
+        assert_eq!(load.peak_duration(), Duration::from_millis(8));
+        let avg_ms = load.average_duration().as_secs_f64() * 1000.0;
+        // (990*0.05 + 10*8) / 1000 = 0.1295 ms -- reads as "basically
+        // nothing," which is exactly the blind spot a mean alone has.
+        assert!(
+            (avg_ms - 0.1295).abs() < 0.001,
+            "average should be ~0.13ms, got {avg_ms}"
+        );
+        assert!(
+            avg_ms < 1.0,
+            "average must stay far below the 8ms stall size -- that's the whole point of also \
+             having percentiles"
+        );
+    }
+
+    #[test]
+    fn tick_load_percentiles_surface_a_rare_stall_a_mean_would_hide() {
+        let load = TickLoad::default();
+        for _ in 0..990 {
+            load.record(Duration::from_micros(50)); // fast, healthy ticks
+        }
+        for _ in 0..10 {
+            load.record(Duration::from_millis(8)); // rare stalls: exactly 1%
+        }
+        // p50 must land among the 990 fast ticks -- nowhere near the stalls.
+        let p50 = load
+            .percentile_duration(0.50)
+            .expect("must have data after 1000 recorded ticks");
+        assert!(
+            p50 < Duration::from_millis(1),
+            "p50 should read from the fast 99%, got {p50:?}"
+        );
+        // The slow ticks are exactly the top 1% (indices 991..1000 of 1000),
+        // so p99 (target = ceil(1000*0.99) = 990) sits right at the
+        // boundary and may land on either side depending on ordering within
+        // the target bucket; p99.9 (target = 999) must land in the slow
+        // bucket -- one of only 10/1000 = 1% of ticks, comfortably past the
+        // 99.9th.
+        let p999 = load
+            .percentile_duration(0.999)
+            .expect("must have data after 1000 recorded ticks");
+        assert!(
+            p999 >= Duration::from_millis(8),
+            "p99.9 must surface the rare 8ms stall a plain mean hides entirely, got {p999:?}"
+        );
+        // Reported value is a bucket upper bound, so it must never
+        // understate the true 8ms stall it's reporting on.
+        assert!(p999.as_nanos() as u64 >= 8_000_000);
+    }
+
+    #[test]
+    fn tick_load_percentile_duration_is_none_before_any_tick_recorded() {
+        let load = TickLoad::default();
+        assert_eq!(load.percentile_duration(0.5), None);
+    }
+
+    #[test]
+    fn tick_load_reset_zeroes_everything() {
+        let load = TickLoad::default();
+        load.record(TICK_INTERVAL * 2); // one over-budget, high-load tick
+        assert_eq!(load.tick_count(), 1);
+        assert!(load.peak_duration() > Duration::ZERO);
+        assert_eq!(load.over_budget_count(), 1);
+        assert!(load.percentile_duration(0.5).is_some());
+
+        load.reset();
+
+        assert_eq!(load.tick_count(), 0);
+        assert_eq!(load.last_duration(), Duration::ZERO);
+        assert_eq!(load.peak_duration(), Duration::ZERO);
+        assert_eq!(load.average_duration(), Duration::ZERO);
+        assert_eq!(load.over_budget_count(), 0);
+        assert_eq!(
+            load.percentile_duration(0.5),
+            None,
+            "histogram must be zeroed too, not just the scalar counters"
+        );
     }
 
     // Regression coverage for the output-ring producer race fix: the
@@ -2114,6 +2626,7 @@ mod tests {
         let silent_ring = SampleRing::new(2);
         let mut refs: Vec<&SampleRing> = Vec::new();
         let mut drained_device_inputs: Vec<usize> = Vec::new();
+        let mut channel_device_index: Vec<Option<usize>> = Vec::new();
 
         fan_out_refs(
             &patch,
@@ -2122,6 +2635,7 @@ mod tests {
             &silent_ring,
             &mut refs,
             &mut drained_device_inputs,
+            &mut channel_device_index,
         );
 
         assert_eq!(refs.len(), 3, "one ring reference per logical channel");
@@ -2135,6 +2649,11 @@ mod tests {
             sorted,
             vec![0, 2],
             "only the actually-patched device inputs, no entry standing in for the shared silent_ring"
+        );
+        assert_eq!(
+            channel_device_index,
+            vec![Some(0), None, Some(2)],
+            "per-channel device index must mirror refs' own patched/unpatched split"
         );
     }
 
@@ -2153,7 +2672,9 @@ mod tests {
         let silent_ring = SampleRing::new(2);
         let mut refs: Vec<&SampleRing> = Vec::new();
         let mut drained_device_inputs: Vec<usize> = Vec::new();
+        let mut channel_device_index: Vec<Option<usize>> = Vec::new();
         let mut compensator = InputDriftCompensator::new();
+        let mut pending_lead: Vec<Option<f32>> = Vec::new();
 
         let high =
             (capacity as f32 * mictrace_engine::ring::INPUT_DRIFT_HIGH_WATERMARK_PCT) as usize;
@@ -2167,14 +2688,17 @@ mod tests {
                 &silent_ring,
                 &mut refs,
                 &mut drained_device_inputs,
+                &mut channel_device_index,
             );
             apply_input_drift_correction(
                 &device_rings,
                 &drained_device_inputs,
+                &channel_device_index,
                 &mut compensator,
                 block_len,
                 &DriftStats::default(),
                 0,
+                &mut pending_lead,
             );
             ticks += 1;
             assert!(ticks < 1000, "must terminate");
@@ -2222,6 +2746,8 @@ mod tests {
         let silent_ring = SampleRing::new(2);
         let mut refs: Vec<&SampleRing> = Vec::new();
         let mut drained_device_inputs: Vec<usize> = Vec::new();
+        let mut channel_device_index: Vec<Option<usize>> = Vec::new();
+        let mut pending_lead: Vec<Option<f32>> = Vec::new();
         fan_out_refs(
             &patch,
             3,
@@ -2229,14 +2755,17 @@ mod tests {
             &silent_ring,
             &mut refs,
             &mut drained_device_inputs,
+            &mut channel_device_index,
         );
         apply_input_drift_correction(
             &device_rings,
             &drained_device_inputs,
+            &channel_device_index,
             &mut InputDriftCompensator::new(),
             8,
             &DriftStats::default(),
             0,
+            &mut pending_lead,
         );
 
         let after: Vec<usize> = device_rings.iter().map(|r| r.len()).collect();
@@ -2248,9 +2777,21 @@ mod tests {
             assert_eq!(
                 b - a,
                 1,
-                "channel {channel} must discard exactly one sample this tick, uniformly with the others"
+                "channel {channel} must have exactly one sample popped this tick (now handed to \
+                 pending_lead for resampling, not discarded), uniformly with the others"
             );
         }
+        // TODO X.27: the popped samples must be handed back via
+        // `pending_lead`, keyed by channel, not thrown away.
+        assert_eq!(
+            pending_lead.len(),
+            3,
+            "one pending_lead slot per logical channel"
+        );
+        assert!(
+            pending_lead.iter().all(Option::is_some),
+            "every one of the 3 patched channels must have a real popped sample waiting, got {pending_lead:?}"
+        );
     }
 
     #[test]
@@ -2271,6 +2812,8 @@ mod tests {
         let silent_ring = SampleRing::new(2);
         let mut refs: Vec<&SampleRing> = Vec::new();
         let mut drained_device_inputs: Vec<usize> = Vec::new();
+        let mut channel_device_index: Vec<Option<usize>> = Vec::new();
+        let mut pending_lead: Vec<Option<f32>> = Vec::new();
         fan_out_refs(
             &patch,
             4,
@@ -2278,6 +2821,7 @@ mod tests {
             &silent_ring,
             &mut refs,
             &mut drained_device_inputs,
+            &mut channel_device_index,
         );
         assert_eq!(
             drained_device_inputs,
@@ -2295,14 +2839,718 @@ mod tests {
         apply_input_drift_correction(
             &device_rings,
             &drained_device_inputs,
+            &channel_device_index,
             &mut InputDriftCompensator::new(),
             8,
             &DriftStats::default(),
             0,
+            &mut pending_lead,
         );
 
         // Correction applied exactly once to the one real ring -- not three
         // or four times over.
         assert_eq!(device_rings[0].len(), 119);
+        // TODO X.27: only channel 0 (the one real patched ring) gets a
+        // pending lead sample; the three channels sharing `silent_ring` must
+        // never be resampled -- the exact same trap this test's name is
+        // about, one layer further down the pipeline.
+        assert_eq!(
+            pending_lead,
+            vec![Some(0.0), None, None, None],
+            "only the real patched channel gets a lead sample (the ring's oldest unread sample, \
+             FIFO) -- silent_ring channels get none"
+        );
+    }
+
+    /// Regression test for the X.22 log-line off-by-one (fixed 2026-07-25).
+    ///
+    /// The bug: the UI used to edge-trigger its one-tracing-line-per-pass log
+    /// on `DriftStats::passes()`, which increments the moment a pass
+    /// *latches* (i.e. the next pass starting) rather than when the previous
+    /// one's completion fields (`last_pass_samples`/`last_pass_end`) actually
+    /// became valid. That fired the log line one pass late: the first pass
+    /// of a session printed 0 samples and the `NO_PASS_YET` em-dash
+    /// sentinel (nothing had completed yet), and the final pass of a session
+    /// never got a line at all (nothing ever started a next pass to trigger
+    /// the read). `completed_passes` fixes this by incrementing on the same
+    /// tick `record_pass_end` stamps the completion fields.
+    ///
+    /// This drives the same `fan_out_refs`/`apply_input_drift_correction`
+    /// pair the tick thread calls, through two full latch/unlatch cycles,
+    /// and mirrors `app.rs::refresh_diagnostics_stats`'s own edge-trigger
+    /// (`drift_passes_logged`) to assert the *observable log sequence* a UI
+    /// would produce, not just the underlying counters.
+    #[test]
+    fn drift_stats_edge_triggers_one_line_per_completed_pass_with_real_data() {
+        let capacity = 128; // power of two, matches SampleRing::new's own rounding
+        let block_len = 8;
+        let device_rings: Vec<Arc<SampleRing>> = vec![Arc::new(SampleRing::new(capacity))];
+        let mut patch = Patch::new();
+        patch.set(0, 0);
+        let silent_ring = SampleRing::new(2);
+        let mut refs: Vec<&SampleRing> = Vec::new();
+        let mut drained_device_inputs: Vec<usize> = Vec::new();
+        let mut channel_device_index: Vec<Option<usize>> = Vec::new();
+        let mut pending_lead: Vec<Option<f32>> = Vec::new();
+        let mut compensator = InputDriftCompensator::new();
+        let stats = DriftStats::default();
+
+        let high =
+            (capacity as f32 * mictrace_engine::ring::INPUT_DRIFT_HIGH_WATERMARK_PCT) as usize; // 96
+        let target = block_len * mictrace_engine::ring::INPUT_DRIFT_TARGET_BLOCKS; // 24
+
+        // Mirrors `app.rs`'s `drift_passes_logged` high-water mark: one
+        // recorded "log line" per observed increase in `completed_passes`,
+        // each carrying whatever `last_pass_samples`/`last_pass_end` read at
+        // that exact instant -- the same data a real `tracing::info!` line
+        // would embed.
+        let mut logged = 0u64;
+        let mut log_lines: Vec<(u64, u64)> = Vec::new(); // (samples, engine-clock end)
+        let mut live_edge: u64 = 0;
+
+        // --- Pass 1: fill well above the high watermark, then drive ticks
+        // until the compensator latches and fully unlatches.
+        let pass1_fill = high + 20;
+        for i in 0..pass1_fill {
+            device_rings[0].push(i as f32);
+        }
+        let mut ticks = 0;
+        while compensator.is_correcting() || ticks == 0 {
+            fan_out_refs(
+                &patch,
+                1,
+                &device_rings,
+                &silent_ring,
+                &mut refs,
+                &mut drained_device_inputs,
+                &mut channel_device_index,
+            );
+            apply_input_drift_correction(
+                &device_rings,
+                &drained_device_inputs,
+                &channel_device_index,
+                &mut compensator,
+                block_len,
+                &stats,
+                live_edge,
+                &mut pending_lead,
+            );
+            live_edge += block_len as u64;
+            let completed = stats.completed_passes();
+            if completed > logged {
+                let end = stats
+                    .last_pass_end()
+                    .expect("a just-completed pass must have a real end stamp, not NO_PASS_YET");
+                log_lines.push((stats.last_pass_samples(), end));
+                logged = completed;
+            }
+            ticks += 1;
+            assert!(ticks < 1000, "must terminate");
+        }
+        assert_eq!(device_rings[0].len(), target, "pass 1 must land on target");
+
+        // Exactly one line so far, produced the instant the pass finished --
+        // not deferred until a second pass starts.
+        assert_eq!(
+            log_lines.len(),
+            1,
+            "the first completed pass must be reported without waiting for a second pass to start"
+        );
+        let pass1_samples = (pass1_fill - target) as u64;
+        assert_eq!(
+            log_lines[0].0, pass1_samples,
+            "first pass must report its own real sample count"
+        );
+        assert_ne!(
+            log_lines[0].0, 0,
+            "must not be the 0-samples reading the old passes()-triggered log produced for pass 1"
+        );
+
+        // --- Pass 2: push the ring back over the watermark (this overflows
+        // capacity, which is fine -- only occupancy re-crossing `high`
+        // matters here) and run a second full latch/unlatch cycle. This half
+        // covers the other symptom: under the old logic, a session's *final*
+        // pass never got a line because nothing started a third pass to
+        // trigger the read.
+        for i in 0..(high + 20) {
+            device_rings[0].push(i as f32);
+        }
+        let pass2_fill = device_rings[0].len(); // capped at capacity by overwrite-oldest
+        let mut ticks2 = 0;
+        while compensator.is_correcting() || ticks2 == 0 {
+            fan_out_refs(
+                &patch,
+                1,
+                &device_rings,
+                &silent_ring,
+                &mut refs,
+                &mut drained_device_inputs,
+                &mut channel_device_index,
+            );
+            apply_input_drift_correction(
+                &device_rings,
+                &drained_device_inputs,
+                &channel_device_index,
+                &mut compensator,
+                block_len,
+                &stats,
+                live_edge,
+                &mut pending_lead,
+            );
+            live_edge += block_len as u64;
+            let completed = stats.completed_passes();
+            if completed > logged {
+                let end = stats
+                    .last_pass_end()
+                    .expect("a just-completed pass must have a real end stamp");
+                log_lines.push((stats.last_pass_samples(), end));
+                logged = completed;
+            }
+            ticks2 += 1;
+            assert!(ticks2 < 1000, "must terminate");
+        }
+
+        assert_eq!(
+            log_lines.len(),
+            2,
+            "the second completed pass must be reported the moment it finishes, without a third \
+             pass needing to start -- this is the case the old passes()-triggered log dropped \
+             entirely for a session's final pass"
+        );
+        let pass2_samples = (pass2_fill - target) as u64;
+        assert_eq!(log_lines[1].0, pass2_samples);
+        assert!(
+            log_lines[1].1 > log_lines[0].1,
+            "second pass's engine-clock end must be later than the first's"
+        );
+        assert_eq!(stats.completed_passes(), 2);
+        // `passes()` (started-count, the panel's in-flight number) also
+        // reads 2 here since both passes both started and finished this
+        // test -- this fix leaves that counter's own semantics untouched.
+        assert_eq!(stats.passes(), 2);
+    }
+
+    // === TODO X.26/X.27: THD+N baseline for `apply_input_drift_correction`'s
+    // correction path ===
+    //
+    // Ported from a standalone scratchpad harness (TODO.md's X.26 entry) that
+    // first quantified what the one-sample-per-241 hard splice this path used
+    // to do (a bare `ring.pop()` discard, once per correcting tick) actually
+    // cost in THD+N terms, so a future interpolated replacement would have
+    // committed numbers to beat rather than a vague "it sounds fine". TODO
+    // X.27 is that replacement: `apply_input_drift_correction` now hands the
+    // popped sample to `EngineTick::run_with` instead of discarding it, and
+    // `run_with` resamples via `mictrace_engine::resample::resample_drop_one`
+    // (Catmull-Rom cubic) — so column B below has moved from the splice
+    // numbers to the resampled ones, and the *size of that move* is the
+    // proof X.27 worked. The pre-X.27 splice numbers are preserved in
+    // TODO.md's X.26 entry for the record.
+    //
+    // Four columns, matching the scratchpad:
+    //   A  uncorrected reference          -- this measurement's own numerical
+    //                                         floor, not a real signal path.
+    //   B  the real correction path       -- what ships. Driven through the
+    //                                         *real* `SampleRing` +
+    //                                         `InputDriftCompensator` +
+    //                                         `apply_input_drift_correction`
+    //                                         + `EngineTick::run_with`
+    //                                         (`resampled_via_real_correction`),
+    //                                         not a hand-rolled re-simulation
+    //                                         -- a re-simulation would keep
+    //                                         passing even if the real
+    //                                         mechanism's behavior changed.
+    //   C  linear-interpolation ASRC      -- same 241/240 ratio, cheapest
+    //   D  Catmull-Rom cubic ASRC            possible resampler, both pure
+    //                                         hand-computed references (the
+    //                                         `asrc` helper below) rather
+    //                                         than calling the real
+    //                                         `resample_drop_one` — kept as
+    //                                         an independent model to compare
+    //                                         column B against, not a
+    //                                         wrapper around the same code
+    //                                         under test.
+    //
+    // What "THD+N of -28.5 dB at 1 kHz" (pre-X.27 path B) meant concretely:
+    // THD+N is 10*log10(residual power / fundamental power), so -28.5 dB is a
+    // residual/fundamental power ratio of ~1.4e-3, i.e. an RMS ratio (THD+N
+    // percentage) of sqrt(1.4e-3) ~= 3.8%. For reference, "hi-fi" audio
+    // equipment is typically < 0.01% (-80 dB); 3.8% is squarely in "audibly
+    // distorted" territory. And the artifact was NOT harmonic distortion
+    // (2nd/3rd-harmonic overtones a listener's ear is used to from any real
+    // gear): it was a pair of *inharmonic* sidebands flanking the fundamental
+    // at +-199 Hz -- the 48000/241 = 199.2 Hz deletion rate -- roughly -33 dB
+    // relative to the fundamental at 1 kHz. Inharmonic sidebands read as
+    // buzzy/gritty rather than merely "warm", and don't get masked by the
+    // fundamental the way harmonic distortion does. X.27's resample path
+    // removes the same net sample count on the same cadence, so residual
+    // energy is still expected in the same neighborhood of the spectrum —
+    // see BASELINE's new column B — just far smaller, because it is a smooth
+    // interpolation error each block rather than a discontinuity.
+    //
+    // Methodology notes that are load-bearing and easy to break if this ever
+    // gets refactored:
+    //   - Notch the *actual* fundamental (find the FFT bin with the most
+    //     power), not the nominal test frequency. Every one of these paths
+    //     (B/C/D) shifts pitch by ~7.2 cents (241/240 samples out for 240 in
+    //     is a durationstretch, hence a pitch shift) -- notching at the
+    //     nominal frequency would leave the shifted tone sitting in the
+    //     "residual" bucket and wildly overstate distortion.
+    //   - Blackman-Harris window (-92 dB sidelobes), not Hann. Hann's ~-70 dB
+    //     sidelobe floor sits close enough to some of these artifacts (e.g.
+    //     path D's -55 dB at 8 kHz) to be mistaken for signal.
+    mod thdn {
+        use super::super::*;
+        use mictrace_engine::ring::DEFAULT_CAPACITY_FRAMES;
+        use std::f64::consts::PI;
+
+        const FS: f64 = 48_000.0;
+        /// Engine tick's fixed drain size (matches `DEFAULT_BLOCK_LEN`
+        /// elsewhere in the workspace, duplicated here as a plain `usize`
+        /// since this module works in `f64` throughout and pulling in
+        /// `mictrace_engine::fixture_gate` for one constant isn't worth it).
+        const BLOCK: usize = 240;
+        const NFFT: usize = 8192;
+        /// Bins zeroed either side of the fundamental when computing the
+        /// residual -- wide enough to swallow the ~7.2-cent pitch shift the
+        /// splice/ASRC paths all introduce (see this section's own doc
+        /// comment).
+        const NOTCH: usize = 8;
+        /// -20 dBFS: 10^(-20/20), a realistic program level rather than 0
+        /// dBFS.
+        const AMP: f64 = 0.1;
+
+        fn fft(re: &mut [f64], im: &mut [f64]) {
+            let n = re.len();
+            let mut j = 0usize;
+            for i in 1..n {
+                let mut bit = n >> 1;
+                while j & bit != 0 {
+                    j ^= bit;
+                    bit >>= 1;
+                }
+                j |= bit;
+                if i < j {
+                    re.swap(i, j);
+                    im.swap(i, j);
+                }
+            }
+            let mut len = 2;
+            while len <= n {
+                let ang = -2.0 * std::f64::consts::PI / (len as f64);
+                let (wr, wi) = (ang.cos(), ang.sin());
+                let mut i = 0;
+                while i < n {
+                    let (mut cr, mut ci) = (1.0f64, 0.0f64);
+                    for k in 0..len / 2 {
+                        let ur = re[i + k];
+                        let ui = im[i + k];
+                        let vr = re[i + k + len / 2] * cr - im[i + k + len / 2] * ci;
+                        let vi = re[i + k + len / 2] * ci + im[i + k + len / 2] * cr;
+                        re[i + k] = ur + vr;
+                        im[i + k] = ui + vi;
+                        re[i + k + len / 2] = ur - vr;
+                        im[i + k + len / 2] = ui - vi;
+                        let ncr = cr * wr - ci * wi;
+                        ci = cr * wi + ci * wr;
+                        cr = ncr;
+                    }
+                    i += len;
+                }
+                len <<= 1;
+            }
+        }
+
+        /// 4-term Blackman-Harris: -92 dB sidelobes, so the measurement floor
+        /// sits far below any artifact this module cares about. A Hann
+        /// window would floor out around -70 dB (see this section's own doc
+        /// comment).
+        fn window(n: usize, big_n: usize) -> f64 {
+            let a = [0.35875, 0.48829, 0.14128, 0.01168];
+            let x = 2.0 * std::f64::consts::PI * (n as f64) / (big_n as f64);
+            a[0] - a[1] * x.cos() + a[2] * (2.0 * x).cos() - a[3] * (3.0 * x).cos()
+        }
+
+        fn tone(f: f64, amp: f64, n: usize) -> Vec<f64> {
+            (0..n)
+                .map(|i| amp * (2.0 * PI * f * i as f64 / FS).sin())
+                .collect()
+        }
+
+        /// THD+N: notch the actual fundamental (wherever it landed) and
+        /// ratio the remaining power against it. Returns the THD+N in dB and
+        /// the top spurs (frequency, dB relative to the fundamental) for
+        /// spectrum-shape assertions.
+        fn thdn_db(sig: &[f64]) -> (f64, Vec<(f64, f64)>) {
+            let start = FS as usize / 4;
+            let seg = &sig[start..start + NFFT]; // steady state
+            let mut re: Vec<f64> = seg
+                .iter()
+                .enumerate()
+                .map(|(i, s)| s * window(i, NFFT))
+                .collect();
+            let mut im = vec![0.0; NFFT];
+            fft(&mut re, &mut im);
+
+            let half = NFFT / 2;
+            let pow: Vec<f64> = (0..half).map(|k| re[k] * re[k] + im[k] * im[k]).collect();
+
+            let peak = (NOTCH..half)
+                .max_by(|&a, &b| pow[a].total_cmp(&pow[b]))
+                .expect("half > NOTCH for NFFT=8192");
+            let mut fund = 0.0;
+            let mut resid = 0.0;
+            let mut spurs: Vec<(f64, f64)> = Vec::new();
+            for (k, &p) in pow.iter().enumerate() {
+                let is_fund = (k as i64 - peak as i64).unsigned_abs() as usize <= NOTCH;
+                let is_dc = k <= NOTCH;
+                if is_fund {
+                    fund += p;
+                } else if !is_dc {
+                    resid += p;
+                    spurs.push((k as f64 * FS / NFFT as f64, p));
+                }
+            }
+            spurs.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let peak_pow = pow[peak];
+            let top: Vec<(f64, f64)> = spurs
+                .iter()
+                .take(6)
+                .map(|&(f, p)| (f, 10.0 * (p / peak_pow).log10()))
+                .collect();
+            (10.0 * (resid / fund).log10(), top)
+        }
+
+        /// Path B, driven for real: primes a real `SampleRing` above the
+        /// high watermark, then walks ticks through the actual
+        /// `fan_out_refs` + `apply_input_drift_correction` +
+        /// `EngineTick::run_with` chain the tick thread calls (TODO X.27's
+        /// resample path, not a hand re-simulation of it -- a re-simulation
+        /// would keep passing even if the real mechanism's behavior
+        /// changed), replenishing the ring with fresh input samples after
+        /// each tick to keep occupancy pinned above the watermark -- i.e. a
+        /// correction pass that never finishes, matching the scratchpad's
+        /// "always correcting" model for path B. `input` must be long enough
+        /// to prime the ring and then supply `want_out` kept samples' worth
+        /// of ticks (see `resampled_via_real_correction`'s caller for the
+        /// sizing).
+        fn resampled_via_real_correction(input: &[f64], want_out: usize) -> Vec<f64> {
+            let capacity = DEFAULT_CAPACITY_FRAMES;
+            let block_len = BLOCK;
+            let high =
+                (capacity as f32 * mictrace_engine::ring::INPUT_DRIFT_HIGH_WATERMARK_PCT) as usize;
+            // Comfortably above `high` but far enough under `capacity` that
+            // the constant replenish-after-drain below never wraps into
+            // overwrite-oldest territory.
+            let prime_len = high + 512;
+            assert!(
+                prime_len + block_len < capacity,
+                "prime_len must leave headroom under capacity"
+            );
+
+            let input_f32: Vec<f32> = input.iter().map(|&s| s as f32).collect();
+            assert!(
+                input_f32.len() > prime_len + (want_out / block_len + 2) * (block_len + 1),
+                "caller must supply enough input to prime the ring and run enough ticks"
+            );
+
+            let device_rings: Vec<Arc<SampleRing>> = vec![Arc::new(SampleRing::new(capacity))];
+            for &s in &input_f32[..prime_len] {
+                device_rings[0].push(s);
+            }
+            let mut cursor = prime_len;
+
+            let mut patch = Patch::new();
+            patch.set(0, 0);
+            let silent_ring = SampleRing::new(2);
+            let mut refs: Vec<&SampleRing> = Vec::new();
+            let mut drained_device_inputs: Vec<usize> = Vec::new();
+            let mut channel_device_index: Vec<Option<usize>> = Vec::new();
+            let mut pending_lead: Vec<Option<f32>> = Vec::new();
+            let mut compensator = InputDriftCompensator::new();
+            let stats = DriftStats::default();
+            // The real per-tick drain/resample machinery -- same type,
+            // same `run_with` call, the tick thread uses.
+            let mut tick = EngineTick::new(1, block_len, FS as u32);
+            let selection = ListenSelection::None;
+
+            let mut out: Vec<f32> = Vec::with_capacity(want_out + block_len);
+            let mut live_edge = 0u64;
+            while out.len() < want_out {
+                let discarded_before = compensator.samples_discarded();
+                fan_out_refs(
+                    &patch,
+                    1,
+                    &device_rings,
+                    &silent_ring,
+                    &mut refs,
+                    &mut drained_device_inputs,
+                    &mut channel_device_index,
+                );
+                apply_input_drift_correction(
+                    &device_rings,
+                    &drained_device_inputs,
+                    &channel_device_index,
+                    &mut compensator,
+                    block_len,
+                    &stats,
+                    live_edge,
+                    &mut pending_lead,
+                );
+                let discard = (compensator.samples_discarded() - discarded_before) as usize;
+                assert!(
+                    compensator.is_correcting(),
+                    "priming above the high watermark and replenishing exactly what's \
+                     consumed must keep the pass perpetually active -- if this fails, \
+                     the priming/replenish arithmetic above needs revisiting"
+                );
+
+                // The exact call `engine_thread::spawn`'s tick loop makes:
+                // `pending_lead` carries this tick's one popped-but-not-
+                // discarded sample (TODO X.27), which `run_with` resamples
+                // into `channel_block(0)` alongside the plain block_len
+                // drain.
+                let _ = tick.run_with(&refs, &selection, MixTap::Live, (1.0, 1.0), &pending_lead);
+                out.extend_from_slice(tick.channel_block(0));
+
+                let replenish_n = discard + block_len;
+                for _ in 0..replenish_n {
+                    let Some(&s) = input_f32.get(cursor) else {
+                        break;
+                    };
+                    device_rings[0].push(s);
+                    cursor += 1;
+                }
+                live_edge += block_len as u64;
+            }
+            out.truncate(want_out);
+            out.into_iter().map(f64::from).collect()
+        }
+
+        /// Paths C/D: resample by the identical net ratio (241/240) so the
+        /// same total number of samples is removed -- only the splice method
+        /// differs. Pure math, no real ASRC exists in this codebase to
+        /// drive.
+        fn asrc(input: &[f64], cubic: bool) -> Vec<f64> {
+            let ratio = (BLOCK + 1) as f64 / BLOCK as f64;
+            let n_out = ((input.len() as f64) / ratio) as usize;
+            let mut out = Vec::with_capacity(n_out);
+            for n in 0..n_out {
+                let pos = n as f64 * ratio;
+                let i = pos.floor() as usize;
+                let t = pos - i as f64;
+                if i + 2 >= input.len() || i < 1 {
+                    continue;
+                }
+                let v = if cubic {
+                    let (p0, p1, p2, p3) = (input[i - 1], input[i], input[i + 1], input[i + 2]);
+                    let a0 = -0.5 * p0 + 1.5 * p1 - 1.5 * p2 + 0.5 * p3;
+                    let a1 = p0 - 2.5 * p1 + 2.0 * p2 - 0.5 * p3;
+                    let a2 = -0.5 * p0 + 0.5 * p2;
+                    ((a0 * t + a1) * t + a2) * t + p1
+                } else {
+                    input[i] * (1.0 - t) + input[i + 1] * t
+                };
+                out.push(v);
+            }
+            out
+        }
+
+        /// One row of the committed baseline table: measured (today, 2026-07)
+        /// THD+N in dB for a given tone, all four columns. Regenerated by
+        /// running this module's `print_full_table` test with
+        /// `--nocapture` if the correction mechanism ever legitimately
+        /// changes and these numbers need to move.
+        struct Baseline {
+            freq_hz: f64,
+            a_ref_db: f64,
+            /// TODO X.27: this is the *resampled* path now (Catmull-Rom
+            /// cubic via `resample::resample_drop_one`, driven through the
+            /// real `apply_input_drift_correction` + `EngineTick::run_with`
+            /// chain). The pre-X.27 hard-splice numbers this column replaced
+            /// are preserved in TODO.md's X.26 entry for the historical
+            /// record -- see this test's own delta assertion below for the
+            /// size of the move, which is the proof X.27 worked.
+            b_resampled_db: f64,
+            c_linear_db: f64,
+            d_cubic_db: f64,
+        }
+
+        /// Committed baseline. Columns A/C/D are unchanged from the scratchpad
+        /// harness this module was ported from (TODO.md's X.26 entry);
+        /// column B was remeasured for TODO X.27 (the resample landing) --
+        /// see `Baseline::b_resampled_db`'s own doc comment. `TOLERANCE_DB`
+        /// (below) is how far a measurement may drift from these before the
+        /// test fails -- generous enough to absorb minor floating-point/
+        /// windowing differences between runs, tight enough to still catch a
+        /// real regression in the correction mechanism.
+        const BASELINE: &[Baseline] = &[
+            Baseline {
+                freq_hz: 100.0,
+                a_ref_db: -107.8,
+                b_resampled_db: -101.4,
+                c_linear_db: -100.3,
+                d_cubic_db: -101.6,
+            },
+            Baseline {
+                freq_hz: 440.0,
+                a_ref_db: -102.3,
+                b_resampled_db: -91.6,
+                c_linear_db: -78.1,
+                d_cubic_db: -92.0,
+            },
+            Baseline {
+                freq_hz: 1000.0,
+                a_ref_db: -92.8,
+                b_resampled_db: -87.9,
+                c_linear_db: -63.9,
+                d_cubic_db: -89.0,
+            },
+            Baseline {
+                freq_hz: 2000.0,
+                a_ref_db: -92.8,
+                b_resampled_db: -73.4,
+                c_linear_db: -51.8,
+                d_cubic_db: -73.5,
+            },
+            Baseline {
+                freq_hz: 4000.0,
+                a_ref_db: -92.8,
+                b_resampled_db: -55.0,
+                c_linear_db: -39.5,
+                d_cubic_db: -55.0,
+            },
+            Baseline {
+                freq_hz: 8000.0,
+                a_ref_db: -92.8,
+                b_resampled_db: -35.5,
+                c_linear_db: -26.7,
+                d_cubic_db: -35.5,
+            },
+        ];
+
+        /// A few dB, not exact-float equality: the gap between the old
+        /// hard-splice numbers and the new resampled ones is 25-73 dB (see
+        /// `OLD_SPLICE_B_DB` below), so this is tight enough to catch a real
+        /// regression while absorbing harmless measurement noise (this port
+        /// runs the correction through real ring/tick-count arithmetic
+        /// rather than the scratchpad's direct array slicing, so exact
+        /// bit-for-bit reproduction isn't expected).
+        const TOLERANCE_DB: f64 = 3.0;
+
+        /// TODO X.26's committed hard-splice measurements for column B, kept
+        /// here (not just in TODO.md) so the delta this test prints/asserts
+        /// is self-contained proof that TODO X.27's resample landed, not a
+        /// claim someone has to go cross-reference `TODO.md` to verify.
+        /// Order matches `BASELINE`: 100/440/1000/2000/4000/8000 Hz.
+        const OLD_SPLICE_B_DB: [f64; 6] = [-50.8, -35.9, -28.5, -22.4, -16.4, -10.2];
+
+        #[test]
+        fn input_drift_resample_thdn_matches_committed_baseline() {
+            let n_in = FS as usize * 2;
+            // Comfortably more than enough original samples to prime the
+            // ring and run every tick this test needs across all
+            // frequencies (each frequency re-primes its own fresh ring).
+            let n_for_splice = n_in + (DEFAULT_CAPACITY_FRAMES) + 20_000;
+
+            for (b, &old_splice_db) in BASELINE.iter().zip(OLD_SPLICE_B_DB.iter()) {
+                let clean = tone(b.freq_hz, AMP, n_for_splice.max(n_in));
+                let (a_db, _) = thdn_db(&clean[..n_in]);
+
+                let resampled = resampled_via_real_correction(&clean, n_in);
+                let (b_db, spurs) = thdn_db(&resampled);
+
+                let linear = asrc(&clean, false);
+                let (c_db, _) = thdn_db(&linear);
+                let cubic = asrc(&clean, true);
+                let (d_db, _) = thdn_db(&cubic);
+
+                // THE PROOF: how much X.27's resample improved on X.26's
+                // committed hard-splice measurement, at this tone. THD+N is
+                // negative dB, more negative is better (less residual), so
+                // "old minus new" is positive exactly when the fix helped.
+                let improvement_db = old_splice_db - b_db;
+                println!(
+                    "{:>7.0}Hz  A(ref)={a_db:>7.1}dB  B(resample, real code)={b_db:>7.1}dB  \
+                     [was {old_splice_db:>6.1}dB pre-X.27, {improvement_db:+.1}dB]  \
+                     C(linear)={c_db:>7.1}dB  D(cubic)={d_db:>7.1}dB",
+                    b.freq_hz
+                );
+
+                assert!(
+                    (a_db - b.a_ref_db).abs() < TOLERANCE_DB,
+                    "{}Hz path A (reference floor) drifted from baseline: got {a_db:.1} dB, \
+                     expected ~{:.1} dB",
+                    b.freq_hz,
+                    b.a_ref_db
+                );
+                assert!(
+                    (b_db - b.b_resampled_db).abs() < TOLERANCE_DB,
+                    "{}Hz path B (resampled, real code) drifted from baseline: got {b_db:.1} \
+                     dB, expected ~{:.1} dB -- if `apply_input_drift_correction`/`run_with`'s \
+                     resample mechanism changed on purpose, update BASELINE and this comment, \
+                     don't just widen the tolerance",
+                    b.freq_hz,
+                    b.b_resampled_db
+                );
+                assert!(
+                    improvement_db > 20.0,
+                    "{}Hz: expected the resample path to beat the old hard-splice measurement \
+                     ({old_splice_db:.1} dB) by a wide margin, got only {improvement_db:+.1} dB \
+                     (resampled = {b_db:.1} dB) -- this is the headline proof TODO X.27 worked, \
+                     so a shrinking margin here is a real regression even if the absolute \
+                     BASELINE check above still passes",
+                    b.freq_hz
+                );
+                assert!(
+                    (c_db - b.c_linear_db).abs() < TOLERANCE_DB,
+                    "{}Hz path C (linear ASRC reference) drifted: got {c_db:.1} dB, expected \
+                     ~{:.1} dB",
+                    b.freq_hz,
+                    b.c_linear_db
+                );
+                assert!(
+                    (d_db - b.d_cubic_db).abs() < TOLERANCE_DB,
+                    "{}Hz path D (cubic ASRC reference) drifted: got {d_db:.1} dB, expected \
+                     ~{:.1} dB",
+                    b.freq_hz,
+                    b.d_cubic_db
+                );
+
+                // Spectrum-shape assertion at 1 kHz: with the hard splice
+                // (pre-X.27), the worst spur sat at the ~199.2 Hz deletion
+                // rate (an inharmonic sideband, the splice's own repetition
+                // frequency). TODO X.27's real `resample::resample_drop_one`
+                // path removes the same net sample count over the same
+                // 241-in/240-out cadence, so the dominant spur is still
+                // expected near that same offset -- just far lower (~-79 dB
+                // relative to the fundamental, measured, versus the splice's
+                // ~-33 dB) because it's a smooth interpolation error each
+                // block rather than a discontinuity.
+                if (b.freq_hz - 1000.0).abs() < 1.0 {
+                    let deletion_rate = FS / (BLOCK + 1) as f64;
+                    let worst = spurs
+                        .first()
+                        .expect("resample path must still produce spurs");
+                    let offset_from_fund = (worst.0 - 1000.0).abs();
+                    println!(
+                        "  1kHz worst spur: {:.1} Hz ({:.1} dB rel. fundamental), deletion_rate={:.1} Hz",
+                        worst.0, worst.1, deletion_rate
+                    );
+                    assert!(
+                        (offset_from_fund - deletion_rate).abs() < 20.0,
+                        "expected the worst 1kHz spur ~{deletion_rate:.0} Hz from the \
+                         fundamental (the correction's own repetition rate), got it \
+                         {offset_from_fund:.0} Hz away (spur list: {spurs:?})"
+                    );
+                    assert!(
+                        worst.1 < -60.0,
+                        "expected the resample path's worst 1kHz spur to sit well below the old \
+                         splice's ~-33 dB (relative to the fundamental), got {:.1} dB -- this is \
+                         the spectral-shape half of the THD+N proof above",
+                        worst.1
+                    );
+                }
+            }
+        }
     }
 }

@@ -108,7 +108,17 @@ fn request_buffer_size(
 pub struct OutputRings {
     left: SampleRing,
     right: SampleRing,
-    slips: AtomicU64,
+    /// `SlipAction::DropOne` count — the output ring is backing up (device
+    /// draining slower than it's fed, or the input device running fast).
+    drops: AtomicU64,
+    /// `SlipAction::DuplicateOne` count — the output ring is running dry
+    /// (device draining faster, or the input device running slow). Split
+    /// from `drops` rather than one combined `slips` counter because the two
+    /// point at opposite root causes and a combined total can't distinguish
+    /// them: a field run's 14658-slip total over 2 hours read as plausible
+    /// ordinary clock drift either way, but only the direction split says
+    /// which side of the crystal mismatch it actually is.
+    duplicates: AtomicU64,
     underruns: AtomicU64,
 }
 
@@ -117,7 +127,8 @@ impl OutputRings {
         Self {
             left: SampleRing::new(capacity),
             right: SampleRing::new(capacity),
-            slips: AtomicU64::new(0),
+            drops: AtomicU64::new(0),
+            duplicates: AtomicU64::new(0),
             underruns: AtomicU64::new(0),
         }
     }
@@ -126,19 +137,35 @@ impl OutputRings {
         self.left.capacity()
     }
 
+    /// Frames dropped because the ring was backing up (`SlipAction::DropOne`).
+    pub fn drops(&self) -> u64 {
+        self.drops.load(Ordering::Relaxed)
+    }
+
+    /// Frames duplicated because the ring was running dry
+    /// (`SlipAction::DuplicateOne`).
+    pub fn duplicates(&self) -> u64 {
+        self.duplicates.load(Ordering::Relaxed)
+    }
+
+    /// Combined clock-slip total (drops + duplicates) — kept for callers
+    /// that just want "how much slip activity," e.g. the panel's headline
+    /// figure; see [`Self::drops`]/[`Self::duplicates`] for the direction
+    /// breakdown.
     pub fn slips(&self) -> u64 {
-        self.slips.load(Ordering::Relaxed)
+        self.drops().saturating_add(self.duplicates())
     }
 
     pub fn underruns(&self) -> u64 {
         self.underruns.load(Ordering::Relaxed)
     }
 
-    /// Zeroes both counters (Diagnostics' "Reset stats" button) — see
+    /// Zeroes all counters (Diagnostics' "Reset stats" button) — see
     /// `SampleRing::reset_overruns`'s doc comment for why `Relaxed` is fine
     /// here despite racing the RT callback/tick thread.
     pub fn reset_counters(&self) {
-        self.slips.store(0, Ordering::Relaxed);
+        self.drops.store(0, Ordering::Relaxed);
+        self.duplicates.store(0, Ordering::Relaxed);
         self.underruns.store(0, Ordering::Relaxed);
     }
 
@@ -147,10 +174,10 @@ impl OutputRings {
     pub fn push_frame(&self, frame: [f32; 2]) {
         match watermark_action(self.left.len(), self.capacity()) {
             SlipAction::DropOne => {
-                self.slips.fetch_add(1, Ordering::Relaxed);
+                self.drops.fetch_add(1, Ordering::Relaxed);
             }
             SlipAction::DuplicateOne => {
-                self.slips.fetch_add(1, Ordering::Relaxed);
+                self.duplicates.fetch_add(1, Ordering::Relaxed);
                 self.left.push(frame[0]);
                 self.right.push(frame[1]);
                 self.left.push(frame[0]);
@@ -642,7 +669,9 @@ mod tests {
     fn push_frame_duplicates_at_low_watermark_and_counts_slip() {
         let out = OutputRings::new(8);
         out.push_frame([0.3, 0.3]); // occupancy starts at 0 <= low -> duplicate
-        assert_eq!(out.slips(), 1);
+        assert_eq!(out.duplicates(), 1, "must count as a duplicate, not a drop");
+        assert_eq!(out.drops(), 0);
+        assert_eq!(out.slips(), 1, "combined total still reflects it");
         assert_eq!(out.left.len(), 2);
         assert_eq!(out.right.len(), 2);
     }
@@ -657,7 +686,9 @@ mod tests {
             out.right.push(0.0);
         }
         out.push_frame([0.5, 0.5]);
-        assert_eq!(out.slips(), 1);
+        assert_eq!(out.drops(), 1, "must count as a drop, not a duplicate");
+        assert_eq!(out.duplicates(), 0);
+        assert_eq!(out.slips(), 1, "combined total still reflects it");
         assert_eq!(out.left.len(), high, "dropped frame must not grow the ring");
     }
 
@@ -672,13 +703,26 @@ mod tests {
     fn reset_counters_zeroes_both_slips_and_underruns() {
         let out = OutputRings::new(8);
         out.push_frame([0.3, 0.3]); // low-watermark duplicate: counts a slip, pushes 2 frames
-        assert_eq!(out.slips(), 1);
+        assert_eq!(out.duplicates(), 1);
         out.pop_frame(); // one of the two duplicated frames
         out.pop_frame(); // the other
         out.pop_frame(); // ring now empty: counts an underrun
         assert_eq!(out.underruns(), 1);
 
+        // Also exercise the drop side so reset is proven to zero both
+        // directions, not just whichever one happened to fire above.
+        let capacity = out.capacity();
+        let high = (capacity as f32 * HIGH_WATERMARK_PCT) as usize;
+        for _ in 0..high {
+            out.left.push(0.0);
+            out.right.push(0.0);
+        }
+        out.push_frame([0.5, 0.5]);
+        assert_eq!(out.drops(), 1);
+
         out.reset_counters();
+        assert_eq!(out.drops(), 0);
+        assert_eq!(out.duplicates(), 0);
         assert_eq!(out.slips(), 0);
         assert_eq!(out.underruns(), 0);
     }
