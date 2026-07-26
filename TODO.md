@@ -1849,9 +1849,16 @@ consistent; snapshot round-trip; fusion + drift tests).
   `engine_thread.rs`'s `fan_out_refs`/`apply_input_drift_correction`, which
   compute the worst-case occupancy across the *distinct device rings* a tick
   is about to drain (not `refs`, where every unpatched channel shares one
-  `&silent_ring` — walking that instead would multiply-drain it) and apply
-  the same discard to each of them, before `EngineTick::run_with`'s own
-  fixed-size drain runs.
+  `&silent_ring` — walking that instead would multiply-drain it) and remove
+  the same one extra sample from each of them, uniformly, before
+  `EngineTick::run_with`'s own fixed-size drain runs. **Mechanism updated by
+  X.27 (2026-07-25):** that extra sample originally was a bare `ring.pop()`
+  discard, thrown away — X.27 replaced that with Catmull-Rom cubic
+  resampling (`mictrace_engine::resample::resample_drop_one`), so the same
+  one-sample-per-tick removal rate this entry establishes now costs no
+  audio loss; see X.27's own entry for the THD+N/FD measurements. Nothing
+  else in this entry (the latch, the rate, the field-evidence arithmetic
+  below) changed.
 
   The compensator **latches** rather than thresholding: a pass starts at the
   75% high watermark and then keeps correcting until occupancy is back to
@@ -1876,13 +1883,751 @@ consistent; snapshot round-trip; fusion + drift tests).
   - The tick loop's `next_tick = now` deficit forgiveness is *unchanged* — see
     X.23. The compensator drains whatever backlog results regardless of cause,
     so a stall no longer converts into permanent standing latency, but the
-    stall's samples are still discarded rather than caught up.
+    stall's excess samples are still resampled away (X.27) rather than caught
+    up — X.27 made that removal audibly/FD-transparent, but time is still
+    compressed, not recovered, which is the gap X.23 is for.
   - Correction is one sample/tick (200/s). That beats the ~0.8 samples/s of
     observed drift by two orders of magnitude, but a single hard stall dumping
     more than ~2048 samples of backlog at once still reaches the ring's
     ceiling before the compensator can walk it down. Raising the rate trades
     against the gradualness that keeps a correction pass inaudible, so it is
     deliberately not tuned for a case the field evidence doesn't show.)\_
+
+- [x] (2026-07-25) **X.21** Diagnostics: bound `patched_input_xruns`/
+      `patched_input_occupancy_frac` (app.rs) by the engine's active
+      `channel_count`, not just the patch
+      \_(Same field show as X.8: `Patch::ensure_default_mapping` is grow-only
+      and `resize_channels_for_device` resizes the channel grid without
+      touching the patch, so whenever the active channel count *shrinks*
+      (Settings→Audio's Active Input Channels cap lowered, a device swap to
+      fewer inputs, or a show file carrying a larger patch than the current
+      device exposes), the patch retains entries for channels the engine's
+      `for ch in 0..channel_count` fan-out never asks for. Those device rings
+      are never drained, so they overflow continuously — the same "no
+      consumer" situation X.7's unpatched-input filtering already handles,
+      reached through a different path. Undetected, this pinned the
+      occupancy readout at 100% (`fold(0.0, f32::max)`) and inflated the
+      xrun counter to ~7x the physical per-ring ceiling for the session (the
+      same show X.8 cites). Both diagnostics functions now take
+      `channel_count` (threaded from `AudioSession`, the same value passed
+      to `engine_thread::spawn`) and additionally filter out any patch entry
+      whose `channel >= channel_count`. Patch-entry pruning on shrink was
+      considered and deliberately skipped — it would contradict
+      `ensure_default_mapping`'s existing "never resets a patch the operator
+      already hand-edited" invariant, discarding a deliberate mapping across
+      what might be a temporary device swap; the diagnostics bound above is
+      sufficient on its own since it stops the over-reporting without
+      touching persisted state.)\_
+
+- [x] (2026-07-25) **X.22** Diagnostics: input drift-correction counters + "Copy
+      diagnostics" (05 §5.1)
+      \_(Follow-on to X.8. A correction pass removes one sample per 5 ms tick,
+      uniformly across channels — at the time this entry shipped, via a bare
+      discard (X.27, 2026-07-25, replaced that with Catmull-Rom cubic
+      resampling — same counters, same meaning, no audio thrown away
+      anymore; see X.27's entry) — so an operator asking "was the engine
+      re-centring when FD fired?" had nothing to point at, and the ~27s a
+      full-ring recovery takes is exactly the window where an FD false
+      positive would be easiest to misattribute. `InputDriftCompensator`
+      now counts passes, samples removed (per channel — also exactly the
+      latency recovered) and the last pass's size; `engine_thread::DriftStats`
+      publishes those to Diagnostics as plain relaxed atomics, same shape as
+      `TickLoad`, because the tick thread runs at elevated priority
+      (`elevate_to_realtime`) and must not log, allocate or block to report
+      anything. The UI thread does the formatting, and edge-triggers one
+      `tracing` line per completed pass into the log ring.
+
+      `last_pass_end` is stamped on the engine-start sample clock — the one
+      alerts and the timeline share (`transport.rs`) — which is what makes a
+      pass *correlatable* against an alert rather than merely countable; a bare
+      counter would answer "did it happen" but not "was it then". Cleared by
+      Reset stats except `last_pass_end`, which is a timestamp someone may
+      still be working against rather than a running tally.
+
+      Also adds **Copy diagnostics**, since the realistic support path is a
+      tech on site pasting into a message rather than screenshotting a
+      scrolling panel — and a screenshot loses the log lines, which is where
+      the drift-pass history lives.
+
+      Fixes stale text X.8 invalidated: the occupancy readout's help line and
+      `patched_input_occupancy_frac`'s doc comment both still claimed nothing
+      re-centers the input ring and a backlog persists until the stream is
+      restarted.
+
+      **Known limit:** the panel shows only the *most recent* pass. Earlier
+      ones exist solely as log-ring lines, and that ring is 500 entries
+      drop-oldest (`core::diagnostics::RING_CAPACITY`), so on a long show with
+      a chatty log the early passes can age out before anyone clicks Copy
+      diagnostics. A small bounded pass history in `DriftStats` would fix it;
+      not built speculatively, since it's unknown whether more than one pass
+      per show is even typical.
+
+      **Fix (2026-07-25): the log-line edge trigger fired one pass late.**
+      Field evidence from a real 2h run: the panel correctly read "2 passes ·
+      14198 samples discarded, last pass 8438 samples ending 01:20:38.840",
+      but the log ring held only two lines — "0 samples ... at engine clock
+      —" and "5760 samples ... at 00:43:22.285" (5760 + 8438 = 14198, so the
+      *counters* were right and the *log lines* were shifted). Root cause:
+      `passes` increments when a pass *latches* (starts), but
+      `last_pass_samples`/`last_pass_end` are only written when a pass
+      *unlatches* (finishes) — the UI was edge-triggering its log line on
+      `passes` changing, i.e. at the START of the next pass, which reads the
+      PREVIOUS pass's completion fields. The first pass logged 0 samples and
+      the `NO_PASS_YET` em-dash sentinel; a session's final pass never got a
+      line at all, since nothing ever started a next pass to trigger the
+      read. Fixed by adding `DriftStats::completed_passes` — an `AtomicU64`
+      incremented in `record_pass_end`, the same call already made exactly
+      once per completed pass, on the tick it completes — and edge-triggering
+      the UI log on that instead of on `passes` (which keeps its original
+      "passes started" meaning for the panel's in-flight count, unaffected).
+      `DriftStats::reset` now also zeroes `completed_passes`, and
+      `app.rs`'s own `drift_passes_logged` high-water mark resets to 0
+      alongside it — the pre-fix code left that mark untouched across a
+      reset, which (independently of the edge-trigger bug) could silently
+      swallow every pass logged after a reset until the fresh count climbed
+      back past the stale mark. Regression test:
+      `engine_thread::tests::drift_stats_edge_triggers_one_line_per_completed_pass_with_real_data`
+      drives two full latch/unlatch cycles and asserts the log sequence a UI
+      would produce — one line per completed pass, the first pass reporting
+      its real sample count rather than 0/the sentinel, and a completed pass
+      reported without waiting for a next one to start.)\_
+
+- [x] (2026-07-25) **X.24** Diagnostics: split the output clock-slip counter
+      by direction (05 §5.1)
+      \_(The same 2h field run behind X.22 also showed 14658 output clock
+      slips (~2.04/s, ~42ppm) — plausible ordinary two-crystal drift on its
+      own, but the combined `OutputRings::slips` counter couldn't say which
+      *direction*: the ring backing up (`SlipAction::DropOne`, the device
+      draining slower than fed, or the input device running fast) and the
+      ring running dry (`SlipAction::DuplicateOne`, the opposite) are two
+      different root causes that happened to share one counter. Split into
+      `OutputRings::drops`/`duplicates`, each its own relaxed `AtomicU64`
+      exactly like the counter they replace; `slips()` survives as
+      `drops + duplicates` so its two call sites (the panel's headline
+      figure, `reset_diagnostics_counters`) needed no restructuring, just
+      that one method's body. `reset_counters` clears both. Diagnostics now
+      reads `Output clock slips: 14658 (drop 14655 / dup 3)   underruns: 351`
+      instead of a bare total, in both the panel and Copy diagnostics.)\_
+
+- [x] (2026-07-25) **X.25** Diagnostics: tick-load peak, average, approximate
+      percentiles, and exact over-budget count (05 §5.1)
+      \_(`TickLoad` used to store only the last tick's duration — one
+      instantaneous sample. The same field run behind X.22/X.24 had 5304
+      input xruns with the tick thread reading 1% load the whole time, and
+      the input ring had peaked at 97% occupancy: whatever caused that
+      backlog was invisible in a single-sample readout, because a transient
+      stall self-heals (the next tick reads normal again) long before anyone
+      is watching. A plain mean has the same blind spot at scale, just
+      dressed up: over a 2h show at 5ms ticks (~1.44M ticks), a handful of
+      multi-ms stalls dilute to an unreadable ~1% average forever — the
+      average genuinely is what the tick thread mostly does, it just can't
+      *also* say "and there were rare bad ones." So this adds four things
+      side by side, not just an average:
+
+      - **Peak** (`fetch_max` in `record`) — the single highest tick,
+        deliberately NOT cold-start-adjusted. The very first tick after
+        stream start (device negotiation, warmup) is unrepresentative, but
+        with percentiles alongside it one outlier sample can't move p99/p99.9
+        (one entry out of ~1.44M), so `peak` stays exactly what its name
+        says and an operator seeing `peak ≫ p99.9` gets the "that was a
+        one-off" signal directly, rather than it being silently discarded by
+        a special case.
+      - **Average** — `sum_ns`/`tick_count` as two relaxed `AtomicU64`s,
+        divided on read (never in `record`, which stays a single
+        `fetch_add` on the tick thread). u64 nanosecond overflow isn't a
+        practical concern (documented at the accumulator's definition): even
+        a pathological 20h show averaging 100ms/tick sums to ~1.4e15ns,
+        nowhere near u64::MAX.
+      - **Approximate p50/p99/p99.9** — a fixed-size, statically-sized
+        log-scale (HDR-histogram-style) bucket histogram: 27 octaves (2^27ns
+        ≈ 134ms covers anything worth distinguishing) × 4 linear sub-buckets
+        each, 108 `AtomicU64`s total, no allocation, no growth, ever.
+        `record` does one `fetch_add` on the bucket a tick's duration maps
+        to via `u64::leading_zeros` (branch-free); reads walk the buckets
+        (O(108), only from the ~4Hz UI refresh, never the tick thread)
+        accumulating counts until the target fraction is crossed and report
+        that bucket's UPPER bound, so a percentile reading can only ever
+        *overstate* latency, never understate it. Worst-case relative error
+        is `1/SUBBUCKETS` (25% at 4) — labelled "percentages approximate" in
+        both the panel and Copy diagnostics, never presented as precise.
+        Durations at or beyond the top octave clamp into the last bucket
+        rather than indexing out of bounds (same "no panics on an RT-adjacent
+        path" discipline `mictrace-engine` enforces via clippy, applied here
+        even though this is `mictrace-server`, because `record` runs on the
+        tick thread).
+      - **Exact ticks-over-budget count** — a plain relaxed `AtomicU64`,
+        incremented in `record` by a direct `elapsed > TICK_INTERVAL`
+        compare, deliberately never derived from the histogram (whose bucket
+        boundaries don't land on exactly 5ms, so a derived count would only
+        be approximate) — this is the headline actionable number and has to
+        be exact. A tick landing exactly on the budget does not count as
+        over it (the budget is a ceiling the tick is allowed to reach, not a
+        floor it must stay strictly under). Presented as a rate, not a bare
+        integer: `Ticks over budget: 347 / 1443210 (0.024%)`.
+
+      All of it resets with the existing "Reset stats" button, same as every
+      other Diagnostics counter. Panel gained two new lines under the
+      existing instantaneous "Tick load: N%" readout rather than cramming
+      onto it:
+      ```
+      Tick load: 1% (0.03 ms / 5 ms budget)
+        avg 0.03 ms · p50 0.04 ms · p99 0.10 ms · p99.9 2.40 ms · peak 8.10 ms  (percentiles approximate)
+        Ticks over budget: 347 / 1443210 (0.024%)
+      ```
+      and both lines are in Copy diagnostics too. Unit tests feed a known
+      990-fast/10-slow-tick distribution and assert the reported percentiles
+      land in the expected buckets (p50 among the fast ticks, p99.9 surfacing
+      the rare 8ms stall a mean alone hides), assert clamping of an absurd
+      duration, assert the over-budget count against a hand-counted
+      expectation straddling `TICK_INTERVAL` exactly, and assert reset zeroes
+      every field including the histogram.)\_
+
+- [x] (2026-07-25) **X.26** Measure the audible/detection cost of X.8's
+      hard-splice correction, and settle whether it false-positives FD
+      \_(X.8/X.22 quantified the correction *mechanism* (latch dynamics, one
+      sample/tick, ~27s to walk a full ring) but never its audible cost: every
+      tick a pass is active, `apply_input_drift_correction` does a bare
+      `ring.pop()` to discard one extra sample, then the tick's fixed
+      240-sample drain runs — one sample hard-spliced out of every 241
+      (48000/241 = 199.2 deletions/s), with no interpolation or crossfade,
+      reaching meters/replay/FD/monitor. Two things landed to close that gap:
+
+      **THD+N baseline** (`mictrace-server::engine_thread::tests::thdn`, named
+      `input_drift_hard_splice_thdn_matches_committed_baseline` at the time —
+      renamed to `input_drift_resample_thdn_matches_committed_baseline` by
+      X.27, which also updated its column B numbers; see X.27's entry),
+      ported from a standalone scratchpad harness (hand-rolled radix-2 FFT +
+      4-term Blackman-Harris window, no FFT crate dependency) into a real
+      regression
+      test, with the hard-splice path (column B below) driven through the
+      *actual* `SampleRing` + `InputDriftCompensator` +
+      `apply_input_drift_correction`, not a hand re-simulation of the
+      deletion pattern — primes a real ring above the high watermark and
+      replenishes exactly what each tick consumes, so the correction pass
+      never finishes for the length of the measurement (matching the
+      scratchpad's "always correcting" model). Measured, reproduced exactly
+      (±0.1 dB) by the ported test:
+
+      ```
+          tone        A ref     B delete     C linear     D cubic
+          100Hz      -107.8dB      -50.8dB     -100.3dB    -101.6dB
+          440Hz      -102.3dB      -35.9dB      -78.1dB     -92.0dB
+         1000Hz       -92.8dB      -28.5dB      -63.9dB     -89.0dB
+         2000Hz       -92.8dB      -22.4dB      -51.8dB     -73.5dB
+         4000Hz       -92.8dB      -16.4dB      -39.5dB     -55.0dB
+         8000Hz       -92.8dB      -10.2dB      -26.7dB     -35.5dB
+      ```
+      A = uncorrected control (this measurement's own numerical floor). B =
+      ships today. C/D remove the identical sample count via linear /
+      Catmull-Rom cubic interpolation at the same 241/240 ratio — no such
+      ASRC exists in this codebase, so C/D stay pure hand-computed reference
+      numbers, included only to show what interpolation would buy (35-60 dB
+      better than B). -28.5 dB at 1 kHz is ~3.8% THD+N (residual/fundamental
+      RMS ratio) — "hi-fi" gear is typically <0.01%. The artifact is NOT
+      harmonic distortion; it's inharmonic sidebands at ±199 Hz (the deletion
+      rate) around the fundamental, ~-33 dB down at 1 kHz — buzzy/gritty
+      rather than "warm", and not masked by the fundamental the way harmonic
+      overtones are. Notching the FFT's actual peak bin (not the nominal
+      frequency) is load-bearing: every one of B/C/D shifts pitch ~7.2 cents
+      (241-in/240-out is a duration stretch), so notching nominal would leave
+      the shifted tone in the residual and wildly overstate distortion —
+      likewise Blackman-Harris (-92 dB sidelobes) over Hann (~-70 dB, close
+      enough to some of these artifacts to be mistaken for them).
+
+      **FD false-positive experiment**
+      (`mictrace-engine/tests/input_drift_fd_false_positive.rs`), reusing the
+      real detector via `mine.rs`'s `mine_channel` harness (same
+      `FdChannel`/`FdFusion` pipeline the live tick path runs), driven at the
+      real shipped `FD_ALERT_THRESHOLD` (60.0) — **testing the hypothesis
+      that a hard splice, being an impulsive broadband transient, reads as
+      ~199 synthetic crackles/s and false-positives FD.**
+
+      **Finding: it does not, at any tested signal, with real headroom to
+      spare.** Peak fused score while spliced throughout a 2s signal: 1 kHz
+      tone 15.1, 4 kHz tone 0.7, 7-tone speech-like broadband 16.8 (clean
+      controls: 0.5, 0.6, 2.6) — all far under the 60 threshold. A realistic
+      partial pass (clean lead + spliced middle third + clean tail, modeling
+      a pass starting/stopping mid-stream rather than spanning the whole
+      signal) scores 14.1, no different in kind. Forcing candidate formation
+      with a low probe threshold (2.0, the same value `mine.rs`'s own tests
+      use for this purpose) confirms the mechanism matches the hypothesis
+      exactly — `dominant_feature` is `ClickRate` — it just doesn't have the
+      *weight* to matter: `click_rate`'s fusion weight is 0.15, and it
+      saturates (the splice's ~200 clicks/s blows past
+      `FUSION_CLICK_RATE_FULL_SCORE_HZ`'s 15 Hz ceiling immediately), capping
+      its contribution at 0.15×100 = 15 points — matching the measured 1 kHz/
+      speech-like scores almost exactly. `click_low`/`rattle` (the other two
+      members of the same click family, weight 0.10 each) don't co-fire
+      enough on these signals to close a 45-point gap to threshold. The 4 kHz
+      case barely moves at all (0.6→0.7): at higher frequencies the block's
+      own 2nd-order-difference MAD is already large from the signal's own
+      curvature, so a single-sample discontinuity is proportionally less of
+      an outlier against it — the splice is *most* dangerous on smooth
+      low/mid content, not high-frequency content, the opposite of a naive
+      "HF artifact" intuition.
+
+      **What this means for prioritization**: X.8's hard splice is a real,
+      measured, ~3.8%-THD+N-at-1kHz audible defect (the THD+N baseline above
+      is reason enough on its own to eventually replace it with
+      interpolation), but it is *not* currently an FD false-positive risk —
+      `mine.rs`'s own `MineReport` doc comment's general observation ("no
+      single isolated fault mechanism can cross \[60\] alone" at the shipped
+      weights) turns out to hold specifically for this mechanism too, with
+      real margin (15/60, not a near-miss). Replacing the splice with
+      interpolation is motivated by audible quality, not by an FD
+      false-positive emergency — this finding is the evidence base that
+      re-prioritizes it as "should fix" rather than "must fix now", and the
+      committed THD+N baseline above is what that future work has to
+      beat.)\_
+
+- [x] (2026-07-25) **X.27** Replace X.8's hard sample-splice with Catmull-Rom
+      cubic interpolation
+      \_(X.26 put committed numbers on the hard splice's cost — -28.5 dB
+      THD+N at 1 kHz (~3.8% distortion, audibly "buzzy") and a clean
+      channel's fused FD score pushed from 0.5 to 15.1 (25% of the 60.0
+      alert budget) purely from `click_rate` saturating against the
+      splice's ~199 clicks/s — and concluded the fix was "should fix", not
+      an emergency, since FD fusion's weighted sum meant that 15 points was
+      additive with, not a substitute for, a genuine developing fault. This
+      entry is that fix landing, with the same measurement harness re-run
+      to prove it.
+
+      **What changed.** `apply_input_drift_correction` still pops exactly
+      one extra sample per correcting tick, per ring, same latch/rate as
+      X.8 (unchanged) — but instead of throwing that sample away, it hands
+      it to a new per-channel `pending_lead: Vec<Option<f32>>`, keyed by
+      channel via `fan_out_refs`'s new third output (`channel_device_index`
+      — a per-channel device-ring index, since the correction decision has
+      to travel from device-ring space, where the compensator judges
+      occupancy, to channel space, where `EngineTick::run_with` drains).
+      `run_with` gained an `extra_lead: &[Option<f32>]` parameter: when
+      `extra_lead[ch]` is `Some(sample)`, that channel prepends `sample` to
+      its normal `block_len` drain (making `block_len + 1` raw samples) and
+      resamples down to `block_len` via the new
+      `mictrace_engine::resample::resample_drop_one` (Catmull-Rom cubic,
+      pure arithmetic over slices, no allocation) instead of the plain
+      `pop_into`. Every non-correcting channel — the overwhelming majority
+      of ticks — takes the exact old code path unchanged. The resampler
+      lives in its own new module, not in `ring.rs`, deliberately: `ring.rs`
+      is the one file in this workspace requiring both `make miri` and the
+      opt-in loom suite before any change (AGENTS.md), because of its
+      hand-rolled lock-free SPSC atomics, and the resampler touches none of
+      that — it's pure slice arithmetic, so it doesn't need to inherit
+      those two gates. `ring.rs` itself only got doc-comment wording fixes
+      (no logic touched), so neither gate was re-run for this change.
+
+      **Grid choice mattered more than expected.** The output grid is
+      `pos(j) = j * in_.len() / out.len()` — matching X.26's hand-computed
+      `asrc` reference model's ratio exactly. An earlier version used an
+      endpoint-normalized grid (`j * (in_.len()-1) / (out.len()-1)`,
+      reasoning that pinning both ends to exact raw samples meant zero
+      cross-tick state was needed) that measured 5-14 dB worse than the
+      reference at every tested frequency — a real, measured gap, not
+      noise, and proof the grid choice isn't a rounding detail. Matching
+      the reference grid closed it to ~0.5 dB at every frequency, at the
+      cost of the last output sample per call no longer landing on an exact
+      raw sample (its `p3` control point is bounds-clamped instead, since
+      that sample would need one raw sample this tick hasn't drained yet —
+      a deliberate, small, single-sample-per-block approximation documented
+      in `resample_drop_one`'s own doc comment).
+
+      **Measured (THD+N, `mictrace-server::engine_thread::tests::thdn::
+      input_drift_resample_thdn_matches_committed_baseline`, driven through
+      the real `SampleRing` + `InputDriftCompensator` +
+      `apply_input_drift_correction` + `EngineTick::run_with` chain, not a
+      re-simulation):**
+      ```
+          tone       A ref      B (was: splice)         C linear    D cubic
+         100Hz    -107.8dB   -101.4dB (was  -50.8, +50.6dB)  -100.3dB  -101.6dB
+         440Hz    -102.3dB    -91.6dB (was  -35.9, +55.7dB)   -78.1dB   -92.0dB
+        1000Hz     -92.8dB    -87.9dB (was  -28.5, +59.4dB)   -63.9dB   -89.0dB
+        2000Hz     -92.8dB    -73.4dB (was  -22.4, +51.0dB)   -51.8dB   -73.5dB
+        4000Hz     -92.8dB    -55.0dB (was  -16.4, +38.6dB)   -39.5dB   -55.0dB
+        8000Hz     -92.8dB    -35.5dB (was  -10.2, +25.3dB)   -26.7dB   -35.5dB
+      ```
+      Column B now lands within ~0.5 dB of the hand-computed cubic
+      reference (D) at every frequency, and 25-59 dB better than the old
+      splice — the delta is the proof. The 1 kHz spur that used to sit
+      -33 dB relative to the fundamental (audible, "buzzy") now sits below
+      -60 dB, still at the same ~199 Hz offset (same correction cadence, so
+      the same location, just far quieter — a smooth interpolation error
+      each block instead of a discontinuity).
+
+      **Measured (FD, `mictrace-engine/tests/input_drift_fd_false_positive.rs`,
+      re-run against the real `resample_drop_one`, not the splice):**
+      the finding is *stronger* than X.26's "stays under threshold with
+      margin" — resampling makes the correction FD-**invisible**, not just
+      FD-safe. Peak fused score on a corrected 1 kHz tone: 0.5, identical
+      (to measurement precision) to the clean control's own 0.5 — versus
+      15.1 for the old splice. 4 kHz: 0.6 vs clean 0.6 (was 0.7). Speech-like
+      broadband: 2.6 vs clean 2.6 (was 16.8). Even a probe threshold of 2.0
+      (well above every one of these) forms zero candidates on the
+      corrected 1 kHz tone — there is no click-family outlier left to name,
+      where the splice had a clean, measurable one. The partial-pass case
+      (a realistic mid-show correction) moves from clean 0.5 to 0.8 — still
+      negligible. This removes the FD-alert-budget concern X.26 flagged
+      (the splice's 15-point additive contribution to a marginal-fault
+      channel's fused score) rather than just shrinking it.
+
+      **Also fixed:** the "discards real captured audio" wording this
+      entry made stale, wherever it appeared — `InputDriftCompensator`'s
+      and `DriftStats`' doc comments (`ring.rs`, `engine_thread.rs`), the
+      Diagnostics panel's drift-correction detail line and its "Copy
+      diagnostics" text (`app.rs`), and X.8's own entry above (mechanism
+      description only — its latch/rate/field-evidence content is
+      untouched, since none of that changed). The counters
+      (`samples_discarded`, `passes`, `last_pass_samples`,
+      `completed_passes`) keep their exact names and numeric meaning
+      (samples removed = latency recovered) — only what the removal
+      *means* changed, from data loss to a resample.
+
+      **Verification:** `cargo fmt --all -- --check`,
+      `cargo clippy --workspace --all-targets -- -D warnings`,
+      `cargo test --workspace` (all green — see individual test names
+      above plus new unit coverage in `resample.rs` for ramp-exactness,
+      no-DC-offset, output length, and structural allocation-freedom, and
+      new `tick.rs`/`no_alloc.rs` coverage for the `extra_lead` drain path)
+      and `cargo bench -p mictrace-engine --bench tick` (128-channel tick
+      stays inside the CI CPU-budget gate; see the PR/commit this entry
+      lands with for the exact number against `benches/baseline_ns.txt`).)\_
+
+- [x] (2026-07-25) **X.28** Diagnostics: anchor the panel/Copy-diagnostics dump
+      with session and app uptime (05 §5.1)
+      \_(A field diagnostics dump (a 6h app run containing a ~2h show) had
+      `App RAM (RSS): 474.7 MB` — an app-lifetime figure — sitting directly
+      above `Input xruns: 5304`, `Output clock slips: 14658`, drift-pass
+      counters and tick-load stats — all session-lifetime figures — with no
+      duration given for *either* span, and the two spans differ (6h vs
+      ~2h). Every rate anyone might compute from that dump (xruns/sec, ppm
+      drift, percent-over-budget) was unrecoverable guesswork unless two
+      loggable events happened to be far enough apart to difference — which
+      is exactly how the drift rate in that dump *was* recovered (differencing
+      two drift-pass end timestamps), and would not have been recoverable had
+      only one pass occurred.
+
+      **Fix:** two new readouts, in both the Diagnostics panel and "Copy
+      diagnostics" text, explicitly labelled so a reader can tell at a
+      glance which counters each anchors:
+      - **Audio session uptime** — `AudioSession::engine_clock.samples() /
+        sample_rate`, rendered via the same `format_engine_clock` pass-end
+        timestamps already use, so it's directly comparable to them.
+        `EngineClock` already existed (`engine_thread.rs`, returned from
+        `spawn`) and required no new tick-thread work — just a new
+        `AudioSession::engine_clock` field and a read in
+        `refresh_diagnostics_stats`, RT-safe (a single relaxed atomic load,
+        off the tick thread). Labelled "(session lifetime)", printed as the
+        first line under the session-scoped counters.
+      - **App uptime** — `MictraceApp::process_start: Instant`, set once at
+        construction, read via `.elapsed()` on the UI thread (never on the
+        tick thread). Shown next to `App RAM (RSS)`, labelled
+        "(process lifetime)", so the two are visually paired as the same
+        denominator — and shown even with no audio session running, same
+        convention as `App RAM (RSS)` itself.
+
+      New `format_duration_hms` (whole-seconds `HH:MM:SS`, no millisecond
+      precision — that's for `format_engine_clock`'s sample-accurate
+      alert-correlation use, not a process-lifetime readout). Tests cover
+      both lines appearing in `diagnostics_report`'s output, in both the
+      audio-running and no-session cases.)\_
+
+- [ ] **X.29** Field-run analysis backlog: tick-thread stall hypothesis,
+      output underruns, FD-budget interaction, and soak-methodology notes
+      \_(Open findings from analyzing the same 2h field dump behind X.21/
+      X.22/X.24/X.25/X.26/X.27 and a follow-up dev-machine soak, recorded
+      here so they're trackable rather than living only in chat. None of
+      this is built; this entry is the evidence base for prioritizing what
+      comes next, not a design doc for it.
+
+      **(a) Tick-thread stall source is unidentified, and is the prime
+      suspect for the dump's 5304 input xruns.** Tick load read 1% (0.03ms
+      of the 5ms budget) throughout, yet input-ring occupancy peaked at
+      97% — the tick's own work is fast, so something is *blocking* the
+      thread, not slowing its processing. Arithmetic: the ring is 8192
+      samples; sitting at the 75% high watermark leaves only 2048 samples
+      (~43ms) of headroom, so a stall anywhere near 43ms overflows it.
+      Hypothesis, not an established finding: the tick thread acquires at
+      least six `std::sync::Mutex`es per tick shared with the UI thread
+      (`LatestMeters`, `LatestFd`, `LatestWaveforms`, `LatestTimeline`,
+      `SharedPatch`, `SharedSelection` in `engine_thread.rs`).
+      `std::sync::Mutex` has no priority inheritance on macOS, so a
+      normal-priority UI thread preempted *inside* one of those critical
+      sections stalls the elevated-priority tick thread until the
+      scheduler next runs it — textbook priority inversion, independent of
+      how short the critical section itself is; at ~1200 acquisitions/sec
+      there are ~8.6M chances over a long show. AGENTS.md's "no locks on
+      the audio callback" rule is scoped to the `cpal` callback specifically
+      — the tick thread is a separate thread and isn't covered by it, so
+      this is an unexamined assumption, not a violated rule. X.25's p99/
+      p99.9 tick-load percentiles and exact over-budget count are the
+      instrument that will confirm or kill this hypothesis on the next
+      soak (see (h) below for the exact read-out procedure).
+
+      **(b) Output underruns (351 in the same dump) have no owner.** An
+      underrun means the output ring ran dry — audible dropouts on the
+      monitor bus. X.23's own entry explicitly rules out pushing catch-up
+      blocks to the output ring (correctly, for the reasons given there),
+      so X.23 landing will not fix these, and the existing low-watermark
+      duplication already failed to prevent them. This needs its own
+      answer — a deeper output ring, more pre-buffer, or fixing the stall
+      source in (a) — and nothing currently addresses it.
+
+      **(c) FD alert-budget consumption by the (pre-X.27) correction
+      artifact — X.26's own finding, with a gap.** The hard splice drove a
+      clean channel's fused score from 0.5 to 15.1 (25% of the 60.0 alert
+      budget) via `FUSION_WEIGHT_CLICK_RATE` (0.15) saturating against
+      `FUSION_CLICK_RATE_FULL_SCORE_HZ` (15 Hz) at the splice's ~199
+      clicks/s. Because FD fusion is a weighted *sum*, that 15 points was
+      additive with a genuine developing fault: a channel already at 48
+      from a real fault would reach ~63 during a splice pass and alert
+      where it otherwise wouldn't. X.26's experiment tested clean-vs-spliced
+      in isolation and never tested splice-plus-marginal-fault, the case
+      that actually bites — that gap was never closed before X.27 replaced
+      the splice mechanism (which measured as FD-invisible, not just
+      FD-safe — see X.27's own entry). Also on record: `fd.rs:20` states
+      the fusion weights are uncalibrated placeholders pending spec/08
+      §8.8, so the 0.15 that made this tolerable could change independent
+      of anything in this backlog.
+
+      **(d) Consider gating FD across known-corrupt windows.** The engine
+      already knows when it dropped samples (xrun counters) and when a
+      correction pass is active (`DriftStats::is_correcting`). Suppressing
+      or flagging FD output over those spans would protect FD precision
+      directly, rather than relying on the correction mechanism itself
+      staying quiet (as X.27's resample now does, empirically, but a
+      future correction mechanism or a genuine xrun burst could still
+      produce a real transient). X.22's `last_pass_end` timestamp is the
+      manual, after-the-fact version of this correlation; automating it is
+      strictly better. Not built — recorded as an open design option.
+
+      **(e) Sequencing decision, recorded so future readers know why the
+      order is what it is.** X.27 (interpolation) landed before continuous
+      PI-controlled correction or X.23 (catch-up) because it's both
+      self-contained *and* the mechanism prerequisite for either: continuous
+      correction is ASRC with a continuously-varying ratio, which is
+      interpolation — building a continuous controller against a bare
+      `pop()` would mean rewriting it once interpolation eventually landed
+      anyway. Continuous correction and X.23 catch-up are deliberately
+      deferred until after another instrumented soak: X.25's percentile/
+      over-budget counters will reveal whether the stalls behind (a) are
+      ~8ms (in which case a lower-occupancy setpoint restores burst
+      headroom and likely resolves most of the xruns on its own) or ~150ms
+      (in which case neither a setpoint change nor X.23 helps, and the real
+      work is the lock coupling in (a)). Building either before that data
+      exists risks building against the wrong model of the problem.
+
+      **(f) Correction to the xrun magnitude — recorded because an earlier
+      pass at this analysis stated it wrong and it shouldn't be repeated.**
+      `SampleRing::overruns` increments once per *sample* overwritten
+      (`ring.rs`'s `push`), and `patched_input_xruns` sums that across every
+      patched ring. So the dump's "5304 input xruns" is ~5304 samples
+      summed across all patched rings — on the order of 0.11s of audio
+      total over a 2h session. That is substantially *less* audio than the
+      drift correction itself removed in the same dump (14198 samples per
+      channel, X.22's own field numbers) — the xruns are not "the bigger
+      audio-integrity problem" relative to the correction; the correction
+      volume dominates. (X.27 makes that correction volume's audible/FD
+      cost negligible regardless — see X.27's entry — so this is purely a
+      bookkeeping correction, not a new concern.)
+
+      **(g) What the xrun counter is actually good for: a signature, not a
+      volume.** It only increments when a ring is completely full and the
+      producer writes anyway, so any nonzero value is proof the ring
+      repeatedly hit 100% — even though the *sample count* it reports is
+      small (see (f)). Also worth noting: the panel's peak-occupancy figure
+      samples at `DIAGNOSTICS_REFRESH_INTERVAL` (250ms) and therefore
+      under-reads short excursions — a displayed peak of 97% is fully
+      compatible with repeated brief 100% excursions the sampling missed.
+      Each overflow is a *contiguous* skip (unlike a one-sample splice or a
+      one-sample resample), a much larger single discontinuity, which is
+      why it matters for FD even at a small total sample count.
+
+      **(h) The decision procedure for the next soak.** Two competing
+      explanations for input-ring overflow, and X.25's counters
+      discriminate between them:
+      - *Consumer stall* (tick thread blocked — (a)'s priority-inversion
+        hypothesis): predicts elevated p99/p99.9 tick load **and** a
+        nonzero over-budget count.
+      - *Producer burst* (input callback delivering irregularly): predicts
+        p99.9 tick load stays flat and over-budget stays at **zero** while
+        xruns still climb.
+      Recorded explicitly because it's what decides whether the deferred
+      work in (e) is worth building at all. On an idle machine, producer
+      burst is currently the stronger candidate (see (i)).
+
+      **(i) The two soak rigs used so far are not equivalent — don't tune
+      against the wrong one.** An Audition-through-a-virtual-device rig on
+      an idle Mac measured ~51ppm input drift, ~42ppm output drift and 351
+      output underruns over 2h. A real-hardware/Dante VSC run (6h app / 2h
+      show — the dump behind X.21/X.22/X.24/X.25/X.26) measured ~9ppm
+      output drift and **zero** underruns. A virtual device has no crystal
+      of its own — its rate is whatever the feeding application's playback
+      clock does — so neither its drift nor its delivery jitter resembles
+      real hardware. X.8 was calibrated against the real 3h/38-channel
+      show, not the virtual-device rig. Instrumented soaks should run on
+      production-class hardware; running both rigs and diffing them is
+      itself diagnostic (it's what surfaced this gap).
+
+      **(j) The steady-state drift model is validated; bursts are the open
+      question.** Input-side drift was derived two independent ways from
+      the same 2h dump and agreed: (1) inter-pass gap — 5424 samples of
+      climb over 2194s = 2.47 samples/s; (2) time-to-first-pass from an
+      empty ring — predicted 6144/2.47 = 2488s versus observed 2573s,
+      agreeing within 3.4%. Constant-offset drift plus the 75% latch
+      describes the input side well. Recorded so it's clear the remaining
+      risk in this backlog is burst/stall behavior (a, g, h), not the drift
+      model X.8 already handles.
+
+      **(k) Pre-0.1.0 diagnostics dumps are untrustworthy — recorded so
+      nobody re-analyzes one.** Dumps from before X.21 (commit 5dfc70e)
+      summed input xruns and occupancy across *unpatched* device rings,
+      which sit permanently full by design because nothing drains them. A
+      6h field dump from 0.0.4 read `Input xruns: 135391181155` and
+      `occupancy 100% (peak 100%)`; that number decodes exactly as
+      48000 Hz × 128 rings × 22035s — one overrun per sample on ~128
+      permanently-full spare inputs for the whole session. It's an
+      instrumentation artifact, already fixed by X.21, and says nothing
+      about actual audio health.)\_
+
+- [ ] **X.30** Input drift: correct continuously (PI-controlled ASRC) instead
+      of bang-bang at the high watermark
+      \_(Follow-on to X.8 and X.27. **Deferred until after an instrumented
+      soak** — X.29(h) is the decision procedure, and whether this is worth
+      building depends on which of producer-burst or consumer-stall that soak
+      confirms.
+
+      **The physics is fixed; only the distribution is a choice.** The total
+      number of samples that must be removed is set by the clock ratio, not by
+      policy. Measured on the Audition/virtual-device rig: 2.47 samples/s
+      (~51 ppm), derived two independent ways agreeing within 3.4% — see
+      X.29(j). Note the rate is rig-dependent: a real-hardware Dante run
+      measured ~9 ppm on the output side, roughly 5x lower (X.29(i)). That
+      spread is itself the argument for a controller that *estimates* the
+      ratio rather than any fixed correction rate.
+
+      **What bang-bang does with it.** X.8 waits until occupancy reaches the
+      75% watermark, then removes samples at 199.2/s (one per 5 ms tick) until
+      the ring is back to `INPUT_DRIFT_TARGET_BLOCKS`. Same total samples,
+      concentrated ~80x, in passes of ~30-42 s firing roughly every 37
+      minutes. Standing latency sawtooths between ~15 ms (3 blocks) and
+      ~128 ms (75% of an 8192-sample ring).
+
+      **What continuous control does instead.** Estimate the clock ratio
+      continuously — PI controller on occupancy, or regression of occupancy
+      against time — and hold a low setpoint, removing samples at whatever
+      rate the drift actually is (~2.5/s here). Not novel: PI-controlled ASRC
+      is what Dante and CoreAudio aggregate devices already do.
+
+      **The artifact argument is spent — X.27 already collected it.** Before
+      X.27 the headline benefit was dropping the artifact rate from 199/s to
+      ~2.5/s, moving the inharmonic sidebands from ±199 Hz (a rough buzz) to
+      ±2.5 Hz (imperceptible slow pitch drift). X.27's Catmull-Rom resampling
+      reached the measurement floor *at* 199/s and measured FD-invisible, so
+      there is no remaining audible artifact for a lower rate to improve. Do
+      not justify this task on audio quality; it will not produce an audible
+      difference. The real remaining value, in order:
+
+      1. *Latency* — standing latency holds at the setpoint instead of
+         sawtoothing 15 ms <-> 128 ms, so everything downstream (meters,
+         replay, FD, and LTC once it lands) stops reading a backlog that
+         varies 8x over an hour. This is the clean, unambiguous win.
+      2. *Burst headroom* — a ring parked at the setpoint has ~155 ms of
+         slack versus ~43 ms sitting at the 75% watermark, a 3.6x improvement
+         in tolerance to a producer burst or a tick-thread stall. If the soak
+         confirms producer burst as the xrun cause (X.29(a), X.29(h)), this
+         becomes the main mitigation available, since X.23 catch-up addresses
+         consumer stalls and does nothing for producer-side bursts.
+      3. *Ring sizing becomes an independent knob* — today the watermark
+         scales with capacity, so growing the ring to absorb bursts also
+         grows standing latency. Under setpoint control the two decouple.
+
+      **Build on X.27's mechanism, not beside it.** ASRC *is* interpolation
+      with a continuously varying ratio, so this should extend
+      `resample.rs`/`extra_lead` rather than introduce a second correction
+      path.
+
+      **Preserve the cross-channel constraint.** As with X.8, one correction
+      decision per tick applied uniformly to every drained ring — never a
+      per-ring controller. Up to 128 channels each running their own loop
+      would drift out of phase, and cross-channel alignment is load-bearing
+      for LTC/FD. The controller's state is per-tick-thread, not per-ring.)\_
+
+- [ ] **X.23** Tick-loop scheduling deficit: catch up missed ticks instead of
+      forgiving them
+      \_(Split out of X.8, which fixed the *consequence* but not this. When a
+      tick overruns its deadline `engine_thread.rs`'s loop does `next_tick =
+      now`, discarding however much schedule it fell behind by, so ticks that
+      should have run are never made up and the samples they would have
+      drained stay in the ring. X.8's compensator now walks that backlog back
+      down, so it no longer becomes permanent latency — but it gets there by
+      removing those samples (originally a bare `ring.pop()` discard; X.27
+      replaced that with Catmull-Rom cubic resampling — see X.27's entry),
+      compressing that much wall-clock time out of what reaches
+      meters/replay/FD rather than catching it up.
+
+      **Three paths, updated after X.27.** Worth being precise about,
+      because an earlier revision of this entry claimed the recorded audio
+      "has a gap either way," which was only ever true of the pre-X.27
+      discard path, and isn't true of either path as they now stand:
+
+      - *Forgive* (today): nothing is lost. Every sample is still popped,
+        metered, appended and FD'd — just permanently late. The cost is
+        standing latency, not a hole in the recording.
+      - *Remove-via-resample* (X.8's compensator, ≥75% watermark, X.27's
+        mechanism): no longer a hole — every sample is still accounted for
+        via `resample_drop_one`'s interpolation, just compressed rather than
+        dropped (measured audibly/FD-transparent at typical program
+        material, X.27's own entry) — but it is still lossy in the strict
+        sense that the ring's original sample count doesn't survive; time,
+        not data, is what gets compressed away.
+      - *Catch up* (this task): nothing is lost or compressed, **and** the
+        latency closes.
+
+      So catch-up is what stops the loss rather than causing it; the risk to
+      design around is CPU burst, not dropped capture.
+
+      **Do not push catch-up blocks to the output ring.** The tick loop's
+      `output.push_frame` loop is the one place where extra blocks per tick
+      *would* cost audio: the output device drains at a fixed hardware rate,
+      so pushing N blocks per tick walks occupancy up to
+      `capture::HIGH_WATERMARK_PCT` and `SlipAction::DropOne` discards the
+      incoming frame outright. It would also be wrong on its own terms —
+      `OutputRings`' low-watermark duplication has already covered the stall
+      (see `elevate_to_realtime`'s doc comment), so replaying the backlog into
+      it re-sends audio the monitor already substituted for *and* pushes the
+      live monitor further behind. The monitor bus wants the live edge;
+      replay/FD/meters want every sample. Splitting those two removes this
+      risk entirely.
+
+      **Everything downstream of the drain is already block-clocked**, which
+      is what makes a catch-up loop tractable at all: `dt_s` is
+      `block_len / sample_rate`, not wall clock, so `FdFusion::process`
+      integrates correctly across N blocks; `live_edge` advances per block, so
+      catch-up genuinely closes the skew instead of hiding it; decimators are
+      block-driven. The 30 Hz `next_meter_emit` gate *is* wall-clocked, so
+      extra blocks simply won't publish meters — correct, that's a display
+      rate.
+
+      **Budget arithmetic.** One block at 128 channels is ~25% of the 5ms tick
+      (the bench-compare ceiling), so two blocks ≈ 50%, three ≈ 75% — the cap
+      likely wants to be 1–2 extra blocks per tick. Even 1 recovers 240
+      samples per 5ms (48k/s) against the compensator's 200/s, so a ten-tick
+      deficit closes in ~10 ticks rather than ~12s. Ceiling on what is
+      recoverable at all: the ring's 8192 samples (~170ms/channel) — past that
+      the overruns already happened. Ideally catch-up keeps occupancy from
+      ever reaching 75%, leaving X.8's removal path (X.27: resample, not
+      discard) for actual clock drift rather than scheduling deficits.
+
+      Field evidence: the ~3h/38-channel show that motivated X.8 ran at 1%
+      tick load with a backlog matching clock drift (15.8ppm) rather than
+      stall behaviour. But this reproduces trivially on a dev machine
+      (2026-07-25, macOS, release build, 240-frame buffers): launching another
+      app mid-session took input occupancy 0% → 29% (~2376 samples ≈ 49.5ms,
+      ~10 forgiven ticks) where it stayed for the rest of the session — 0
+      xruns and 0 drift corrections, since 29% never reaches the 75%
+      watermark. That is ~50ms of standing input latency, silently over the
+      M1.12 ≤10ms budget, invisible to every counter that currently exists.
+      Still needs a bounded catch-up budget and a soak that actually produces
+      stalls to verify against, neither of which X.8 needed.)\_
 
 - [x] (2026-07-18) **X.9** `cargo xtask mine <dir>` — offline FD candidate-mining over existing
       multitrack show recordings, to bootstrap the seed corpus from real audio
