@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::alerts_panel::AlertSoundSettings;
 use crate::card_photo::{AppearanceSettings, PhotoStyle, PHOTO_OPACITY_RANGE};
+use crate::channel_card::CardZoom;
 
 /// A manual buffer-size choice starts here when the operator first
 /// unchecks "Auto" — a reasonable mid-range default (5.3 ms at 48 kHz) they
@@ -315,14 +316,33 @@ fn sound_row(ui: &mut egui::Ui, sound_settings: &mut AlertSoundSettings, kind: A
 
 /// Renders the Settings→Appearance body into `ui` (spec/05 §5.9: "card
 /// photo style (thumbnail / full-bleed) + global photo opacity, grid zoom
-/// default") -- `crate::card_photo::AppearanceSettings`'s own doc comment
-/// covers why grid zoom isn't here yet (zoom levels don't exist in the app
-/// at all yet). Same `&mut`-param, caller-owns-persistence pattern as
+/// default"). Same `&mut`-param, caller-owns-persistence pattern as
 /// `show`/`show_alerts` above.
 pub fn show_appearance(ui: &mut egui::Ui, settings: &mut AppearanceSettings) {
     ui.heading("Settings — Appearance");
     ui.separator();
 
+    // spec/05 §5.9's "grid zoom default". The toolbar's -/+ stepper writes
+    // the same field, so this is the place to *set the show's* density and
+    // that is the place to nudge it mid-session; both persist identically.
+    ui.label("Grid zoom");
+    ui.horizontal(|ui| {
+        for zoom in CardZoom::ALL {
+            if ui
+                .selectable_label(settings.card_zoom == zoom, zoom.label())
+                .clicked()
+            {
+                settings.card_zoom = zoom;
+            }
+        }
+    });
+    ui.small(
+        "How large each channel card is drawn. Micro shows the actor name and level meter only \
+         -- enough to fit a 128-channel show on one screen -- and each step up adds the dB \
+         readout, the audio history, then the FD/RF/battery rows. Also on the toolbar as -/+.",
+    );
+
+    ui.separator();
     ui.label("Card photo style");
     ui.horizontal(|ui| {
         for style in [PhotoStyle::Thumbnail, PhotoStyle::FullBleed] {

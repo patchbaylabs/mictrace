@@ -10,6 +10,7 @@ mod actor_photo;
 mod alerts_panel;
 mod app;
 mod card_photo;
+mod channel_card;
 mod cli;
 mod connect_window;
 mod contribute_dialog;
@@ -30,6 +31,7 @@ mod show_file;
 mod telemetry_history;
 mod telemetry_scan;
 mod telemetry_settings;
+mod theme;
 mod timeline_window;
 mod version;
 mod viewmodel;
@@ -89,7 +91,7 @@ fn main() -> eframe::Result<()> {
         "mictrace",
         options,
         Box::new(move |cc| {
-            cc.egui_ctx.set_visuals(egui::Visuals::dark());
+            theme::apply(&cc.egui_ctx);
             Ok(Box::new(MictraceApp::new(devices, log_ring, cli_options)))
         }),
     )
