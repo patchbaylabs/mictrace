@@ -14,6 +14,7 @@
 
 use crate::meters::{ChannelMeter, MeterFrame};
 use crate::mixbus::{soft_clip, ListenSelection};
+use crate::resample::resample_drop_one;
 use crate::ring::SampleRing;
 
 /// Which per-channel blocks feed the monitor mix this tick (spec/02 §2.3:
@@ -39,6 +40,14 @@ pub struct EngineTick {
     meters: Vec<ChannelMeter>,
     scratch: Vec<Vec<f32>>,
     replay_scratch: Vec<Vec<f32>>,
+    /// Per-channel scratch for the input-drift-correction resample path
+    /// (TODO X.27, `run_with`'s `extra_lead` parameter): holds the one
+    /// leading sample carried over from `apply_input_drift_correction`
+    /// (already popped from the ring) plus the tick's normal `block_len`
+    /// drain, i.e. `block_len + 1` raw samples in, resampled down to
+    /// `block_len` in `scratch`. Sized once here so a correcting tick never
+    /// allocates — see `run_with`'s own doc comment.
+    raw_drain_scratch: Vec<Vec<f32>>,
     frames: Vec<MeterFrame>,
     mix_scratch: Vec<[f32; 2]>,
 }
@@ -53,6 +62,9 @@ impl EngineTick {
             .collect();
         let replay_scratch = (0..channel_count)
             .map(|_| vec![0.0f32; block_len])
+            .collect();
+        let raw_drain_scratch = (0..channel_count)
+            .map(|_| vec![0.0f32; block_len + 1])
             .collect();
         let frames = vec![
             MeterFrame {
@@ -69,6 +81,7 @@ impl EngineTick {
             meters,
             scratch,
             replay_scratch,
+            raw_drain_scratch,
             frames,
             mix_scratch,
         }
@@ -97,13 +110,14 @@ impl EngineTick {
         self.replay_scratch.get_mut(ch).map(|b| b.as_mut_slice())
     }
 
-    /// One live tick: [`run_with`](Self::run_with) at the live tap, unfaded.
+    /// One live tick: [`run_with`](Self::run_with) at the live tap, unfaded,
+    /// with no input-drift-correction lead sample for any channel.
     pub fn run(
         &mut self,
         inputs: &[&SampleRing],
         selection: &ListenSelection,
     ) -> (&[MeterFrame], &[[f32; 2]]) {
-        self.run_with(inputs, selection, MixTap::Live, (1.0, 1.0))
+        self.run_with(inputs, selection, MixTap::Live, (1.0, 1.0), &[])
     }
 
     /// One tick. `inputs[ch]` is the ring for channel `ch`; missing/short
@@ -116,20 +130,52 @@ impl EngineTick {
     /// switches, seeks, and pause/resume click-free. Returns the fresh
     /// per-channel meter frames and the mixed dual-mono output block, both
     /// borrowed from buffers owned by `self`.
+    ///
+    /// `extra_lead[ch]` (TODO X.27) is `Some(sample)` when channel `ch`'s
+    /// ring is under an input-drift correction pass *this* tick — `sample`
+    /// is the one extra sample `apply_input_drift_correction` already popped
+    /// from that ring before this call, on the caller's shared, once-per-
+    /// tick correction decision (never an independent per-channel one — see
+    /// that function's doc comment). When present, this channel drains
+    /// `block_len` more raw samples, prepends `sample` to make a
+    /// `block_len + 1`-sample window, and resamples that down to
+    /// `block_len` via [`resample_drop_one`] instead of the plain
+    /// `pop_into` every other channel uses — the interpolated replacement
+    /// for what used to be a second, silently-discarded `ring.pop()`
+    /// (TODO.md's X.8/X.26/X.27 entries). Absent (`None`, or `extra_lead` shorter
+    /// than `ch`) channels — every channel on a non-correcting tick, always
+    /// — take the original plain-drain path, byte-for-byte unchanged.
     pub fn run_with(
         &mut self,
         inputs: &[&SampleRing],
         selection: &ListenSelection,
         tap: MixTap,
         fade: (f32, f32),
+        extra_lead: &[Option<f32>],
     ) -> (&[MeterFrame], &[[f32; 2]]) {
         for ch in 0..self.scratch.len() {
-            let buf = &mut self.scratch[ch];
-            let n = inputs.get(ch).map_or(0, |ring| ring.pop_into(buf));
-            for s in buf.iter_mut().skip(n) {
-                *s = 0.0;
+            match extra_lead.get(ch).copied().flatten() {
+                None => {
+                    let buf = &mut self.scratch[ch];
+                    let n = inputs.get(ch).map_or(0, |ring| ring.pop_into(buf));
+                    for s in buf.iter_mut().skip(n) {
+                        *s = 0.0;
+                    }
+                }
+                Some(lead) => {
+                    let want = self.block_len + 1;
+                    let raw = &mut self.raw_drain_scratch[ch][..want];
+                    raw[0] = lead;
+                    let n = inputs
+                        .get(ch)
+                        .map_or(0, |ring| ring.pop_into(&mut raw[1..]));
+                    for s in raw[1 + n..].iter_mut() {
+                        *s = 0.0;
+                    }
+                    resample_drop_one(&self.raw_drain_scratch[ch][..want], &mut self.scratch[ch]);
+                }
             }
-            self.frames[ch] = self.meters[ch].process_block(buf);
+            self.frames[ch] = self.meters[ch].process_block(&self.scratch[ch]);
         }
 
         for slot in self.mix_scratch.iter_mut() {
@@ -236,6 +282,7 @@ mod tests {
             &ListenSelection::solo(0),
             MixTap::Replay,
             (1.0, 1.0),
+            &[],
         );
         for frame in out {
             assert!(
@@ -261,6 +308,7 @@ mod tests {
             &ListenSelection::solo(0),
             MixTap::Silence,
             (1.0, 1.0),
+            &[],
         );
         assert!(out.iter().all(|f| *f == [0.0, 0.0]));
     }
@@ -271,13 +319,25 @@ mod tests {
         let inputs: Vec<&SampleRing> = vec![&ring0];
         let mut tick = EngineTick::new(1, 8, 48_000);
         // Ramp-down: full gain at sample 0, exactly zero at the last sample.
-        let (_f, out) = tick.run_with(&inputs, &ListenSelection::solo(0), MixTap::Live, (1.0, 0.0));
+        let (_f, out) = tick.run_with(
+            &inputs,
+            &ListenSelection::solo(0),
+            MixTap::Live,
+            (1.0, 0.0),
+            &[],
+        );
         assert!((out[0][0] - 0.5).abs() < 1e-5, "got {}", out[0][0]);
         assert_eq!(out[7][0], 0.0, "ramp-down must land on exactly zero");
         // Ramp-up: exactly zero at sample 0.
         let ring0 = ring_with(&[0.5; 8]);
         let inputs: Vec<&SampleRing> = vec![&ring0];
-        let (_f, out) = tick.run_with(&inputs, &ListenSelection::solo(0), MixTap::Live, (0.0, 1.0));
+        let (_f, out) = tick.run_with(
+            &inputs,
+            &ListenSelection::solo(0),
+            MixTap::Live,
+            (0.0, 1.0),
+            &[],
+        );
         assert_eq!(out[0][0], 0.0, "ramp-up must start from exactly zero");
         assert!((out[7][0] - 0.5).abs() < 1e-5, "got {}", out[7][0]);
     }
@@ -303,5 +363,69 @@ mod tests {
         for frame in out {
             assert!((frame[0] - 0.15).abs() < 1e-5, "got {}", frame[0]);
         }
+    }
+
+    /// TODO X.27: on a correcting tick, `extra_lead[ch] = Some(sample)`
+    /// makes `run_with` drain `block_len` more raw samples (not `block_len`
+    /// total), prepend `sample`, and resample the `block_len + 1`-sample
+    /// window down to `block_len` — matching
+    /// `resample::resample_drop_one` exactly (this test cross-checks
+    /// against that function directly, rather than hand-deriving the
+    /// expected cubic values, so it fails if the two ever drift apart).
+    #[test]
+    fn extra_lead_resamples_block_len_plus_one_raw_samples_down_to_block_len() {
+        let block_len = 8;
+        let ring0 = ring_with(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+        let inputs: Vec<&SampleRing> = vec![&ring0];
+        let mut tick = EngineTick::new(1, block_len, 48_000);
+        let extra_lead = [Some(0.0f32)];
+        let _ = tick.run_with(
+            &inputs,
+            &ListenSelection::None,
+            MixTap::Live,
+            (1.0, 1.0),
+            &extra_lead,
+        );
+
+        let expected_in: Vec<f32> = std::iter::once(0.0)
+            .chain((1..=8).map(|i| i as f32))
+            .collect();
+        let mut expected_out = vec![0.0f32; block_len];
+        crate::resample::resample_drop_one(&expected_in, &mut expected_out);
+        assert_eq!(tick.channel_block(0), expected_out.as_slice());
+
+        // The ring must be fully drained: the lead sample (popped by the
+        // caller, outside this call) plus `block_len` more popped here.
+        assert!(
+            ring0.is_empty(),
+            "a correcting tick must still consume exactly block_len raw samples from the ring"
+        );
+    }
+
+    /// The hard constraint from `apply_input_drift_correction`'s doc
+    /// comment carried into `run_with`: a correction decision never leaks
+    /// into a channel it wasn't meant for. Channel 1 here has no lead
+    /// sample and must come out byte-for-byte identical to the plain
+    /// `pop_into` path, even though channel 0 is resampling on the very
+    /// same tick.
+    #[test]
+    fn extra_lead_only_affects_the_channel_it_names() {
+        let ring0 = ring_with(&[1.0; 8]);
+        let ring1 = ring_with(&[2.0; 8]);
+        let inputs: Vec<&SampleRing> = vec![&ring0, &ring1];
+        let mut tick = EngineTick::new(2, 8, 48_000);
+        let extra_lead = [Some(9.0f32), None];
+        let _ = tick.run_with(
+            &inputs,
+            &ListenSelection::None,
+            MixTap::Live,
+            (1.0, 1.0),
+            &extra_lead,
+        );
+        assert_eq!(
+            tick.channel_block(1),
+            &[2.0; 8],
+            "a non-correcting channel must drain the plain block_len path unchanged"
+        );
     }
 }
