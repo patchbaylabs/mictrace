@@ -156,6 +156,10 @@ Linux/macOS/Windows, with five jobs that must all pass:
   `-server`, `-telemetry`, `-desktop`, `-ffi`, `xtask`, iOS app), MIT OR Apache-2.0 dual
   license for the reusable core crates (`mictrace-engine`, `mictrace-proto`). Check
   `license` in a crate's `Cargo.toml` before assuming which applies.
+- `mictrace-desktop` embeds DejaVu Sans Mono (`crates/mictrace-desktop/assets/fonts/`,
+  installed by `theme::apply`) — the only third-party asset vendored into the tree. Its
+  Bitstream Vera / DejaVu licence permits embedding and redistribution but requires the
+  notice ship with it, so keep `LICENSE-DejaVu.txt` beside the `.ttf`.
 - `cpal::Stream` is `!Send` on macOS — keep streams in a thread-local `Vec` on the
   owning thread, never in an `Arc`.
 - Slint/egui model updates from background threads must go through the event loop
