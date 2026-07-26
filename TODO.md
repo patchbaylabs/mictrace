@@ -1746,58 +1746,19 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
 **Gate:** 07 §M5 acceptance (mock/simulator drives RF end-to-end; parallel mic check
 consistent; snapshot round-trip; fusion + drift tests).
 
-## M6 — iOS Remote (spec/07 §M6, spec/06)
-
-- [ ] **M6.1** `mictrace-ffi`: UniFFI `RemoteSession` (Rust owns net/jitter/Opus
-      decode); `apps/ios/build-rust.sh` → XCFramework (06)
-- [ ] **M6.2** SwiftUI app: the 7 screens per 06; AVAudioSession + background audio +
-      route changes (Swift side)
-- [ ] **M6.3** iOS mic check + notebook + alert list over the same command path
-- [ ] **M6.4** Local notifications for alerts
-- [ ] **M6.5** ⛔ HUMAN Apple developer account, device soak (30 min screen-locked,
-      dropout streak ≤ 1 s), TestFlight submission
-
-**Gate:** 07 §M6 acceptance.
-
 ---
 
 ## Cross-cutting (any time after their prerequisites)
 
-- [ ] **X.1** AccessKit labeling as widgets are added — never retrofitted (05 §5.10)
-- [ ] **X.2** `theme.rs`: booth styling — dark default, ≥ 32 px hit targets,
-      high-contrast meters (05 §5.10)
-- [ ] **X.3** Every UI action routed through `UiCommand` (keyboard/click/future-OSC
-      unification, 05 §5.10)
-- [x] (2026-07-14) **X.4** Diagnostics window: xruns, tick load, client list, log ring (05 §5.1)
-      _(Client list shows "0" honestly — no networking exists until M4 — rather than
-      a fake placeholder; the display slot is there so M4 just needs to feed it.)_
-- [ ] **X.5** Protocol changes bump `proto_ver` + update spec/03 in the same PR
-      (07 §working agreements)
-- [x] (2026-07-17) **X.6** Settings→Audio screen: input/output device pickers + adjustable I/O
-      buffer size, per 05 §5.9 (already normative spec, not yet built)
-      _(Surfaced by M1.12 hardware testing: `start_audio()` currently always uses
-      whichever devices are the macOS system default — there's no in-app picker —
-      and `capture::start()`'s requested buffer size is a fixed heuristic
-      (`target_buffer_frames`, matching `TICK_INTERVAL`) rather than something an
-      operator can see/tune per device. Mattered in practice: closing the M1.12
-      latency gap required manually switching macOS system defaults between
-      devices to test different hardware, and the right buffer size trades latency
-      against xrun margin differently per device/venue — worth exposing directly
-      rather than guessing one constant for everyone.)_
-- [x] (2026-07-17) **X.7** Diagnostics: input-ring occupancy readout + ~20 min history
-      sparkline, extending X.4
-      _(Surfaced by M2.10 soak testing: the cumulative xrun counter alone doesn't
-      show a backlog that's building and staying elevated without yet overflowing
-      the ring, and doesn't explain why session latency was observed to jump during
-      a contention episode (other apps competing for CPU/network — see X.8) and
-      then *stay* elevated afterward rather than settling back down.
-      `patched_input_occupancy_frac` (app.rs) reports the worst-case occupancy
-      across patched input rings, same "ignore intentionally-unpatched spares"
-      filtering as `patched_input_xruns`; `OccupancyHistory` keeps a bounded
-      ~20-minute rolling window of it (4800 samples at the existing 250ms
-      Diagnostics cadence) so an operator can see the shape of a drift after the
-      fact, not just that the xrun counter moved. Rendered as a small hand-rolled
-      sparkline — no plotting crate pulled in for one widget.)_
+Grouped by theme below; the `X.N` numbers are stable identifiers referenced from
+code comments and other entries, so they stay put when an item is regrouped and
+are never renumbered. Within a subsection, entries are in numeric order.
+
+### Engine: input/output clocks, drift, and tick scheduling
+
+The audio-clock story that came out of field soaks: input-ring drift, the
+correction mechanism, and the tick loop's scheduling behaviour.
+
 - [x] (2026-07-25) **X.8** Input-ring drift/watermark compensation, mirroring the output
       ring's clock-slip compensator (`capture.rs`'s `watermark_action`)
       \_(Root cause behind X.7: `tick.rs::run_with` drains each input ring with a
@@ -1894,619 +1855,6 @@ consistent; snapshot round-trip; fusion + drift tests).
     against the gradualness that keeps a correction pass inaudible, so it is
     deliberately not tuned for a case the field evidence doesn't show.)\_
 
-- [x] (2026-07-18) **X.9** `cargo xtask mine <dir>` — offline FD candidate-mining over existing
-      multitrack show recordings, to bootstrap the seed corpus from real audio
-      (spec/08 §8.8, §8.9) without hours of manual listening. Walks `<dir>` for
-      **per-track mono WAVs** (one file per actor/track — the confirmed input
-      shape; multichannel poly-WAV de-interleaving is explicitly out of scope, so
-      no `read_mono_wav` change is needed and per-track monos hit the existing mono
-      path), streams each through the **real** FD detector, and emits one
-      Audacity-style **label track per track** (`start⇥end⇥label`, label = peak
-      score + dominant feature), candidates ranked by score. The label track is a
-      review aid only — a sidecar the human loads next to the show in a DAW to jump
-      marker-to-marker, audition, and keep only the real faults. The whole show WAV
-      is input to the finder and **never** enters the corpus.
-      Reuse — don't duplicate: - `fixture_gate::stream_events` already streams one mono channel through the
-      real `EngineTick` path (same block size as live audio) and returns fired
-      runs as `(start_s, end_s)` intervals — the mining sweep _is_ this sweep,
-      emitting intervals as candidates instead of scoring them against known
-      regions. - `FdFusion`/`FdChannel` are the real detector (per-tick `FdFeatures` from
-      `FdChannel::process_block`, fused to a per-tick `FdScore` by
-      `FdFusion::process`). Note: there is **no** real FD-wired detector closure
-      anywhere yet — `tests/fixture_gate.rs` uses a `|_| false` placeholder — so
-      the score-capturing sweep (gap 1) must do this wiring itself; it is not a
-      closure you can lift from existing code. - The label-track format is exactly what `xtask/label_track.rs` parses and
-      `fixture new --labels` consumes — the loop closes with existing tooling.
-
-  **Gap 1 — score-capturing sweep (lives in `mictrace-engine`, pure, no I/O).**
-  `stream_events` returns _boolean_ `(start_s, end_s)` intervals — no score, so
-  candidates can't be ranked or labeled. Add a sibling that wires FD and keeps
-  the peak score + dominant feature per run. Put it in a new module
-  `crates/mictrace-engine/src/mine.rs` (register `pub mod mine;` in `lib.rs`) —
-  it belongs in the engine, not xtask, both to match the `calibrate` engine-pure
-  / xtask-I/O split and because it needs `meters::linear_to_db` (which is
-  `pub(crate)`, reachable only from inside the engine) to compute the `rms_db`
-  that `FdFusion::process` requires. Target API:
-
-      ```rust
-      // crates/mictrace-engine/src/mine.rs
-      #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-      pub enum DominantFeature {
-          ClickRate, HfRatio, Dropout, DcOffset, MuteStuck,
-          LfThump, ClickLow, Rattle, Moisture,
-      }
-      #[derive(Debug, Clone, PartialEq)]
-      pub struct Candidate {
-          pub start_s: f64,
-          pub end_s: f64,
-          pub peak_score: f32,        // max FdScore.score over the run
-          pub dominant: DominantFeature,
-      }
-      /// Chunks `samples` into `block_len` blocks — same per-channel path as live
-      /// audio — running each through `FdChannel::process_block` then
-      /// `FdFusion::process` (`dt_s = block_len / sample_rate`,
-      /// `rms_db = linear_to_db(rms(block))`, `carrier_present = None`). Emits one
-      /// `Candidate` per contiguous run of `FdScore.alert` ticks (rising/falling
-      /// edge detection, exactly like `stream_events`), carrying that run's peak
-      /// score and dominant feature. Fresh detector state per call.
-      pub fn mine_channel(
-          samples: &[f32], sample_rate: u32, block_len: usize, config: FdConfig,
-      ) -> Vec<Candidate>;
-      ```
-
-  For `dominant`: `FdFusion`'s per-feature contributions (`click_rate_s`,
-  `hf_ratio_s`, …, `moisture_s`) are private. Add a small
-  `pub fn FdFusion::dominant_feature(&self) -> DominantFeature` that argmaxes
-  them (this reflects what actually drove the fused score _including_ hysteresis,
-  which a raw-`FdFeatures` argmax would not) and sample it at the run's
-  peak-score tick. Unit-test `mine_channel` with `fixture_gen` signals
-  (`impulse_train` → `ClickRate`, `gated_dropout` → `Dropout`,
-  `hf_rolloff_ramp` → `HfRatio`) asserting run count, `peak_score` ordering, and
-  dominant feature.
-
-  **xtask wiring (`cargo xtask mine`).** New module `xtask/src/mine.rs` with
-  `pub fn run(args: &[String]) -> anyhow::Result<()>`, mirroring
-  `xtask/src/fixture_gen.rs`'s shape. In `xtask/src/main.rs`: add `mod mine;` and
-  a `Some("mine") => mine::run(&args[1..]),` dispatch arm, and a usage line in
-  `print_usage()`. `run` walks `<dir>` for `*.wav` (per-track monos), decodes
-  each via the engine's mono WAV reader — **promote `fixture_gate::read_mono_wav`
-  to `pub`** (or add a thin public `fn` alongside it) and reuse it rather than
-  writing a second decoder — calls `mine_channel`, and writes one Audacity-format
-  label track per track (`start\tend\tlabel`, e.g. `12.40\t12.95\tscp=87
-  moisture`), candidates sorted by `peak_score` descending. `xtask/Cargo.toml`
-  already depends on `mictrace-engine`; no new dep needed for the core path.
-  (Optional nicety: map `DominantFeature` → likely `FaultClass` via
-  `mictrace-core`'s M3.11 diagnosis rule table for friendlier labels — this is
-  the _only_ part that would add a `mictrace-core` dep to xtask, so keep it
-  behind that clearly-optional line.)
-  **Rights caveat (load-bearing):** live-show recordings are rights-encumbered
-  (§8.6 — copyrighted performance, actors' voices, possibly Equity/SAG). This
-  tool is local/offline (no network — consistent with the no-WAN story), but
-  _what actually gets PR'd to the public corpus stays a per-show human
-  rights-clearance decision_, never automated. Many candidates will be
-  non-fault look-alikes (applause, plosives, kisses near lavs) — still valuable
-  as `clean/` gauntlet negatives, not waste. Runs on placeholder
-  `ScpConfig::default()` until M3.4 + `calibrate` land a real `scp_defaults.rs`
-  — fine for mining (it over-fires, the human filters); nice flywheel: mine →
-  curate first real fixtures → `calibrate` → sharper detector → re-mine.
-  If this lands as a normative capability, add it to spec/08 §8.9 as a fourth
-  "programmatic consumption" consumer / a third seed-corpus acquisition path
-  (alongside §8.9's Phase 1 bench-record and Phase 2 app-is-the-rig) in the
-  same PR — spec wins over this file, so update it there too.
-
-  **xtask wiring (`cargo xtask mine`).** New module `xtask/src/mine.rs` with
-  `pub fn run(args: &[String]) -> anyhow::Result<()>`, mirroring
-  `xtask/src/fixture_gen.rs`'s shape. In `xtask/src/main.rs`: add `mod mine;` and
-  a `Some("mine") => mine::run(&args[1..]),` dispatch arm, and a usage line in
-  `print_usage()`. `run` walks `<dir>` for `*.wav` (per-track monos), decodes
-  each via the engine's mono WAV reader — **promote `fixture_gate::read_mono_wav`
-  to `pub`** (or add a thin public `fn` alongside it) and reuse it rather than
-  writing a second decoder — calls `mine_channel`, and writes one Audacity-format
-  label track per track (`start\tend\tlabel`, e.g. `12.40\t12.95\tfd=87
-    moisture`), candidates sorted by `peak_score` descending. `xtask/Cargo.toml`
-  already depends on `mictrace-engine`; no new dep needed for the core path.
-  (Optional nicety: map `DominantFeature` → likely `FaultClass` via
-  `mictrace-core`'s M3.11 diagnosis rule table for friendlier labels — this is
-  the _only_ part that would add a `mictrace-core` dep to xtask, so keep it
-  behind that clearly-optional line.)
-  **Rights caveat (load-bearing):** live-show recordings are rights-encumbered
-  (§8.6 — copyrighted performance, actors' voices, possibly Equity/SAG). This
-  tool is local/offline (no network — consistent with the no-WAN story), but
-  _what actually gets PR'd to the public corpus stays a per-show human
-  rights-clearance decision_, never automated. Many candidates will be
-  non-fault look-alikes (applause, plosives, kisses near lavs) — still valuable
-  as `clean/` gauntlet negatives, not waste. Runs on placeholder
-  `FdConfig::default()` until M3.4 + `calibrate` land a real `fd_defaults.rs`
-  — fine for mining (it over-fires, the human filters); nice flywheel: mine →
-  curate first real fixtures → `calibrate` → sharper detector → re-mine.
-  If this lands as a normative capability, add it to spec/08 §8.9 as a fourth
-  "programmatic consumption" consumer / a third seed-corpus acquisition path
-  (alongside §8.9's Phase 1 bench-record and Phase 2 app-is-the-rig) in the
-  same PR — spec wins over this file, so update it there too.
-
-- [x] (2026-07-19) **X.10** Patch Editor: per-channel name text fields (05 §5.2/§5.9).
-      Show file save/load — channel names, patch, audio/alert settings — via a new
-      `mictrace-desktop::show_file::ShowFile` wrapping `mictrace_core::project::Project`
-      (spec/04 §4.6); File menu (New/Open…/Save/Save As…), native macOS app-menu +
-      File menu bar via `muda`, in-window egui menu on other platforms; last-opened
-      show auto-reopens on launch (missing file → start new, never an error).
-      _(Pulled forward from its natural M4/M5-ish home — testing needed channel
-      names/patch/settings to survive an app restart well before those land.
-      `Project`'s save/load/autosave already existed from M1.6 but nothing in
-      `mictrace-desktop` loaded or saved one yet; `ShowFile` composes it with
-      desktop-only settings (`AudioSettings`, `AlertThresholds`,
-      `AlertSoundSettings`) rather than adding them to `Project` itself, since
-      those are desktop UI state and `mictrace-core` can't depend on
-      `mictrace-desktop` types (dependency direction, AGENTS.md). `channels` moved
-      from a plain `Vec` to `Arc<Mutex<Vec<ChannelEntry>>>` on `MictraceApp`,
-      mirroring the existing `patch: Arc<Mutex<Patch>>` pattern, so the Patch
-      Editor's deferred viewport can rename channels live. `marked_events` is
-      deliberately left out of the show file — it's session/replay-clock scoped
-      (`AudioSession::marked_events`'s own doc comment), with no stable meaning
-      outside a running session yet.
-      Native macOS menu chosen over a fully cross-platform native one: `muda`'s
-      no-window-handle `init_for_nsapp()` only exists on macOS (the menu bar is
-      process-global there); Windows/Linux would each need per-window-handle
-      wiring this codebase can't verify cross-platform in this environment, so
-      those platforms keep the in-window egui menu until that lands. The first
-      cut of the native menu only kept cloned `MenuId`s and let the `Menu`/
-      `Submenu`/`MenuItem` values drop at the end of `install()` — `muda` ties
-      its click-dispatch bookkeeping to those objects staying alive, so the
-      still-attached native items pointed at freed state and aborted the process
-      the moment "Save As…" was actually clicked (found via a real click +
-      macOS crash report, not caught by `cargo test`/`clippy` — muda also can't
-      run off the main thread, so the native menu is skipped entirely under
-      `cfg(test)`). Fixed by holding every item as a `NativeMenu` struct field
-      for the app's lifetime, matching `muda`'s own example convention.)_
-- [ ] **X.11** FD quality track (ongoing, non-gating): fixture precision ≥ 0.9 /
-      recall ≥ 0.8 per class on the real corpus — improves in parallel with M4+,
-      never blocks a milestone gate.
-- [x] (2026-07-23) **X.12** Per-channel level normalization for FD (prerequisite for M3.4+ /
-      §X.11 fixture quality; engine-pure, RT-safe). **The problem:** input gain is
-      staged so each channel's _loudest_ moment just misses clipping, but talent
-      dynamic range is enormous, so "normal" absolute level varies wildly both
-      _across_ channels and _within_ one channel over time. Measured on the
-      `mineable/` show (per-actor mono stems, 48 kHz, ~110 min each):
-
-      | stem            | gated loudness (I) | range (LRA) | true peak |
-      | --------------- | ------------------ | ----------- | --------- |
-      | `GIRL_001_1`    | −30.0 LUFS         | 25.4 LU     | −0.0 dBTP |
-      | `GUY_001_1`     | −31.7 LUFS         | 24.3 LU     |  0.0 dBTP |
-      | `EX GIRL_001_1` | −29.6 LUFS         | 24.5 LU     | −0.0 dBTP |
-
-  Every stem is gain-staged to the same ~0 dBFS peak ceiling, yet the gated
-  loudness of _active speech_ spans ~2 LU across actors and — the load-bearing
-  number — each stem's own **LRA is ~24–25 LU**. An actor who whispers dialogue
-  and belts in numbers gets their gain trimmed for the belt, so their spoken
-  passages sit ~20 dB lower in absolute dBFS than a consistently-moderate actor's
-  do. Consequence for FD: the _same physical fault_ (a connector click, a capsule
-  rattle) lands at a completely different absolute amplitude depending on which
-  channel it's on and whether that actor is quiet or loud _at that instant_ —
-  exactly the failure mode flagged earlier (a detector whose constants were fit on
-  a hot bench fixture silently under- or over-fires on a 20 dB-quieter real
-  channel).
-
-  spec/08 §8.8 already commits to self-normalizing baselines in principle; this
-  task makes that promise actually cover the **level-gated** features and the
-  **calibration**, which is where it currently leaks:
-
-  1. **Per-channel adaptive level reference (the shared primitive).** One
-     RT-safe, allocation-free, no-FFT per-tick running estimator of the channel's
-     active-speech level — gated RMS / noise-floor-relative percentile in the
-     spirit of §8.8's min-statistics floor and the R128 gate, self-seeding within
-     minutes like the rest of Tier 1. Every level-dependent feature keys off _this_,
-     never a shipped absolute dBFS constant:
-     - `rattle`'s "**high** envelope" gate and `click_low`'s "**low** envelope"
-       gate (02 §2.5) become "loud/quiet _relative to this channel's own recent
-       envelope distribution_", not an absolute threshold. Otherwise a belter's
-       gain-trimmed loud passage never crosses an absolute "high" gate and
-       `rattle` misses it, while `click_low`'s "quiet" gate misclassifies a
-       moderate actor's normal speech. These two features share one envelope
-       classifier — specify it once.
-     - `env_ceiling` measures crest-factor collapse relative to the channel's own
-       established peak/RMS, not a fixed sub-0 dBFS number.
-  2. **What's already safe — state it, don't re-solve it.** `dropout` (>30 dB
-     _relative_ collapse), `click_rate` (MAD-relative per block), `hf_ratio` /
-     `moisture` (fire on _change_ vs. the channel's own baseline) are ratio/change
-     detectors and are level-invariant by construction. The fix is scoped to the
-     envelope-_gated_ features and the anchored constants above.
-  3. **Normalize the FD view, never the signal.** Normalization is an FD-internal
-     concept only. Meters, replay ring, waveforms, WAV export, and LTC must keep
-     seeing the true on-the-wire level (02 §2.1 absolute-sample-time / true-level
-     invariants) — do **not** apply a normalizing gain to the raw block. FD carries
-     its own per-channel level estimate alongside the raw samples.
-  4. **Calibration must be level-robust (this is the "trained on a louder clip"
-     fix).** Extend the `fixture_gen` augmentation axis (spec/08 §8.9 consumer #3)
-     to sweep each fixture across a gain range spanning real-world staging (≈ −24…+6
-     dB), and require `cargo xtask calibrate`'s chosen operating points +
-     `fd_defaults.rs` to satisfy the precision/recall gate at _every_ level, not
-     just the recorded one. A detector that only meets the gate at bench level is
-     not shipped.
-
-  **Perf (checked against the current `fd.rs`):** near-zero runtime cost — the
-  per-channel level reference X.12 needs **already exists** as `FdChannel`'s
-  `envelope_ewma` (the slow per-channel RMS envelope `click_low` already thresholds
-  against), maintained by an O(1) scalar EWMA update per tick. The runtime changes
-  are relativizations, not new work: - `rattle` today gates on `rms_db > RATTLE_GATE_DB` (`-12.0` dBFS, absolute — the
-  bug) → swap for a gate against the existing `envelope_ewma`: one scalar
-  comparison for another, **no new per-sample pass**. - `env_ceiling` is already level-invariant (crest = `peak_db − rms_db`, a
-  ratio); only its `ENV_CEILING_MIN_PEAK_DB` near-silence floor might relativize. - At most one extra scalar EWMA/tick/channel if a distinct "loud reference" is
-  wanted separate from the slow-RMS one — still O(1), not per-sample.
-
-  Against the dominant per-tick cost (the 4-way one-pole band-split loop,
-  ~960 filter ops/240-sample block/channel), this is <0.1% of the tick: ~90 µs
-  current 128-ch tick vs. the 1.25 ms hard ceiling (`baseline_ns.txt`, ~14×
-  headroom), so `--bench tick` won't move. **The real cost is offline, not
-  runtime:** `cargo xtask calibrate`'s gain-augmentation sweep does ≈N× the work
-  (N gain steps), and the level-invariance fixture test lengthens the CI `cargo
-    test` run — neither touches the RT path or the bench gate. The one variant that
-  would add a _measurable_ (still low-single-digit-%) cost is choosing a gated/
-  percentile "active-speech level" reference over the plain leaky-RMS envelope:
-  that needs a small per-channel ring of recent block-RMS + a running percentile —
-  still **per-block, not per-sample**.
-
-  **Tests:** (a) a level-invariance test — one fixture replayed at N gain offsets
-  must yield the same detections (same run count / class); (b) a cross-channel test
-  — `rattle` fires on a gain-trimmed belter's loud passage even though its absolute
-  dBFS is _below_ a moderate actor's ordinary speech.
-
-  Normative capability ⇒ update spec in the same PR (spec wins over this file):
-  fold the per-channel level reference and the loud/quiet-gate relativization into
-  02 §2.5 + 08 §8.8's "self-normalizing baselines", and the gain-augmentation
-  requirement into 08 §8.9's calibration/consumer-#3 text.
-  _(Shipped the cheap O(1) variant this item's own perf note favors, not the
-  percentile ring: `loud_ref_db` on `FdChannel` is one dB-domain EWMA of block
-  RMS with asymmetric time constants (attack 2 s / release 60 s, plain module
-  consts in §8.8's self-normalizing category — deliberately not `FdConfig`
-  fields, calibration has nothing to say about them), seeded from the first
-  block like `envelope_ewma`, gate-then-update so a block can't open the gate
-  it's judged by. `rattle`'s gate (`FdChannel::block_is_loud`, the one place
-  the classifier's loud side is decided; `click_low`'s quiet side stays its
-  existing `envelope_ewma` threshold, untouched) is now `rms_db ≥ loud_ref −
-  6 dB` **and** `rms_db ≥ noise_floor + 20 dB` — the second clause keeps a
-  silent channel's decayed loud-ref from opening the gate on hiss, and the
-  min-statistics noise-floor update moved ahead of the click scan so both new
-  gates read a current floor (provably no change to `mute_stuck`: the floor is
-  written once per block). `env_ceiling`'s −40 dBFS program floor became
-  `noise_floor + 20 dB`; `RATTLE_GATE_DB` and `ENV_CEILING_MIN_PEAK_DB` are
-  deleted outright (unreleased v1, no shims). Both named acceptance tests are
-  in: (a) impulse-train + gated-dropout fixtures replayed at every offset of
-  the shared `CALIBRATION_GAIN_SWEEP_DB` axis ([−24, −18, −12, −6, 0, +6] dB)
-  must score bit-identically — scored per fixture-class feature, not
-  `FdFusion::alert`, because a single-class synthetic can never push the
-  weighted fusion sum past the alert threshold, which would have made the
-  assertion vacuous (caught in review); (b) the cross-channel belter test
-  (rattle fires at −24 dBFS on the belter's own loud passage, below a moderate
-  channel's −18 dBFS ordinary speech). Calibration side: `evaluate_candidate`
-  now sweeps every candidate across the same gain axis (corpus rescaled via
-  `fixture_gen::scale_samples_by_gain_db`, no clamping — audio past 0 dBFS is
-  exercised, not clipped back); overall `meets_gate` requires every gain to
-  pass and `margin` is the worst-case across gains, so `sweep`'s existing
-  highest-margin ranking means level-robust without touching `sweep` itself;
-  the axis lands in `fd_defaults.rs`'s provenance header. Known costs, per
-  this item's own perf note: real corpus-backed `cargo xtask calibrate` does
-  ~6× the work once `.fixtures/` syncs (63 candidates → 378 corpus passes),
-  and the rejection unit test proves the mechanism via the documented
-  `MIN_CLICK_THRESHOLD` absolute-floor edge (a real, honest non-invariance at
-  microscopic amplitudes) rather than a corpus-representative fixture — worth
-  revisiting when real fixtures land. Bench: 128-ch tick flat at ~61 µs vs.
-  the 1.25 ms ceiling, "no change detected".)_
-
-- [x] (2026-07-24) **X.13** Channel-card layout + sidebar-toggle id churn — two desktop-UI
-      defects found while running `make dev` after M5.
-      _(a) **Card background stopped short of its own border.** `show_card`/
-      `show_network_card` reserve a fixed `CARD_SIZE` square with `allocate_ui` and
-      paint the photo/initials overlay into it, but the content inside the frame
-      didn't fit that square: each of the three bottom rows (FD sparkline, RF,
-      battery) is an `ui.horizontal`, which egui floors at `interact_size.y`
-      (18 px) rather than the 12 px bar height the waveform's budget subtracted for
-      it, and `egui::Frame` draws its border stroke *outside* the margin the
-      content size accounted for. Result: a 162x180 card drawn inside a 160x160
-      slot — border, group edge and solo ring around the taller content, overlay
-      only over the square, battery row hanging outside the frame entirely. Fixed
-      by budgeting the row height that rows actually take (`card_row_height`),
-      dropping the interact-size floor for the card's non-interactive content
-      (nothing on a card has been a hit target since M3.16 removed the 🎧/Scrub
-      buttons), keeping the RF/battery placeholders at small text size, and
-      subtracting the frame's stroke from the content size (`card_content_size`).
-      The half-waveform strip gives up 2 px to pay for it. (b) **Red flash across
-      the toolbar when a sidebar was toggled.** Every sidebar (Groups/Notebook/
-      Alerts) docks into the same parent `Ui` as the main content and takes one of
-      its child ids only when open, and egui seeds every auto-generated widget id
-      under a `Ui` from that `Ui`'s unique id — which includes the parent's
-      child-id counter. So opening a sidebar renumbered every widget in the
-      central panel, dropping the egui state keyed on those ids (grid scroll
-      offset, in-progress text edits) and making debug builds paint egui's
-      `warn_if_rect_changes_id` overlay — a 2 px red rect over each of ~190
-      widgets that hadn't moved — for a frame. Fixed by giving the main content's
-      `Ui` an explicit id (`UiBuilder::id`), which is independent of what docked
-      before it. Both are covered by headless `egui::Context::run_ui` tests
-      (`cards_land_exactly_on_their_fixed_square_footprint`,
-      `opening_a_sidebar_does_not_renumber_widget_ids` — the latter drives real
-      clicks and scrapes egui's own debug overlay); `eframe::App::ui`'s body moved
-      to `MictraceApp::render_root` so a test can drive the whole frame without an
-      `eframe::Frame`.)_
-
-- [x] (2026-07-24) **X.14** `telemetry::discovery`: passive Shure announce listener (04 §4.5.1)
-      _(New `src/discovery/` module: `announce.rs` is the pure, I/O-free parser —
-      `parse_announce(&[u8]) -> Option<Announce>` validating the 20-byte header
-      (total length at `[3..5]`, `"en"` at `[14..16]`, payload length at `[18..20]`)
-      and tokenizing the `(k=v),(k=v)` body, same "pure protocol layer + thin I/O
-      shell" split `shure_slp.rs` established at M5.2. `listen.rs` joins
-      `239.255.254.253:8427` on a caller-chosen interface address, collects for a
-      deadline (6 s — one full ~4.1 s announce interval plus margin), dedups by
-      `cid`. Classification keys off `acn-fctn`: `ULXD4_RX`→4ch hint,
-      `ULXD2_RX`→2ch hint, `CH_SBRC`→charger (addable for M5.7 battery health, not
-      bindable), anything else skipped — the group is shared, and a Yamaha console
-      announces on it too. Nothing is sent. Ships with the PROVENANCE.md entry and
-      the spec/04 §4.5.1 + spec/05 §5.9 amendments this task set is derived from.
-      Test fixtures are four verbatim payloads captured from the lab rig on
-      2026-07-24: ULXD4Q, ULXD4D, SBRC, and the Yamaha console as the
-      must-be-filtered-out negative case. **Hardware-validated 2026-07-24** against
-      the lab rig: all 12 devices found and classified correctly in one 8.5 s window.
-      That run caught a defect no unit test would have — `unrecognized` counted
-      *datagrams*, not devices, so one Yamaha console re-announcing across the window
-      was reported to the operator as "6 other devices". Now deduped by `device_key`
-      (reports 2, the real count of distinct foreign devices on that segment), with a
-      regression test. Results are also sorted by address so a rack doesn't reshuffle
-      between scans based on packet arrival order.)_
-- [x] (2026-07-24) **X.15** `telemetry::discovery`: active subnet sweep + read-only confirm probe
-      (04 §4.5.1), extending X.14
-      _(`sweep.rs`: bounded-concurrency (~32) TCP connect across the selected
-      interface's /24 on :2202 plus UDP :45, for gear passive multicast can't reach
-      (other VLAN, or a switch not forwarding the group). Opt-in — the UI gates it
-      behind an off-by-default checkbox (X.17). `confirm.rs`: one `< GET 0 ALL >`
-      per candidate over TCP :2202, framed with `shure_slp::Framer` and parsed with
-      its `parse_message` rather than new framing code, yielding MODEL, FW_VER,
-      NA_DEVICE_NAME, DEVICE_ID and per-channel CHAN_NAME; channel count comes from
-      the max `REP <ch>` index seen, never from `acn-fctn`'s family hint. Bounded
-      timeouts throughout (connect 1.5 s, read 2 s) under one hard whole-scan
-      deadline, so a wedged device can't hang a scan. **Read-only:** the confirm
-      path must never emit `SET` — asserted by a unit test scraping the outbound
-      byte stream, since at the time the neighbouring `ShureSlpSource::connect`
-      still wrote `SET 0 METER_RATE` and the two paths were easy to conflate later.
-      (X.18 has since removed that write; the whole crate is now read-only, and both
-      paths carry their own no-`SET` test.) **Confirm path hardware-validated 2026-07-24** via
-      `examples/discovery_scan --confirm`: correct model, firmware (including the one
-      receiver on 2.8.7.0 rather than 2.8.6.0), channel counts (7x4ch + 1x2ch, 8 bays
-      per charger), and channel names — which on that rig read "1".."30", so
-      name-match binds all 30 channels with no operator input. The **subnet sweep is
-      still unrun against hardware**: exercising it means probing 254 hosts on a live
-      show network, which is exactly the thing it's opt-in to avoid.)_
-- [x] (2026-07-24) **X.16** `server::telemetry_discovery`: scan wrapper + `DiscoveredSource`
-      (04 §4.5.1), consuming X.14/X.15
-      _(Thin server-side shell, same `tokio::task::spawn_blocking` model
-      `telemetry_poller::spawn` already uses for its poll tick. `ScanState` =
-      `Idle | Running { phase, found } | Done(Vec<DiscoveredSource>) | Failed(String)`
-      behind an `Arc<Mutex<_>>` the UI polls each frame. `DiscoveredSource`
-      (device_id, label, model, firmware, addr, port, protocol, channels,
-      channel_names, method, already_configured) lives here and is consumed by
-      desktop directly — the established pattern for settings-screen data
-      (`network_settings.rs` already takes `net::interfaces::InterfaceInfo`,
-      `settings.rs` takes `device::DeviceInfo`); it is transient UI state, so it
-      belongs in neither `mictrace-core` nor `mictrace-proto`. Landed at the crate
-      root beside `device.rs` rather than under `net/` as this line first said —
-      it enumerates hardware and speaks receiver protocols, and has nothing to do
-      with mictrace's own client/server protocol.
-      `to_source_config()` mints `source_id` from the device's stable hardware
-      identity (`shure-slp:<cid8>`) rather than `SlpConfig`'s existing
-      `shure-slp:{host}:{port}` form, so a DHCP lease change can't orphan every
-      binding in the show file (04 §4.5.1). Existing manually-added sources keep
-      their ids untouched — no migration, no rewrite in place. Unit-tested only; it
-      composes the two paths X.14/X.15 validated rather than adding I/O of its own.)_
-- [x] (2026-07-24) **X.17** Settings→Telemetry **Scan** sub-panel + bulk assign (05 §5.9),
-      consuming X.16
-      _(Extends `desktop/telemetry_settings.rs`, keeping its existing split: pure
-      row/label/assignment logic unit-tested without an `egui::Context`, `show`
-      returning `Vec<TelemetryAction>` for `app.rs`'s
-      `apply_pending_telemetry_actions` to apply next frame. Server-mode only,
-      hidden in client mode per the M5.8 precedent. **No new `Command` and no
-      `mictrace-proto` change:** each checked device emits the M5.4
-      `TelemetryAction::UpsertSource` + `SetBinding` variants that already exist,
-      so persistence to the show file and `telemetry_poller`'s source rebuild both
-      come for free. New pure functions: `assign_bindings(selected, mode, channels)
-      -> Vec<(ChannelId, String, u16)>` for the three assign modes (name-match
-      default, sequential-from-N, leave-unbound) and the name-match resolver, whose
-      unresolvable/colliding/out-of-range cases must fall through to unbound with a
-      per-row warning rather than silently claiming a channel. Two conflict rules
-      worth their own tests, both consequences of existing invariants rather than
-      new ones: `BindingTable::set` is exclusive on both sides, so a bulk add can
-      displace existing bindings — show a confirmation summary first; and a device
-      discovered at an already-configured host/port offers *replace* rather than
-      adding a second source double-polling one receiver. Zero-result scans
-      distinguish "found nothing" from "received no packets at all", the signature
-      of a missing macOS Local Network permission. 13 unit tests cover the planning
-      logic (all three assign modes, name collisions, unresolvable names, displaced
-      bindings, host/port replacement, action ordering); the egui rendering itself has
-      no test coverage, consistent with the other settings panels.)_
-- [x] (2026-07-24) **X.18** Read-only by construction: poll RF instead of writing
-      `SET 0 METER_RATE`
-      _(Not part of the X.14-X.17 discovery set, but adjacent and surfaced by it.
-      **The decisive evidence came from our own 2026-07-23 hardware capture**, merged
-      in from `feature/m5-shure-capture` and now at
-      `crates/mictrace-telemetry/fixtures/hardware-2026-07-23/`: `METER_RATE` is
-      device-persistent, not per-connection — closing the socket does not stop
-      metering — and clearing it proved *unreliable*, with the reset `SET` failing
-      2/2 on the same socket that had been metering while succeeding 3/3 on a fresh
-      connection. So a tool that turns metering on mutates state every other control
-      system sees and may be unable to turn it back off. That closes the design
-      question: not writing is the only option with no failure mode.
-      `shure_slp.rs`'s connect sequence used to write `SET 0 METER_RATE <ms>` to
-      enable push metering — a real device state change, and the only write mictrace
-      made to third-party gear. On house/rental gear an operator may not own, that
-      write is indefensible, so it's gone: mictrace now issues `GET` only, on every
-      code path, and there is **no** write mode to opt into. Not an opt-out flag —
-      the default and only behaviour. The replacement is cheaper than the `GET <ch>
-      ALL` polling this entry originally sketched. Shure's official ULX-D
-      command-strings doc (now cited in `PROVENANCE.md`) establishes that only the
-      *metered* properties — `RX_RF_LVL`, `RF_ANTENNA`, `AUDIO_LVL` — fail to
-      auto-report on change; everything else we consume (battery, names, frequency)
-      already arrives unprompted as `REP` and needs no polling at all. So the poll is
-      two commands per receiver per cycle, `< GET 0 RX_RF_LVL >` and
-      `< GET 0 RF_ANTENNA >`, since channel `0` addresses all channels; their `REP`
-      replies fold into the same `ReceiverState` `SAMPLE` used to feed, so
-      `rf_a_dbm`/`quality`/`carrier` keep working unchanged. ~1 Hz costs mictrace
-      nothing: T3 calls `ReceiverSource::poll()` at 1-4 Hz and only snapshots state,
-      so no resolution we actually consume is lost. Writing `METER_RATE 00000` on
-      disconnect to "clean up after ourselves" is specifically rejected — per the same
-      doc, `00000` is the documented way to **disable** metering, so a tidy-up write
-      would silently kill the metering another control system on that receiver depends
-      on. The rule is neither direction, ever. `SAMPLE` parsing stays as a passive
-      fallback for exactly that case (someone else has metering on, the receiver pushes
-      to all connected clients) and remains the only source of Axient Digital's second
-      antenna level and native 0-5 quality, so the fold is field-wise rather than
-      one-source-wins. The dead-man timer, which previously rode on a
-      `GET 1 METER_RATE` heartbeat, now rides on the RF poll — but resets on *any*
-      well-formed frame, not on an RF reply specifically, so a charger or a family that
-      doesn't implement these properties isn't reconnect-looped forever.)_
-
-- [x] (2026-07-24) **X.19** Patch editor: scrolling + Output patch tab (04 §4.1, 05 §5.9)
-      _(Two defects found running `make dev`. (a) The patch grid had no `ScrollArea` at
-      all, so past ~20 channels the only way to reach the rest was to resize the window —
-      at the 128-channel ceiling it was unusable. Both tabs now scroll with
-      `auto_shrink([false, false])` so the grid fills the window rather than the window
-      having to fit the grid. (b) `capture.rs`'s output callback hardcoded
-      `frame[0] = l; frame[1] = r;` with everything beyond silenced, which pins local
-      monitoring to outputs 1-2 — precisely the pair already spoken for on the
-      interfaces this tool actually runs against (a hardware Dante card, or DVS).
-      New `mictrace_core::patch::OutputPatch` maps device output -> `MonitorBus::{Left,
-      Right}`, persisted on `Project` behind `#[serde(default)]` so existing projects
-      load and fall back to `stereo_front()` — outputs 1-2, exactly what the callback
-      used to do, so nothing changes sound until an operator touches it. Deliberately
-      **not** shaped like `Patch`: that type is exclusive on both sides, whereas fan-out
-      is the point here (one bus feeding a Dante pair *and* a headphone jack), so only
-      the output side is unique. UI is a tab pair in the patch editor rather than a
-      separate screen — input patching is per-show setup, output routing is per-venue,
-      and neither should make the other scroll. Re-routing is **live**: `OutputRouting`
-      is a pre-allocated `Vec<AtomicU8>` shared with the callback, which only indexes
-      and relaxed-loads (AGENTS.md's "the audio callback is sacred"), so the change
-      lands on the next block with no stream rebuild and no dropout — finding the right
-      Dante pair is trial-and-error best done while listening. Two callback-level
-      hazards carry tests rather than comments: a patch saved against a 64-output
-      interface opened on a 2-output one must not index past the frame, and re-routing a
-      bus must silence the output it left instead of feeding both.)_
-
-- [x] (2026-07-24) **X.20** Settings→Audio: Apply button for the active-channel limit (05 §5.9)
-      _(Found running `make dev`. The "Active input channels" slider only took effect at
-      the next `start_audio`, so checking your work meant a Stop/Start cycle — clunky, and
-      needlessly disruptive when audio is already running. `settings::show` now returns
-      `Option<u16>` (the resolved count, clamped to the selected device's ceiling here
-      where that ceiling is already known) and `app.rs` queues it through
-      `pending_channel_resize`, drained next `ui()` pass by
-      `apply_pending_channel_resize` — the same deferred-viewport convention as the
-      telemetry/network action queues, since the Settings viewport has no `&mut self`.
-      Apply does the same two steps `start_audio` does: resize, then
-      `Patch::ensure_default_mapping`. The backfill is not optional — a grown grid whose
-      new channels have no patch entry reads as permanent silence, which looks like a bug
-      rather than like "you haven't patched those yet".
-      **Also fixed a latent destructive bug this surfaced:** `resize_channels_for_device`
-      rebuilt the whole `Vec<ChannelEntry>` from `build_channel_entries`, discarding every
-      channel's name, actor, mic link and mic-check state. That was survivable while it
-      only ran once at audio start (and even then it silently wiped names on a device
-      change), but Apply makes resizing a repeated setup action, so losing the names you
-      just typed each time would have made the control unusable. It now truncates or
-      extends in place, preserving existing entries; three tests cover grow-preserves,
-      shrink-drops-only-the-tail, and focus clamping.)_
-
-- [x] (2026-07-25) **X.21** Diagnostics: bound `patched_input_xruns`/
-      `patched_input_occupancy_frac` (app.rs) by the engine's active
-      `channel_count`, not just the patch
-      \_(Same field show as X.8: `Patch::ensure_default_mapping` is grow-only
-      and `resize_channels_for_device` resizes the channel grid without
-      touching the patch, so whenever the active channel count *shrinks*
-      (Settings→Audio's Active Input Channels cap lowered, a device swap to
-      fewer inputs, or a show file carrying a larger patch than the current
-      device exposes), the patch retains entries for channels the engine's
-      `for ch in 0..channel_count` fan-out never asks for. Those device rings
-      are never drained, so they overflow continuously — the same "no
-      consumer" situation X.7's unpatched-input filtering already handles,
-      reached through a different path. Undetected, this pinned the
-      occupancy readout at 100% (`fold(0.0, f32::max)`) and inflated the
-      xrun counter to ~7x the physical per-ring ceiling for the session (the
-      same show X.8 cites). Both diagnostics functions now take
-      `channel_count` (threaded from `AudioSession`, the same value passed
-      to `engine_thread::spawn`) and additionally filter out any patch entry
-      whose `channel >= channel_count`. Patch-entry pruning on shrink was
-      considered and deliberately skipped — it would contradict
-      `ensure_default_mapping`'s existing "never resets a patch the operator
-      already hand-edited" invariant, discarding a deliberate mapping across
-      what might be a temporary device swap; the diagnostics bound above is
-      sufficient on its own since it stops the over-reporting without
-      touching persisted state.)\_
-
-- [x] (2026-07-25) **X.22** Diagnostics: input drift-correction counters + "Copy
-      diagnostics" (05 §5.1)
-      \_(Follow-on to X.8. A correction pass removes one sample per 5 ms tick,
-      uniformly across channels — at the time this entry shipped, via a bare
-      discard (X.27, 2026-07-25, replaced that with Catmull-Rom cubic
-      resampling — same counters, same meaning, no audio thrown away
-      anymore; see X.27's entry) — so an operator asking "was the engine
-      re-centring when FD fired?" had nothing to point at, and the ~27s a
-      full-ring recovery takes is exactly the window where an FD false
-      positive would be easiest to misattribute. `InputDriftCompensator`
-      now counts passes, samples removed (per channel — also exactly the
-      latency recovered) and the last pass's size; `engine_thread::DriftStats`
-      publishes those to Diagnostics as plain relaxed atomics, same shape as
-      `TickLoad`, because the tick thread runs at elevated priority
-      (`elevate_to_realtime`) and must not log, allocate or block to report
-      anything. The UI thread does the formatting, and edge-triggers one
-      `tracing` line per completed pass into the log ring.
-
-     `last_pass_end` is stamped on the engine-start sample clock — the one
-      alerts and the timeline share (`transport.rs`) — which is what makes a
-      pass *correlatable* against an alert rather than merely countable; a bare
-      counter would answer "did it happen" but not "was it then". Cleared by
-      Reset stats except `last_pass_end`, which is a timestamp someone may
-      still be working against rather than a running tally.
-
-     Also adds **Copy diagnostics**, since the realistic support path is a
-      tech on site pasting into a message rather than screenshotting a
-      scrolling panel — and a screenshot loses the log lines, which is where
-      the drift-pass history lives.
-
-     Fixes stale text X.8 invalidated: the occupancy readout's help line and
-      `patched_input_occupancy_frac`'s doc comment both still claimed nothing
-      re-centers the input ring and a backlog persists until the stream is
-      restarted.
-
-     **Known limit:** the panel shows only the *most recent* pass. Earlier
-      ones exist solely as log-ring lines, and that ring is 500 entries
-      drop-oldest (`core::diagnostics::RING_CAPACITY`), so on a long show with
-      a chatty log the early passes can age out before anyone clicks Copy
-      diagnostics. A small bounded pass history in `DriftStats` would fix it;
-      not built speculatively, since it's unknown whether more than one pass
-      per show is even typical.
-
-     **Fix (2026-07-25): the log-line edge trigger fired one pass late.**
-      Field evidence from a real 2h run: the panel correctly read "2 passes ·
-      14198 samples discarded, last pass 8438 samples ending 01:20:38.840",
-      but the log ring held only two lines — "0 samples ... at engine clock
-      —" and "5760 samples ... at 00:43:22.285" (5760 + 8438 = 14198, so the
-      *counters* were right and the *log lines* were shifted). Root cause:
-      `passes` increments when a pass *latches* (starts), but
-      `last_pass_samples`/`last_pass_end` are only written when a pass
-      *unlatches* (finishes) — the UI was edge-triggering its log line on
-      `passes` changing, i.e. at the START of the next pass, which reads the
-      PREVIOUS pass's completion fields. The first pass logged 0 samples and
-      the `NO_PASS_YET` em-dash sentinel; a session's final pass never got a
-      line at all, since nothing ever started a next pass to trigger the
-      read. Fixed by adding `DriftStats::completed_passes` — an `AtomicU64`
-      incremented in `record_pass_end`, the same call already made exactly
-      once per completed pass, on the tick it completes — and edge-triggering
-      the UI log on that instead of on `passes` (which keeps its original
-      "passes started" meaning for the panel's in-flight count, unaffected).
-      `DriftStats::reset` now also zeroes `completed_passes`, and
-      `app.rs`'s own `drift_passes_logged` high-water mark resets to 0
-      alongside it — the pre-fix code left that mark untouched across a
-      reset, which (independently of the edge-trigger bug) could silently
-      swallow every pass logged after a reset until the fresh count climbed
-      back past the stale mark. Regression test:
-      `engine_thread::tests::drift_stats_edge_triggers_one_line_per_completed_pass_with_real_data`
-      drives two full latch/unlatch cycles and asserts the log sequence a UI
-      would produce — one line per completed pass, the first pass reporting
-      its real sample count rather than 0/the sentinel, and a completed pass
-      reported without waiting for a next one to start.)\_
-
 - [ ] **X.23** Tick-loop scheduling deficit: catch up missed ticks instead of
       forgiving them
       \_(Split out of X.8, which fixed the *consequence* but not this. When a
@@ -2584,97 +1932,6 @@ consistent; snapshot round-trip; fusion + drift tests).
       M1.12 ≤10ms budget, invisible to every counter that currently exists.
       Still needs a bounded catch-up budget and a soak that actually produces
       stalls to verify against, neither of which X.8 needed.)\_
-
-- [x] (2026-07-25) **X.24** Diagnostics: split the output clock-slip counter
-      by direction (05 §5.1)
-      \_(The same 2h field run behind X.22 also showed 14658 output clock
-      slips (~2.04/s, ~42ppm) — plausible ordinary two-crystal drift on its
-      own, but the combined `OutputRings::slips` counter couldn't say which
-      *direction*: the ring backing up (`SlipAction::DropOne`, the device
-      draining slower than fed, or the input device running fast) and the
-      ring running dry (`SlipAction::DuplicateOne`, the opposite) are two
-      different root causes that happened to share one counter. Split into
-      `OutputRings::drops`/`duplicates`, each its own relaxed `AtomicU64`
-      exactly like the counter they replace; `slips()` survives as
-      `drops + duplicates` so its two call sites (the panel's headline
-      figure, `reset_diagnostics_counters`) needed no restructuring, just
-      that one method's body. `reset_counters` clears both. Diagnostics now
-      reads `Output clock slips: 14658 (drop 14655 / dup 3)   underruns: 351`
-      instead of a bare total, in both the panel and Copy diagnostics.)\_
-
-- [x] (2026-07-25) **X.25** Diagnostics: tick-load peak, average, approximate
-      percentiles, and exact over-budget count (05 §5.1)
-      \_(`TickLoad` used to store only the last tick's duration — one
-      instantaneous sample. The same field run behind X.22/X.24 had 5304
-      input xruns with the tick thread reading 1% load the whole time, and
-      the input ring had peaked at 97% occupancy: whatever caused that
-      backlog was invisible in a single-sample readout, because a transient
-      stall self-heals (the next tick reads normal again) long before anyone
-      is watching. A plain mean has the same blind spot at scale, just
-      dressed up: over a 2h show at 5ms ticks (~1.44M ticks), a handful of
-      multi-ms stalls dilute to an unreadable ~1% average forever — the
-      average genuinely is what the tick thread mostly does, it just can't
-      *also* say "and there were rare bad ones." So this adds four things
-      side by side, not just an average:
-
-     - **Peak** (`fetch_max` in `record`) — the single highest tick,
-        deliberately NOT cold-start-adjusted. The very first tick after
-        stream start (device negotiation, warmup) is unrepresentative, but
-        with percentiles alongside it one outlier sample can't move p99/p99.9
-        (one entry out of ~1.44M), so `peak` stays exactly what its name
-        says and an operator seeing `peak ≫ p99.9` gets the "that was a
-        one-off" signal directly, rather than it being silently discarded by
-        a special case.
-     - **Average** — `sum_ns`/`tick_count` as two relaxed `AtomicU64`s,
-        divided on read (never in `record`, which stays a single
-        `fetch_add` on the tick thread). u64 nanosecond overflow isn't a
-        practical concern (documented at the accumulator's definition): even
-        a pathological 20h show averaging 100ms/tick sums to ~1.4e15ns,
-        nowhere near u64::MAX.
-     - **Approximate p50/p99/p99.9** — a fixed-size, statically-sized
-        log-scale (HDR-histogram-style) bucket histogram: 27 octaves (2^27ns
-        ≈ 134ms covers anything worth distinguishing) × 4 linear sub-buckets
-        each, 108 `AtomicU64`s total, no allocation, no growth, ever.
-        `record` does one `fetch_add` on the bucket a tick's duration maps
-        to via `u64::leading_zeros` (branch-free); reads walk the buckets
-        (O(108), only from the ~4Hz UI refresh, never the tick thread)
-        accumulating counts until the target fraction is crossed and report
-        that bucket's UPPER bound, so a percentile reading can only ever
-        *overstate* latency, never understate it. Worst-case relative error
-        is `1/SUBBUCKETS` (25% at 4) — labelled "percentages approximate" in
-        both the panel and Copy diagnostics, never presented as precise.
-        Durations at or beyond the top octave clamp into the last bucket
-        rather than indexing out of bounds (same "no panics on an RT-adjacent
-        path" discipline `mictrace-engine` enforces via clippy, applied here
-        even though this is `mictrace-server`, because `record` runs on the
-        tick thread).
-     - **Exact ticks-over-budget count** — a plain relaxed `AtomicU64`,
-        incremented in `record` by a direct `elapsed > TICK_INTERVAL`
-        compare, deliberately never derived from the histogram (whose bucket
-        boundaries don't land on exactly 5ms, so a derived count would only
-        be approximate) — this is the headline actionable number and has to
-        be exact. A tick landing exactly on the budget does not count as
-        over it (the budget is a ceiling the tick is allowed to reach, not a
-        floor it must stay strictly under). Presented as a rate, not a bare
-        integer: `Ticks over budget: 347 / 1443210 (0.024%)`.
-
-     All of it resets with the existing "Reset stats" button, same as every
-      other Diagnostics counter. Panel gained two new lines under the
-      existing instantaneous "Tick load: N%" readout rather than cramming
-      onto it:
-      
-      ```
-      Tick load: 1% (0.03 ms / 5 ms budget)
-        avg 0.03 ms · p50 0.04 ms · p99 0.10 ms · p99.9 2.40 ms · peak 8.10 ms  (percentiles approximate)
-        Ticks over budget: 347 / 1443210 (0.024%)
-      ```
-     and both lines are in Copy diagnostics too. Unit tests feed a known
-      990-fast/10-slow-tick distribution and assert the reported percentiles
-      land in the expected buckets (p50 among the fast ticks, p99.9 surfacing
-      the rare 8ms stall a mean alone hides), assert clamping of an absurd
-      duration, assert the over-budget count against a hand-counted
-      expectation straddling `TICK_INTERVAL` exactly, and assert reset zeroes
-      every field including the histogram.)\_
 
 - [x] (2026-07-25) **X.26** Measure the audible/detection cost of X.8's
       hard-splice correction, and settle whether it false-positives FD
@@ -2884,45 +2141,6 @@ consistent; snapshot round-trip; fusion + drift tests).
       and `cargo bench -p mictrace-engine --bench tick` (128-channel tick
       stays inside the CI CPU-budget gate; see the PR/commit this entry
       lands with for the exact number against `benches/baseline_ns.txt`).)\_
-
-- [x] (2026-07-25) **X.28** Diagnostics: anchor the panel/Copy-diagnostics dump
-      with session and app uptime (05 §5.1)
-      \_(A field diagnostics dump (a 6h app run containing a ~2h show) had
-      `App RAM (RSS): 474.7 MB` — an app-lifetime figure — sitting directly
-      above `Input xruns: 5304`, `Output clock slips: 14658`, drift-pass
-      counters and tick-load stats — all session-lifetime figures — with no
-      duration given for *either* span, and the two spans differ (6h vs
-      ~2h). Every rate anyone might compute from that dump (xruns/sec, ppm
-      drift, percent-over-budget) was unrecoverable guesswork unless two
-      loggable events happened to be far enough apart to difference — which
-      is exactly how the drift rate in that dump *was* recovered (differencing
-      two drift-pass end timestamps), and would not have been recoverable had
-      only one pass occurred.
-
-     **Fix:** two new readouts, in both the Diagnostics panel and "Copy
-      diagnostics" text, explicitly labelled so a reader can tell at a
-      glance which counters each anchors:
-      - **Audio session uptime** — `AudioSession::engine_clock.samples() /
-        sample_rate`, rendered via the same `format_engine_clock` pass-end
-        timestamps already use, so it's directly comparable to them.
-        `EngineClock` already existed (`engine_thread.rs`, returned from
-        `spawn`) and required no new tick-thread work — just a new
-        `AudioSession::engine_clock` field and a read in
-        `refresh_diagnostics_stats`, RT-safe (a single relaxed atomic load,
-        off the tick thread). Labelled "(session lifetime)", printed as the
-        first line under the session-scoped counters.
-      - **App uptime** — `MictraceApp::process_start: Instant`, set once at
-        construction, read via `.elapsed()` on the UI thread (never on the
-        tick thread). Shown next to `App RAM (RSS)`, labelled
-        "(process lifetime)", so the two are visually paired as the same
-        denominator — and shown even with no audio session running, same
-        convention as `App RAM (RSS)` itself.
-
-     New `format_duration_hms` (whole-seconds `HH:MM:SS`, no millisecond
-      precision — that's for `format_engine_clock`'s sample-accurate
-      alert-correlation use, not a process-lifetime readout). Tests cover
-      both lines appearing in `diagnostics_report`'s output, in both the
-      audio-running and no-session cases.)\_
 
 - [ ] **X.29** Field-run analysis backlog: tick-thread stall hypothesis,
       output underruns, FD-budget interaction, and soak-methodology notes
@@ -3145,6 +2363,792 @@ consistent; snapshot round-trip; fusion + drift tests).
       would drift out of phase, and cross-channel alignment is load-bearing
       for LTC/FD. The controller's state is per-tick-thread, not per-ring.)\_
 
+### Diagnostics and observability (05 §5.1)
+
+Everything the Diagnostics window and its Copy-diagnostics dump report. Each
+entry here exists because a field run raised a question the panel couldn't answer.
+
+- [x] (2026-07-14) **X.4** Diagnostics window: xruns, tick load, client list, log ring (05 §5.1)
+      _(Client list shows "0" honestly — no networking exists until M4 — rather than
+      a fake placeholder; the display slot is there so M4 just needs to feed it.)_
+
+- [x] (2026-07-17) **X.7** Diagnostics: input-ring occupancy readout + ~20 min history
+      sparkline, extending X.4
+      _(Surfaced by M2.10 soak testing: the cumulative xrun counter alone doesn't
+      show a backlog that's building and staying elevated without yet overflowing
+      the ring, and doesn't explain why session latency was observed to jump during
+      a contention episode (other apps competing for CPU/network — see X.8) and
+      then *stay* elevated afterward rather than settling back down.
+      `patched_input_occupancy_frac` (app.rs) reports the worst-case occupancy
+      across patched input rings, same "ignore intentionally-unpatched spares"
+      filtering as `patched_input_xruns`; `OccupancyHistory` keeps a bounded
+      ~20-minute rolling window of it (4800 samples at the existing 250ms
+      Diagnostics cadence) so an operator can see the shape of a drift after the
+      fact, not just that the xrun counter moved. Rendered as a small hand-rolled
+      sparkline — no plotting crate pulled in for one widget.)_
+
+- [x] (2026-07-25) **X.21** Diagnostics: bound `patched_input_xruns`/
+      `patched_input_occupancy_frac` (app.rs) by the engine's active
+      `channel_count`, not just the patch
+      \_(Same field show as X.8: `Patch::ensure_default_mapping` is grow-only
+      and `resize_channels_for_device` resizes the channel grid without
+      touching the patch, so whenever the active channel count *shrinks*
+      (Settings→Audio's Active Input Channels cap lowered, a device swap to
+      fewer inputs, or a show file carrying a larger patch than the current
+      device exposes), the patch retains entries for channels the engine's
+      `for ch in 0..channel_count` fan-out never asks for. Those device rings
+      are never drained, so they overflow continuously — the same "no
+      consumer" situation X.7's unpatched-input filtering already handles,
+      reached through a different path. Undetected, this pinned the
+      occupancy readout at 100% (`fold(0.0, f32::max)`) and inflated the
+      xrun counter to ~7x the physical per-ring ceiling for the session (the
+      same show X.8 cites). Both diagnostics functions now take
+      `channel_count` (threaded from `AudioSession`, the same value passed
+      to `engine_thread::spawn`) and additionally filter out any patch entry
+      whose `channel >= channel_count`. Patch-entry pruning on shrink was
+      considered and deliberately skipped — it would contradict
+      `ensure_default_mapping`'s existing "never resets a patch the operator
+      already hand-edited" invariant, discarding a deliberate mapping across
+      what might be a temporary device swap; the diagnostics bound above is
+      sufficient on its own since it stops the over-reporting without
+      touching persisted state.)\_
+
+- [x] (2026-07-25) **X.22** Diagnostics: input drift-correction counters + "Copy
+      diagnostics" (05 §5.1)
+      \_(Follow-on to X.8. A correction pass removes one sample per 5 ms tick,
+      uniformly across channels — at the time this entry shipped, via a bare
+      discard (X.27, 2026-07-25, replaced that with Catmull-Rom cubic
+      resampling — same counters, same meaning, no audio thrown away
+      anymore; see X.27's entry) — so an operator asking "was the engine
+      re-centring when FD fired?" had nothing to point at, and the ~27s a
+      full-ring recovery takes is exactly the window where an FD false
+      positive would be easiest to misattribute. `InputDriftCompensator`
+      now counts passes, samples removed (per channel — also exactly the
+      latency recovered) and the last pass's size; `engine_thread::DriftStats`
+      publishes those to Diagnostics as plain relaxed atomics, same shape as
+      `TickLoad`, because the tick thread runs at elevated priority
+      (`elevate_to_realtime`) and must not log, allocate or block to report
+      anything. The UI thread does the formatting, and edge-triggers one
+      `tracing` line per completed pass into the log ring.
+
+     `last_pass_end` is stamped on the engine-start sample clock — the one
+      alerts and the timeline share (`transport.rs`) — which is what makes a
+      pass *correlatable* against an alert rather than merely countable; a bare
+      counter would answer "did it happen" but not "was it then". Cleared by
+      Reset stats except `last_pass_end`, which is a timestamp someone may
+      still be working against rather than a running tally.
+
+     Also adds **Copy diagnostics**, since the realistic support path is a
+      tech on site pasting into a message rather than screenshotting a
+      scrolling panel — and a screenshot loses the log lines, which is where
+      the drift-pass history lives.
+
+     Fixes stale text X.8 invalidated: the occupancy readout's help line and
+      `patched_input_occupancy_frac`'s doc comment both still claimed nothing
+      re-centers the input ring and a backlog persists until the stream is
+      restarted.
+
+     **Known limit:** the panel shows only the *most recent* pass. Earlier
+      ones exist solely as log-ring lines, and that ring is 500 entries
+      drop-oldest (`core::diagnostics::RING_CAPACITY`), so on a long show with
+      a chatty log the early passes can age out before anyone clicks Copy
+      diagnostics. A small bounded pass history in `DriftStats` would fix it;
+      not built speculatively, since it's unknown whether more than one pass
+      per show is even typical.
+
+     **Fix (2026-07-25): the log-line edge trigger fired one pass late.**
+      Field evidence from a real 2h run: the panel correctly read "2 passes ·
+      14198 samples discarded, last pass 8438 samples ending 01:20:38.840",
+      but the log ring held only two lines — "0 samples ... at engine clock
+      —" and "5760 samples ... at 00:43:22.285" (5760 + 8438 = 14198, so the
+      *counters* were right and the *log lines* were shifted). Root cause:
+      `passes` increments when a pass *latches* (starts), but
+      `last_pass_samples`/`last_pass_end` are only written when a pass
+      *unlatches* (finishes) — the UI was edge-triggering its log line on
+      `passes` changing, i.e. at the START of the next pass, which reads the
+      PREVIOUS pass's completion fields. The first pass logged 0 samples and
+      the `NO_PASS_YET` em-dash sentinel; a session's final pass never got a
+      line at all, since nothing ever started a next pass to trigger the
+      read. Fixed by adding `DriftStats::completed_passes` — an `AtomicU64`
+      incremented in `record_pass_end`, the same call already made exactly
+      once per completed pass, on the tick it completes — and edge-triggering
+      the UI log on that instead of on `passes` (which keeps its original
+      "passes started" meaning for the panel's in-flight count, unaffected).
+      `DriftStats::reset` now also zeroes `completed_passes`, and
+      `app.rs`'s own `drift_passes_logged` high-water mark resets to 0
+      alongside it — the pre-fix code left that mark untouched across a
+      reset, which (independently of the edge-trigger bug) could silently
+      swallow every pass logged after a reset until the fresh count climbed
+      back past the stale mark. Regression test:
+      `engine_thread::tests::drift_stats_edge_triggers_one_line_per_completed_pass_with_real_data`
+      drives two full latch/unlatch cycles and asserts the log sequence a UI
+      would produce — one line per completed pass, the first pass reporting
+      its real sample count rather than 0/the sentinel, and a completed pass
+      reported without waiting for a next one to start.)\_
+
+- [x] (2026-07-25) **X.24** Diagnostics: split the output clock-slip counter
+      by direction (05 §5.1)
+      \_(The same 2h field run behind X.22 also showed 14658 output clock
+      slips (~2.04/s, ~42ppm) — plausible ordinary two-crystal drift on its
+      own, but the combined `OutputRings::slips` counter couldn't say which
+      *direction*: the ring backing up (`SlipAction::DropOne`, the device
+      draining slower than fed, or the input device running fast) and the
+      ring running dry (`SlipAction::DuplicateOne`, the opposite) are two
+      different root causes that happened to share one counter. Split into
+      `OutputRings::drops`/`duplicates`, each its own relaxed `AtomicU64`
+      exactly like the counter they replace; `slips()` survives as
+      `drops + duplicates` so its two call sites (the panel's headline
+      figure, `reset_diagnostics_counters`) needed no restructuring, just
+      that one method's body. `reset_counters` clears both. Diagnostics now
+      reads `Output clock slips: 14658 (drop 14655 / dup 3)   underruns: 351`
+      instead of a bare total, in both the panel and Copy diagnostics.)\_
+
+- [x] (2026-07-25) **X.25** Diagnostics: tick-load peak, average, approximate
+      percentiles, and exact over-budget count (05 §5.1)
+      \_(`TickLoad` used to store only the last tick's duration — one
+      instantaneous sample. The same field run behind X.22/X.24 had 5304
+      input xruns with the tick thread reading 1% load the whole time, and
+      the input ring had peaked at 97% occupancy: whatever caused that
+      backlog was invisible in a single-sample readout, because a transient
+      stall self-heals (the next tick reads normal again) long before anyone
+      is watching. A plain mean has the same blind spot at scale, just
+      dressed up: over a 2h show at 5ms ticks (~1.44M ticks), a handful of
+      multi-ms stalls dilute to an unreadable ~1% average forever — the
+      average genuinely is what the tick thread mostly does, it just can't
+      *also* say "and there were rare bad ones." So this adds four things
+      side by side, not just an average:
+
+     - **Peak** (`fetch_max` in `record`) — the single highest tick,
+        deliberately NOT cold-start-adjusted. The very first tick after
+        stream start (device negotiation, warmup) is unrepresentative, but
+        with percentiles alongside it one outlier sample can't move p99/p99.9
+        (one entry out of ~1.44M), so `peak` stays exactly what its name
+        says and an operator seeing `peak ≫ p99.9` gets the "that was a
+        one-off" signal directly, rather than it being silently discarded by
+        a special case.
+     - **Average** — `sum_ns`/`tick_count` as two relaxed `AtomicU64`s,
+        divided on read (never in `record`, which stays a single
+        `fetch_add` on the tick thread). u64 nanosecond overflow isn't a
+        practical concern (documented at the accumulator's definition): even
+        a pathological 20h show averaging 100ms/tick sums to ~1.4e15ns,
+        nowhere near u64::MAX.
+     - **Approximate p50/p99/p99.9** — a fixed-size, statically-sized
+        log-scale (HDR-histogram-style) bucket histogram: 27 octaves (2^27ns
+        ≈ 134ms covers anything worth distinguishing) × 4 linear sub-buckets
+        each, 108 `AtomicU64`s total, no allocation, no growth, ever.
+        `record` does one `fetch_add` on the bucket a tick's duration maps
+        to via `u64::leading_zeros` (branch-free); reads walk the buckets
+        (O(108), only from the ~4Hz UI refresh, never the tick thread)
+        accumulating counts until the target fraction is crossed and report
+        that bucket's UPPER bound, so a percentile reading can only ever
+        *overstate* latency, never understate it. Worst-case relative error
+        is `1/SUBBUCKETS` (25% at 4) — labelled "percentages approximate" in
+        both the panel and Copy diagnostics, never presented as precise.
+        Durations at or beyond the top octave clamp into the last bucket
+        rather than indexing out of bounds (same "no panics on an RT-adjacent
+        path" discipline `mictrace-engine` enforces via clippy, applied here
+        even though this is `mictrace-server`, because `record` runs on the
+        tick thread).
+     - **Exact ticks-over-budget count** — a plain relaxed `AtomicU64`,
+        incremented in `record` by a direct `elapsed > TICK_INTERVAL`
+        compare, deliberately never derived from the histogram (whose bucket
+        boundaries don't land on exactly 5ms, so a derived count would only
+        be approximate) — this is the headline actionable number and has to
+        be exact. A tick landing exactly on the budget does not count as
+        over it (the budget is a ceiling the tick is allowed to reach, not a
+        floor it must stay strictly under). Presented as a rate, not a bare
+        integer: `Ticks over budget: 347 / 1443210 (0.024%)`.
+
+     All of it resets with the existing "Reset stats" button, same as every
+      other Diagnostics counter. Panel gained two new lines under the
+      existing instantaneous "Tick load: N%" readout rather than cramming
+      onto it:
+      
+      ```
+      Tick load: 1% (0.03 ms / 5 ms budget)
+        avg 0.03 ms · p50 0.04 ms · p99 0.10 ms · p99.9 2.40 ms · peak 8.10 ms  (percentiles approximate)
+        Ticks over budget: 347 / 1443210 (0.024%)
+      ```
+     and both lines are in Copy diagnostics too. Unit tests feed a known
+      990-fast/10-slow-tick distribution and assert the reported percentiles
+      land in the expected buckets (p50 among the fast ticks, p99.9 surfacing
+      the rare 8ms stall a mean alone hides), assert clamping of an absurd
+      duration, assert the over-budget count against a hand-counted
+      expectation straddling `TICK_INTERVAL` exactly, and assert reset zeroes
+      every field including the histogram.)\_
+
+- [x] (2026-07-25) **X.28** Diagnostics: anchor the panel/Copy-diagnostics dump
+      with session and app uptime (05 §5.1)
+      \_(A field diagnostics dump (a 6h app run containing a ~2h show) had
+      `App RAM (RSS): 474.7 MB` — an app-lifetime figure — sitting directly
+      above `Input xruns: 5304`, `Output clock slips: 14658`, drift-pass
+      counters and tick-load stats — all session-lifetime figures — with no
+      duration given for *either* span, and the two spans differ (6h vs
+      ~2h). Every rate anyone might compute from that dump (xruns/sec, ppm
+      drift, percent-over-budget) was unrecoverable guesswork unless two
+      loggable events happened to be far enough apart to difference — which
+      is exactly how the drift rate in that dump *was* recovered (differencing
+      two drift-pass end timestamps), and would not have been recoverable had
+      only one pass occurred.
+
+     **Fix:** two new readouts, in both the Diagnostics panel and "Copy
+      diagnostics" text, explicitly labelled so a reader can tell at a
+      glance which counters each anchors:
+      - **Audio session uptime** — `AudioSession::engine_clock.samples() /
+        sample_rate`, rendered via the same `format_engine_clock` pass-end
+        timestamps already use, so it's directly comparable to them.
+        `EngineClock` already existed (`engine_thread.rs`, returned from
+        `spawn`) and required no new tick-thread work — just a new
+        `AudioSession::engine_clock` field and a read in
+        `refresh_diagnostics_stats`, RT-safe (a single relaxed atomic load,
+        off the tick thread). Labelled "(session lifetime)", printed as the
+        first line under the session-scoped counters.
+      - **App uptime** — `MictraceApp::process_start: Instant`, set once at
+        construction, read via `.elapsed()` on the UI thread (never on the
+        tick thread). Shown next to `App RAM (RSS)`, labelled
+        "(process lifetime)", so the two are visually paired as the same
+        denominator — and shown even with no audio session running, same
+        convention as `App RAM (RSS)` itself.
+
+     New `format_duration_hms` (whole-seconds `HH:MM:SS`, no millisecond
+      precision — that's for `format_engine_clock`'s sample-accurate
+      alert-correlation use, not a process-lifetime readout). Tests cover
+      both lines appearing in `diagnostics_report`'s output, in both the
+      audio-running and no-session cases.)\_
+
+### Fault detection: quality and corpus tooling (spec/08)
+
+Detector accuracy work and the tooling that feeds it. Non-gating by design —
+these improve in parallel with the milestones and never block a gate.
+
+- [x] (2026-07-18) **X.9** `cargo xtask mine <dir>` — offline FD candidate-mining over existing
+      multitrack show recordings, to bootstrap the seed corpus from real audio
+      (spec/08 §8.8, §8.9) without hours of manual listening. Walks `<dir>` for
+      **per-track mono WAVs** (one file per actor/track — the confirmed input
+      shape; multichannel poly-WAV de-interleaving is explicitly out of scope, so
+      no `read_mono_wav` change is needed and per-track monos hit the existing mono
+      path), streams each through the **real** FD detector, and emits one
+      Audacity-style **label track per track** (`start⇥end⇥label`, label = peak
+      score + dominant feature), candidates ranked by score. The label track is a
+      review aid only — a sidecar the human loads next to the show in a DAW to jump
+      marker-to-marker, audition, and keep only the real faults. The whole show WAV
+      is input to the finder and **never** enters the corpus.
+      Reuse — don't duplicate: - `fixture_gate::stream_events` already streams one mono channel through the
+      real `EngineTick` path (same block size as live audio) and returns fired
+      runs as `(start_s, end_s)` intervals — the mining sweep _is_ this sweep,
+      emitting intervals as candidates instead of scoring them against known
+      regions. - `FdFusion`/`FdChannel` are the real detector (per-tick `FdFeatures` from
+      `FdChannel::process_block`, fused to a per-tick `FdScore` by
+      `FdFusion::process`). Note: there is **no** real FD-wired detector closure
+      anywhere yet — `tests/fixture_gate.rs` uses a `|_| false` placeholder — so
+      the score-capturing sweep (gap 1) must do this wiring itself; it is not a
+      closure you can lift from existing code. - The label-track format is exactly what `xtask/label_track.rs` parses and
+      `fixture new --labels` consumes — the loop closes with existing tooling.
+
+  **Gap 1 — score-capturing sweep (lives in `mictrace-engine`, pure, no I/O).**
+  `stream_events` returns _boolean_ `(start_s, end_s)` intervals — no score, so
+  candidates can't be ranked or labeled. Add a sibling that wires FD and keeps
+  the peak score + dominant feature per run. Put it in a new module
+  `crates/mictrace-engine/src/mine.rs` (register `pub mod mine;` in `lib.rs`) —
+  it belongs in the engine, not xtask, both to match the `calibrate` engine-pure
+  / xtask-I/O split and because it needs `meters::linear_to_db` (which is
+  `pub(crate)`, reachable only from inside the engine) to compute the `rms_db`
+  that `FdFusion::process` requires. Target API:
+
+      ```rust
+      // crates/mictrace-engine/src/mine.rs
+      #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+      pub enum DominantFeature {
+          ClickRate, HfRatio, Dropout, DcOffset, MuteStuck,
+          LfThump, ClickLow, Rattle, Moisture,
+      }
+      #[derive(Debug, Clone, PartialEq)]
+      pub struct Candidate {
+          pub start_s: f64,
+          pub end_s: f64,
+          pub peak_score: f32,        // max FdScore.score over the run
+          pub dominant: DominantFeature,
+      }
+      /// Chunks `samples` into `block_len` blocks — same per-channel path as live
+      /// audio — running each through `FdChannel::process_block` then
+      /// `FdFusion::process` (`dt_s = block_len / sample_rate`,
+      /// `rms_db = linear_to_db(rms(block))`, `carrier_present = None`). Emits one
+      /// `Candidate` per contiguous run of `FdScore.alert` ticks (rising/falling
+      /// edge detection, exactly like `stream_events`), carrying that run's peak
+      /// score and dominant feature. Fresh detector state per call.
+      pub fn mine_channel(
+          samples: &[f32], sample_rate: u32, block_len: usize, config: FdConfig,
+      ) -> Vec<Candidate>;
+      ```
+
+  For `dominant`: `FdFusion`'s per-feature contributions (`click_rate_s`,
+  `hf_ratio_s`, …, `moisture_s`) are private. Add a small
+  `pub fn FdFusion::dominant_feature(&self) -> DominantFeature` that argmaxes
+  them (this reflects what actually drove the fused score _including_ hysteresis,
+  which a raw-`FdFeatures` argmax would not) and sample it at the run's
+  peak-score tick. Unit-test `mine_channel` with `fixture_gen` signals
+  (`impulse_train` → `ClickRate`, `gated_dropout` → `Dropout`,
+  `hf_rolloff_ramp` → `HfRatio`) asserting run count, `peak_score` ordering, and
+  dominant feature.
+
+  **xtask wiring (`cargo xtask mine`).** New module `xtask/src/mine.rs` with
+  `pub fn run(args: &[String]) -> anyhow::Result<()>`, mirroring
+  `xtask/src/fixture_gen.rs`'s shape. In `xtask/src/main.rs`: add `mod mine;` and
+  a `Some("mine") => mine::run(&args[1..]),` dispatch arm, and a usage line in
+  `print_usage()`. `run` walks `<dir>` for `*.wav` (per-track monos), decodes
+  each via the engine's mono WAV reader — **promote `fixture_gate::read_mono_wav`
+  to `pub`** (or add a thin public `fn` alongside it) and reuse it rather than
+  writing a second decoder — calls `mine_channel`, and writes one Audacity-format
+  **xtask wiring (`cargo xtask mine`).** New module `xtask/src/mine.rs` with
+  `pub fn run(args: &[String]) -> anyhow::Result<()>`, mirroring
+  `xtask/src/fixture_gen.rs`'s shape. In `xtask/src/main.rs`: add `mod mine;` and
+  a `Some("mine") => mine::run(&args[1..]),` dispatch arm, and a usage line in
+  `print_usage()`. `run` walks `<dir>` for `*.wav` (per-track monos), decodes
+  each via the engine's mono WAV reader — **promote `fixture_gate::read_mono_wav`
+  to `pub`** (or add a thin public `fn` alongside it) and reuse it rather than
+  writing a second decoder — calls `mine_channel`, and writes one Audacity-format
+  label track per track (`start\tend\tlabel`, e.g. `12.40\t12.95\tfd=87
+  moisture`), candidates sorted by `peak_score` descending. `xtask/Cargo.toml`
+  already depends on `mictrace-engine`; no new dep needed for the core path.
+  (Optional nicety: map `DominantFeature` → likely `FaultClass` via
+  `mictrace-core`'s M3.11 diagnosis rule table for friendlier labels — this is
+  the _only_ part that would add a `mictrace-core` dep to xtask, so keep it
+  behind that clearly-optional line.)
+  **Rights caveat (load-bearing):** live-show recordings are rights-encumbered
+  (§8.6 — copyrighted performance, actors' voices, possibly Equity/SAG). This
+  tool is local/offline (no network — consistent with the no-WAN story), but
+  _what actually gets PR'd to the public corpus stays a per-show human
+  rights-clearance decision_, never automated. Many candidates will be
+  non-fault look-alikes (applause, plosives, kisses near lavs) — still valuable
+  as `clean/` gauntlet negatives, not waste. Runs on placeholder
+  `FdConfig::default()` until M3.4 + `calibrate` land a real `fd_defaults.rs`
+  — fine for mining (it over-fires, the human filters); nice flywheel: mine →
+  curate first real fixtures → `calibrate` → sharper detector → re-mine.
+  If this lands as a normative capability, add it to spec/08 §8.9 as a fourth
+  "programmatic consumption" consumer / a third seed-corpus acquisition path
+  (alongside §8.9's Phase 1 bench-record and Phase 2 app-is-the-rig) in the
+  same PR — spec wins over this file, so update it there too.
+
+- [ ] **X.11** FD quality track (ongoing, non-gating): fixture precision ≥ 0.9 /
+      recall ≥ 0.8 per class on the real corpus — improves in parallel with M4+,
+      never blocks a milestone gate.
+
+- [x] (2026-07-23) **X.12** Per-channel level normalization for FD (prerequisite for M3.4+ /
+      §X.11 fixture quality; engine-pure, RT-safe). **The problem:** input gain is
+      staged so each channel's _loudest_ moment just misses clipping, but talent
+      dynamic range is enormous, so "normal" absolute level varies wildly both
+      _across_ channels and _within_ one channel over time. Measured on the
+      `mineable/` show (per-actor mono stems, 48 kHz, ~110 min each):
+
+      | stem            | gated loudness (I) | range (LRA) | true peak |
+      | --------------- | ------------------ | ----------- | --------- |
+      | `GIRL_001_1`    | −30.0 LUFS         | 25.4 LU     | −0.0 dBTP |
+      | `GUY_001_1`     | −31.7 LUFS         | 24.3 LU     |  0.0 dBTP |
+      | `EX GIRL_001_1` | −29.6 LUFS         | 24.5 LU     | −0.0 dBTP |
+
+  Every stem is gain-staged to the same ~0 dBFS peak ceiling, yet the gated
+  loudness of _active speech_ spans ~2 LU across actors and — the load-bearing
+  number — each stem's own **LRA is ~24–25 LU**. An actor who whispers dialogue
+  and belts in numbers gets their gain trimmed for the belt, so their spoken
+  passages sit ~20 dB lower in absolute dBFS than a consistently-moderate actor's
+  do. Consequence for FD: the _same physical fault_ (a connector click, a capsule
+  rattle) lands at a completely different absolute amplitude depending on which
+  channel it's on and whether that actor is quiet or loud _at that instant_ —
+  exactly the failure mode flagged earlier (a detector whose constants were fit on
+  a hot bench fixture silently under- or over-fires on a 20 dB-quieter real
+  channel).
+
+  spec/08 §8.8 already commits to self-normalizing baselines in principle; this
+  task makes that promise actually cover the **level-gated** features and the
+  **calibration**, which is where it currently leaks:
+
+  1. **Per-channel adaptive level reference (the shared primitive).** One
+     RT-safe, allocation-free, no-FFT per-tick running estimator of the channel's
+     active-speech level — gated RMS / noise-floor-relative percentile in the
+     spirit of §8.8's min-statistics floor and the R128 gate, self-seeding within
+     minutes like the rest of Tier 1. Every level-dependent feature keys off _this_,
+     never a shipped absolute dBFS constant:
+     - `rattle`'s "**high** envelope" gate and `click_low`'s "**low** envelope"
+       gate (02 §2.5) become "loud/quiet _relative to this channel's own recent
+       envelope distribution_", not an absolute threshold. Otherwise a belter's
+       gain-trimmed loud passage never crosses an absolute "high" gate and
+       `rattle` misses it, while `click_low`'s "quiet" gate misclassifies a
+       moderate actor's normal speech. These two features share one envelope
+       classifier — specify it once.
+     - `env_ceiling` measures crest-factor collapse relative to the channel's own
+       established peak/RMS, not a fixed sub-0 dBFS number.
+  2. **What's already safe — state it, don't re-solve it.** `dropout` (>30 dB
+     _relative_ collapse), `click_rate` (MAD-relative per block), `hf_ratio` /
+     `moisture` (fire on _change_ vs. the channel's own baseline) are ratio/change
+     detectors and are level-invariant by construction. The fix is scoped to the
+     envelope-_gated_ features and the anchored constants above.
+  3. **Normalize the FD view, never the signal.** Normalization is an FD-internal
+     concept only. Meters, replay ring, waveforms, WAV export, and LTC must keep
+     seeing the true on-the-wire level (02 §2.1 absolute-sample-time / true-level
+     invariants) — do **not** apply a normalizing gain to the raw block. FD carries
+     its own per-channel level estimate alongside the raw samples.
+  4. **Calibration must be level-robust (this is the "trained on a louder clip"
+     fix).** Extend the `fixture_gen` augmentation axis (spec/08 §8.9 consumer #3)
+     to sweep each fixture across a gain range spanning real-world staging (≈ −24…+6
+     dB), and require `cargo xtask calibrate`'s chosen operating points +
+     `fd_defaults.rs` to satisfy the precision/recall gate at _every_ level, not
+     just the recorded one. A detector that only meets the gate at bench level is
+     not shipped.
+
+  **Perf (checked against the current `fd.rs`):** near-zero runtime cost — the
+  per-channel level reference X.12 needs **already exists** as `FdChannel`'s
+  `envelope_ewma` (the slow per-channel RMS envelope `click_low` already thresholds
+  against), maintained by an O(1) scalar EWMA update per tick. The runtime changes
+  are relativizations, not new work: - `rattle` today gates on `rms_db > RATTLE_GATE_DB` (`-12.0` dBFS, absolute — the
+  bug) → swap for a gate against the existing `envelope_ewma`: one scalar
+  comparison for another, **no new per-sample pass**. - `env_ceiling` is already level-invariant (crest = `peak_db − rms_db`, a
+  ratio); only its `ENV_CEILING_MIN_PEAK_DB` near-silence floor might relativize. - At most one extra scalar EWMA/tick/channel if a distinct "loud reference" is
+  wanted separate from the slow-RMS one — still O(1), not per-sample.
+
+  Against the dominant per-tick cost (the 4-way one-pole band-split loop,
+  ~960 filter ops/240-sample block/channel), this is <0.1% of the tick: ~90 µs
+  current 128-ch tick vs. the 1.25 ms hard ceiling (`baseline_ns.txt`, ~14×
+  headroom), so `--bench tick` won't move. **The real cost is offline, not
+  runtime:** `cargo xtask calibrate`'s gain-augmentation sweep does ≈N× the work
+  (N gain steps), and the level-invariance fixture test lengthens the CI `cargo
+    test` run — neither touches the RT path or the bench gate. The one variant that
+  would add a _measurable_ (still low-single-digit-%) cost is choosing a gated/
+  percentile "active-speech level" reference over the plain leaky-RMS envelope:
+  that needs a small per-channel ring of recent block-RMS + a running percentile —
+  still **per-block, not per-sample**.
+
+  **Tests:** (a) a level-invariance test — one fixture replayed at N gain offsets
+  must yield the same detections (same run count / class); (b) a cross-channel test
+  — `rattle` fires on a gain-trimmed belter's loud passage even though its absolute
+  dBFS is _below_ a moderate actor's ordinary speech.
+
+  Normative capability ⇒ update spec in the same PR (spec wins over this file):
+  fold the per-channel level reference and the loud/quiet-gate relativization into
+  02 §2.5 + 08 §8.8's "self-normalizing baselines", and the gain-augmentation
+  requirement into 08 §8.9's calibration/consumer-#3 text.
+  _(Shipped the cheap O(1) variant this item's own perf note favors, not the
+  percentile ring: `loud_ref_db` on `FdChannel` is one dB-domain EWMA of block
+  RMS with asymmetric time constants (attack 2 s / release 60 s, plain module
+  consts in §8.8's self-normalizing category — deliberately not `FdConfig`
+  fields, calibration has nothing to say about them), seeded from the first
+  block like `envelope_ewma`, gate-then-update so a block can't open the gate
+  it's judged by. `rattle`'s gate (`FdChannel::block_is_loud`, the one place
+  the classifier's loud side is decided; `click_low`'s quiet side stays its
+  existing `envelope_ewma` threshold, untouched) is now `rms_db ≥ loud_ref −
+  6 dB` **and** `rms_db ≥ noise_floor + 20 dB` — the second clause keeps a
+  silent channel's decayed loud-ref from opening the gate on hiss, and the
+  min-statistics noise-floor update moved ahead of the click scan so both new
+  gates read a current floor (provably no change to `mute_stuck`: the floor is
+  written once per block). `env_ceiling`'s −40 dBFS program floor became
+  `noise_floor + 20 dB`; `RATTLE_GATE_DB` and `ENV_CEILING_MIN_PEAK_DB` are
+  deleted outright (unreleased v1, no shims). Both named acceptance tests are
+  in: (a) impulse-train + gated-dropout fixtures replayed at every offset of
+  the shared `CALIBRATION_GAIN_SWEEP_DB` axis ([−24, −18, −12, −6, 0, +6] dB)
+  must score bit-identically — scored per fixture-class feature, not
+  `FdFusion::alert`, because a single-class synthetic can never push the
+  weighted fusion sum past the alert threshold, which would have made the
+  assertion vacuous (caught in review); (b) the cross-channel belter test
+  (rattle fires at −24 dBFS on the belter's own loud passage, below a moderate
+  channel's −18 dBFS ordinary speech). Calibration side: `evaluate_candidate`
+  now sweeps every candidate across the same gain axis (corpus rescaled via
+  `fixture_gen::scale_samples_by_gain_db`, no clamping — audio past 0 dBFS is
+  exercised, not clipped back); overall `meets_gate` requires every gain to
+  pass and `margin` is the worst-case across gains, so `sweep`'s existing
+  highest-margin ranking means level-robust without touching `sweep` itself;
+  the axis lands in `fd_defaults.rs`'s provenance header. Known costs, per
+  this item's own perf note: real corpus-backed `cargo xtask calibrate` does
+  ~6× the work once `.fixtures/` syncs (63 candidates → 378 corpus passes),
+  and the rejection unit test proves the mechanism via the documented
+  `MIN_CLICK_THRESHOLD` absolute-floor edge (a real, honest non-invariance at
+  microscopic amplitudes) rather than a corpus-representative fixture — worth
+  revisiting when real fixtures land. Bench: 128-ch tick flat at ~61 µs vs.
+  the 1.25 ms ceiling, "no change detected".)_
+
+### Telemetry: receiver discovery and read-only access (04 §4.5.1)
+
+Finding wireless receivers on the show network and talking to them without
+ever mutating gear the operator may not own.
+
+- [x] (2026-07-24) **X.14** `telemetry::discovery`: passive Shure announce listener (04 §4.5.1)
+      _(New `src/discovery/` module: `announce.rs` is the pure, I/O-free parser —
+      `parse_announce(&[u8]) -> Option<Announce>` validating the 20-byte header
+      (total length at `[3..5]`, `"en"` at `[14..16]`, payload length at `[18..20]`)
+      and tokenizing the `(k=v),(k=v)` body, same "pure protocol layer + thin I/O
+      shell" split `shure_slp.rs` established at M5.2. `listen.rs` joins
+      `239.255.254.253:8427` on a caller-chosen interface address, collects for a
+      deadline (6 s — one full ~4.1 s announce interval plus margin), dedups by
+      `cid`. Classification keys off `acn-fctn`: `ULXD4_RX`→4ch hint,
+      `ULXD2_RX`→2ch hint, `CH_SBRC`→charger (addable for M5.7 battery health, not
+      bindable), anything else skipped — the group is shared, and a Yamaha console
+      announces on it too. Nothing is sent. Ships with the PROVENANCE.md entry and
+      the spec/04 §4.5.1 + spec/05 §5.9 amendments this task set is derived from.
+      Test fixtures are four verbatim payloads captured from the lab rig on
+      2026-07-24: ULXD4Q, ULXD4D, SBRC, and the Yamaha console as the
+      must-be-filtered-out negative case. **Hardware-validated 2026-07-24** against
+      the lab rig: all 12 devices found and classified correctly in one 8.5 s window.
+      That run caught a defect no unit test would have — `unrecognized` counted
+      *datagrams*, not devices, so one Yamaha console re-announcing across the window
+      was reported to the operator as "6 other devices". Now deduped by `device_key`
+      (reports 2, the real count of distinct foreign devices on that segment), with a
+      regression test. Results are also sorted by address so a rack doesn't reshuffle
+      between scans based on packet arrival order.)_
+
+- [x] (2026-07-24) **X.15** `telemetry::discovery`: active subnet sweep + read-only confirm probe
+      (04 §4.5.1), extending X.14
+      _(`sweep.rs`: bounded-concurrency (~32) TCP connect across the selected
+      interface's /24 on :2202 plus UDP :45, for gear passive multicast can't reach
+      (other VLAN, or a switch not forwarding the group). Opt-in — the UI gates it
+      behind an off-by-default checkbox (X.17). `confirm.rs`: one `< GET 0 ALL >`
+      per candidate over TCP :2202, framed with `shure_slp::Framer` and parsed with
+      its `parse_message` rather than new framing code, yielding MODEL, FW_VER,
+      NA_DEVICE_NAME, DEVICE_ID and per-channel CHAN_NAME; channel count comes from
+      the max `REP <ch>` index seen, never from `acn-fctn`'s family hint. Bounded
+      timeouts throughout (connect 1.5 s, read 2 s) under one hard whole-scan
+      deadline, so a wedged device can't hang a scan. **Read-only:** the confirm
+      path must never emit `SET` — asserted by a unit test scraping the outbound
+      byte stream, since at the time the neighbouring `ShureSlpSource::connect`
+      still wrote `SET 0 METER_RATE` and the two paths were easy to conflate later.
+      (X.18 has since removed that write; the whole crate is now read-only, and both
+      paths carry their own no-`SET` test.) **Confirm path hardware-validated 2026-07-24** via
+      `examples/discovery_scan --confirm`: correct model, firmware (including the one
+      receiver on 2.8.7.0 rather than 2.8.6.0), channel counts (7x4ch + 1x2ch, 8 bays
+      per charger), and channel names — which on that rig read "1".."30", so
+      name-match binds all 30 channels with no operator input. The **subnet sweep is
+      still unrun against hardware**: exercising it means probing 254 hosts on a live
+      show network, which is exactly the thing it's opt-in to avoid.)_
+
+- [x] (2026-07-24) **X.16** `server::telemetry_discovery`: scan wrapper + `DiscoveredSource`
+      (04 §4.5.1), consuming X.14/X.15
+      _(Thin server-side shell, same `tokio::task::spawn_blocking` model
+      `telemetry_poller::spawn` already uses for its poll tick. `ScanState` =
+      `Idle | Running { phase, found } | Done(Vec<DiscoveredSource>) | Failed(String)`
+      behind an `Arc<Mutex<_>>` the UI polls each frame. `DiscoveredSource`
+      (device_id, label, model, firmware, addr, port, protocol, channels,
+      channel_names, method, already_configured) lives here and is consumed by
+      desktop directly — the established pattern for settings-screen data
+      (`network_settings.rs` already takes `net::interfaces::InterfaceInfo`,
+      `settings.rs` takes `device::DeviceInfo`); it is transient UI state, so it
+      belongs in neither `mictrace-core` nor `mictrace-proto`. Landed at the crate
+      root beside `device.rs` rather than under `net/` as this line first said —
+      it enumerates hardware and speaks receiver protocols, and has nothing to do
+      with mictrace's own client/server protocol.
+      `to_source_config()` mints `source_id` from the device's stable hardware
+      identity (`shure-slp:<cid8>`) rather than `SlpConfig`'s existing
+      `shure-slp:{host}:{port}` form, so a DHCP lease change can't orphan every
+      binding in the show file (04 §4.5.1). Existing manually-added sources keep
+      their ids untouched — no migration, no rewrite in place. Unit-tested only; it
+      composes the two paths X.14/X.15 validated rather than adding I/O of its own.)_
+
+- [x] (2026-07-24) **X.17** Settings→Telemetry **Scan** sub-panel + bulk assign (05 §5.9),
+      consuming X.16
+      _(Extends `desktop/telemetry_settings.rs`, keeping its existing split: pure
+      row/label/assignment logic unit-tested without an `egui::Context`, `show`
+      returning `Vec<TelemetryAction>` for `app.rs`'s
+      `apply_pending_telemetry_actions` to apply next frame. Server-mode only,
+      hidden in client mode per the M5.8 precedent. **No new `Command` and no
+      `mictrace-proto` change:** each checked device emits the M5.4
+      `TelemetryAction::UpsertSource` + `SetBinding` variants that already exist,
+      so persistence to the show file and `telemetry_poller`'s source rebuild both
+      come for free. New pure functions: `assign_bindings(selected, mode, channels)
+      -> Vec<(ChannelId, String, u16)>` for the three assign modes (name-match
+      default, sequential-from-N, leave-unbound) and the name-match resolver, whose
+      unresolvable/colliding/out-of-range cases must fall through to unbound with a
+      per-row warning rather than silently claiming a channel. Two conflict rules
+      worth their own tests, both consequences of existing invariants rather than
+      new ones: `BindingTable::set` is exclusive on both sides, so a bulk add can
+      displace existing bindings — show a confirmation summary first; and a device
+      discovered at an already-configured host/port offers *replace* rather than
+      adding a second source double-polling one receiver. Zero-result scans
+      distinguish "found nothing" from "received no packets at all", the signature
+      of a missing macOS Local Network permission. 13 unit tests cover the planning
+      logic (all three assign modes, name collisions, unresolvable names, displaced
+      bindings, host/port replacement, action ordering); the egui rendering itself has
+      no test coverage, consistent with the other settings panels.)_
+
+- [x] (2026-07-24) **X.18** Read-only by construction: poll RF instead of writing
+      `SET 0 METER_RATE`
+      _(Not part of the X.14-X.17 discovery set, but adjacent and surfaced by it.
+      **The decisive evidence came from our own 2026-07-23 hardware capture**, merged
+      in from `feature/m5-shure-capture` and now at
+      `crates/mictrace-telemetry/fixtures/hardware-2026-07-23/`: `METER_RATE` is
+      device-persistent, not per-connection — closing the socket does not stop
+      metering — and clearing it proved *unreliable*, with the reset `SET` failing
+      2/2 on the same socket that had been metering while succeeding 3/3 on a fresh
+      connection. So a tool that turns metering on mutates state every other control
+      system sees and may be unable to turn it back off. That closes the design
+      question: not writing is the only option with no failure mode.
+      `shure_slp.rs`'s connect sequence used to write `SET 0 METER_RATE <ms>` to
+      enable push metering — a real device state change, and the only write mictrace
+      made to third-party gear. On house/rental gear an operator may not own, that
+      write is indefensible, so it's gone: mictrace now issues `GET` only, on every
+      code path, and there is **no** write mode to opt into. Not an opt-out flag —
+      the default and only behaviour. The replacement is cheaper than the `GET <ch>
+      ALL` polling this entry originally sketched. Shure's official ULX-D
+      command-strings doc (now cited in `PROVENANCE.md`) establishes that only the
+      *metered* properties — `RX_RF_LVL`, `RF_ANTENNA`, `AUDIO_LVL` — fail to
+      auto-report on change; everything else we consume (battery, names, frequency)
+      already arrives unprompted as `REP` and needs no polling at all. So the poll is
+      two commands per receiver per cycle, `< GET 0 RX_RF_LVL >` and
+      `< GET 0 RF_ANTENNA >`, since channel `0` addresses all channels; their `REP`
+      replies fold into the same `ReceiverState` `SAMPLE` used to feed, so
+      `rf_a_dbm`/`quality`/`carrier` keep working unchanged. ~1 Hz costs mictrace
+      nothing: T3 calls `ReceiverSource::poll()` at 1-4 Hz and only snapshots state,
+      so no resolution we actually consume is lost. Writing `METER_RATE 00000` on
+      disconnect to "clean up after ourselves" is specifically rejected — per the same
+      doc, `00000` is the documented way to **disable** metering, so a tidy-up write
+      would silently kill the metering another control system on that receiver depends
+      on. The rule is neither direction, ever. `SAMPLE` parsing stays as a passive
+      fallback for exactly that case (someone else has metering on, the receiver pushes
+      to all connected clients) and remains the only source of Axient Digital's second
+      antenna level and native 0-5 quality, so the fold is field-wise rather than
+      one-source-wins. The dead-man timer, which previously rode on a
+      `GET 1 METER_RATE` heartbeat, now rides on the RF poll — but resets on *any*
+      well-formed frame, not on an RF reply specifically, so a charger or a family that
+      doesn't implement these properties isn't reconnect-looped forever.)_
+
+### Desktop UI and show files (05, 04 §4.6)
+
+Booth-usable UI work, plus the show-file/data-model changes that surfaced from
+running `make dev` against real hardware.
+
+- [ ] **X.1** AccessKit labeling as widgets are added — never retrofitted (05 §5.10)
+
+- [ ] **X.2** `theme.rs`: booth styling — dark default, ≥ 32 px hit targets,
+      high-contrast meters (05 §5.10)
+
+- [ ] **X.3** Every UI action routed through `UiCommand` (keyboard/click/future-OSC
+      unification, 05 §5.10)
+
+- [x] (2026-07-17) **X.6** Settings→Audio screen: input/output device pickers + adjustable I/O
+      buffer size, per 05 §5.9 (already normative spec, not yet built)
+      _(Surfaced by M1.12 hardware testing: `start_audio()` currently always uses
+      whichever devices are the macOS system default — there's no in-app picker —
+      and `capture::start()`'s requested buffer size is a fixed heuristic
+      (`target_buffer_frames`, matching `TICK_INTERVAL`) rather than something an
+      operator can see/tune per device. Mattered in practice: closing the M1.12
+      latency gap required manually switching macOS system defaults between
+      devices to test different hardware, and the right buffer size trades latency
+      against xrun margin differently per device/venue — worth exposing directly
+      rather than guessing one constant for everyone.)_
+
+- [x] (2026-07-19) **X.10** Patch Editor: per-channel name text fields (05 §5.2/§5.9).
+      Show file save/load — channel names, patch, audio/alert settings — via a new
+      `mictrace-desktop::show_file::ShowFile` wrapping `mictrace_core::project::Project`
+      (spec/04 §4.6); File menu (New/Open…/Save/Save As…), native macOS app-menu +
+      File menu bar via `muda`, in-window egui menu on other platforms; last-opened
+      show auto-reopens on launch (missing file → start new, never an error).
+      _(Pulled forward from its natural M4/M5-ish home — testing needed channel
+      names/patch/settings to survive an app restart well before those land.
+      `Project`'s save/load/autosave already existed from M1.6 but nothing in
+      `mictrace-desktop` loaded or saved one yet; `ShowFile` composes it with
+      desktop-only settings (`AudioSettings`, `AlertThresholds`,
+      `AlertSoundSettings`) rather than adding them to `Project` itself, since
+      those are desktop UI state and `mictrace-core` can't depend on
+      `mictrace-desktop` types (dependency direction, AGENTS.md). `channels` moved
+      from a plain `Vec` to `Arc<Mutex<Vec<ChannelEntry>>>` on `MictraceApp`,
+      mirroring the existing `patch: Arc<Mutex<Patch>>` pattern, so the Patch
+      Editor's deferred viewport can rename channels live. `marked_events` is
+      deliberately left out of the show file — it's session/replay-clock scoped
+      (`AudioSession::marked_events`'s own doc comment), with no stable meaning
+      outside a running session yet.
+      Native macOS menu chosen over a fully cross-platform native one: `muda`'s
+      no-window-handle `init_for_nsapp()` only exists on macOS (the menu bar is
+      process-global there); Windows/Linux would each need per-window-handle
+      wiring this codebase can't verify cross-platform in this environment, so
+      those platforms keep the in-window egui menu until that lands. The first
+      cut of the native menu only kept cloned `MenuId`s and let the `Menu`/
+      `Submenu`/`MenuItem` values drop at the end of `install()` — `muda` ties
+      its click-dispatch bookkeeping to those objects staying alive, so the
+      still-attached native items pointed at freed state and aborted the process
+      the moment "Save As…" was actually clicked (found via a real click +
+      macOS crash report, not caught by `cargo test`/`clippy` — muda also can't
+      run off the main thread, so the native menu is skipped entirely under
+      `cfg(test)`). Fixed by holding every item as a `NativeMenu` struct field
+      for the app's lifetime, matching `muda`'s own example convention.)_
+
+- [x] (2026-07-24) **X.13** Channel-card layout + sidebar-toggle id churn — two desktop-UI
+      defects found while running `make dev` after M5.
+      _(a) **Card background stopped short of its own border.** `show_card`/
+      `show_network_card` reserve a fixed `CARD_SIZE` square with `allocate_ui` and
+      paint the photo/initials overlay into it, but the content inside the frame
+      didn't fit that square: each of the three bottom rows (FD sparkline, RF,
+      battery) is an `ui.horizontal`, which egui floors at `interact_size.y`
+      (18 px) rather than the 12 px bar height the waveform's budget subtracted for
+      it, and `egui::Frame` draws its border stroke *outside* the margin the
+      content size accounted for. Result: a 162x180 card drawn inside a 160x160
+      slot — border, group edge and solo ring around the taller content, overlay
+      only over the square, battery row hanging outside the frame entirely. Fixed
+      by budgeting the row height that rows actually take (`card_row_height`),
+      dropping the interact-size floor for the card's non-interactive content
+      (nothing on a card has been a hit target since M3.16 removed the 🎧/Scrub
+      buttons), keeping the RF/battery placeholders at small text size, and
+      subtracting the frame's stroke from the content size (`card_content_size`).
+      The half-waveform strip gives up 2 px to pay for it. (b) **Red flash across
+      the toolbar when a sidebar was toggled.** Every sidebar (Groups/Notebook/
+      Alerts) docks into the same parent `Ui` as the main content and takes one of
+      its child ids only when open, and egui seeds every auto-generated widget id
+      under a `Ui` from that `Ui`'s unique id — which includes the parent's
+      child-id counter. So opening a sidebar renumbered every widget in the
+      central panel, dropping the egui state keyed on those ids (grid scroll
+      offset, in-progress text edits) and making debug builds paint egui's
+      `warn_if_rect_changes_id` overlay — a 2 px red rect over each of ~190
+      widgets that hadn't moved — for a frame. Fixed by giving the main content's
+      `Ui` an explicit id (`UiBuilder::id`), which is independent of what docked
+      before it. Both are covered by headless `egui::Context::run_ui` tests
+      (`cards_land_exactly_on_their_fixed_square_footprint`,
+      `opening_a_sidebar_does_not_renumber_widget_ids` — the latter drives real
+      clicks and scrapes egui's own debug overlay); `eframe::App::ui`'s body moved
+      to `MictraceApp::render_root` so a test can drive the whole frame without an
+      `eframe::Frame`.)_
+
+- [x] (2026-07-24) **X.19** Patch editor: scrolling + Output patch tab (04 §4.1, 05 §5.9)
+      _(Two defects found running `make dev`. (a) The patch grid had no `ScrollArea` at
+      all, so past ~20 channels the only way to reach the rest was to resize the window —
+      at the 128-channel ceiling it was unusable. Both tabs now scroll with
+      `auto_shrink([false, false])` so the grid fills the window rather than the window
+      having to fit the grid. (b) `capture.rs`'s output callback hardcoded
+      `frame[0] = l; frame[1] = r;` with everything beyond silenced, which pins local
+      monitoring to outputs 1-2 — precisely the pair already spoken for on the
+      interfaces this tool actually runs against (a hardware Dante card, or DVS).
+      New `mictrace_core::patch::OutputPatch` maps device output -> `MonitorBus::{Left,
+      Right}`, persisted on `Project` behind `#[serde(default)]` so existing projects
+      load and fall back to `stereo_front()` — outputs 1-2, exactly what the callback
+      used to do, so nothing changes sound until an operator touches it. Deliberately
+      **not** shaped like `Patch`: that type is exclusive on both sides, whereas fan-out
+      is the point here (one bus feeding a Dante pair *and* a headphone jack), so only
+      the output side is unique. UI is a tab pair in the patch editor rather than a
+      separate screen — input patching is per-show setup, output routing is per-venue,
+      and neither should make the other scroll. Re-routing is **live**: `OutputRouting`
+      is a pre-allocated `Vec<AtomicU8>` shared with the callback, which only indexes
+      and relaxed-loads (AGENTS.md's "the audio callback is sacred"), so the change
+      lands on the next block with no stream rebuild and no dropout — finding the right
+      Dante pair is trial-and-error best done while listening. Two callback-level
+      hazards carry tests rather than comments: a patch saved against a 64-output
+      interface opened on a 2-output one must not index past the frame, and re-routing a
+      bus must silence the output it left instead of feeding both.)_
+
+- [x] (2026-07-24) **X.20** Settings→Audio: Apply button for the active-channel limit (05 §5.9)
+      _(Found running `make dev`. The "Active input channels" slider only took effect at
+      the next `start_audio`, so checking your work meant a Stop/Start cycle — clunky, and
+      needlessly disruptive when audio is already running. `settings::show` now returns
+      `Option<u16>` (the resolved count, clamped to the selected device's ceiling here
+      where that ceiling is already known) and `app.rs` queues it through
+      `pending_channel_resize`, drained next `ui()` pass by
+      `apply_pending_channel_resize` — the same deferred-viewport convention as the
+      telemetry/network action queues, since the Settings viewport has no `&mut self`.
+      Apply does the same two steps `start_audio` does: resize, then
+      `Patch::ensure_default_mapping`. The backfill is not optional — a grown grid whose
+      new channels have no patch entry reads as permanent silence, which looks like a bug
+      rather than like "you haven't patched those yet".
+      **Also fixed a latent destructive bug this surfaced:** `resize_channels_for_device`
+      rebuilt the whole `Vec<ChannelEntry>` from `build_channel_entries`, discarding every
+      channel's name, actor, mic link and mic-check state. That was survivable while it
+      only ran once at audio start (and even then it silently wiped names on a device
+      change), but Apply makes resizing a repeated setup action, so losing the names you
+      just typed each time would have made the control unusable. It now truncates or
+      extends in place, preserving existing entries; three tests cover grow-preserves,
+      shrink-drops-only-the-tail, and focus clamping.)_
+
 - [x] (2026-07-26) **X.31** Actor Library: project-level cast + per-channel
       `actor_link`, replacing M5.11's per-channel embedded `ActorProfile`
       (spec/04 §4.1, spec/05 §5.11)
@@ -3220,3 +3224,29 @@ consistent; snapshot round-trip; fusion + drift tests).
       now hosts M5.11's per-channel modal, which had never actually been
       wired into the client grid before this task; `apply_edit_channel`'s
       upsert path was previously only reachable from tests.)_
+
+### Working agreements
+
+Standing rules that apply to any PR that trips them, rather than one-off tasks.
+
+- [ ] **X.5** Protocol changes bump `proto_ver` + update spec/03 in the same PR
+      (07 §working agreements)
+
+---
+
+## M6 — iOS Remote (spec/07 §M6, spec/06)
+
+The final milestone, listed after the cross-cutting sections rather than in numeric
+position among M0–M5 — milestone order is unchanged, M6 is simply last and gated on
+an Apple developer account and device hardware.
+
+- [ ] **M6.1** `mictrace-ffi`: UniFFI `RemoteSession` (Rust owns net/jitter/Opus
+      decode); `apps/ios/build-rust.sh` → XCFramework (06)
+- [ ] **M6.2** SwiftUI app: the 7 screens per 06; AVAudioSession + background audio +
+      route changes (Swift side)
+- [ ] **M6.3** iOS mic check + notebook + alert list over the same command path
+- [ ] **M6.4** Local notifications for alerts
+- [ ] **M6.5** ⛔ HUMAN Apple developer account, device soak (30 min screen-locked,
+      dropout streak ≤ 1 s), TestFlight submission
+
+**Gate:** 07 §M6 acceptance.
