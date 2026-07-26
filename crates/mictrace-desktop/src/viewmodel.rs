@@ -89,6 +89,13 @@ pub struct ChannelCardVm {
     /// the initials placeholder' vs. 'this channel has a real actor
     /// bound'").
     pub actor_name: Option<String>,
+    /// The actor's role (spec/04 §4.1's `ActorProfile::role`) — what the
+    /// card header leads with under `CardLabel::ActorRole`. Carried in both
+    /// modes: unlike the headshot, a role is plain text that rides the wire
+    /// on `ChannelSnapshot::actor`, so the toggle works identically on a
+    /// client. `Some("")` for an actor who has one but left it blank —
+    /// `card_title` treats that the same as absent.
+    pub actor_role: Option<String>,
     /// The actor's headshot, relative to the project directory (spec/04
     /// §4.6's `ActorProfile::photo`) — resolved to an absolute,
     /// texture-cache-ready path by `app.rs` at paint time (it, not this
@@ -174,11 +181,51 @@ pub fn join_channel_telemetry(
     }
 }
 
+/// A card header's leading label, ahead of the channel name (spec/05
+/// §5.2's "**actor-first** — techs think 'Anna's mic', not 'input 37'").
+///
+/// Falls back down a chain rather than ever rendering blank, since a card
+/// with no header is unusable in a booth:
+///
+/// 1. the actor's name or role, per `label` — whichever the operator chose;
+/// 2. **the other one**, if the chosen field is blank on this actor (an
+///    actor entered as a name with no role must not produce an empty header
+///    just because the grid is in Role mode);
+/// 3. the channel index, for a channel with no actor at all — which is
+///    exactly what every card showed before actors could be assigned.
+pub fn card_lead_label(card: &ChannelCardVm, label: crate::card_photo::CardLabel) -> String {
+    let name = card.actor_name.as_deref().map(str::trim).unwrap_or("");
+    let role = card.actor_role.as_deref().map(str::trim).unwrap_or("");
+    let (preferred, fallback) = match label {
+        crate::card_photo::CardLabel::ActorName => (name, role),
+        crate::card_photo::CardLabel::ActorRole => (role, name),
+    };
+    if !preferred.is_empty() {
+        return preferred.to_string();
+    }
+    if !fallback.is_empty() {
+        return fallback.to_string();
+    }
+    (card.channel + 1).to_string()
+}
+
+/// The card's full header line: [`card_lead_label`] joined to the channel's
+/// own name — spec/05 §5.2's two halves, "the actor's name from the
+/// library, the channel's name from the patch editor".
+pub fn card_title(card: &ChannelCardVm, label: crate::card_photo::CardLabel) -> String {
+    format!("{} — {}", card_lead_label(card, label), card.name)
+}
+
 /// Snapshots the channel grid: one card per configured channel, joined
 /// against the latest meter frame for that channel (missing meters — e.g. an
 /// unpatched channel — read as silence, never panic), this frame's
 /// per-channel alert tint (M3.12, spec/05 §5.2), and its group color (spec/04
 /// §4.1, TODO M5.9 — `None` when ungrouped).
+///
+/// `actor_library` resolves each channel's `actor_link` into the name and
+/// headshot the card renders (spec/04 §4.1, TODO X.31) — this is where
+/// spec/05 §5.2's "actor-first" card composes its two halves: the actor's
+/// name from the library, the channel's own name from the patch editor.
 pub fn build_channel_cards(
     channels: &[ChannelEntry],
     meters: &[MeterFrame],
@@ -186,6 +233,7 @@ pub fn build_channel_cards(
     alert_tints: &HashMap<u32, AlertTint>,
     telemetry: &[mictrace_proto::TelemetryUpdate],
     groups: &[Group],
+    actor_library: &mictrace_core::actor::ActorLibrary,
 ) -> Vec<ChannelCardVm> {
     channels
         .iter()
@@ -202,6 +250,7 @@ pub fn build_channel_cards(
             let group_color = groups::group_for_channel(groups, ch.id)
                 .and_then(|gid| groups.iter().find(|g| g.id == gid))
                 .map(|g| g.color);
+            let actor = actor_library.profile_for(ch.actor_link);
             ChannelCardVm {
                 channel: u32::from(ch.id),
                 name: ch.name.clone(),
@@ -218,8 +267,9 @@ pub fn build_channel_cards(
                 battery: tele.battery,
                 carrier: tele.carrier,
                 mic_check: CardMicCheck::from_core(&ch.mic_check),
-                actor_name: ch.actor.as_ref().map(|a| a.name.clone()),
-                photo_relative: ch.actor.as_ref().and_then(|a| a.photo.clone()),
+                actor_name: actor.map(|a| a.name.clone()),
+                actor_role: actor.map(|a| a.role.clone()),
+                photo_relative: actor.and_then(|a| a.photo.clone()),
             }
         })
         .collect()
@@ -317,6 +367,7 @@ pub fn build_network_channel_cards(
                 carrier: tele.carrier,
                 mic_check: CardMicCheck::from_proto(&ch.mic_check),
                 actor_name: ch.actor.as_ref().map(|a| a.name.clone()),
+                actor_role: ch.actor.as_ref().map(|a| a.role.clone()),
                 // Never resolvable client-side -- see `ChannelCardVm::
                 // photo_relative`'s doc comment.
                 photo_relative: None,
@@ -878,20 +929,158 @@ mod tests {
                 name: "Anna".into(),
                 mic_link: None,
                 mic_check: Default::default(),
-                actor: None,
+                actor_link: None,
+                legacy_actor: None,
             },
             ChannelEntry {
                 id: 2,
                 name: "Ben".into(),
                 mic_link: None,
                 mic_check: Default::default(),
-                actor: None,
+                actor_link: None,
+                legacy_actor: None,
             },
         ]
     }
 
     fn no_tints() -> HashMap<u32, AlertTint> {
         HashMap::new()
+    }
+
+    /// An empty cast — what every test that isn't specifically about actor
+    /// resolution wants for `build_channel_cards`'s library argument.
+    fn no_actors() -> mictrace_core::actor::ActorLibrary {
+        mictrace_core::actor::ActorLibrary::default()
+    }
+
+    /// A card carrying whatever actor identity a title test needs. Channel
+    /// 0 (so the index fallback reads "1") named "ULXD 1".
+    fn titled_card(name: Option<&str>, role: Option<&str>) -> ChannelCardVm {
+        ChannelCardVm {
+            channel: 0,
+            name: "ULXD 1".into(),
+            rms_db: FLOOR_DB,
+            peak_db: FLOOR_DB,
+            clip: false,
+            listen: ListenState::None,
+            alert_tint: None,
+            stale: false,
+            rf_a_dbm: None,
+            rf_b_dbm: None,
+            quality: None,
+            group_color: None,
+            battery: None,
+            carrier: None,
+            mic_check: CardMicCheck::Unchecked,
+            actor_name: name.map(str::to_string),
+            actor_role: role.map(str::to_string),
+            photo_relative: None,
+        }
+    }
+
+    /// spec/05 §5.2's actor-first header: an assigned actor's name leads,
+    /// ahead of the channel's own name.
+    #[test]
+    fn card_title_leads_with_the_actor_name() {
+        let card = titled_card(Some("Cole Drolet"), Some("Stage Manager"));
+        assert_eq!(
+            card_title(&card, crate::card_photo::CardLabel::ActorName),
+            "Cole Drolet — ULXD 1"
+        );
+    }
+
+    #[test]
+    fn card_title_leads_with_the_role_when_the_grid_is_set_to_roles() {
+        let card = titled_card(Some("Cole Drolet"), Some("Stage Manager"));
+        assert_eq!(
+            card_title(&card, crate::card_photo::CardLabel::ActorRole),
+            "Stage Manager — ULXD 1"
+        );
+    }
+
+    /// An uncast channel keeps exactly the header it had before actors
+    /// existed — the channel index.
+    #[test]
+    fn card_title_falls_back_to_the_channel_index_with_no_actor() {
+        let card = titled_card(None, None);
+        for label in [
+            crate::card_photo::CardLabel::ActorName,
+            crate::card_photo::CardLabel::ActorRole,
+        ] {
+            assert_eq!(card_title(&card, label), "1 — ULXD 1");
+        }
+    }
+
+    /// Role mode must not blank the header for an actor entered with a name
+    /// and no role — it falls through to the other field rather than
+    /// rendering a card nobody can identify.
+    #[test]
+    fn card_title_falls_back_to_the_other_field_when_the_chosen_one_is_blank() {
+        let name_only = titled_card(Some("Cole Drolet"), Some(""));
+        assert_eq!(
+            card_title(&name_only, crate::card_photo::CardLabel::ActorRole),
+            "Cole Drolet — ULXD 1"
+        );
+
+        let role_only = titled_card(Some("   "), Some("Stage Manager"));
+        assert_eq!(
+            card_title(&role_only, crate::card_photo::CardLabel::ActorName),
+            "Stage Manager — ULXD 1"
+        );
+    }
+
+    /// An actor bound but left entirely blank is indistinguishable from no
+    /// actor for header purposes — the index is all that's left to show.
+    #[test]
+    fn card_title_falls_back_to_the_index_for_an_all_blank_actor() {
+        let card = titled_card(Some(""), Some(""));
+        assert_eq!(
+            card_title(&card, crate::card_photo::CardLabel::ActorName),
+            "1 — ULXD 1"
+        );
+    }
+
+    /// Whitespace an operator leaves in a field must not produce a header
+    /// that looks mis-indented against its neighbours in the grid.
+    #[test]
+    fn card_title_trims_the_lead_label() {
+        let card = titled_card(Some("  Cole Drolet  "), None);
+        assert_eq!(
+            card_title(&card, crate::card_photo::CardLabel::ActorName),
+            "Cole Drolet — ULXD 1"
+        );
+    }
+
+    /// The toggle works in client mode too — a role is plain text on
+    /// `ChannelSnapshot::actor`, unlike the headshot.
+    #[test]
+    fn client_mode_cards_carry_the_actor_role_for_the_toggle() {
+        let snapshot = mictrace_proto::ChannelSnapshot::new(
+            0,
+            "ULXD 1".into(),
+            mictrace_proto::CheckState::Unchecked,
+        )
+        .with_actor(Some(mictrace_proto::ActorProfileEntry::new(
+            "Cole Drolet".into(),
+            "Stage Manager".into(),
+            None,
+            None,
+        )));
+        let cards = build_network_channel_cards(
+            &[snapshot],
+            None,
+            None,
+            48_000,
+            &ListenSelection::None,
+            &no_tints(),
+            &[],
+            &[],
+        );
+        assert_eq!(cards[0].actor_role.as_deref(), Some("Stage Manager"));
+        assert_eq!(
+            card_title(&cards[0], crate::card_photo::CardLabel::ActorRole),
+            "Stage Manager — ULXD 1"
+        );
     }
 
     /// spec/04 §4.2's tri-state on the card badge (TODO M5.10), both
@@ -906,7 +1095,15 @@ mod tests {
             at: 1,
         };
         chans[1].mic_check = mictrace_core::mic_check::CheckState::Attention;
-        let cards = build_channel_cards(&chans, &[], &ListenSelection::None, &no_tints(), &[], &[]);
+        let cards = build_channel_cards(
+            &chans,
+            &[],
+            &ListenSelection::None,
+            &no_tints(),
+            &[],
+            &[],
+            &no_actors(),
+        );
         assert_eq!(cards[0].mic_check, CardMicCheck::Checked);
         assert_eq!(cards[1].mic_check, CardMicCheck::Attention);
 
@@ -948,6 +1145,7 @@ mod tests {
             &no_tints(),
             &[],
             &[],
+            &no_actors(),
         );
         assert_eq!(cards.len(), 2);
         assert_eq!(cards[0].rms_db, FLOOR_DB);
@@ -970,6 +1168,7 @@ mod tests {
             &no_tints(),
             &[],
             &[],
+            &no_actors(),
         );
         assert_eq!(cards[1].rms_db, -18.2);
         assert_eq!(cards[1].peak_db, -6.1);
@@ -987,12 +1186,21 @@ mod tests {
             &no_tints(),
             &[],
             &[],
+            &no_actors(),
         );
         assert_eq!(cards[0].listen, ListenState::None);
         assert_eq!(cards[1].listen, ListenState::Soloed);
 
         let multi = ListenSelection::multi([(1, 1.0)]);
-        let cards = build_channel_cards(&channels(), &[], &multi, &no_tints(), &[], &[]);
+        let cards = build_channel_cards(
+            &channels(),
+            &[],
+            &multi,
+            &no_tints(),
+            &[],
+            &[],
+            &no_actors(),
+        );
         assert_eq!(cards[0].listen, ListenState::Multi);
         assert_eq!(cards[1].listen, ListenState::None);
     }
@@ -1001,7 +1209,15 @@ mod tests {
     fn card_carries_its_channels_alert_tint() {
         let mut tints = HashMap::new();
         tints.insert(2, AlertTint::Fd);
-        let cards = build_channel_cards(&channels(), &[], &ListenSelection::None, &tints, &[], &[]);
+        let cards = build_channel_cards(
+            &channels(),
+            &[],
+            &ListenSelection::None,
+            &tints,
+            &[],
+            &[],
+            &no_actors(),
+        );
         assert_eq!(cards[0].alert_tint, None);
         assert_eq!(cards[1].alert_tint, Some(AlertTint::Fd));
     }
@@ -1012,20 +1228,78 @@ mod tests {
     /// a channel with no actor bound at all reads as `None`/`None` rather
     /// than panicking or defaulting to some fake value.
     #[test]
-    fn card_carries_its_channels_actor_name_and_relative_photo_path() {
-        let mut chans = channels();
-        chans[1].actor = Some(mictrace_core::actor::ActorProfile {
+    fn card_carries_its_linked_actors_name_and_relative_photo_path() {
+        let mut library = mictrace_core::actor::ActorLibrary::default();
+        let anna = library.add(mictrace_core::actor::ActorProfile {
             name: "Anna".into(),
             role: "Lead".into(),
             photo: Some("actors/anna.jpg".into()),
             pronouns: None,
             notes: Vec::new(),
         });
-        let cards = build_channel_cards(&chans, &[], &ListenSelection::None, &no_tints(), &[], &[]);
+        let mut chans = channels();
+        chans[1].actor_link = Some(anna);
+
+        let cards = build_channel_cards(
+            &chans,
+            &[],
+            &ListenSelection::None,
+            &no_tints(),
+            &[],
+            &[],
+            &library,
+        );
         assert_eq!(cards[0].actor_name, None);
         assert_eq!(cards[0].photo_relative, None);
         assert_eq!(cards[1].actor_name, Some("Anna".to_string()));
         assert_eq!(cards[1].photo_relative, Some("actors/anna.jpg".to_string()));
+    }
+
+    /// One actor's details reach *every* card linked to them — the point of
+    /// holding each person once (TODO X.31). Two channels linked to the same
+    /// library entry must both render that entry, with no second copy of the
+    /// data anywhere to fall out of sync.
+    #[test]
+    fn one_library_entry_feeds_every_channel_linked_to_it() {
+        let mut library = mictrace_core::actor::ActorLibrary::default();
+        let anna = library.add(mictrace_core::actor::ActorProfile::new("Anna", "Lead"));
+        let mut chans = channels();
+        chans[0].actor_link = Some(anna);
+        chans[1].actor_link = Some(anna);
+
+        let cards = build_channel_cards(
+            &chans,
+            &[],
+            &ListenSelection::None,
+            &no_tints(),
+            &[],
+            &[],
+            &library,
+        );
+        assert_eq!(cards[0].actor_name, Some("Anna".to_string()));
+        assert_eq!(cards[1].actor_name, Some("Anna".to_string()));
+    }
+
+    /// A link pointing at a since-removed actor renders as an unbound
+    /// channel (initials placeholder) rather than panicking —
+    /// `ActorLibrary::profile_for`'s forgiving resolution, exercised at the
+    /// surface an operator would actually see it on.
+    #[test]
+    fn a_card_with_a_dangling_actor_link_falls_back_to_no_actor() {
+        let mut chans = channels();
+        chans[0].actor_link = Some(99);
+
+        let cards = build_channel_cards(
+            &chans,
+            &[],
+            &ListenSelection::None,
+            &no_tints(),
+            &[],
+            &[],
+            &no_actors(),
+        );
+        assert_eq!(cards[0].actor_name, None);
+        assert_eq!(cards[0].photo_relative, None);
     }
 
     /// Client mode carries the actor *name* the same way (it's part of
@@ -1095,6 +1369,7 @@ mod tests {
             &no_tints(),
             &telemetry,
             &[],
+            &no_actors(),
         );
         // Unbound channel 1 reads every telemetry field as absent, never a
         // fake zero (spec/05 §5.2 "unbound... reads as silence").
@@ -1120,6 +1395,7 @@ mod tests {
             &no_tints(),
             &[],
             &[],
+            &no_actors(),
         );
         for card in &cards {
             assert_eq!(card.rf_a_dbm, None);

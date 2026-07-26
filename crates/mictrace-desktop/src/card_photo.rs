@@ -80,6 +80,12 @@ pub struct AppearanceSettings {
     /// uniformly scannable" — there's no reason `Thumbnail` should be less
     /// uniform than `FullBleed` on this point).
     pub photo_opacity: f32,
+    /// Which half of an actor's identity the card header leads with
+    /// (spec/05 §5.2/§5.11) — one setting for the whole grid, toggled from
+    /// the Actor Library window. `#[serde(default)]` so shows saved before
+    /// this existed still load, leading with the name as they always did.
+    #[serde(default)]
+    pub card_label: CardLabel,
 }
 
 impl Default for AppearanceSettings {
@@ -87,6 +93,7 @@ impl Default for AppearanceSettings {
         Self {
             photo_style: PhotoStyle::default(),
             photo_opacity: DEFAULT_PHOTO_OPACITY,
+            card_label: CardLabel::default(),
         }
     }
 }
@@ -97,6 +104,34 @@ impl Default for AppearanceSettings {
 /// arbitrary headshot without one.
 pub const DEFAULT_PHOTO_OPACITY: f32 = 0.35;
 pub const PHOTO_OPACITY_RANGE: std::ops::RangeInclusive<f32> = 0.0..=1.0;
+
+/// What a card header shows in place of the channel index once an actor is
+/// assigned (spec/05 §5.2): the person's **name**, or the **role** they
+/// play. One global choice, never per-card, for the same reason the photo
+/// opacity slider is global — a grid where different cards label themselves
+/// differently stops being scannable. Toggled from the Actor Library window
+/// (spec/05 §5.11), since that's where an operator is already thinking
+/// about which of the two they read by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CardLabel {
+    /// "Anna Reyes — Lav 12". The default: a name is how a tech is asked
+    /// for a channel over comms.
+    #[default]
+    ActorName,
+    /// "Lead — Lav 12". Useful on shows where the operator thinks in parts
+    /// rather than people (understudies, doubled tracks, a touring cast
+    /// that changes weekly).
+    ActorRole,
+}
+
+impl CardLabel {
+    pub fn label(self) -> &'static str {
+        match self {
+            CardLabel::ActorName => "Actor name",
+            CardLabel::ActorRole => "Role",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum PhotoStyle {
@@ -209,9 +244,68 @@ impl PhotoTextureCache {
     }
 }
 
+/// Longest side, in pixels, a headshot is scaled down to before becoming a
+/// texture.
+///
+/// **This is a crash guard, not just a memory optimization.**
+/// `egui::Context::load_texture` *panics* on an image whose side exceeds the
+/// backend's maximum texture side, and the guaranteed floor for that is
+/// 2048 — while a headshot straight off a phone camera roll (the expected
+/// source, per `actor_photo::copy_into_project_dir`'s own "a different
+/// show's anna.jpg off a phone camera roll" note) is routinely 3000-4000 px
+/// tall. Found by a real 1737x3088 upload panicking the test harness; it
+/// survived a desktop GPU only because that backend happens to allow far
+/// more than the floor, so this would have crashed on someone else's
+/// machine rather than the author's.
+///
+/// 1024 is comfortably above what a card ever paints (`CARD_SIZE` is a few
+/// hundred points, the Actor Library thumbnail 72) while staying under the
+/// floor with room to spare, and it keeps 128 simultaneous headshots from
+/// costing hundreds of MB of VRAM.
+const MAX_TEXTURE_SIDE: u32 = 1024;
+
+/// The dimensions an image of `width`x`height` should be uploaded at:
+/// unchanged when it already fits [`MAX_TEXTURE_SIDE`], otherwise scaled by
+/// the *longer* side so the aspect ratio survives (a portrait headshot
+/// squashed to a square would be worse than not showing it at all). Never
+/// returns a zero side — an extreme aspect ratio rounds down to 1 px rather
+/// than to an image the texture upload would reject.
+fn texture_dimensions(width: u32, height: u32) -> (u32, u32) {
+    let longest = width.max(height);
+    if longest <= MAX_TEXTURE_SIDE || longest == 0 {
+        return (width, height);
+    }
+    let scale = f64::from(MAX_TEXTURE_SIDE) / f64::from(longest);
+    (
+        ((f64::from(width) * scale).round() as u32).max(1),
+        ((f64::from(height) * scale).round() as u32).max(1),
+    )
+}
+
+/// Scales `image` down so neither side exceeds [`MAX_TEXTURE_SIDE`].
+/// Images already within the limit are returned untouched — no resample, no
+/// quality loss for the common case.
+///
+/// `imageops::resize` scales to *exact* dimensions (unlike
+/// `DynamicImage::resize`, which fits within a box), so the aspect-ratio
+/// arithmetic is [`texture_dimensions`]' job, done separately and tested.
+fn downscale_to_limit(image: image::RgbaImage) -> image::RgbaImage {
+    let (width, height) = image.dimensions();
+    let (target_width, target_height) = texture_dimensions(width, height);
+    if (target_width, target_height) == (width, height) {
+        return image;
+    }
+    image::imageops::resize(
+        &image,
+        target_width,
+        target_height,
+        image::imageops::FilterType::Triangle,
+    )
+}
+
 fn load_texture(ctx: &egui::Context, path: &Path) -> Option<egui::TextureHandle> {
     let bytes = std::fs::read(path).ok()?;
-    let decoded = image::load_from_memory(&bytes).ok()?.into_rgba8();
+    let decoded = downscale_to_limit(image::load_from_memory(&bytes).ok()?.into_rgba8());
     let (width, height) = decoded.dimensions();
     let color_image = egui::ColorImage::from_rgba_unmultiplied(
         [width as usize, height as usize],
@@ -329,6 +423,57 @@ fn paint_scrim(painter: &egui::Painter, rect: egui::Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The crash guard: a phone-camera headshot must come back within the
+    /// texture-side limit, aspect ratio intact. 1737x3088 is the real
+    /// upload that panicked `Context::load_texture` and found this.
+    #[test]
+    fn an_oversized_headshot_is_scaled_under_the_texture_limit() {
+        let (width, height) = texture_dimensions(1737, 3088);
+        assert!(width <= MAX_TEXTURE_SIDE && height <= MAX_TEXTURE_SIDE);
+        assert_eq!(height, MAX_TEXTURE_SIDE, "the longer side sets the scale");
+        // Aspect ratio preserved to within a rounded pixel.
+        let before = 1737.0 / 3088.0;
+        let after = f64::from(width) / f64::from(height);
+        assert!(
+            (before - after).abs() < 0.001,
+            "aspect ratio drifted: {before} -> {after}"
+        );
+    }
+
+    #[test]
+    fn a_landscape_headshot_scales_by_its_width() {
+        let (width, height) = texture_dimensions(4000, 2000);
+        assert_eq!((width, height), (MAX_TEXTURE_SIDE, MAX_TEXTURE_SIDE / 2));
+    }
+
+    /// An image already within the limit is passed through untouched — no
+    /// needless resample of a headshot someone sized correctly.
+    #[test]
+    fn an_image_within_the_limit_is_left_alone() {
+        assert_eq!(texture_dimensions(800, 600), (800, 600));
+        assert_eq!(
+            texture_dimensions(MAX_TEXTURE_SIDE, MAX_TEXTURE_SIDE),
+            (MAX_TEXTURE_SIDE, MAX_TEXTURE_SIDE)
+        );
+    }
+
+    /// A pathological aspect ratio must not round a side to zero — a
+    /// zero-sided texture is rejected by the upload just like an oversized
+    /// one.
+    #[test]
+    fn an_extreme_aspect_ratio_never_rounds_a_side_to_zero() {
+        let (width, height) = texture_dimensions(20_000, 3);
+        assert_eq!(width, MAX_TEXTURE_SIDE);
+        assert!(height >= 1);
+    }
+
+    #[test]
+    fn downscaling_actually_resizes_the_pixels() {
+        let oversized = image::RgbaImage::new(1737, 3088);
+        let scaled = downscale_to_limit(oversized);
+        assert_eq!(scaled.dimensions(), texture_dimensions(1737, 3088));
+    }
 
     #[test]
     fn default_appearance_settings_are_thumbnail_at_a_restrained_opacity() {

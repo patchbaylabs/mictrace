@@ -11,12 +11,13 @@ Project
  ├─ OutputPatch      monitor mix → physical device output routing
  ├─ Channel[≤128]
  │    ├─ id, index, name ("Lav 12"), color-inherit-from-group
- │    ├─ actor: ActorProfile?      (name, photo, role, notes ref)
+ │    ├─ actor_link: ActorId?      (which ActorLibrary entry is on this channel)
  │    ├─ receiver_link: ReceiverRef?  (telemetry source binding)
  │    ├─ mic_link: MicAssetId?      (physical mic on this channel; see 4.7)
  │    ├─ ltc_source: bool          (this channel carries LTC)
  │    ├─ mic_check: Unchecked | Checked { by, at } | Attention
  │    └─ alert_overrides: AlertThresholds?   (else group/global)
+ ├─ ActorLibrary      the show's cast — each person held once (see below)
  ├─ Group[]           name, color (RGBA), ordered member channel ids
  ├─ Snapshot[]        per-group saved member state (see 4.4)
  ├─ MicInventory      physical mic assets + health fingerprints (see 4.7)
@@ -50,11 +51,31 @@ at stream-build time from the device's real channel count. A patch saved against
 64-output interface and opened on a 2-output one silently ignores the outputs that don't
 exist rather than routing past the end of the buffer.
 
-### ActorProfile
+### ActorLibrary / ActorProfile
 
-`{ name, photo: Option<PathBuf /* copied into project dir */>, role, pronouns?,
-notes: Vec<NotebookEntryId> }`. The timeline window header renders photo + name +
-latest note.
+`ActorLibrary` is `Vec<ActorEntry { id: ActorId, profile: ActorProfile }>` — the
+show's cast, **each person held once**, exactly the library-plus-link shape
+`MicInventory` + `Channel.mic_link` uses (§4.7). A channel points into it with
+`actor_link: ActorId?`; UIs resolve that to a profile for display, and the server
+resolves it *before* building a `ChannelSnapshot`, so what crosses the wire is the
+rendered identity, never a library-local id a client has no table for. The library
+itself is project-only state and is not wire-synced.
+
+`ActorProfile` is `{ name, photo: Option<PathBuf /* copied into project dir */>,
+role, pronouns?, notes: Vec<NotebookEntryId> }`. The timeline window header renders
+photo + name + latest note.
+
+Assignment rules: a channel holds at most one actor (it is one field), and an actor
+holds at most one channel — reassigning *moves* them, clearing the channel they came
+off. Removing an actor from the library clears every link pointing at it, so a
+channel can never hold a dangling id; a link that somehow doesn't resolve renders as
+"no actor" rather than failing.
+
+Projects predating the library (which embedded an `ActorProfile` per channel) migrate
+on load: each inline profile is folded into the library and replaced by a link, with
+same-named profiles collapsing to one entry. Editing an actor therefore reaches every
+channel they are on, which is the point — re-patching a performer to a different pack
+is a one-field change, not a retype.
 
 ## 4.2 Mic Check
 
@@ -173,6 +194,22 @@ Scanning is server-mode only. It is not exposed over the client protocol in v1.
 - **Server**: project JSON autosaved (2 s debounce) + `.bak` rotation; actor photos
   live beside it in the project directory. Replay rings are RAM-only and never
   persisted (02 §2.3).
+- A saved show is a **folder**, not a loose file — named for whatever the operator
+  typed into the save dialog, and holding the `.mictrace`, its `.bak`, and `actors/`:
+
+  ```text
+  Tuesday Rehearsal/
+    Tuesday Rehearsal.mictrace
+    Tuesday Rehearsal.mictrace.bak
+    actors/                          headshot uploads
+  ```
+
+  Because photos are stored relative to the show file's own directory, the bundle is
+  what makes a show portable in one piece: copy the folder and every headshot goes
+  with it. Without it, `actors/` and the `.bak` land as loose siblings in whatever
+  directory was picked. `actors/` is created with the bundle, so the shape is the same
+  before any headshot exists. Re-saving over an existing show writes into its folder
+  rather than nesting a second one.
 - **Clients**: nothing persisted except pairing info and window layout. On reconnect
   the `StateSnapshot` is authoritative; local optimistic edits (a mic-check tap made
   while offline) are dropped, not merged — simplicity beats CRDTs at this scale.
