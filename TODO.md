@@ -2485,7 +2485,7 @@ consistent; snapshot round-trip; fusion + drift tests).
       (at most N extra blocks per tick) and a soak that actually produces
       stalls to verify against, neither of which X.8 needed.)\_
 
-- [x] (2026-07-25) **X.24** Actor Library: project-level cast + per-channel
+- [x] (2026-07-25) **X.31** Actor Library: project-level cast + per-channel
       `actor_link`, replacing M5.11's per-channel embedded `ActorProfile`
       (spec/04 §4.1, spec/05 §5.11)
       _(Surfaced by real use: "Edit actor…" buried in a card right-click was
@@ -2500,7 +2500,7 @@ consistent; snapshot round-trip; fusion + drift tests).
       `ChannelEntry::actor_link` points into it, `ActorLibrary::profile_for`
       resolves for display. A card composes its two halves from two sources —
       the actor's name from the library, the channel's name from the patch
-      editor. Pre-X.24 projects migrate on load (`Project::migrate`,
+      editor. Pre-X.31 projects migrate on load (`Project::migrate`,
       idempotent, de-dupes by trimmed case-insensitive name; blank-named and
       all-default profiles handled explicitly); the old inline field survives
       as read-once `legacy_actor` and stops being written after the first
