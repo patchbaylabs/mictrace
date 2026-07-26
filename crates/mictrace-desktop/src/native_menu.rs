@@ -38,9 +38,9 @@ pub enum FileMenuAction {
     Save,
     SaveAs,
     About,
-    /// Window → Actor Library (spec/05 §5.11, TODO X.24) — the same window
+    /// Window → Actor Library (spec/05 §5.11, TODO X.31) — the same window
     /// the toolbar's "Actors" button opens. Discoverability was the whole
-    /// point of X.24, so it gets both entry points.
+    /// point of X.31, so it gets both entry points.
     ActorLibrary,
 }
 
@@ -147,7 +147,7 @@ impl NativeMenu {
         )
         .expect("building the File submenu");
 
-        // Window menu (spec/05 §5.11, TODO X.24). ⌘⇧A for the Actor
+        // Window menu (spec/05 §5.11, TODO X.31). ⌘⇧A for the Actor
         // Library — ⌘A is the system Select All and must not be stolen.
         let actor_library_item = MenuItem::new(
             "Actor Library",

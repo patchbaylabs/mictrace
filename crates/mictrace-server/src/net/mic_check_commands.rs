@@ -48,7 +48,7 @@ use mictrace_proto::{ChannelId, DeltaPayload, MicCheckResetScope};
 /// doc comment.
 ///
 /// `bound_actor` is this channel's already-resolved `ActorProfile` (TODO
-/// X.24) — `wire::channel_snapshot` needs it to fill the broadcast
+/// X.31) — `wire::channel_snapshot` needs it to fill the broadcast
 /// snapshot's actor field, and the `ActorLibrary` it comes from is
 /// project-only state this module has no handle on. Passing `None` here
 /// would silently blank the actor on every connected client's card the
@@ -282,7 +282,7 @@ mod tests {
     }
 
     /// The broadcast snapshot must carry the channel's bound actor (TODO
-    /// X.24). Marking a mic check is a mic-check mutation, not an actor
+    /// X.31). Marking a mic check is a mic-check mutation, not an actor
     /// one — if the resolved profile didn't ride along, every connected
     /// client's card would lose its actor name the moment anyone tapped a
     /// check, and only get it back on the next full state sync.

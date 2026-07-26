@@ -223,7 +223,7 @@ pub fn card_title(card: &ChannelCardVm, label: crate::card_photo::CardLabel) -> 
 /// §4.1, TODO M5.9 — `None` when ungrouped).
 ///
 /// `actor_library` resolves each channel's `actor_link` into the name and
-/// headshot the card renders (spec/04 §4.1, TODO X.24) — this is where
+/// headshot the card renders (spec/04 §4.1, TODO X.31) — this is where
 /// spec/05 §5.2's "actor-first" card composes its two halves: the actor's
 /// name from the library, the channel's own name from the patch editor.
 pub fn build_channel_cards(
@@ -1256,7 +1256,7 @@ mod tests {
     }
 
     /// One actor's details reach *every* card linked to them — the point of
-    /// holding each person once (TODO X.24). Two channels linked to the same
+    /// holding each person once (TODO X.31). Two channels linked to the same
     /// library entry must both render that entry, with no second copy of the
     /// data anywhere to fall out of sync.
     #[test]

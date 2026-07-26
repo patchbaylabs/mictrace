@@ -296,7 +296,7 @@ pub fn actor_profile_from_proto(entry: &proto::ActorProfileEntry) -> crate::acto
 /// `mictrace_core::project::ChannelEntry` -> its wire mirror.
 ///
 /// `actor` is the **already-resolved** profile for this channel's
-/// `actor_link`, passed in rather than looked up here (TODO X.24): the
+/// `actor_link`, passed in rather than looked up here (TODO X.31): the
 /// `ActorLibrary` itself is project-only and never rides the wire (spec/05
 /// §5.11's server-mode-only scope), so what a client receives is the
 /// rendered identity, not a library id it has no table to resolve. Callers
@@ -330,7 +330,7 @@ pub fn patch_entry_to_proto(entry: patch::PatchEntry) -> proto::PatchEntry {
 /// data-model-plus-drift-detection task, so a client-side `ChannelEntry`
 /// built from a snapshot is always unlinked.
 ///
-/// `actor_link` is unset for the same reason as of TODO X.24: a link is an
+/// `actor_link` is unset for the same reason as of TODO X.31: a link is an
 /// index into the server's project-only `ActorLibrary`, which no client
 /// holds, so there is nothing here to point it at. The actor identity
 /// itself is *not* lost -- it rides the snapshot as a resolved
@@ -1119,8 +1119,8 @@ mod tests {
     }
 
     /// Same lock-in as the notebook test above, for a channel's bound
-    /// actor (spec/04 §4.1, TODO M5.11/X.24) — binding one with every other
-    /// field held constant must still flip the hash. Post-X.24 the binding
+    /// actor (spec/04 §4.1, TODO M5.11/X.31) — binding one with every other
+    /// field held constant must still flip the hash. Post-X.31 the binding
     /// is a library link, so this drives it the way the app now does.
     #[test]
     fn state_hash_changes_when_a_channels_actor_changes() {
@@ -1155,7 +1155,7 @@ mod tests {
         assert_ne!(state_hash(&snap_a), state_hash(&snap_b));
     }
 
-    /// The X.24 load-bearing case: the library is project-only and never
+    /// The X.31 load-bearing case: the library is project-only and never
     /// rides the wire, so a *library-side* profile edit (renaming an actor
     /// every channel link stays pointed at) has to reach clients purely by
     /// changing what `channel_snapshot` resolves to. If it didn't move the
@@ -1266,7 +1266,7 @@ mod tests {
     }
 
     /// A channel's actor reaches the wire as the profile its `actor_link`
-    /// resolves to in the library (TODO X.24) — the client never sees the
+    /// resolves to in the library (TODO X.31) — the client never sees the
     /// link itself, so the *rendered* identity is what must survive.
     #[test]
     fn channel_snapshot_carries_the_linked_actors_profile() {

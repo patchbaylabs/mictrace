@@ -782,7 +782,7 @@ fn paint_actor_thumbnail(
 /// broadcasting. `None` when neither `name` nor `actor` is set (nothing to
 /// apply) or the channel id is unknown.
 ///
-/// ## Why an actor edit writes to the library (TODO X.24)
+/// ## Why an actor edit writes to the library (TODO X.31)
 ///
 /// The command's `ChannelPatch::actor` is a whole-value `ActorProfileEntry`
 /// — it predates the library and is still exactly what a *client* sends
@@ -1549,7 +1549,7 @@ struct WindowSizes {
     connect: egui::Vec2,
     /// Mic-asset history view (spec/05 §5.3, M5.8).
     mic_history: egui::Vec2,
-    /// Actor Library (spec/05 §5.11, X.24) — wider than most: each row
+    /// Actor Library (spec/05 §5.11, X.31) — wider than most: each row
     /// carries a headshot thumbnail beside a four-field form plus a channel
     /// picker.
     actor_library: egui::Vec2,
@@ -1622,7 +1622,7 @@ pub struct MictraceApp {
     show_diagnostics: bool,
     show_about: bool,
     show_patch_editor: bool,
-    /// Actor Library window toggle (spec/05 §5.11, TODO X.24) — a deferred
+    /// Actor Library window toggle (spec/05 §5.11, TODO X.31) — a deferred
     /// viewport like the Patch Editor, opened from the toolbar's "Actors"
     /// button, the native Window menu, or a card's "Edit actor…".
     show_actor_library: bool,
@@ -1744,7 +1744,7 @@ pub struct MictraceApp {
     /// `mictrace_core::mic_inventory`'s.
     mic_inventory: Arc<Mutex<MicInventory>>,
     /// The show's cast (spec/04 §4.1's `ActorLibrary`, spec/05 §5.11, TODO
-    /// X.24) — project-persisted, same `Arc<Mutex<>>`-shared-with-a-
+    /// X.31) — project-persisted, same `Arc<Mutex<>>`-shared-with-a-
     /// deferred-viewport shape as `mic_inventory`/`groups`, since the Actor
     /// Library window is itself a deferred viewport. Every channel's actor
     /// is a `ChannelEntry::actor_link` into this, resolved for display by
@@ -5448,7 +5448,7 @@ impl MictraceApp {
         let notebook_guard = self.notebook.lock().unwrap_or_else(|p| p.into_inner());
         // The library never rides the wire; it's here purely to resolve each
         // channel's `actor_link` into the profile the snapshot carries
-        // (`wire::channel_snapshot`'s own doc comment, TODO X.24).
+        // (`wire::channel_snapshot`'s own doc comment, TODO X.31).
         let actor_library_guard = self.actor_library.lock().unwrap_or_else(|p| p.into_inner());
         let snapshot = mictrace_core::wire::build_state_snapshot(
             &channels_guard,
@@ -6037,7 +6037,7 @@ impl MictraceApp {
     /// current `ActorProfile` (server mode's live `self.channels`; client
     /// mode's mirror, same per-mode resolution `mic_check_channels` uses).
     ///
-    /// **Client mode only** as of X.24: in server mode the card's menu
+    /// **Client mode only** as of X.31: in server mode the card's menu
     /// opens the Actor Library window instead (`open_actor_library`), so
     /// there's exactly one place actors are created and edited. A connected
     /// client has no library of its own (spec/05 §5.11 is server-mode-only),
@@ -6805,7 +6805,7 @@ impl MictraceApp {
                 .get(mic_id)
                 .map(|asset| asset.kind.clone())
         });
-        // Resolved through the library (TODO X.24) — the actor name still
+        // Resolved through the library (TODO X.31) — the actor name still
         // has to reach the sanitizer, since scrubbing a performer's name out
         // of an exported fixture is exactly what `sanitize_mic` is for.
         let actor_name = self
@@ -8014,7 +8014,7 @@ impl MictraceApp {
             }
         });
         if let Some(channel) = open_actor_edit {
-            // X.24: this card grid is the server-mode one, so "Edit actor…"
+            // X.31: this card grid is the server-mode one, so "Edit actor…"
             // now jumps to the Actor Library window focused on this channel
             // rather than opening M5.11's per-channel modal — one place
             // actors are created, edited and cast. (`show_network_card`,
@@ -8303,7 +8303,7 @@ impl MictraceApp {
             .interact(outer.response.rect, card_id, egui::Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand);
         // Card context menu → "Edit actor…" (spec/05 §5.2, M5.11). This is
-        // the *client-mode* home of M5.11's per-channel modal as of X.24:
+        // the *client-mode* home of M5.11's per-channel modal as of X.31:
         // the server-mode grid now jumps to the Actor Library window
         // instead, but a client holds no library to open (spec/05 §5.11 is
         // server-mode-only), so it edits the one channel in front of it and
@@ -10711,7 +10711,7 @@ impl MictraceApp {
                 {
                     self.show_groups_panel = !self.show_groups_panel;
                 }
-                // Actor Library (spec/05 §5.11, TODO X.24) — server-mode-
+                // Actor Library (spec/05 §5.11, TODO X.31) — server-mode-
                 // only, same disabled-not-hidden convention as the Patch
                 // Editor/Groups buttons above: the library is project state
                 // a client holds no copy of, so there'd be nothing for the
@@ -11057,7 +11057,7 @@ impl MictraceApp {
             );
         }
 
-        // Actor Library (spec/05 §5.11, TODO X.24) — same deferred-viewport
+        // Actor Library (spec/05 §5.11, TODO X.31) — same deferred-viewport
         // shape as the Patch Editor above: `Arc<Mutex<..>>` handles cloned
         // into a `'static` closure, every click that needs `&mut self`
         // queued as a `UiCommand`.
@@ -13530,7 +13530,7 @@ mod tests {
     }
 
     /// A client's `EditChannel` actor edit lands in the **library** (TODO
-    /// X.24), linking the channel to a freshly created entry — this is the
+    /// X.31), linking the channel to a freshly created entry — this is the
     /// path that keeps client-mode "Edit actor…" working with no new wire
     /// messages (`apply_edit_channel`'s own doc comment).
     #[test]
