@@ -210,7 +210,7 @@ pub fn sounds_for_newly_fired<'a>(
 /// spec/05 §5.2: "peak = red flash, FD = amber, silence = blue-grey".
 /// `Battery`/`LowRf` get "badge icons" instead (same line of spec) even
 /// though they're evaluated now too (TODO M5.5) — the per-channel telemetry
-/// gauges `paint_card_battery_row`/`paint_card_rf_row` already paint on the
+/// gauges `channel_card::paint_telemetry` already paint on the
 /// card are that badge, so these two kinds deliberately have no card tint
 /// here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

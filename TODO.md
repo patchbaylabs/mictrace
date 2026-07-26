@@ -1707,7 +1707,8 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       interpretation: spec's "thumbnail (as drawn above)" annotation reads
       as full-card overlay, so both styles paint full-card at global
       opacity and FullBleed alone adds the scrim — revisit visually if that
-      reads wrong. "Grid zoom default" omitted (no zoom levels exist yet).
+      reads wrong. "Grid zoom default" omitted (no zoom levels existed
+      yet — they landed in X.32, which added the Settings→Appearance knob).
       `image` crate gained jpeg/gif/bmp features matching the upload
       dialog's filter. Client cards inherit styles over the initials
       placeholder (headshot bytes still don't ride the wire).)_
@@ -1763,8 +1764,9 @@ consistent; snapshot round-trip; fusion + drift tests).
 ## Cross-cutting (any time after their prerequisites)
 
 - [ ] **X.1** AccessKit labeling as widgets are added — never retrofitted (05 §5.10)
-- [ ] **X.2** `theme.rs`: booth styling — dark default, ≥ 32 px hit targets,
-      high-contrast meters (05 §5.10)
+- [x] (2026-07-26) **X.2** `theme.rs`: booth styling — dark default, ≥ 32 px hit targets,
+      high-contrast meters (05 §5.10) _(landed with X.32, which is what
+      needed it — see there.)_
 - [ ] **X.3** Every UI action routed through `UiCommand` (keyboard/click/future-OSC
       unification, 05 §5.10)
 - [x] (2026-07-14) **X.4** Diagnostics window: xruns, tick load, client list, log ring (05 §5.1)
@@ -3218,3 +3220,62 @@ consistent; snapshot round-trip; fusion + drift tests).
       now hosts M5.11's per-channel modal, which had never actually been
       wired into the client grid before this task; `apply_edit_channel`'s
       upsert path was previously only reachable from tests.)_
+
+- [x] (2026-07-26) **X.32** Channel-grid visual pass: `theme.rs` design tokens,
+      `channel_card.rs` card layout/painting, four zoom levels, grouped
+      toolbar (05 §5.2, §5.9, §5.10)
+      _(Three things, all of which had grown out of the same root cause —
+      the card's appearance living inline in `app.rs` with every colour a
+      `Color32::from_rgb` literal at its point of use.
+
+      **`theme.rs`** (X.2) is now the single palette: neutrals carry
+      structure, colour is reserved for state, and each semantic colour has
+      exactly one meaning. Two unit tests enforce what review keeps missing
+      — WCAG contrast against the card background, and that the "armed"
+      amber and the "warning" amber stay far enough apart to never be
+      confused. The second one failed on the first palette I wrote and the
+      palette changed, not the test.
+
+      **`channel_card.rs`** replaces the `Frame`-plus-`vertical()` card,
+      whose fixed square footprint was an emergent property of nine widgets
+      defended by a 30-line comment. `CardLayout::new` divides the square
+      top-down and hands back a rect per element, so nothing can overflow
+      and a zoom level is a table entry. Inside the card: the meter gained
+      positional green/amber/red zones and a peak-hold tick (replacing the
+      text "pk -120.0", a whole row to say what a 2 px line says better);
+      the readout is tabular monospace so 128 of them don't jitter at 30 Hz;
+      the three labelled `FD`/`RF`/`BATT` rows — which on most channels of
+      most shows rendered as three dashes — collapsed into one FD lane plus
+      one telemetry strip, buying the waveform the height back. Alert tints
+      became a top bar plus a border with a light wash, because the old
+      flat 35 %-alpha fill made a card in alert a card you could no longer
+      read the level off.
+
+      `show_card` and `show_network_card` were ~300 near-duplicate lines
+      each, kept in step by hand and by a doc comment on each asserting they
+      matched. They didn't, twice — the client card shipped a 5×
+      time-zoomed waveform, and separately shipped unmoded clicks. Both now
+      call one `draw_channel_card`; spec/05 §5.2's "client-mode card parity"
+      is a property of the code rather than a promise about it, and the
+      `CardFeed` enum is the whole remaining difference. Offscreen cards are
+      now culled.
+
+      **Zoom levels** (05 §5.2's "4 zoom levels", never built) with the
+      Settings→Appearance default 05 §5.9 asks for, plus a toolbar stepper.
+      Micro is deliberately a wide strip rather than a square: it carries a
+      name and a meter, and a square spent half its height on nothing while
+      truncating the only text on it.
+
+      **Toolbar**: was `ui.heading("mictrace")`, eleven identically-styled
+      buttons in one flat run, and `ui.label("Channel grid")` — three rows
+      of chrome saying nothing (the window is already titled, and the grid
+      filling the screen is self-evidently the grid). Now one row grouped by
+      how often a hand lands on it, with colour only on stateful controls,
+      so the one lit thing in the row is always the thing that is currently
+      true.
+
+      Not done here, and worth its own pass: the `AlertTint` colours still
+      come from `alerts_panel` as raw RGB rather than through `theme`, and
+      the Timeline/Diagnostics/Settings windows still carry their own
+      inline colours — this task covered the grid, which is the launch view
+      and where an operator's eyes actually live.)_
