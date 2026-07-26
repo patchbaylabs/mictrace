@@ -3143,7 +3143,7 @@ consistent; snapshot round-trip; fusion + drift tests).
       would drift out of phase, and cross-channel alignment is load-bearing
       for LTC/FD. The controller's state is per-tick-thread, not per-ring.)\_
 
-- [x] (2026-07-25) **X.31** Actor Library: project-level cast + per-channel
+- [x] (2026-07-26) **X.31** Actor Library: project-level cast + per-channel
       `actor_link`, replacing M5.11's per-channel embedded `ActorProfile`
       (spec/04 §4.1, spec/05 §5.11)
       _(Surfaced by real use: "Edit actor…" buried in a card right-click was
