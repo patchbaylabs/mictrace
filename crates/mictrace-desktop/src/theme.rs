@@ -129,12 +129,57 @@ pub const RADIUS_CONTROL: u8 = 5;
 // Type
 // ---------------------------------------------------------------------------
 
+/// DejaVu Sans Mono, vendored rather than looked up by name so macOS, Windows
+/// and Linux all lay out identically — the card geometry in
+/// `channel_card.rs` is measured in pixels against these metrics, and a
+/// host-substituted face would silently reflow it.
+///
+/// Licensed under the Bitstream Vera / DejaVu terms (see
+/// `assets/fonts/LICENSE-DejaVu.txt`), which permit embedding and
+/// redistribution — including in this repo once it goes public.
+const DEJAVU_SANS_MONO: &[u8] = include_bytes!("../assets/fonts/DejaVuSansMono.ttf");
+
+/// Font family name registered with egui.
+const FAMILY: &str = "DejaVuSansMono";
+
+/// Installs [`DEJAVU_SANS_MONO`] as the face for *both* of egui's families.
+///
+/// The app is monospaced throughout, deliberately: it is read at a glance in
+/// a dark booth, where the same rationale that puts the dB readouts in
+/// monospace (see [`mono`]) applies to channel names and labels lining up
+/// column-to-column across a 128-card grid.
+///
+/// DejaVu is *prepended* to each family rather than replacing it. It covers
+/// every symbol this UI draws (`⚠ ✕ ✓ ● ▲ → ← … − ×`), but leaving egui's
+/// built-ins behind it means an actor name in a script DejaVu lacks renders
+/// as glyphs instead of tofu.
+fn install_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        FAMILY.to_owned(),
+        std::sync::Arc::new(egui::FontData::from_static(DEJAVU_SANS_MONO)),
+    );
+    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        fonts
+            .families
+            .entry(family)
+            .or_default()
+            .insert(0, FAMILY.to_owned());
+    }
+    ctx.set_fonts(fonts);
+}
+
 /// Numbers that change every frame — dB readouts, timecode, counts.
 ///
 /// Monospace is not decoration here: a proportional `-9.4` is narrower than
 /// `-18.2`, so a proportional readout physically jitters as the level moves,
 /// and 128 of them jittering at 30 Hz is the visual noise floor of the whole
 /// grid. Monospace digits hold still.
+///
+/// Both families resolve to DejaVu Sans Mono today (see [`install_fonts`]),
+/// so this and [`text`] currently render alike — they stay separate because
+/// the *reason* differs: this one is a correctness constraint, not a style
+/// choice, and must not follow if `text` ever moves to a proportional face.
 pub fn mono(size: f32) -> FontId {
     FontId::monospace(size)
 }
@@ -208,6 +253,8 @@ pub fn rf_fraction(dbm: i16) -> f32 {
 /// (`main.rs`) — everything downstream reads `ui.visuals()`, so widgets
 /// that aren't custom-painted still land on the palette above.
 pub fn apply(ctx: &egui::Context) {
+    install_fonts(ctx);
+
     let mut visuals = egui::Visuals::dark();
 
     visuals.panel_fill = BG_APP;

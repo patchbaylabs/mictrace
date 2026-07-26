@@ -3279,3 +3279,36 @@ consistent; snapshot round-trip; fusion + drift tests).
       the Timeline/Diagnostics/Settings windows still carry their own
       inline colours — this task covered the grid, which is the launch view
       and where an operator's eyes actually live.)_
+
+- [x] (2026-07-26) **X.38** Vendor DejaVu Sans Mono and install it as the app
+      font; fix the toolbar shifting under the pointer (05 §5.10)
+      _(Two unrelated things that both landed in `theme.rs`/the toolbar.
+
+      **Font.** The app had no font of its own — it ran on egui's built-in
+      Ubuntu-Light/Hack. DejaVu Sans Mono is now installed as the face for
+      *both* egui families, so the UI is monospaced throughout: the same
+      argument that puts the dB readouts in monospace (digits that don't
+      change width as the value changes) applies to names and labels
+      lining up column-to-column across 128 cards. It is vendored into
+      `crates/mictrace-desktop/assets/fonts/` and `include_bytes!`d rather
+      than looked up by name, because `channel_card.rs`'s geometry is
+      measured in pixels against real font metrics and a host-substituted
+      face would silently reflow it. DejaVu is *prepended* to each family
+      rather than replacing it: it covers every symbol this UI draws, but
+      keeping egui's built-ins behind it means an actor name in a script
+      DejaVu lacks renders as glyphs rather than tofu. Bitstream Vera /
+      DejaVu licence, notice kept beside the `.ttf`. Cost: ~340 KB of
+      binary, and a wider face truncates more long actor names at Small
+      zoom (4 of 20 in the demo show, vs 0 before) — graceful, the layout
+      already ellipsises.
+
+      **Toolbar jitter.** Hovering Connect moved every button to its left
+      by 2 px. `Style::button_style` keeps a button's footprint constant
+      across widget states by subtracting that state's `bg_stroke.width`
+      back out of the frame's inner margin; `Button::stroke` replaces the
+      stroke *after* that compensation is computed, so the two stop
+      cancelling and the footprint becomes state-dependent. This theme has
+      `inactive.bg_stroke = NONE` and `hovered = 1.0`, so the swing was the
+      full 2 px, and the window group is laid out `right_to_left`. Connected
+      state moved to the label colour;
+      `connect_button_footprint_does_not_move_on_hover` pins it.)_
