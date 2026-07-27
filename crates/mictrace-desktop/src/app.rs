@@ -979,6 +979,14 @@ struct DiagnosticsStats {
     tick_load_p999: Option<Duration>,
     tick_load_over_budget_count: u64,
     tick_load_tick_count: u64,
+    /// Scheduling-deficit ("forgiveness branch") counters (TODO X.37) — how
+    /// many times the tick loop's `next_tick = now` branch fired since the
+    /// last reset, and how much schedule it discarded. See
+    /// `tick_load_deficit_line`'s doc comment for why this is distinct from
+    /// `tick_load_over_budget_count` above.
+    tick_load_deficit_count: u64,
+    tick_load_deficit_cumulative: Duration,
+    tick_load_deficit_max: Duration,
     /// Total replay RAM occupied by this session's rings (spec/01 §memory
     /// budget, M2.2).
     replay_ram_bytes: u64,
@@ -1461,6 +1469,7 @@ fn diagnostics_report(
             );
             let _ = writeln!(out, "  {}", tick_load_percentiles_line(stats));
             let _ = writeln!(out, "  {}", tick_load_over_budget_line(stats));
+            let _ = writeln!(out, "  {}", tick_load_deficit_line(stats));
             let _ = writeln!(out, "{}", drift_summary_line(stats));
             if let Some(detail) = drift_detail_line(stats) {
                 let _ = writeln!(out, "  {detail}");
@@ -1614,6 +1623,43 @@ fn tick_load_over_budget_line(stats: &DiagnosticsStats) -> String {
     format!(
         "Ticks over budget: {} / {} ({:.3}%)",
         stats.tick_load_over_budget_count, stats.tick_load_tick_count, rate
+    )
+}
+
+/// Tick load's scheduling-deficit ("forgiveness branch") line (TODO X.37):
+/// how many times the tick loop's `next_tick = now` branch fired since the
+/// last reset, and how much schedule it discarded (cumulative and worst
+/// single hit).
+///
+/// **Read this against `tick_load_over_budget_line` above — the difference
+/// between the two is the diagnostic, not either one alone.** Since X.37
+/// moved `TickLoad::record` to the bottom of the loop, over-budget counts
+/// ticks whose *measured work* exceeded `TICK_INTERVAL`, while this counts
+/// deadlines missed in *total wall-clock time*. `next_tick` advances by
+/// exactly one interval per iteration and the loop sleeps until it, so
+/// there is no accumulated slack to absorb an overrun: in steady state a
+/// tick that genuinely runs long fires both counters together.
+///
+/// A deficit **without** a matching over-budget tick is therefore the
+/// interesting case — it means the wall clock advanced past the deadline
+/// while the measured work did not, i.e. time vanished somewhere outside
+/// this thread's own processing: scheduler preemption, sleep overshoot, or
+/// a lock held by another thread. That is precisely the "the tick's own
+/// work is fast, so something is *blocking* the thread" signature TODO.md's
+/// X.29(a) is hunting, and it is the one thing the load histogram cannot
+/// show no matter where `record` sits. See X.29(m)/X.23 for why this needed
+/// a direct counter.
+fn tick_load_deficit_line(stats: &DiagnosticsStats) -> String {
+    format!(
+        "Scheduling deficit (forgiven): {} tick{} · {} discarded (max {})",
+        stats.tick_load_deficit_count,
+        if stats.tick_load_deficit_count == 1 {
+            ""
+        } else {
+            "s"
+        },
+        tick_load_ms(Some(stats.tick_load_deficit_cumulative)),
+        tick_load_ms(Some(stats.tick_load_deficit_max)),
     )
 }
 
@@ -1784,13 +1830,19 @@ pub struct MictraceApp {
     photo_textures: PhotoTextureCache,
     diagnostics_stats: Option<DiagnosticsStats>,
     diagnostics_last_refresh: Instant,
-    /// See [`OccupancyHistory`]. Sampled on the same cadence as
-    /// `diagnostics_stats`; cleared alongside the other counters by "Reset
-    /// stats".
+    /// See [`OccupancyHistory`]. Sampled on its own `DIAGNOSTICS_REFRESH_
+    /// INTERVAL` cadence by [`Self::refresh_occupancy_stats`] (TODO X.38),
+    /// independent of whether the Diagnostics panel is open — cleared
+    /// alongside the other counters by "Reset stats".
     occupancy_history: OccupancyHistory,
     /// Peak of `patched_input_occupancy_frac` since the last reset — see
     /// `DiagnosticsStats::input_occupancy_peak_frac`.
     occupancy_peak_frac: f32,
+    /// Throttle for [`Self::refresh_occupancy_stats`] (TODO X.38) — a
+    /// dedicated timer, separate from `diagnostics_last_refresh`, since that
+    /// one only advances while the Diagnostics panel is open and this must
+    /// not be gated on that.
+    occupancy_last_refresh: Instant,
     /// Highest `DriftStats::completed_passes()` this thread has already
     /// written a log line for, so `refresh_diagnostics_stats` emits exactly
     /// one line per completed drift-correction pass rather than one per
@@ -2849,6 +2901,7 @@ impl MictraceApp {
             diagnostics_last_refresh: Instant::now(),
             occupancy_history: OccupancyHistory::default(),
             occupancy_peak_frac: 0.0,
+            occupancy_last_refresh: Instant::now(),
             drift_passes_logged: 0,
             process_ram_bytes: None,
             process_ram_last_refresh: Instant::now(),
@@ -3735,6 +3788,50 @@ impl MictraceApp {
         self.telemetry_history.clear();
     }
 
+    /// Samples input-ring occupancy into `occupancy_history`/
+    /// `occupancy_peak_frac` on its own `DIAGNOSTICS_REFRESH_INTERVAL`
+    /// cadence (TODO X.38) — called unconditionally every frame from
+    /// `render_root`, *not* only while the Diagnostics panel is open, unlike
+    /// the rest of [`Self::refresh_diagnostics_stats`] below (which this
+    /// method is deliberately kept separate from, rather than folding into
+    /// it, since only this piece needs to run regardless of panel
+    /// visibility).
+    ///
+    /// Before this existed, both the peak high-water mark and the
+    /// ~20-minute sparkline history went dead whenever the panel was closed
+    /// — `refresh_diagnostics_stats` owned both updates but was itself only
+    /// ever called under `if self.show_diagnostics`. A real session's drift
+    /// pass drove the input ring to its 75% watermark while the panel
+    /// happened to be closed, and the diagnostics dump that session
+    /// eventually produced still read `peak 58%` — see TODO.md's X.29(n).
+    ///
+    /// Keeps the patch-lock discipline exactly as
+    /// `refresh_diagnostics_stats` does: `patch.lock()` is taken, read, and
+    /// dropped before doing anything else, never held across a paint. This
+    /// deliberately adds a ~4 Hz acquisition on the patch mutex even when
+    /// the panel is closed — an accepted tradeoff (see the X.38 entry)
+    /// rather than something to avoid by duplicating
+    /// `patched_input_occupancy_frac`'s filtering logic here.
+    fn refresh_occupancy_stats(&mut self) {
+        let now = Instant::now();
+        if now.duration_since(self.occupancy_last_refresh) < DIAGNOSTICS_REFRESH_INTERVAL {
+            return;
+        }
+        self.occupancy_last_refresh = now;
+        let Some(session) = self.audio.as_ref() else {
+            return;
+        };
+        let patch_guard = self.patch.lock().unwrap_or_else(|p| p.into_inner());
+        let input_occupancy_frac = patched_input_occupancy_frac(
+            session.capture.input_rings(),
+            &patch_guard,
+            session.channel_count,
+        );
+        drop(patch_guard);
+        self.occupancy_history.push(input_occupancy_frac);
+        self.occupancy_peak_frac = self.occupancy_peak_frac.max(input_occupancy_frac);
+    }
+
     /// Recomputes Diagnostics' counters/tick-load at most once every
     /// `DIAGNOSTICS_REFRESH_INTERVAL`, regardless of how often the
     /// Diagnostics viewport itself repaints (see that const's doc comment).
@@ -3745,7 +3842,11 @@ impl MictraceApp {
     /// `process_ram_bytes` refreshes on the same cadence but independent of
     /// the audio-session early-return below — the app's own RSS is
     /// meaningful whether or not a session is running, unlike everything
-    /// else here.
+    /// else here. The occupancy peak/history sampling that used to happen
+    /// in this function's body has moved to
+    /// [`Self::refresh_occupancy_stats`] (TODO X.38), called unconditionally
+    /// from `render_root` rather than only from here — see that method's
+    /// doc comment for why.
     fn refresh_diagnostics_stats(&mut self) {
         let now = Instant::now();
         if self.process_ram_bytes.is_none()
@@ -3771,14 +3872,16 @@ impl MictraceApp {
             &patch_guard,
             session.channel_count,
         );
+        // Current (non-historical) occupancy reading for the panel's live
+        // figure — `occupancy_history`/`occupancy_peak_frac` are no longer
+        // updated here; see `refresh_occupancy_stats`'s doc comment (TODO
+        // X.38) for why that moved to its own unconditional cadence.
         let input_occupancy_frac = patched_input_occupancy_frac(
             session.capture.input_rings(),
             &patch_guard,
             session.channel_count,
         );
         drop(patch_guard);
-        self.occupancy_history.push(input_occupancy_frac);
-        self.occupancy_peak_frac = self.occupancy_peak_frac.max(input_occupancy_frac);
 
         // Drift-correction pass logging (TODO X.22, fixed 2026-07-25 — see
         // TODO.md's X.22 entry). The tick thread runs at elevated priority
@@ -3831,6 +3934,9 @@ impl MictraceApp {
             tick_load_p999: session.tick_load.percentile_duration(0.999),
             tick_load_over_budget_count: session.tick_load.over_budget_count(),
             tick_load_tick_count: session.tick_load.tick_count(),
+            tick_load_deficit_count: session.tick_load.deficit_count(),
+            tick_load_deficit_cumulative: session.tick_load.deficit_cumulative(),
+            tick_load_deficit_max: session.tick_load.deficit_max(),
             replay_ram_bytes: session.replay_ram_bytes,
             replay_low_memory: session.replay_low_memory,
             spare_input,
@@ -10134,6 +10240,14 @@ impl MictraceApp {
             self.run_latency_test();
         }
         self.poll_audio_start();
+        // Occupancy peak/sparkline sampling (TODO X.38): must run every
+        // frame regardless of whether the Diagnostics panel is open, same
+        // reasoning as `evaluate_alerts` just below — otherwise the peak
+        // high-water mark and the ~20-minute history both go dead for the
+        // entire time the panel happens to be closed. Internally throttled
+        // to `DIAGNOSTICS_REFRESH_INTERVAL`, so calling this every frame is
+        // cheap.
+        self.refresh_occupancy_stats();
         // Alert evaluation (spec/04 §4.3, M3.9's engine wired to a live
         // source by M3.12): must run every frame regardless of whether the
         // alerts sidebar is even open — card tinting (§5.2) and the local
@@ -11735,6 +11849,7 @@ impl MictraceApp {
                                 // `tick_load_percentiles_line`'s doc comment.
                                 ui.small(tick_load_percentiles_line(&stats));
                                 ui.small(tick_load_over_budget_line(&stats));
+                                ui.small(tick_load_deficit_line(&stats));
                                 // Drift-correction activity (TODO X.22).
                                 // Sits directly under the occupancy readout's
                                 // subject matter: occupancy says where the
@@ -12530,6 +12645,9 @@ mod tests {
             tick_load_p999: None,
             tick_load_over_budget_count: 0,
             tick_load_tick_count: 0,
+            tick_load_deficit_count: 0,
+            tick_load_deficit_cumulative: Duration::ZERO,
+            tick_load_deficit_max: Duration::ZERO,
             replay_ram_bytes: 0,
             replay_low_memory: false,
             spare_input: None,
@@ -12632,6 +12750,60 @@ mod tests {
         assert!(
             report.contains("Audio session uptime:") && report.contains("(session lifetime)"),
             "{report}"
+        );
+    }
+
+    // --- TODO X.37: scheduling-deficit ("forgiveness branch") readout.
+
+    #[test]
+    fn tick_load_deficit_line_formats_count_cumulative_and_max() {
+        let stats = DiagnosticsStats {
+            tick_load_deficit_count: 3,
+            tick_load_deficit_cumulative: Duration::from_millis(12),
+            tick_load_deficit_max: Duration::from_millis(9),
+            ..drift_stats_fixture(0, 0, 0, None, false)
+        };
+        let line = tick_load_deficit_line(&stats);
+        assert!(line.contains("3 ticks"), "got {line}");
+        assert!(line.contains("12.00 ms"), "cumulative discard: {line}");
+        assert!(line.contains("max 9.00 ms"), "worst single discard: {line}");
+    }
+
+    #[test]
+    fn tick_load_deficit_line_uses_singular_for_exactly_one() {
+        let stats = DiagnosticsStats {
+            tick_load_deficit_count: 1,
+            tick_load_deficit_cumulative: Duration::from_millis(4),
+            tick_load_deficit_max: Duration::from_millis(4),
+            ..drift_stats_fixture(0, 0, 0, None, false)
+        };
+        let line = tick_load_deficit_line(&stats);
+        assert!(
+            line.contains("1 tick ·"),
+            "singular \"1 tick\", not \"1 ticks\": {line}"
+        );
+    }
+
+    #[test]
+    fn tick_load_deficit_line_reads_as_zero_when_nothing_was_forgiven() {
+        let stats = drift_stats_fixture(0, 0, 0, None, false);
+        let line = tick_load_deficit_line(&stats);
+        assert!(line.contains("0 ticks"), "got {line}");
+        assert!(line.contains("0.00 ms"), "got {line}");
+    }
+
+    #[test]
+    fn diagnostics_report_includes_the_scheduling_deficit_line() {
+        let stats = DiagnosticsStats {
+            tick_load_deficit_count: 2,
+            tick_load_deficit_cumulative: Duration::from_millis(6),
+            tick_load_deficit_max: Duration::from_millis(5),
+            ..drift_stats_fixture(1, 5424, 5424, Some(178_728_000), false)
+        };
+        let report = diagnostics_report(Some(&stats), None, Duration::from_secs(1), &[]);
+        assert!(
+            report.contains("Scheduling deficit (forgiven): 2 ticks"),
+            "the Copy-diagnostics dump must carry the same deficit line the panel shows: {report}"
         );
     }
 
