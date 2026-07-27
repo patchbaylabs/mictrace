@@ -316,25 +316,29 @@ pub const SURFACE: Color32 = BG_APP;
 /// Toolbars, side panels, dialog chrome. Alias of [`BG_CHROME`].
 pub const SURFACE_CONTAINER: Color32 = BG_CHROME;
 /// A raised surface — cards, list rows at rest. Alias of [`BG_CARD`]. Used
-/// by [`crate::md3::card`], itself unused until a later stage's call site
-/// (see that function's doc comment).
-#[allow(dead_code)]
+/// by [`crate::md3::card`] (stage 4: `actor_library_view.rs`'s
+/// per-cast-member rows, `alerts_panel.rs`'s per-alert/mark rows) and
+/// [`crate::md3::elevated_button`] (still uncalled).
 pub const SURFACE_CONTAINER_HIGH: Color32 = BG_CARD;
 /// The most raised chrome surface — hovered rows, popovers. Alias of
-/// [`BG_CARD_HOVER`]. Same status as [`SURFACE_CONTAINER_HIGH`].
-#[allow(dead_code)]
+/// [`BG_CARD_HOVER`]. Used by [`crate::md3::snackbar`] (stage 4:
+/// `app.rs`'s client-mode "you were denied" toast).
 pub const SURFACE_CONTAINER_HIGHEST: Color32 = BG_CARD_HOVER;
 /// Text/icons on any `surface*` role above. Alias of [`TEXT`].
 pub const ON_SURFACE: Color32 = TEXT;
 /// Supporting text/icons on any `surface*` role above. Alias of
-/// [`TEXT_DIM`]. Same status as [`SURFACE_CONTAINER_HIGH`].
+/// [`TEXT_DIM`]. Unlike [`SURFACE_CONTAINER_HIGH`]/[`SURFACE_CONTAINER_HIGHEST`]/
+/// [`OUTLINE_VARIANT`], nothing reaches for this alias specifically —
+/// stage 4's call sites that want this exact colour use [`TEXT_DIM`]
+/// directly (`alerts_panel.rs`'s `likely_cause_color`/`tint_color`
+/// fallbacks).
 #[allow(dead_code)]
 pub const ON_SURFACE_VARIANT: Color32 = TEXT_DIM;
 /// Borders that need to read as structure. Alias of [`STROKE_CARD`].
 pub const OUTLINE: Color32 = STROKE_CARD;
-/// Borders that should recede. Alias of [`STROKE_SUBTLE`]. Same status as
-/// [`SURFACE_CONTAINER_HIGH`].
-#[allow(dead_code)]
+/// Borders that should recede. Alias of [`STROKE_SUBTLE`]. Used by
+/// [`crate::md3::card`]/[`crate::md3::snackbar`], both real callers as of
+/// stage 4 (see [`SURFACE_CONTAINER_HIGH`]/[`SURFACE_CONTAINER_HIGHEST`]).
 pub const OUTLINE_VARIANT: Color32 = STROKE_SUBTLE;
 
 /// The one call-to-action colour **in chrome**.
