@@ -12,6 +12,8 @@ use mictrace_core::notebook::{
 };
 use mictrace_core::patch::ChannelId;
 
+use crate::md3;
+
 /// The panel's own draft/filter state, owned by `app.rs`
 /// (`MictraceApp::notebook_panel_state`) across frames — same "plain field,
 /// not `Arc<Mutex<>>`, since this panel renders inline (never a deferred
@@ -94,18 +96,20 @@ pub fn show(
         ui.text_edit_singleline(&mut state.search_text);
     });
 
+    // A fixed set of mutually-exclusive choices -- md3::tabs, same as
+    // `settings.rs`'s zoom/photo-style pickers (X.39).
     ui.horizontal_wrapped(|ui| {
-        let all_button = ui.selectable_label(state.filter_auto.is_none(), "All");
-        if all_button.clicked() {
-            state.filter_auto = None;
-        }
-        let manual_button = ui.selectable_label(state.filter_auto == Some(false), "Manual");
-        if manual_button.clicked() {
-            state.filter_auto = Some(false);
-        }
-        let auto_button = ui.selectable_label(state.filter_auto == Some(true), "Auto");
-        if auto_button.clicked() {
-            state.filter_auto = Some(true);
+        let selected = match state.filter_auto {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        };
+        if let Some(i) = md3::tabs(ui, selected, &["All", "Manual", "Auto"]) {
+            state.filter_auto = match i {
+                1 => Some(false),
+                2 => Some(true),
+                _ => None,
+            };
         }
     });
 
@@ -124,7 +128,7 @@ pub fn show(
 
     let filters_active =
         state.filter_tag.is_some() || state.filter_auto.is_some() || !state.search_text.is_empty();
-    if filters_active && ui.button("Clear filters").clicked() {
+    if filters_active && md3::text_button(ui, "Clear filters").clicked() {
         actions.push(NotebookAction::ClearFilters);
     }
 
@@ -174,7 +178,8 @@ pub fn show(
         let response = ui.text_edit_singleline(&mut state.draft_text);
         let enter_pressed = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         let cmd_enter = ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter));
-        let clicked = ui.button("Add note").clicked();
+        // The panel's one recommended action -- Filled (X.39).
+        let clicked = md3::filled_button(ui, "Add note").clicked();
         if (clicked || enter_pressed || cmd_enter) && !state.draft_text.trim().is_empty() {
             actions.push(NotebookAction::AddNote {
                 text: state.draft_text.trim().to_string(),
