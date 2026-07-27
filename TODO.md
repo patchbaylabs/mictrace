@@ -3312,3 +3312,150 @@ consistent; snapshot round-trip; fusion + drift tests).
       full 2 px, and the window group is laid out `right_to_left`. Connected
       state moved to the label colour;
       `connect_button_footprint_does_not_move_on_hover` pins it.)_
+
+- [x] (2026-07-27) **X.39** Material Design 3 conventions for the desktop
+      chrome (05 §5.10)
+      _(X.32 landed the grid; this is the rest of the app — toolbar, sidebars,
+      windows, and every settings-shaped form — brought onto one hand-rolled
+      MD3 token layer instead of ~170 call sites each choosing its own
+      button/checkbox/dropdown style. `nikescar/egui-material3` was evaluated
+      and rejected: 20,700 LOC targeting an egui version a minor behind this
+      workspace's, one author, yanked latest release, an `Arc<Mutex<..>>`
+      locked per colour lookup, ~20 components for the ~8 this app needs. The
+      expensive part — migrating every call site — is identical either way,
+      so the crate would only have saved writing 8 thin wrappers. Grid,
+      meters, waveforms and LTC keep X.32's booth palette untouched; MD3 has
+      no equivalent for a peripherally-read 128-card grid, and this satisfies
+      05 §5.10's "booth styling is a custom `Style`/theme in one module" as
+      written, so no spec edit was needed.
+
+      **Token layer (`theme.rs`).** MD3 role names layered over the existing
+      palette as aliases/derivations, never a second palette — `surface*` →
+      the neutral ladder, `on_*` → text tokens, plus a type scale (rendered in
+      DejaVu, not Roboto — MD3 explicitly permits a brand face), a shape scale,
+      elevation levels, and MD3's state-layer opacities (reconciled with, not
+      duplicated against, the hand-tuned `widgets.{inactive,hovered,active}`
+      block already doing that job for neutral controls). `theme::apply` now
+      wires egui's five built-in `TextStyle`s to their MD3 sizes, migrating
+      the app's typography in one edit with almost no call-site changes.
+
+      **`md3.rs`.** Thin constructors around stock egui widgets — no custom
+      painting, no new widget types — for five button emphasis levels plus
+      checkbox/switch/select/slider/card/list_item/dialog/tabs/snackbar/
+      section_heading. The one real hazard: an MD3 outlined button can't be
+      built with `Button::stroke()` without reintroducing X.38's jitter bug
+      (the state's stroke width has already been subtracted out of the
+      frame's margin before `.stroke()` overrides it), and a coloured filled
+      button built with `Button::fill()` renders one flat colour in every
+      state, killing the hover feedback every other control in this theme
+      gives. Every variant instead applies its fill/stroke through a scoped
+      `Style` mutation (`variant_button`), so the frame's own per-state
+      resolution sees the real colours and both bugs are structurally
+      unreachable rather than avoided by discipline.
+
+      **Three decisions changed under visual review** (settings.rs, the
+      stage 3 proof-of-pattern screen, then held for the rest of the
+      rollout):
+      - **Buttons are not pills.** MD3's stadium default was tried and
+        rejected — a pill in a toolbar above near-square grid cards read as
+        borrowed from another app, and the extra horizontal padding it needs
+        fought X.32's tightened toolbar. `SHAPE_BUTTON` is `SHAPE_EXTRA_SMALL`
+        (4), matching `RADIUS_CONTROL`.
+      - **`PRIMARY` split from `ACCENT`.** The first cut aliased them, which
+        put "this channel is in my ears" — the one colour the whole grid
+        palette is built around protecting — on a Settings Apply button.
+        Chrome's primary is now `#502E0E`, a dark recessive brown-amber,
+        related to `ACCENT` by hue but nowhere near it in luminance;
+        `chrome_primary_is_not_the_grids_armed_amber` pins the split.
+      - **MD3's 48dp touch target dropped for spec/05's 32px.** A square-48
+        MD3 button stood visibly taller than the stock egui control beside it
+        in the same settings row — the opposite of consolidation. MD3
+        buttons now float at 48 wide × `HIT_TARGET` (32) tall, matching
+        `style.spacing.interact_size` exactly, pinned by
+        `md3_and_stock_buttons_are_the_same_height`.
+
+      **The bug the `PRIMARY` split exposed.** With `PRIMARY` now a *dark*
+      fill, `outlined_button`/`text_button`/`elevated_button` were still
+      labelling themselves with `PRIMARY` — correct under MD3, whose dark
+      colour schemes make `primary` a *light* tone, and unreadable at
+      1.3–1.5:1 under this theme's deliberately dark one. `outlined_button`
+      was already live in `settings.rs`'s Sound row, so this shipped broken
+      for exactly as long as nothing checked it; there was no test for "is a
+      button's label readable on the fill it actually renders on." There is
+      now (`every_variant_label_is_readable_on_its_own_fill`), and all three
+      moved to `ON_SURFACE`.
+
+      **Rollout.** `app.rs`'s toolbar first, as the highest-risk item — Start/
+      Stop audio, Solo, Mic check and the Alerts badge all built their state
+      colour with `Button::fill()`/`Button::stroke()` directly; Solo's
+      "selection lives on but isn't armed" outline was the *literal* X.38 bug,
+      not an analogous one, just never caught because nothing hovers it in
+      CI. `md3::variant_button` is now `pub(crate)` so these toolbar toggles
+      — colour-keyed on `theme::DANGER`/`OK`/`ACCENT`, not one of MD3's five
+      emphasis levels — can reuse its scoped-`Style` machinery without a
+      sixth single-caller named variant. `connect_button` itself never used
+      fill/stroke and needed no change; a new `solo_button_footprint_does_not
+      _move_on_hover` sits beside the existing Connect one, since Solo was
+      the button that actually had the bug. Then, in visibility order:
+      `contribute_dialog.rs` (a real inline `egui::Window`, so `md3::dialog`
+      applies) and `connect_window.rs`/`about_window.rs` (deferred OS
+      viewports with no `egui::Window` for `md3::dialog` to wrap — only their
+      content widgets moved); `deny_toast.rs`'s toast now renders through
+      `md3::snackbar` as a real bottom-anchored strip instead of an inline
+      label reflowing the toolbar column under it; the settings-shaped forms
+      (`network_settings.rs`, `telemetry_settings.rs`, `telemetry_scan.rs`,
+      `patch_editor.rs`) following `settings.rs`'s established pattern, plus
+      a new `md3::danger_button` (MD3's `error` role, no sixth emphasis
+      level of its own) for `network_settings.rs`'s Revoke and
+      `telemetry_settings.rs`'s Remove; `actor_library_view.rs` (cast rows
+      now sit in `md3::card`) and `mic_asset_view.rs` (advisories in
+      `md3::list_item`); `groups_panel.rs`/`notebook_panel.rs`/
+      `alerts_panel.rs` last.
+
+      **`alerts_panel.rs`'s raw RGB**, flagged unfinished by X.32, is now
+      routed through `theme` — with one boundary respected throughout:
+      `AlertTint::rgb()` (Peak/Fd/Silence) is shared verbatim with
+      `channel_card::paint_alert_tint` for the *grid's* card tint, so those
+      three tuples are untouched — changing them would restyle the grid,
+      which stays out of scope everywhere in this task. What's genuinely
+      chrome-only moved: `likely_cause_color(RfLink)` now aliases
+      `theme::INFO` ("RF, and only RF" already covers "the likely cause is
+      RF" — the same concept wearing a badge instead of a bar chart, not a
+      different one borrowing a hue, which is the distinction the
+      `PRIMARY`/`ACCENT` split exists to protect); `Hardware` gets a new
+      `theme::CAUSE_HARDWARE` token rather than reusing `FD` (an FD
+      sparkline's hue has to mean only "FD score" to stay findable across a
+      full grid), pinned distinct from it by a new test. Both `Unknown`/`None`
+      fallbacks moved off bare `Color32::GRAY` onto `theme::TEXT_DIM`.
+
+      **Deliberately left alone.** `channel_card.rs`, `card_photo.rs`,
+      `actor_photo.rs`, `ltc_window.rs`'s big display, `timeline_window.rs`'s
+      lanes, and `mic_check_view.rs` (spec/05 §5.6's overlay literally turns
+      every card into a big custom-painted button — grid-equivalent, not
+      chrome). `native_menu.rs` has no egui widgets at all (macOS-native
+      `muda` menu bar) — nothing to migrate. `groups_panel.rs`'s
+      `small_button()` calls (Rename/Remove/Save/Cancel/Recall/the
+      member-row "×") stayed put: MD3's 48px-wide minimum would visibly
+      overflow this panel's narrow (340px default) docked width, and
+      `small_button` is itself a distinct, intentionally compact egui
+      affordance with no MD3 equivalent here — same reasoning kept the
+      "+ Add channel…" `ComboBox` (`md3::select`'s fixed 280px width was
+      sized for long device names) and `notebook_panel.rs`'s tag-chip row
+      (click-to-deselect toggle semantics `md3::tabs`'s simpler
+      always-selects model doesn't cover without bolted-on state tracking).
+      None of these call `Button::fill()`/`::stroke()`, so none carry the
+      footprint/hover-feedback risk this task chiefly guards against.
+
+      **Known incomplete, on purpose.** `md3::switch` is visually identical
+      to `md3::checkbox` — egui ships no track-and-thumb widget, and painting
+      one by hand is exactly the custom painting this module's doc rules out
+      for this pass; the two exist as separate call-site *names* today (a
+      real semantic distinction — selection vs. immediate state — for
+      whoever eventually paints a real one), not yet a visual distinction.
+      `md3::elevated_button` has no shadow: stock `egui::Button` has no
+      shadow parameter to hang one on, so it's `filled_button` on a neutral
+      surface instead of `PRIMARY`; `theme::ELEVATION_1..5` sit ready for
+      whichever future stage paints a custom MD3 surface that can actually
+      use them. `md3::filled_tonal_button`/`::elevated_button` still carry
+      `#[allow(dead_code)]` — no migrated screen so far wanted a second
+      colour-committed emphasis level between outlined and filled.)_
