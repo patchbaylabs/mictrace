@@ -20,6 +20,7 @@ use crate::alerts_panel::AlertSoundSettings;
 use crate::card_photo::{AppearanceSettings, PhotoStyle, PHOTO_OPACITY_RANGE};
 use crate::channel_card::CardZoom;
 use crate::md3;
+use crate::theme;
 
 /// A manual buffer-size choice starts here when the operator first
 /// unchecks "Auto" — a reasonable mid-range default (5.3 ms at 48 kHz) they
@@ -80,7 +81,7 @@ pub fn show(
     ui.heading("Settings — Audio");
     if audio_running {
         ui.colored_label(
-            egui::Color32::from_rgb(255, 179, 0),
+            theme::WARN,
             "Audio is running — device/buffer changes here apply the next time it's started \
              (Stop, then Start again).",
         );
