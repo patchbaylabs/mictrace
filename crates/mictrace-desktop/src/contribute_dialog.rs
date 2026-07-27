@@ -35,6 +35,8 @@ use std::ops::Range;
 use mictrace_core::marked_events::{FeatureSample, MarkedEventId};
 use mictrace_core::mtfixture::{ConsentState, Source, TelemetryEntry};
 
+use crate::md3;
+
 /// Which live event this dialog is exporting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContributeSubject {
@@ -136,10 +138,8 @@ pub fn show(ctx: &egui::Context, state: &mut ContributeDialogState) -> Vec<Contr
     };
 
     let mut open = true;
-    egui::Window::new("Contribute…")
+    md3::dialog("Contribute…")
         .id(egui::Id::new("contribute-dialog"))
-        .collapsible(false)
-        .resizable(false)
         .open(&mut open)
         .show(ctx, |ui| {
             ui.label(format!("Channel {}", prefill.channel_display));
@@ -157,8 +157,13 @@ pub fn show(ctx: &egui::Context, state: &mut ContributeDialogState) -> Vec<Contr
             ui.separator();
 
             let mut include_audio = state.consent.include_audio();
+            // A form choice reviewed as part of the whole dialog, not an
+            // immediate-effect state — checkbox, not switch (X.39).
             if ui
-                .checkbox(&mut include_audio, "Include audio (Stream A)")
+                .add(md3::checkbox(
+                    &mut include_audio,
+                    "Include audio (Stream A)",
+                ))
                 .changed()
             {
                 state.consent.set_include_audio(include_audio);
@@ -169,7 +174,10 @@ pub fn show(ctx: &egui::Context, state: &mut ContributeDialogState) -> Vec<Contr
                     "Full-audio fixtures must come from a rights-safe source (bench recordings, \
                      mic checks) — never a live show's performance audio.",
                 );
-                if ui.button("▶ Play exact clip").clicked() {
+                // A secondary action with a visible boundary, not the
+                // dialog's one recommended action (that's Export) — outlined
+                // (X.39).
+                if md3::outlined_button(ui, "▶ Play exact clip").clicked() {
                     actions.push(ContributeDialogAction::PlayExactClip);
                 }
                 if state.consent.listened_through() {
@@ -181,10 +189,7 @@ pub fn show(ctx: &egui::Context, state: &mut ContributeDialogState) -> Vec<Contr
                 if ui
                     .add_enabled(
                         state.consent.rights_affirmable(),
-                        egui::Checkbox::new(
-                            &mut affirmed,
-                            "I have the right to share this recording",
-                        ),
+                        md3::checkbox(&mut affirmed, "I have the right to share this recording"),
                     )
                     .changed()
                 {
@@ -200,13 +205,11 @@ pub fn show(ctx: &egui::Context, state: &mut ContributeDialogState) -> Vec<Contr
 
             ui.horizontal(|ui| {
                 ui.label("License:");
-                egui::ComboBox::new("contribute-license", "")
-                    .selected_text(state.license.clone())
-                    .show_ui(ui, |ui| {
-                        for choice in LICENSE_CHOICES {
-                            ui.selectable_value(&mut state.license, choice.to_string(), choice);
-                        }
-                    });
+                md3::select("contribute-license", state.license.clone()).show_ui(ui, |ui| {
+                    for choice in LICENSE_CHOICES {
+                        ui.selectable_value(&mut state.license, choice.to_string(), choice);
+                    }
+                });
             });
             ui.horizontal(|ui| {
                 ui.label("Contributor handle (optional):");
@@ -219,13 +222,17 @@ pub fn show(ctx: &egui::Context, state: &mut ContributeDialogState) -> Vec<Contr
             );
 
             ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(state.consent.can_export(), egui::Button::new("Export…"))
-                    .clicked()
-                {
-                    actions.push(ContributeDialogAction::Export);
-                }
-                if ui.button("Cancel").clicked() {
+                // The one recommended action in this dialog -- Filled
+                // (X.39). `add_enabled` still gates it on `can_export()`;
+                // `ui.scope`'s enabled flag dims whatever's inside via
+                // `Visuals::disabled_alpha` regardless of which widget it
+                // wraps.
+                ui.add_enabled_ui(state.consent.can_export(), |ui| {
+                    if md3::filled_button(ui, "Export…").clicked() {
+                        actions.push(ContributeDialogAction::Export);
+                    }
+                });
+                if md3::text_button(ui, "Cancel").clicked() {
                     actions.push(ContributeDialogAction::Cancel);
                 }
             });

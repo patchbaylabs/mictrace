@@ -228,10 +228,12 @@ pub fn outlined_button(ui: &mut egui::Ui, label: impl Into<String>) -> egui::Res
 /// this label at 1.5:1 — invisible. Same reasoning in [`outlined_button`]
 /// and [`elevated_button`].
 ///
-/// No stage 1-3 call site: `settings.rs`'s one candidate for this
+/// `settings.rs` (stage 3) had no call site — its one candidate
 /// (`sound_row`'s Off/Soft/Loud cycling control) reads better as
-/// [`outlined_button`] instead — see that call site's comment.
-#[allow(dead_code)]
+/// [`outlined_button`]. `contribute_dialog.rs`'s "Cancel" (stage 4) is the
+/// first real one: the dialog's one [`filled_button`] is Export, so Cancel
+/// wants the lowest emphasis available, not a second bordered control
+/// competing with Export's outline-adjacent weight.
 pub fn text_button(ui: &mut egui::Ui, label: impl Into<String>) -> egui::Response {
     variant_button(
         ui,
@@ -260,10 +262,12 @@ pub fn text_button(ui: &mut egui::Ui, label: impl Into<String>) -> egui::Respons
 /// `egui::Checkbox`, unstyled beyond what `theme::apply` already does
 /// globally.
 ///
-/// No stage 1-3 call site: every toggle `settings.rs` had turned out to
-/// be immediate-effect state ([`switch`]), not selection — see that
-/// module's Auto/All rows.
-#[allow(dead_code)]
+/// `settings.rs` (stage 3) had no call site — every toggle there turned
+/// out to be immediate-effect state ([`switch`]), not selection.
+/// `contribute_dialog.rs`'s "Include audio"/"I have the right to share
+/// this recording" checks (stage 4) are the first real selection controls:
+/// reviewed together as part of the consent form, not applied the instant
+/// they're clicked.
 pub fn checkbox<'a>(
     checked: &'a mut bool,
     label: impl Into<egui::WidgetText>,
@@ -357,8 +361,12 @@ pub fn list_item<R>(
 /// size, not something the operator drags). Already picks up
 /// `theme::apply`'s window fill/stroke/corner-radius globally. No stage
 /// 1-3 call site — Settings itself is a plain deferred viewport, not a
-/// dialog; `contribute_dialog.rs`/`about_window.rs` are stage 4 targets.
-#[allow(dead_code)]
+/// dialog. `contribute_dialog.rs` (stage 4) is the first real caller: a
+/// genuine `egui::Window` opened inline in the Main Window, unlike
+/// `about_window.rs`/`connect_window.rs`, which render into their own
+/// deferred OS viewports (`app.rs`'s `ctx.show_viewport_deferred`) and so
+/// have no `egui::Window` for this constructor to wrap — see those two
+/// modules' own doc comments.
 pub fn dialog(title: impl Into<egui::WidgetText>) -> egui::Window<'static> {
     egui::Window::new(title).collapsible(false).resizable(false)
 }
@@ -392,8 +400,10 @@ pub fn tabs(ui: &mut egui::Ui, selected: usize, labels: &[&str]) -> Option<usize
 /// ladder defined (the whole palette is built around one dark booth, not
 /// a light/dark pair to invert between — see `theme.rs`'s module doc), and
 /// `SURFACE_CONTAINER_HIGHEST` already reads as distinctly raised against
-/// the rest of the dark chrome. No stage 1-3 call site — see above.
-#[allow(dead_code)]
+/// the rest of the dark chrome. No stage 1-3 call site — `app.rs`'s
+/// client-mode "you were denied" toast (spec/03 §3.6, stage 4) is the
+/// first real one, replacing an inline `colored_label` that reflowed the
+/// toolbar column beneath it every time a denial arrived or expired.
 pub fn snackbar(ctx: &egui::Context, id_salt: impl egui::AsId, message: &str) {
     egui::Area::new(egui::Id::new(id_salt))
         .anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, -24.0))

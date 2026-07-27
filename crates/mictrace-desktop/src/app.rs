@@ -10624,10 +10624,12 @@ impl MictraceApp {
                     self.client_deny_toast.observe(denial.denial_count, now);
                     if self.client_deny_toast.is_visible(now) {
                         if let Some(message) = &denial.last_message {
-                            ui.colored_label(
-                                egui::Color32::from_rgb(255, 179, 0),
-                                format!("⚠ {message}"),
-                            );
+                            // Non-modal, auto-expiring (spec/03 §3.6) — a
+                            // bottom-anchored `md3::snackbar`, not an inline
+                            // `colored_label` reflowing the toolbar column
+                            // beneath it every time a denial arrives/expires
+                            // (X.39).
+                            md3::snackbar(&ctx, "client-deny-toast", &format!("⚠ {message}"));
                         }
                     }
                 }
