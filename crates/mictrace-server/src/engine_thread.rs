@@ -543,6 +543,20 @@ struct TickLoadInner {
     /// input ring had peaked at 97% occupancy and 5304 xruns had happened,
     /// with nothing in the old single-sample/mean readout able to show it.
     histogram: [AtomicU64; TICK_LOAD_HISTOGRAM_BUCKETS],
+    /// TODO X.37: exact count of times the tick loop's `next_tick = now`
+    /// forgiveness branch fired, i.e. the tick fell behind its own deadline
+    /// and the loop resynced instead of sleeping. This is X.23's
+    /// scheduling-deficit phenomenon measured directly, rather than inferred
+    /// from the load histogram above — it stays correct no matter where in
+    /// the loop `record` sits, which the histogram-derived reasoning could
+    /// not (see TODO.md's X.29(m)).
+    deficit_count: AtomicU64,
+    /// Cumulative `now - next_tick` discarded across every deficit tick
+    /// since the last reset, in nanoseconds.
+    deficit_cumulative_ns: AtomicU64,
+    /// Largest single discard (`now - next_tick`) since the last reset, in
+    /// nanoseconds.
+    deficit_max_ns: AtomicU64,
 }
 
 impl Default for TickLoadInner {
@@ -554,20 +568,36 @@ impl Default for TickLoadInner {
             tick_count: AtomicU64::new(0),
             over_budget_count: AtomicU64::new(0),
             histogram: std::array::from_fn(|_| AtomicU64::new(0)),
+            deficit_count: AtomicU64::new(0),
+            deficit_cumulative_ns: AtomicU64::new(0),
+            deficit_max_ns: AtomicU64::new(0),
         }
     }
 }
 
 /// Live tick-timing stats for the Diagnostics window (X.4: "xruns, tick
 /// load, client list, log ring"; extended by TODO X.25 with peak/average/
-/// percentiles/over-budget count). Stores the last tick's wall-clock
-/// processing time (ring drain + `EngineTick::run` + output push, *not*
-/// including the end-of-tick sleep) plus the running aggregates above —
-/// plain relaxed atomics throughout, one writer (the tick thread), any
-/// number of readers, no lock, matching [`DriftStats`]'s own shape and
-/// reasoning: the tick thread runs at elevated priority
-/// (`elevate_to_realtime`) and must not allocate, lock, or block to report
-/// any of this.
+/// percentiles/over-budget count, and by TODO X.37 with the scheduling-
+/// deficit counters below). Stores the last tick's wall-clock processing
+/// time plus the running aggregates above — plain relaxed atomics
+/// throughout, one writer (the tick thread), any number of readers, no
+/// lock, matching [`DriftStats`]'s own shape and reasoning: the tick thread
+/// runs at elevated priority (`elevate_to_realtime`) and must not allocate,
+/// lock, or block to report any of this.
+///
+/// **Measurement window (TODO X.37).** `record` is called immediately
+/// before the loop's end-of-tick sleep arithmetic, so this covers
+/// *everything* between deadlines: the ring drain, `EngineTick::run`,
+/// output push, `audio_taps.mix_tick`, the replay `append` loop, the
+/// per-channel FD + decimation loop, and `latest_fd.publish` — only the
+/// sleep itself is excluded. Before TODO X.37 landed, `record` was called
+/// right after the output push, so the histogram/percentiles/over-budget
+/// count described only that drain/meter/output portion of the tick, and
+/// the per-channel FD/decimation work (a substantial fraction of the tick,
+/// and the only place three of the six mutexes TODO.md's X.29(a) names
+/// ever get touched) was invisible to it — see TODO.md's X.29(m) for the
+/// full write-up. Expect reported load to have risen substantially across
+/// that change; the pre-X.37 figures are not a baseline to compare against.
 #[derive(Clone, Default)]
 pub struct TickLoad(Arc<TickLoadInner>);
 
@@ -588,6 +618,20 @@ impl TickLoad {
         }
         let bucket = tick_load_bucket_index(ns);
         self.0.histogram[bucket].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// TODO X.37: tick-thread side of the scheduling-deficit counters —
+    /// called from the loop's `next_tick = now` forgiveness branch with the
+    /// amount of schedule just discarded (`now - next_tick`). Same
+    /// conventions as [`Self::record`]: plain relaxed atomics, tick thread
+    /// only, no allocation/lock/log.
+    fn record_deficit(&self, discarded: Duration) {
+        let ns = discarded.as_nanos() as u64;
+        self.0.deficit_count.fetch_add(1, Ordering::Relaxed);
+        self.0
+            .deficit_cumulative_ns
+            .fetch_add(ns, Ordering::Relaxed);
+        self.0.deficit_max_ns.fetch_max(ns, Ordering::Relaxed);
     }
 
     pub fn last_duration(&self) -> Duration {
@@ -640,6 +684,25 @@ impl TickLoad {
         self.0.over_budget_count.load(Ordering::Relaxed)
     }
 
+    /// TODO X.37: exact count of times the tick loop's `next_tick = now`
+    /// forgiveness branch fired since the last reset — see
+    /// [`TickLoadInner::deficit_count`]'s doc comment.
+    pub fn deficit_count(&self) -> u64 {
+        self.0.deficit_count.load(Ordering::Relaxed)
+    }
+
+    /// TODO X.37: cumulative schedule discarded by the forgiveness branch
+    /// since the last reset.
+    pub fn deficit_cumulative(&self) -> Duration {
+        Duration::from_nanos(self.0.deficit_cumulative_ns.load(Ordering::Relaxed))
+    }
+
+    /// TODO X.37: largest single discard the forgiveness branch made since
+    /// the last reset.
+    pub fn deficit_max(&self) -> Duration {
+        Duration::from_nanos(self.0.deficit_max_ns.load(Ordering::Relaxed))
+    }
+
     /// Approximate percentile tick duration from the log-scale histogram.
     /// `fraction` is e.g. `0.99` for p99. `None` before any tick has been
     /// recorded. Walks buckets low-to-high accumulating counts until the
@@ -688,6 +751,9 @@ impl TickLoad {
         for bucket in &self.0.histogram {
             bucket.store(0, Ordering::Relaxed);
         }
+        self.0.deficit_count.store(0, Ordering::Relaxed);
+        self.0.deficit_cumulative_ns.store(0, Ordering::Relaxed);
+        self.0.deficit_max_ns.store(0, Ordering::Relaxed);
     }
 }
 
@@ -1446,7 +1512,6 @@ pub fn spawn(
                     });
                     next_meter_emit = now + METER_EMIT_INTERVAL;
                 }
-                tick_load_for_thread.record(tick_start.elapsed());
 
                 // Per-client audio taps (spec/01 §threads, spec/02 §2.8,
                 // spec/03 §3.4, TODO M4.6): mix this tick's freshly drained
@@ -1504,13 +1569,32 @@ pub fn spawn(
                 // `LatestTransport` does.
                 engine_clock_for_thread.publish(live_edge);
 
+                // TODO X.37: recorded here, immediately before the sleep
+                // arithmetic, so the histogram/percentiles/over-budget count
+                // cover everything between deadlines — the ring drain,
+                // `EngineTick::run`, output push, `audio_taps.mix_tick`, the
+                // replay `append` loop, and the entire FD + decimation loop
+                // above, not just the drain/meter/output portion this used
+                // to stop measuring after. See `TickLoad`'s own doc comment.
+                tick_load_for_thread.record(tick_start.elapsed());
+
                 next_tick += TICK_INTERVAL;
                 let now = Instant::now();
                 if next_tick > now {
                     std::thread::sleep(next_tick - now);
                 } else {
                     // Fell behind (e.g. a scheduler hiccup); resync instead
-                    // of spinning to catch up all at once.
+                    // of spinning to catch up all at once. TODO X.37: this is
+                    // the scheduling-deficit "forgiveness" branch — it
+                    // discards `now - next_tick` of schedule rather than
+                    // trying to catch up, which is the right call (see the
+                    // comment above), but it used to be invisible: a tick
+                    // whose overrun happened in the part of the loop
+                    // `tick_load` didn't cover yet was both forgiven here and
+                    // reported as under budget by the (then-partial) load
+                    // histogram. Counted directly so it stays correct
+                    // regardless of where `record` sits.
+                    tick_load_for_thread.record_deficit(now - next_tick);
                     next_tick = now;
                 }
             }
@@ -1727,6 +1811,8 @@ mod tests {
         assert!(load.peak_duration() > Duration::ZERO);
         assert_eq!(load.over_budget_count(), 1);
         assert!(load.percentile_duration(0.5).is_some());
+        load.record_deficit(Duration::from_millis(3));
+        assert_eq!(load.deficit_count(), 1);
 
         load.reset();
 
@@ -1739,6 +1825,43 @@ mod tests {
             load.percentile_duration(0.5),
             None,
             "histogram must be zeroed too, not just the scalar counters"
+        );
+        assert_eq!(
+            load.deficit_count(),
+            0,
+            "deficit counters must be zeroed by the same reset as everything else (TODO X.37)"
+        );
+        assert_eq!(load.deficit_cumulative(), Duration::ZERO);
+        assert_eq!(load.deficit_max(), Duration::ZERO);
+    }
+
+    // --- TODO X.37: scheduling-deficit ("forgiveness branch") counters.
+
+    #[test]
+    fn tick_load_deficit_starts_at_zero_and_a_normal_tick_does_not_move_it() {
+        let load = TickLoad::default();
+        // A perfectly healthy tick only ever calls `record`, never
+        // `record_deficit` -- confirm the counters stay untouched by that
+        // alone, matching the loop body where `record_deficit` is called
+        // exclusively from the `next_tick = now` branch.
+        load.record(TICK_INTERVAL / 2);
+        assert_eq!(load.deficit_count(), 0);
+        assert_eq!(load.deficit_cumulative(), Duration::ZERO);
+        assert_eq!(load.deficit_max(), Duration::ZERO);
+    }
+
+    #[test]
+    fn tick_load_deficit_counts_cumulative_and_max() {
+        let load = TickLoad::default();
+        load.record_deficit(Duration::from_millis(2));
+        load.record_deficit(Duration::from_millis(7));
+        load.record_deficit(Duration::from_millis(1));
+        assert_eq!(load.deficit_count(), 3);
+        assert_eq!(load.deficit_cumulative(), Duration::from_millis(10));
+        assert_eq!(
+            load.deficit_max(),
+            Duration::from_millis(7),
+            "max must track the largest single discard, not the running sum"
         );
     }
 
