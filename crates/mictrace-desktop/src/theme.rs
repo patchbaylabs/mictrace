@@ -881,6 +881,11 @@ pub const LTC_SEG_FREEWHEEL_OFF: Color32 = Color32::from_rgb(30, 22, 10);
 pub fn apply(ctx: &egui::Context) {
     install_fonts(ctx);
 
+    // This is a booth app for a dark room — it never follows the OS theme
+    // (`ThemePreference::System` is egui's default) and there are no light-mode
+    // colours defined anywhere in this module, so switching would just break.
+    ctx.set_theme(egui::ThemePreference::Dark);
+
     let mut visuals = egui::Visuals::dark();
 
     visuals.panel_fill = BG_APP;
@@ -939,7 +944,11 @@ pub fn apply(ctx: &egui::Context) {
     w.open.weak_bg_fill = Color32::from_rgb(52, 57, 65);
     w.open.corner_radius = CornerRadius::same(RADIUS_CONTROL);
 
-    ctx.set_visuals(visuals);
+    // Written into the Dark slot explicitly (not `set_visuals`, which writes
+    // to whichever slot `ctx.theme()` currently reports) so this survives
+    // even if something upstream reads `theme()` before the `set_theme` call
+    // above has taken effect for the current pass.
+    ctx.set_visuals_of(egui::Theme::Dark, visuals);
 
     ctx.all_styles_mut(|style| {
         // ≥ 32 px hit targets (spec/05's design language). `interact_size`
