@@ -93,7 +93,15 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| {
             theme::apply(&cc.egui_ctx);
-            Ok(Box::new(MictraceApp::new(devices, log_ring, cli_options)))
+            let app = MictraceApp::new(devices, log_ring, cli_options);
+            // Lets a native menu click schedule its own frame instead of
+            // waiting for one — without this, clicking the macOS menu bar
+            // (pointer outside our window, so no egui input) leaves the
+            // click queued until something else repaints. See
+            // `native_menu::NativeMenu::install`.
+            #[cfg(target_os = "macos")]
+            app.attach_menu_repaint(&cc.egui_ctx);
+            Ok(Box::new(app))
         }),
     )
 }

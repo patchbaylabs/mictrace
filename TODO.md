@@ -3827,6 +3827,97 @@ running `make dev` against real hardware.
       `(255, 179, 0)` appears there too, so the second amber is not fully
       gone from the tree.)_
 
+- [x] (2026-07-27) **X.46** Move Groups/Notebook/Actors/Patch/Connect/Diagnostics from
+      the toolbar to the menu bar; toolbar Settings becomes an icon-only ⚙ cog (05 §5.1,
+      §5.11)
+      _(The toolbar's right-hand run held eleven controls; six of them — Groups,
+      Notebook, Actors, Patch, Connect, Diagnostics — are opened once at setup and left
+      alone for the rest of a show. They moved to two new menus: **Show** (Patch
+      Editor, Actors, Groups, then Notebook below a separator — the show's own content,
+      the first three server-mode only, same "Server-mode only." disabled convention
+      the toolbar buttons used) and **Window** (Connect, Diagnostics — session/system
+      surfaces, never mode-gated; Actor Library moved out of Window into Show, since it
+      is show content, not a system surface). Accelerators are all `⌘⇧`, so nothing
+      collides with `keymap.rs`'s bare-key bindings.
+
+      **`native_menu.rs` (macOS, `muda`).** `FileMenuAction` renamed `MenuAction` — it
+      outgrew "File" the moment Show/Window items joined it. The six moved/added items
+      are `muda::CheckMenuItem`s, not `MenuItem`s, so the menu can show which
+      panels/windows are open with a check mark instead of the operator having to
+      remember; `NativeMenu::sync_state` reflects `MictraceApp`'s `show_*` booleans onto
+      them once per frame and calls `set_enabled(!client_mode)` on Patch
+      Editor/Actors/Groups, which retires the old note here about a native menu item
+      not being greyable without rebuilding the menu — it can, once the items are
+      `CheckMenuItem`s. Every new item is held as a struct field, same "must survive for
+      the app's lifetime" reasoning `NativeMenu`'s own doc comment already gives for the
+      File-menu items (a real macOS crash, not a hunch).
+
+      **`app.rs`'s non-macOS fallback.** The in-window egui menu bar gained matching
+      Show/Window `menu_button`s, `ui.checkbox` instead of `ui.button` so open state
+      reads the same as the native check marks, no accelerators (consistent with the
+      existing File/Help menus there, not a gap — `muda` supplies those on macOS only).
+
+      **Toolbar.** Settings, Diagnostics, Connect, Patch, Actors, Notebook and Groups
+      came out of the right-to-left window group; what's left is Alerts, a new ⚙
+      Settings icon button (`settings_button`, U+2699, present in the vendored DejaVu
+      Sans Mono — X.44 — so no font work), and the LTC readout, which keeps the
+      far-right position it's had since M2.7 (spec §5.5: read across a booth). The cog
+      lands exactly where the old text "Settings" button was. `md3::variant_button`
+      gained a sibling, `variant_button_sized`, so the cog can use the density
+      steppers' 28px-square footprint instead of MD3's 48×32 floor sized for a text
+      label, without a second copy of the scoped-`Style` mutation.
+
+      **Settings… (⌘,) in the macOS app menu**, between About and Quit, each behind its
+      own separator — Apple's layout. ⌘, is reflexive enough on macOS that leaving it
+      unbound reads as a missing feature even with the cog right there; the cog stays
+      the primary entry point on every platform. A plain `MenuItem` that *opens*, not
+      one of the `CheckMenuItem` toggles: an item labelled with the ellipsis convention
+      that silently closed the window on a second pick would be a small trap, and
+      Apple's own Settings items don't toggle. macOS-only — other platforms have no app
+      menu to put it in, and Settings is not show content, so it does not belong in
+      Show/Window either.
+
+      **Menu clicks wake egui.** Found by using it: every menu item took ~18 s to do
+      anything, sometimes nothing at all, while the in-window ⚙ cog was always instant.
+      `muda` delivers clicks on a crossbeam channel that `poll()` only drains inside a
+      frame — and a native menu click happens with the pointer up in the *system* menu
+      bar, so it generates no egui input and eframe, an on-demand repainter, has no
+      reason to schedule a frame. The click sat queued until something unrelated woke
+      the app (the pointer crossing the window, a live session's 30 Hz repaints), which
+      is also why the cog felt different: clicking it *is* the input that schedules the
+      frame. `install` now registers a `MenuEvent::set_event_handler` that queues the id
+      and calls `request_repaint` off `muda`'s own dispatch, no frame needed;
+      `attach_repaint` (from `main.rs`, where `CreationContext` has the `Context`
+      `MictraceApp::new` lacks) supplies it. Ordering is load-bearing — `MenuEvent::send`
+      resolves the handler via `get_or_init(|| None)`, so the first event sent latches
+      "no handler" permanently if none is registered yet, and `set_event_handler` then
+      fails silently. `render_root` drains the queue to empty per frame rather than one
+      item per frame. Measured after the fix by driving `Window → Diagnostics` through
+      the accessibility API with the mouse untouched: window on screen in 0.48 s,
+      against >10 s (never) on the unfixed build.
+
+      **Deleted:** `connect_button` (its only non-test caller was the toolbar; a
+      `#[cfg(test)]`-only fn trips `dead_code` under `-D warnings`) and its regression
+      test `connect_button_footprint_does_not_move_on_hover` — `solo_button
+      _footprint_does_not_move_on_hover` already covers the identical
+      `md3::variant_button` footprint-jitter mechanism (X.38) and was never the button
+      with the actual bug, so it alone keeps that guarantee.
+
+      **Tests.** `opening_a_sidebar_does_not_renumber_widget_ids` drove Alerts/Notebook/
+      Groups by locating each one's painted toolbar label and clicking it; Notebook and
+      Groups no longer have one. Alerts still goes through the click path
+      (`click_toolbar_button`); Notebook and Groups go through a new sibling,
+      `toggle_sidebar_field`, which flips `show_notebook_panel`/`show_groups_panel`
+      directly between render passes instead of clicking, then scrapes the same
+      `Color32::RED` "id changed while staying put" rects — the regression under test is
+      the sidebar docking (`render_root`'s explicit central-panel id), not the click
+      that used to trigger it, so setting the field directly is equivalent coverage.
+
+      **Docs.** spec/05 §5.1's window map now says which menu (Show/Window) reaches
+      each of the six, and that Settings is the toolbar cog, not a menu item; §5.11
+      Actor Library's "reachable from" line drops the toolbar Actors button and the old
+      "native Window menu" wording in favour of "the Show menu (⌘⇧A)".)_
+
 ### Embedded chat: sidestage (no spec section yet — X.39)
 
 In-app booth comms: A2 ↔ deck ↔ FOH text without alt-tabbing out of mictrace mid-show.

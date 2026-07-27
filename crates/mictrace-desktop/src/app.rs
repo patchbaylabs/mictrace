@@ -1097,35 +1097,6 @@ fn buffer_frames_label(frames: Option<u32>) -> String {
     }
 }
 
-/// The toolbar's Connect button (spec/03 §3.1, TODO M4.4). Its connected
-/// state rides on the *label colour*, never on `Button::stroke` — and that
-/// is load-bearing, not taste.
-///
-/// egui 0.35 keeps a button's footprint at `content + 2 * button_padding`
-/// across every widget state only because `Style::button_style` subtracts
-/// that state's `bg_stroke.width` back out of the frame's inner margin
-/// (`egui/src/widget_style.rs`), and a `Frame` measures as
-/// `content + inner_margin + 2 * stroke.width`. `Button::stroke` replaces the
-/// stroke *after* that compensation is computed, so the two no longer cancel
-/// and the button grows or shrinks by `2 * (override - state_width)` px as
-/// the pointer crosses it. This theme sets `inactive.bg_stroke = NONE` and
-/// `hovered.bg_stroke = 1.0`, so the swing was a full 2 px — and because the
-/// window group is laid out `right_to_left`, every button left of Connect
-/// slid sideways on hover. `connect_button_footprint_does_not_move_on_hover`
-/// pins this.
-///
-/// Extracted from the toolbar body so that test can measure the real widget.
-fn connect_button(connected: bool) -> egui::Button<'static> {
-    // `Visuals::override_text_color` is set theme-wide, so a plain label is
-    // already `theme::TEXT` in every state; only the connected case needs to
-    // say anything, and OK-green matches the LTC readout's "locked" colour.
-    egui::Button::new(if connected {
-        egui::RichText::new("Connect").color(theme::OK)
-    } else {
-        egui::RichText::new("Connect")
-    })
-}
-
 /// The three-colour `[inactive, hovered, active]` array every solid
 /// semantic-fill toolbar toggle below wants: `base` at rest, lifted toward
 /// `label` on hover/press — the same technique `md3::filled_button` uses
@@ -1164,16 +1135,16 @@ fn start_stop_button(ui: &mut egui::Ui, label: &str, base: egui::Color32) -> egu
 /// The toolbar's Solo-mode arm button (spec/05 §5.2). Three visual states:
 /// armed (solid `ACCENT` fill), selection-lives-on-but-unarmed (an
 /// `ACCENT` outline with no fill), and plain. The middle state used to be
-/// built with `Button::stroke()`, which is the exact bug `connect_button`'s
-/// doc comment and X.38 are about — an outline applied after egui has
+/// built with `Button::stroke()`, which is the exact bug X.38 and
+/// `md3.rs`'s module doc are about — an outline applied after egui has
 /// already computed the frame's margin from the *previous* state's stroke
 /// width, so the footprint became state-dependent. `md3::variant_button`'s
 /// scoped `Style` mutation keeps the outline's width constant across every
 /// state instead.
 ///
-/// Extracted (like `connect_button`) so
-/// `solo_button_footprint_does_not_move_on_hover` can measure the real
-/// widget.
+/// Extracted so `solo_button_footprint_does_not_move_on_hover` can measure
+/// the real widget — the same reason the toolbar's old Connect button (now
+/// a menu item, TODO X.46) used to be extracted too.
 fn solo_button(ui: &mut egui::Ui, armed: bool, solo_count: usize) -> egui::Response {
     let label = if solo_count > 0 {
         format!("Solo  {solo_count}")
@@ -1257,6 +1228,51 @@ fn alerts_button(ui: &mut egui::Ui, badge: usize) -> egui::Response {
             egui::RichText::new(label).color(theme::TEXT_DIM),
         ))
     }
+}
+
+/// The toolbar's ⚙ Settings button (TODO X.46) — replaces the old text
+/// "Settings" button now that Groups/Notebook/Actors/Patch/Connect/
+/// Diagnostics moved to the menu bar (Show/Window, `native_menu.rs`) and
+/// Settings is the one window-opener still worth a hand landing on mid-show
+/// (audio device swaps, alert threshold tweaks). U+2699 ⚙ is present in the
+/// vendored DejaVu Sans Mono (`theme::install_fonts` prepends it to both
+/// egui families, X.44) — no tofu, no font work.
+///
+/// Same active/inactive shape as `mic_check_button`: lifts to a lit fill
+/// while the Settings window is open, plain at rest — through
+/// `md3::variant_button_sized`, never `Button::stroke()` (`connect_button`'s
+/// old doc comment, now only living in git history, has the footprint-
+/// jitter mechanism this still avoids). Square 28px-tall footprint
+/// (`min_size(vec2(28.0, 0.0))`), matching the density −/+ steppers this
+/// button shares its toolbar row with, rather than MD3's 48×32 floor sized
+/// for a text label.
+///
+/// The lit fill is a neutral raised surface (`SURFACE_CONTAINER_HIGHEST`/
+/// `ON_SURFACE`), not one of the toolbar's semantic colours (`ACCENT`/`OK`/
+/// `DANGER`) — "Settings is open" carries no urgency of its own, and
+/// `ACCENT` specifically is reserved for "this channel is in my ears"
+/// (`theme::PRIMARY`'s doc comment on the X.45 split); reusing it here would
+/// blur that signal.
+fn settings_button(ui: &mut egui::Ui, open: bool) -> egui::Response {
+    let resp = if open {
+        md3::variant_button_sized(
+            ui,
+            "⚙",
+            filled_toggle_colors(theme::SURFACE_CONTAINER_HIGHEST, theme::ON_SURFACE),
+            None,
+            theme::ON_SURFACE,
+            egui::vec2(28.0, 0.0),
+        )
+    } else {
+        ui.add(egui::Button::new("⚙").min_size(egui::vec2(28.0, 0.0)))
+    };
+    // An icon-only button's AccessKit name would otherwise be the glyph
+    // itself — spec/05 §5.10 wants labels added as widgets land, not
+    // retrofitted.
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "Settings")
+    });
+    resp
 }
 
 /// Renders `history` (oldest → newest, values in `0.0..=1.0`) as a small
@@ -1790,9 +1806,9 @@ pub struct MictraceApp {
     show_diagnostics: bool,
     show_about: bool,
     show_patch_editor: bool,
-    /// Actor Library window toggle (spec/05 §5.11, TODO X.31) — a deferred
-    /// viewport like the Patch Editor, opened from the toolbar's "Actors"
-    /// button, the native Window menu, or a card's "Edit actor…".
+    /// Actor Library window toggle (spec/05 §5.11, TODO X.31/X.46) — a
+    /// deferred viewport like the Patch Editor, opened from the menu bar's
+    /// Show menu, or a card's "Edit actor…".
     show_actor_library: bool,
     /// The Actor Library's edit buffer (`actor_library_view`'s doc comment
     /// on why casting gets an explicit Save rather than write-through).
@@ -2025,12 +2041,13 @@ pub struct MictraceApp {
     /// this path instead of prompting again.
     current_show_path: Option<PathBuf>,
     show_file_error: Option<String>,
-    /// macOS-native File menu (see `native_menu.rs`) — other platforms use
-    /// the in-window egui menu instead (`ui()`'s menu bar code). `None` in
-    /// unit test builds: `muda` can only create menu items on the real
-    /// process main thread, which `cargo test`'s harness threads aren't —
-    /// tests never drive `ui()` anyway, so `install_native_menu` skips the
-    /// real `muda` calls entirely under `cfg(test)` rather than panicking.
+    /// macOS-native menu bar — App/File/Show/Window (see `native_menu.rs`)
+    /// — other platforms use the in-window egui menu instead (`ui()`'s menu
+    /// bar code). `None` in unit test builds: `muda` can only create menu
+    /// items on the real process main thread, which `cargo test`'s harness
+    /// threads aren't — tests never drive `ui()` anyway, so
+    /// `install_native_menu` skips the real `muda` calls entirely under
+    /// `cfg(test)` rather than panicking.
     #[cfg(target_os = "macos")]
     native_menu: Option<crate::native_menu::NativeMenu>,
     selection: ListenSelection,
@@ -10066,6 +10083,18 @@ impl eframe::App for MictraceApp {
 }
 
 impl MictraceApp {
+    /// Hands the native menu the `egui::Context` it needs to wake a sleeping
+    /// egui when an item is clicked — see `NativeMenu::attach_repaint`.
+    /// Called from `main.rs` right after construction, because `new()` has
+    /// no `Context` of its own and every test call site would otherwise have
+    /// to invent one.
+    #[cfg(target_os = "macos")]
+    pub fn attach_menu_repaint(&self, ctx: &egui::Context) {
+        if let Some(menu) = self.native_menu.as_ref() {
+            menu.attach_repaint(ctx);
+        }
+    }
+
     /// The whole per-frame UI, split off [`eframe::App::ui`] so tests can
     /// drive it against a bare `egui::Context` (`Context::run_ui`) — the
     /// `eframe::Frame` that trait method also takes is unused here and can't
@@ -10079,6 +10108,20 @@ impl MictraceApp {
         // to this in-window egui one — a genuine native menu there needs
         // per-window-handle wiring this codebase can't verify
         // cross-platform in this environment yet.
+        //
+        // Show/Window hold the six controls that used to live at the
+        // toolbar's right edge (Patch/Actors/Groups/Notebook/Connect/
+        // Diagnostics, TODO X.46) — see `native_menu.rs`'s module doc for
+        // the Show/Window split rationale. `client_mode` is read here
+        // (rather than at its historical spot just above the toolbar,
+        // `render_root`'s later `let client_mode = …`) only for the
+        // non-macOS `add_enabled` calls below; the macOS arm re-reads
+        // `client_mode_active()` itself right before `sync_state` so its
+        // check marks reflect this frame's connect/disconnect, not a stale
+        // value from before `apply_pending_connect_actions` runs later in
+        // this function.
+        #[cfg(not(target_os = "macos"))]
+        let client_mode = self.client_mode_active();
         #[cfg(not(target_os = "macos"))]
         egui::Panel::top("menu_bar").show(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
@@ -10106,6 +10149,69 @@ impl MictraceApp {
                         ui.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                 });
+                // Show = the show's own content (spec/05 §5.1) — Patch
+                // Editor, Actors and Groups are all project state a client
+                // holds no copy of, so they're disabled (not hidden) in
+                // client mode, the same "Server-mode only." convention the
+                // toolbar buttons used. Notebook works in both modes, so it
+                // sits below a separator instead of being grouped with the
+                // other three. `ui.checkbox` (not `ui.button`) so open
+                // state reads the same as the native menu's check marks —
+                // no accelerators here, `muda` supplies those on macOS only
+                // and the File menu above doesn't wire any either.
+                ui.menu_button("Show", |ui| {
+                    ui.add_enabled_ui(!client_mode, |ui| {
+                        if ui
+                            .checkbox(&mut self.show_patch_editor, "Patch Editor…")
+                            .clicked()
+                        {
+                            ui.close();
+                        }
+                        // Not a plain checkbox toggle: opening needs
+                        // `open_actor_library` to actually populate the
+                        // window's draft state, the same asymmetry the old
+                        // toolbar button had (see the macOS arm's
+                        // `ActorLibrary` match below for why closing is the
+                        // one case a plain assignment is enough).
+                        let mut actor_library_open = self.show_actor_library;
+                        if ui.checkbox(&mut actor_library_open, "Actors…").clicked() {
+                            if self.show_actor_library {
+                                self.show_actor_library = false;
+                            } else {
+                                self.open_actor_library(None);
+                            }
+                            ui.close();
+                        }
+                        if ui.checkbox(&mut self.show_groups_panel, "Groups").clicked() {
+                            ui.close();
+                        }
+                    });
+                    ui.separator();
+                    if ui
+                        .checkbox(&mut self.show_notebook_panel, "Notebook")
+                        .clicked()
+                    {
+                        ui.close();
+                    }
+                });
+                // Window = session/system surfaces, never mode-gated — the
+                // conventional home for "show me this window" (spec/05
+                // §5.1). Connect and Diagnostics are what's left here once
+                // Actor Library (show content) moved to Show above.
+                ui.menu_button("Window", |ui| {
+                    if ui
+                        .checkbox(&mut self.show_connect_window, "Connect…")
+                        .clicked()
+                    {
+                        ui.close();
+                    }
+                    if ui
+                        .checkbox(&mut self.show_diagnostics, "Diagnostics")
+                        .clicked()
+                    {
+                        ui.close();
+                    }
+                });
                 ui.menu_button("Help", |ui| {
                     if ui.button("About mictrace").clicked() {
                         self.show_about = true;
@@ -10114,31 +10220,95 @@ impl MictraceApp {
                 });
             });
         });
-        // Same actions, dispatched from the native File menu's click events
+        // Same actions, dispatched from the native menu bar's click events
         // instead of egui buttons — see `native_menu.rs`'s doc comment for
-        // why this is macOS-only. At most one per frame, same "poll a queue"
-        // shape as `pending_ui_commands` below. No `Quit` arm: the app
-        // menu's native Quit item terminates the process directly, without
-        // ever reaching this event loop.
+        // why this is macOS-only. Same "drain a queue" shape as
+        // `pending_ui_commands` below. No `Quit` arm: the app menu's native
+        // Quit item terminates the process directly, without ever reaching
+        // this event loop.
+        //
+        // Drained to empty rather than one-per-frame: the queue is fed by
+        // `muda`'s dispatch, which can land several clicks between two
+        // frames (the frame that services them is one this same handler
+        // requested), and leaving the rest for later frames would reinstate
+        // a smaller version of the lag this queue exists to remove.
+        // The `self.native_menu` borrow ends with the scrutinee here —
+        // `poll()` returns a plain `Copy` `MenuAction`, holding nothing — so
+        // the match body is free to mutate `self`.
         #[cfg(target_os = "macos")]
-        if let Some(action) = self.native_menu.as_ref().and_then(|m| m.poll()) {
+        while let Some(action) = self.native_menu.as_ref().and_then(|m| m.poll()) {
             match action {
-                crate::native_menu::FileMenuAction::New => self.new_show(),
-                crate::native_menu::FileMenuAction::Open => self.open_show(),
-                crate::native_menu::FileMenuAction::Save => self.save_show(),
-                crate::native_menu::FileMenuAction::SaveAs => self.save_show_as(),
-                crate::native_menu::FileMenuAction::About => self.show_about = true,
-                // Server-mode-only, same as the toolbar's "Actors" button
-                // (spec/05 §5.11) — a native menu item can't be greyed out
-                // conditionally here without rebuilding the menu, so the
-                // click is simply ignored in client mode rather than
-                // opening a window with nothing behind it.
-                crate::native_menu::FileMenuAction::ActorLibrary => {
+                crate::native_menu::MenuAction::New => self.new_show(),
+                crate::native_menu::MenuAction::Open => self.open_show(),
+                crate::native_menu::MenuAction::Save => self.save_show(),
+                crate::native_menu::MenuAction::SaveAs => self.save_show_as(),
+                crate::native_menu::MenuAction::About => self.show_about = true,
+                // Opens, never toggles — see the item's own comment in
+                // `native_menu.rs`. Assigning `true` when it's already open
+                // is a deliberate no-op rather than a close: the toolbar's
+                // ⚙ cog and the window's own close button are what close it.
+                crate::native_menu::MenuAction::Settings => self.show_settings = true,
+                // Server-mode-only, same as the old toolbar's "Patch"
+                // button — `sync_state` (below) greys this item in client
+                // mode, so this arm is a cheap belt-and-braces check rather
+                // than the only thing standing between a client and a
+                // window with nothing behind it.
+                crate::native_menu::MenuAction::PatchEditor => {
                     if !self.client_mode_active() {
-                        self.open_actor_library(None);
+                        self.show_patch_editor = !self.show_patch_editor;
                     }
                 }
+                // Not a plain toggle: today's `open_actor_library` also
+                // populates the window's draft state from the actor
+                // library, so opening and closing aren't symmetric the way
+                // every other item here is — preserved exactly from the old
+                // toolbar button. Server-mode-only, same belt-and-braces
+                // reasoning as `PatchEditor` above; `sync_state` is what
+                // actually keeps a client from reaching this in the first
+                // place.
+                crate::native_menu::MenuAction::ActorLibrary => {
+                    if !self.client_mode_active() {
+                        if self.show_actor_library {
+                            self.show_actor_library = false;
+                        } else {
+                            self.open_actor_library(None);
+                        }
+                    }
+                }
+                crate::native_menu::MenuAction::Groups => {
+                    if !self.client_mode_active() {
+                        self.show_groups_panel = !self.show_groups_panel;
+                    }
+                }
+                crate::native_menu::MenuAction::Notebook => {
+                    self.show_notebook_panel = !self.show_notebook_panel;
+                }
+                crate::native_menu::MenuAction::Connect => {
+                    self.show_connect_window = !self.show_connect_window;
+                }
+                crate::native_menu::MenuAction::Diagnostics => {
+                    self.show_diagnostics = !self.show_diagnostics;
+                }
             }
+        }
+        // Reflects this frame's `show_*` state onto the native menu's check
+        // marks and Patch Editor/Actors/Groups' enabled state — see
+        // `NativeMenu::sync_state`'s doc comment. Called every frame,
+        // unconditionally, right after the poll above: cheap (six
+        // `set_checked` calls plus three `set_enabled`s on plain `Rc`-backed
+        // wrappers), and simpler than trying to call it only on the frames
+        // something actually changed.
+        #[cfg(target_os = "macos")]
+        if let Some(native_menu) = self.native_menu.as_ref() {
+            native_menu.sync_state(crate::native_menu::MenuState {
+                patch_editor_open: self.show_patch_editor,
+                actor_library_open: self.show_actor_library,
+                groups_open: self.show_groups_panel,
+                notebook_open: self.show_notebook_panel,
+                connect_open: self.show_connect_window,
+                diagnostics_open: self.show_diagnostics,
+                client_mode: self.client_mode_active(),
+            });
         }
         // `mic_check_mode` remaps Space/`a`/Escape while the Mic Check
         // overlay is up (spec/05 §5.6's keyboard, TODO M5.10) — read before
@@ -10441,12 +10611,27 @@ impl MictraceApp {
             //   1. transport — the session itself, and Solo, which changes
             //      what every click in the grid does
             //   2. view      — mic check, grid density
-            //   3. panels    — sidebars, then windows, pushed to the right
-            //      edge with the LTC readout, because they are opened once
-            //      at setup and then left alone
+            //   3. status    — Alerts, the ⚙ Settings cog, and the LTC
+            //      readout, pushed to the right edge
             // Only stateful controls carry colour (armed Solo, active Mic
             // check, non-zero Alerts), so the one lit thing in the row is
             // always the thing that is currently true.
+            //
+            // Group 3 used to be six buttons wider — Groups, Notebook,
+            // Actors, Patch, Connect and Diagnostics all lived here, on the
+            // reasoning that they're "opened once at setup and then left
+            // alone" (still true) and so belong furthest from the hand.
+            // TODO X.46 moved all six into the menu bar instead (Show/Window
+            // — `native_menu.rs` on macOS, the matching in-window egui
+            // fallback below on other platforms): the menu bar *is* "furthest
+            // from the hand", more so than a toolbar corner, and unlike a row
+            // of text buttons it can show which of the six are currently open
+            // with a check mark instead of relying on the operator's memory.
+            // Settings alone stays in the toolbar, because "furthest from the
+            // hand" was never really true of it — device swaps and alert
+            // threshold tweaks happen mid-show too — but a text button next
+            // to Alerts read as one more thing crowding the strip, so it
+            // shrank to the ⚙ cog (`settings_button`) instead of moving.
             ui.horizontal(|ui| {
                 // -- Group 1: transport ------------------------------------
                 if client_mode {
@@ -10569,11 +10754,19 @@ impl MictraceApp {
                     }
                 }
 
-                // -- Group 3: panels and windows, right-aligned ------------
+                // -- Group 3: status, right-aligned -------------------------
                 // Right-to-left so this group hugs the window's right edge
                 // regardless of how wide the transport group ends up. Note
                 // that this reverses paint order, so the items below read
-                // right-to-left on screen.
+                // right-to-left on screen: Big LTC → LTC readout → ⚙
+                // Settings → Alerts painted, reading as Alerts · ⚙ │ LTC
+                // readout · Big LTC on screen. The LTC readout keeps the
+                // far-right position it's had since M2.7 (spec §5.5: read at
+                // a glance across a booth) — the six buttons that used to
+                // sit between it and Alerts (Groups/Notebook/Actors/Patch/
+                // Connect/Diagnostics) moved to the menu bar (TODO X.46, see
+                // this function's toolbar comment above), and ⚙ Settings
+                // lands exactly where the old text "Settings" button was.
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Big LTC").clicked() {
                         self.show_big_ltc = !self.show_big_ltc;
@@ -10583,9 +10776,7 @@ impl MictraceApp {
                     // and was previously body-sized dim grey.
                     let ltc_vm = build_ltc_readout(self.ltc_frame);
                     let (ltc_color, ltc_text) = match &ltc_vm.state {
-                        LtcReadoutState::NoSignal => {
-                            (theme::TEXT_FAINT, ltc_vm.digits.clone())
-                        }
+                        LtcReadoutState::NoSignal => (theme::TEXT_FAINT, ltc_vm.digits.clone()),
                         LtcReadoutState::Locked => {
                             let df = if ltc_vm.drop_frame { " DF" } else { "" };
                             (
@@ -10593,10 +10784,9 @@ impl MictraceApp {
                                 format!("{} {}{df}", ltc_vm.digits, ltc_vm.fps_label),
                             )
                         }
-                        LtcReadoutState::Freewheel { age_label } => (
-                            theme::WARN,
-                            format!("{} FREE {age_label}", ltc_vm.digits),
-                        ),
+                        LtcReadoutState::Freewheel { age_label } => {
+                            (theme::WARN, format!("{} FREE {age_label}", ltc_vm.digits))
+                        }
                     };
                     ui.add(
                         egui::Label::new(
@@ -10611,73 +10801,11 @@ impl MictraceApp {
 
                     ui.separator();
 
-                    // Windows — opened at setup, then left alone, so they
-                    // sit furthest from the hand.
-                    if ui.button("Settings").clicked() {
+                    if settings_button(ui, self.show_settings)
+                        .on_hover_text("Settings")
+                        .clicked()
+                    {
                         self.show_settings = !self.show_settings;
-                    }
-                    if ui.button("Diagnostics").clicked() {
-                        self.show_diagnostics = !self.show_diagnostics;
-                    }
-                    // Connect (spec/03 §3.1, TODO M4.4): mDNS browse + manual
-                    // host:port to reach *another* server as a client —
-                    // orthogonal to whether this instance's own session runs.
-                    let connected = matches!(
-                        self.client_session.as_ref().map(|s| s.state()),
-                        Some(mictrace_server::net::client_session::ClientSessionState::Connected {
-                            ..
-                        })
-                    );
-                    if ui
-                        .add(connect_button(connected))
-                        .on_hover_text(if connected {
-                            "Connected to a server"
-                        } else {
-                            "Connect to a mictrace server"
-                        })
-                        .clicked()
-                    {
-                        self.show_connect_window = !self.show_connect_window;
-                    }
-                    // Patch Editor and the Actor Library both need project
-                    // state a client holds no copy of — server-mode-only,
-                    // disabled rather than hidden (TODO M4.8's convention).
-                    if ui
-                        .add_enabled(!client_mode, egui::Button::new("Patch"))
-                        .on_disabled_hover_text("Server-mode only.")
-                        .on_hover_text("Input and output patch editor")
-                        .clicked()
-                    {
-                        self.show_patch_editor = !self.show_patch_editor;
-                    }
-                    if ui
-                        .add_enabled(!client_mode, egui::Button::new("Actors"))
-                        .on_disabled_hover_text("Server-mode only.")
-                        .on_hover_text(
-                            "Actor Library — the show's cast, and which channel each is on.",
-                        )
-                        .clicked()
-                    {
-                        if self.show_actor_library {
-                            self.show_actor_library = false;
-                        } else {
-                            self.open_actor_library(None);
-                        }
-                    }
-
-                    ui.separator();
-
-                    // Sidebars — toggled during a show, so they sit nearer
-                    // the middle than the windows above.
-                    if ui.button("Notebook").clicked() {
-                        self.show_notebook_panel = !self.show_notebook_panel;
-                    }
-                    if ui
-                        .add_enabled(!client_mode, egui::Button::new("Groups"))
-                        .on_disabled_hover_text("Server-mode only.")
-                        .clicked()
-                    {
-                        self.show_groups_panel = !self.show_groups_panel;
                     }
                     // Alerts carries its badge count as fill (spec/05 §5.8).
                     if alerts_button(ui, alert_badge).clicked() {
@@ -12110,11 +12238,50 @@ mod tests {
         }
         let opened = match label {
             "Alerts" => app.show_alerts_panel,
-            "Notebook" => app.show_notebook_panel,
-            "Groups" => app.show_groups_panel,
             other => panic!("unhandled toolbar button {other}"),
         };
         (opened, flagged)
+    }
+
+    /// Sibling to `click_toolbar_button` for panels that no longer have a
+    /// painted toolbar label to click — Notebook and Groups moved to the
+    /// menu bar (Show, TODO X.46). Flips `set_open` directly between render
+    /// passes instead of driving a synthetic click, then scrapes the same
+    /// `Color32::RED` "id changed while staying put" rects
+    /// `click_toolbar_button` does. The regression under test is the
+    /// sidebar docking (`render_root`'s explicit central-panel id), not the
+    /// toolbar click that used to trigger it, so setting the field directly
+    /// is equivalent coverage — the docking code has no idea whether a
+    /// button click or a menu checkbox is what flipped the bool.
+    #[cfg(debug_assertions)]
+    fn toggle_sidebar_field(set_open: fn(&mut MictraceApp)) -> Vec<egui::Rect> {
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let ctx = egui::Context::default();
+        ctx.set_visuals(egui::Visuals::dark());
+        ctx.all_styles_mut(|style| style.debug.warn_if_rect_changes_id = true);
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let mut flagged = Vec::new();
+        for pass in 0..3 {
+            if pass == 1 {
+                set_open(&mut app);
+            }
+            let out = ctx.run_ui(input(), |ui| app.render_root(ui));
+            if pass >= 1 {
+                flagged.extend(out.shapes.iter().filter_map(|shape| match &shape.shape {
+                    egui::epaint::Shape::Rect(r) if r.stroke.color == egui::Color32::RED => {
+                        Some(r.rect)
+                    }
+                    _ => None,
+                }));
+            }
+        }
+        flagged
     }
 
     /// Opening a sidebar must not renumber the ids of the widgets that stayed
@@ -12129,12 +12296,34 @@ mod tests {
     /// explicit id to keep that from happening; without it, opening Alerts or
     /// Notebook renumbered the whole toolbar and channel grid, and debug
     /// builds flashed a red rect over every widget that hadn't moved.
+    ///
+    /// Alerts still has a painted toolbar label to drive through a real
+    /// click (`click_toolbar_button`); Notebook and Groups don't any more
+    /// (TODO X.46 moved them into the Show menu), so they go through
+    /// `toggle_sidebar_field` instead — same assertion, different trigger.
     #[cfg(debug_assertions)]
     #[test]
     fn opening_a_sidebar_does_not_renumber_widget_ids() {
-        for label in ["Alerts", "Notebook", "Groups"] {
-            let (opened, flagged) = click_toolbar_button(label);
-            assert!(opened, "clicking `{label}` did not open its sidebar");
+        let (opened, flagged) = click_toolbar_button("Alerts");
+        assert!(opened, "clicking `Alerts` did not open its sidebar");
+        assert!(
+            flagged.is_empty(),
+            "opening `Alerts` changed the id of {} widget(s) that stayed put, e.g. {:?}",
+            flagged.len(),
+            &flagged[..flagged.len().min(3)]
+        );
+
+        fn set_notebook_open(app: &mut MictraceApp) {
+            app.show_notebook_panel = true;
+        }
+        fn set_groups_open(app: &mut MictraceApp) {
+            app.show_groups_panel = true;
+        }
+        for (label, set_open) in [
+            ("Notebook", set_notebook_open as fn(&mut MictraceApp)),
+            ("Groups", set_groups_open),
+        ] {
+            let flagged = toggle_sidebar_field(set_open);
             assert!(
                 flagged.is_empty(),
                 "opening `{label}` changed the id of {} widget(s) that stayed put, e.g. {:?}",
@@ -12218,52 +12407,6 @@ mod tests {
         }
     }
 
-    /// Toolbar buttons must not resize under the pointer. The window group
-    /// is laid out `right_to_left`, so a single button changing width drags
-    /// every button left of it sideways — the whole strip twitches as the
-    /// mouse passes over. See `connect_button`'s doc comment for the egui
-    /// mechanism that made this happen (a `Button::stroke` override
-    /// defeating `Style::button_style`'s per-state stroke compensation).
-    #[test]
-    fn connect_button_footprint_does_not_move_on_hover() {
-        /// Lays the button out for three frames — egui derives a widget's
-        /// state from the *previous* frame's response, so the first hovered
-        /// frame still sizes itself as Inactive — and returns
-        /// `(width, actually_hovered)` from the last one.
-        fn measure(connected: bool, hover: bool) -> (f32, bool) {
-            let ctx = egui::Context::default();
-            crate::theme::apply(&ctx);
-            let mut rect = egui::Rect::NOTHING;
-            let mut hovered = false;
-            for _ in 0..3 {
-                let mut input = egui::RawInput::default();
-                if hover && rect.is_finite() {
-                    input.events.push(egui::Event::PointerMoved(rect.center()));
-                }
-                let _ = ctx.run_ui(input, |ui| {
-                    egui::CentralPanel::default().show(ui, |ui| {
-                        let response = ui.add(connect_button(connected));
-                        rect = response.rect;
-                        hovered = response.hovered();
-                    });
-                });
-            }
-            (rect.width(), hovered)
-        }
-
-        for connected in [false, true] {
-            let (at_rest, _) = measure(connected, false);
-            let (under_pointer, hovered) = measure(connected, true);
-            // Guards against the test going vacuous if the synthetic
-            // pointer ever stops landing on the button.
-            assert!(hovered, "connected={connected}: pointer never hovered");
-            assert_eq!(
-                at_rest, under_pointer,
-                "connected={connected}: Connect resized on hover"
-            );
-        }
-    }
-
     /// `solo_button`'s middle state (selection lives on, mode isn't armed)
     /// used to be built with `Button::stroke()` — the literal X.38 bug,
     /// not just an analogous one: an outline applied after egui had already
@@ -12271,9 +12414,16 @@ mod tests {
     /// width. `solo_button` now goes through `md3::variant_button`'s scoped
     /// `Style` mutation instead (see that function's doc comment), so this
     /// pins down that all three of its states — plain, outlined, and
-    /// solid-armed — hold their footprint under the pointer, the same
-    /// guarantee `connect_button_footprint_does_not_move_on_hover` gives
-    /// the button beside it in the same `right_to_left` toolbar group.
+    /// solid-armed — hold their footprint under the pointer.
+    ///
+    /// This toolbar used to carry an identical guard for the Connect
+    /// button, `connect_button_footprint_does_not_move_on_hover` — deleted
+    /// along with `connect_button` itself (TODO X.46: Connect moved from a
+    /// toolbar button to a Window-menu item, so there is no toolbar
+    /// footprint left to pin). Solo is the button that actually had the
+    /// bug in the first place, and it goes through the identical
+    /// `md3::variant_button` path, so this test alone still covers the
+    /// mechanism the deleted one existed for.
     #[test]
     fn solo_button_footprint_does_not_move_on_hover() {
         fn measure(armed: bool, solo_count: usize, hover: bool) -> (f32, bool) {
