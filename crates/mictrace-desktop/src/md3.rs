@@ -70,7 +70,16 @@ const MIN_TOUCH_TARGET: Vec2 = Vec2::new(48.0, theme::HIT_TARGET);
 /// `egui::Button`, and returns its `Response`. `outline` is `Some(width,
 /// colour)` for a constant-width border across every state (never varied
 /// by state — that's the part that keeps the footprint fixed).
-fn variant_button(
+///
+/// `pub(crate)` (not just the five variants below built on it): `app.rs`'s
+/// toolbar (X.39 stage 4) has several state-driven toggles — Start/Stop
+/// audio, armed Solo, active Mic check, the Alerts badge — whose colour
+/// communicates on/off rather than one of MD3's five emphasis levels, so
+/// they call this directly rather than through a sixth named variant that
+/// would only ever have one caller each. Same safety property either way:
+/// no call site anywhere in the crate should reach for `Button::fill()`/
+/// `::stroke()` directly (see this module's header).
+pub(crate) fn variant_button(
     ui: &mut egui::Ui,
     label: impl Into<String>,
     fill: [Color32; 3],

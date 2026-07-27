@@ -49,6 +49,7 @@ use crate::deny_toast::DenyToast;
 use crate::groups_panel::{self, GroupAction, GroupsPanelState};
 use crate::keymap::{command_for_key, UiCommand};
 use crate::ltc_window::{build_ltc_readout, digit_segments, LtcReadoutState, SEGMENT_ENDPOINTS};
+use crate::md3;
 use crate::mic_asset_view::{self, MicLinkAction};
 use crate::mic_check_view::{self, MicCheckAction};
 use crate::network_settings::{self, ListenSettings};
@@ -1115,6 +1116,139 @@ fn connect_button(connected: bool) -> egui::Button<'static> {
     } else {
         egui::RichText::new("Connect")
     })
+}
+
+/// The three-colour `[inactive, hovered, active]` array every solid
+/// semantic-fill toolbar toggle below wants: `base` at rest, lifted toward
+/// `label` on hover/press — the same technique `md3::filled_button` uses
+/// for [`theme::PRIMARY`]/[`theme::ON_PRIMARY`], generalised to whatever
+/// state colour a toolbar toggle is keyed on (`theme::DANGER`/`theme::OK`/
+/// `theme::ACCENT`). Kept local to `app.rs` since these toggles (X.39 stage
+/// 4) aren't one of `md3.rs`'s five button-emphasis variants — see
+/// `md3::variant_button`'s doc comment.
+fn filled_toggle_colors(base: egui::Color32, label: egui::Color32) -> [egui::Color32; 3] {
+    [
+        base,
+        theme::mix(base, label, theme::STATE_HOVER),
+        theme::mix(base, label, theme::STATE_PRESSED),
+    ]
+}
+
+/// Start/Stop audio (spec/05 §5.1's transport strip). Always shown in its
+/// "on" colour when it's shown at all — Stop is danger-red the moment
+/// audio is running, Start is OK-green the moment it isn't — so there is
+/// no separate active/inactive rendering to model, unlike `solo_button`/
+/// `mic_check_button` below. Goes through `md3::variant_button` (never
+/// `Button::fill()`) purely so the fill lifts toward the label on hover
+/// instead of staying one flat colour across every state — see
+/// `md3.rs`'s header comment on why a plain `.fill()` is a hover-feedback
+/// regression, separate from the footprint bug `.stroke()` causes.
+fn start_stop_button(ui: &mut egui::Ui, label: &str, base: egui::Color32) -> egui::Response {
+    md3::variant_button(
+        ui,
+        label,
+        filled_toggle_colors(base, theme::BG_APP),
+        None,
+        theme::BG_APP,
+    )
+}
+
+/// The toolbar's Solo-mode arm button (spec/05 §5.2). Three visual states:
+/// armed (solid `ACCENT` fill), selection-lives-on-but-unarmed (an
+/// `ACCENT` outline with no fill), and plain. The middle state used to be
+/// built with `Button::stroke()`, which is the exact bug `connect_button`'s
+/// doc comment and X.38 are about — an outline applied after egui has
+/// already computed the frame's margin from the *previous* state's stroke
+/// width, so the footprint became state-dependent. `md3::variant_button`'s
+/// scoped `Style` mutation keeps the outline's width constant across every
+/// state instead.
+///
+/// Extracted (like `connect_button`) so
+/// `solo_button_footprint_does_not_move_on_hover` can measure the real
+/// widget.
+fn solo_button(ui: &mut egui::Ui, armed: bool, solo_count: usize) -> egui::Response {
+    let label = if solo_count > 0 {
+        format!("Solo  {solo_count}")
+    } else {
+        "Solo".to_string()
+    };
+    if armed {
+        md3::variant_button(
+            ui,
+            label,
+            filled_toggle_colors(theme::ACCENT, theme::BG_APP),
+            None,
+            theme::BG_APP,
+        )
+    } else if solo_count > 0 {
+        // Not armed, but something *is* audible — the selection outlives
+        // the mode (spec/05 §5.2), so the button keeps saying so via an
+        // outline rather than competing with the armed state's solid fill.
+        md3::variant_button(
+            ui,
+            label,
+            [
+                egui::Color32::TRANSPARENT,
+                theme::mix(theme::SURFACE_CONTAINER, theme::ACCENT, theme::STATE_HOVER),
+                theme::mix(
+                    theme::SURFACE_CONTAINER,
+                    theme::ACCENT,
+                    theme::STATE_PRESSED,
+                ),
+            ],
+            Some((1.0, theme::ACCENT)),
+            theme::TEXT,
+        )
+    } else {
+        ui.button(label)
+    }
+}
+
+/// The toolbar's Mic Check mode toggle (spec/05 §5.6): solid OK-green while
+/// active, a plain button otherwise. Same `md3::variant_button` reasoning
+/// as `start_stop_button` — the active fill needs to lift on hover instead
+/// of staying flat, which `Button::fill()` can't do.
+fn mic_check_button(ui: &mut egui::Ui, active: bool) -> egui::Response {
+    if active {
+        md3::variant_button(
+            ui,
+            "Mic check",
+            filled_toggle_colors(theme::OK, theme::BG_APP),
+            None,
+            theme::BG_APP,
+        )
+    } else {
+        ui.button("Mic check")
+    }
+}
+
+/// The toolbar's Alerts button, carrying its badge count as fill (spec/05
+/// §5.8): solid danger-red once anything is unacknowledged, a dimmed label
+/// on the plain button otherwise. The inactive label stays an explicit
+/// `RichText` colour (`TEXT_DIM`, not the theme's overridden default
+/// `TEXT`) so a quiet Alerts button still reads as less urgent than an
+/// active one — that's a label-colour choice, not a `Button::fill()`/
+/// `::stroke()` override, so it carries none of the footprint/hover-feedback
+/// risk those do.
+fn alerts_button(ui: &mut egui::Ui, badge: usize) -> egui::Response {
+    let label = if badge > 0 {
+        format!("Alerts  {badge}")
+    } else {
+        "Alerts".to_string()
+    };
+    if badge > 0 {
+        md3::variant_button(
+            ui,
+            label,
+            filled_toggle_colors(theme::DANGER, theme::BG_APP),
+            None,
+            theme::BG_APP,
+        )
+    } else {
+        ui.add(egui::Button::new(
+            egui::RichText::new(label).color(theme::TEXT_DIM),
+        ))
+    }
 }
 
 /// Renders `history` (oldest → newest, values in `0.0..=1.0`) as a small
@@ -10205,12 +10339,7 @@ impl MictraceApp {
                              a time.",
                         );
                 } else if self.audio.is_some() {
-                    if ui
-                        .add(
-                            egui::Button::new("Stop audio").fill(theme::DANGER.gamma_multiply(0.8)),
-                        )
-                        .clicked()
-                    {
+                    if start_stop_button(ui, "Stop audio", theme::DANGER).clicked() {
                         self.stop_audio();
                     }
                 } else if self.pending_audio_start.is_some() {
@@ -10218,10 +10347,7 @@ impl MictraceApp {
                     // disabled label rather than a live button, so a
                     // double-click can't race `start_audio`'s own guard.
                     ui.add_enabled(false, egui::Button::new("Starting…"));
-                } else if ui
-                    .add(egui::Button::new("Start audio").fill(theme::OK.gamma_multiply(0.75)))
-                    .clicked()
-                {
+                } else if start_stop_button(ui, "Start audio", theme::OK).clicked() {
                     self.start_audio();
                 }
 
@@ -10231,42 +10357,23 @@ impl MictraceApp {
                 // `show_network_card` has the same armed/disarmed
                 // distinction to arm, so hiding it on a client would leave no
                 // way to reach "disarmed click opens the Timeline Window".
+                //
+                // Armed state must be unmistakable (spec/05 §5.2: "in a
+                // live-show context, an armed mode changes what a stray click
+                // does to the operator's ears") — `solo_button` fills with
+                // the same amber the solo rings use, and takes a dark label,
+                // since amber-on-white is unreadable.
                 {
                     let solo_count = match &self.selection {
                         ListenSelection::Solo(_) => 1,
                         ListenSelection::Multi(trims) => trims.len(),
                         ListenSelection::None => 0,
                     };
-                    let solo_label = if solo_count > 0 {
-                        format!("Solo  {solo_count}")
-                    } else {
-                        "Solo".to_string()
-                    };
-                    // Armed state must be unmistakable (spec/05 §5.2: "in a
-                    // live-show context, an armed mode changes what a stray
-                    // click does to the operator's ears") — the button fills
-                    // with the same amber the solo rings use, and takes a
-                    // dark label, since amber-on-white is unreadable.
-                    let armed = self.solo_mode_armed;
-                    let mut button =
-                        egui::Button::new(egui::RichText::new(solo_label).color(if armed {
-                            theme::BG_APP
-                        } else {
-                            theme::TEXT
-                        }));
-                    if armed {
-                        button = button.fill(theme::ACCENT);
-                    } else if solo_count > 0 {
-                        // Not armed, but something *is* audible — the
-                        // selection outlives the mode (spec/05 §5.2: "the
-                        // mode changes what clicks do, never what you
-                        // hear"), so the button keeps saying so.
-                        button = button.stroke(egui::Stroke::new(1.0, theme::ACCENT));
-                    }
-                    let solo_response = ui.add(button).on_hover_text(
-                        "Arm grid Solo mode (S) — card clicks toggle listen instead of opening \
-                         Timeline. ⌥-click or ⇧S clears all solos.",
-                    );
+                    let solo_response = solo_button(ui, self.solo_mode_armed, solo_count)
+                        .on_hover_text(
+                            "Arm grid Solo mode (S) — card clicks toggle listen instead of \
+                             opening Timeline. ⌥-click or ⇧S clears all solos.",
+                        );
                     if solo_response.clicked() {
                         // ⌥-click clears the listen selection without
                         // touching whether Solo mode is armed (spec/05 §5.2:
@@ -10289,20 +10396,7 @@ impl MictraceApp {
                 // check"; §5.6's "two people can split the stage" is exactly
                 // a client doing this).
                 {
-                    let active = self.mic_check_mode;
-                    let button =
-                        egui::Button::new(egui::RichText::new("Mic check").color(if active {
-                            theme::BG_APP
-                        } else {
-                            theme::TEXT
-                        }))
-                        .fill(if active {
-                            theme::OK
-                        } else {
-                            ui.visuals().widgets.inactive.bg_fill
-                        });
-                    if ui
-                        .add(button)
+                    if mic_check_button(ui, self.mic_check_mode)
                         .on_hover_text(
                             "Mic check mode (spec 5.6): cards become tri-state check buttons. \
                              Arrows move focus, Space = check, A = attention, Esc = done.",
@@ -10465,24 +10559,7 @@ impl MictraceApp {
                         self.show_groups_panel = !self.show_groups_panel;
                     }
                     // Alerts carries its badge count as fill (spec/05 §5.8).
-                    let alerts_label = if alert_badge > 0 {
-                        format!("Alerts  {alert_badge}")
-                    } else {
-                        "Alerts".to_string()
-                    };
-                    let alerts_button = egui::Button::new(
-                        egui::RichText::new(alerts_label).color(if alert_badge > 0 {
-                            theme::TEXT
-                        } else {
-                            theme::TEXT_DIM
-                        }),
-                    )
-                    .fill(if alert_badge > 0 {
-                        theme::DANGER.gamma_multiply(0.85)
-                    } else {
-                        ui.visuals().widgets.inactive.bg_fill
-                    });
-                    if ui.add(alerts_button).clicked() {
+                    if alerts_button(ui, alert_badge).clicked() {
                         self.show_alerts_panel = !self.show_alerts_panel;
                     }
                 });
@@ -12062,6 +12139,53 @@ mod tests {
             assert_eq!(
                 at_rest, under_pointer,
                 "connected={connected}: Connect resized on hover"
+            );
+        }
+    }
+
+    /// `solo_button`'s middle state (selection lives on, mode isn't armed)
+    /// used to be built with `Button::stroke()` — the literal X.38 bug,
+    /// not just an analogous one: an outline applied after egui had already
+    /// computed the frame's margin from the *previous* state's stroke
+    /// width. `solo_button` now goes through `md3::variant_button`'s scoped
+    /// `Style` mutation instead (see that function's doc comment), so this
+    /// pins down that all three of its states — plain, outlined, and
+    /// solid-armed — hold their footprint under the pointer, the same
+    /// guarantee `connect_button_footprint_does_not_move_on_hover` gives
+    /// the button beside it in the same `right_to_left` toolbar group.
+    #[test]
+    fn solo_button_footprint_does_not_move_on_hover() {
+        fn measure(armed: bool, solo_count: usize, hover: bool) -> (f32, bool) {
+            let ctx = egui::Context::default();
+            crate::theme::apply(&ctx);
+            let mut rect = egui::Rect::NOTHING;
+            let mut hovered = false;
+            for _ in 0..3 {
+                let mut input = egui::RawInput::default();
+                if hover && rect.is_finite() {
+                    input.events.push(egui::Event::PointerMoved(rect.center()));
+                }
+                let _ = ctx.run_ui(input, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let response = solo_button(ui, armed, solo_count);
+                        rect = response.rect;
+                        hovered = response.hovered();
+                    });
+                });
+            }
+            (rect.width(), hovered)
+        }
+
+        for (armed, solo_count) in [(false, 0), (false, 2), (true, 1)] {
+            let (at_rest, _) = measure(armed, solo_count, false);
+            let (under_pointer, hovered) = measure(armed, solo_count, true);
+            assert!(
+                hovered,
+                "armed={armed} solo_count={solo_count}: pointer never hovered"
+            );
+            assert_eq!(
+                at_rest, under_pointer,
+                "armed={armed} solo_count={solo_count}: Solo resized on hover"
             );
         }
     }
