@@ -249,13 +249,17 @@ impl AlertTint {
     /// Base RGB for this tint — plain data (no `egui::Color32` dependency),
     /// same "colors chosen by the painting code" split `viewmodel.rs`'s
     /// `ListenState` uses, kept here instead since `show()` below already
-    /// needs the mapping too and duplicating it would drift.
+    /// needs the mapping too and duplicating it would drift. The actual
+    /// values live in `theme.rs`'s `ALERT_TINT_*` constants now, pulled
+    /// back out to a tuple here so this method's own API stays
+    /// `Color32`-free.
     pub fn rgb(self) -> (u8, u8, u8) {
-        match self {
-            AlertTint::Peak => (214, 64, 64),
-            AlertTint::Fd => (224, 168, 48),
-            AlertTint::Silence => (108, 128, 150),
-        }
+        let c = match self {
+            AlertTint::Peak => theme::ALERT_TINT_PEAK,
+            AlertTint::Fd => theme::ALERT_TINT_FD,
+            AlertTint::Silence => theme::ALERT_TINT_SILENCE,
+        };
+        (c.r(), c.g(), c.b())
     }
 }
 

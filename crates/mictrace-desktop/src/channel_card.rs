@@ -564,7 +564,7 @@ pub fn paint_mic_check_pip(painter: &Painter, layout: &CardLayout, state: CardMi
     let r = layout.pip.width() / 2.0;
     // Dark halo first: the pip has to survive landing on a bright patch of
     // headshot.
-    painter.circle_filled(c, r + 1.5, Color32::from_black_alpha(140));
+    painter.circle_filled(c, r + 1.5, theme::MIC_CHECK_PIP_HALO);
     painter.circle_filled(c, r, color);
 }
 
