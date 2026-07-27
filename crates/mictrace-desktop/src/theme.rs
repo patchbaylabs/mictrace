@@ -318,23 +318,45 @@ pub const OUTLINE: Color32 = STROKE_CARD;
 #[allow(dead_code)]
 pub const OUTLINE_VARIANT: Color32 = STROKE_SUBTLE;
 
-/// The one call-to-action colour. Alias of [`ACCENT`] — see this section's
-/// header comment for why that reuse is fine in chrome specifically.
-pub const PRIMARY: Color32 = ACCENT;
-/// Label/icon colour *on* a [`PRIMARY`]-filled surface. [`ACCENT`] is bright
-/// enough (luminance-wise) that white text fails WCAG AA on it — 1.9:1,
-/// checked in [`tests::on_primary_and_on_error_clear_the_label_floor`] —
-/// so this is the darkest neutral in the ladder instead, same as the
-/// window background.
-pub const ON_PRIMARY: Color32 = BG_APP;
+/// The one call-to-action colour **in chrome**.
+///
+/// Deliberately *not* [`ACCENT`]. Stage 1 aliased the two, and that was
+/// wrong: [`ACCENT`] means "this channel is in my ears" and nothing else,
+/// which is the rule the whole palette is built on (see this module's header).
+/// Painting Settings' Apply button the same amber as a solo ring put that
+/// colour on screen meaning something else, and the grid is where an
+/// operator's eyes live.
+///
+/// So chrome gets its own primary: a dark, recessive brown-amber, related to
+/// [`ACCENT`] by hue but nowhere near it in luminance. Chrome is supposed to
+/// be quiet — the grid is the loud thing — and a button the operator only
+/// presses between shows has no business competing with a live meter.
+///
+/// Low separation from the surfaces behind it (≈1.3:1 against [`BG_CARD`]) is
+/// therefore the intent, not an oversight: what makes the button findable is
+/// its [`ON_PRIMARY`] label at ≈10:1, not the fill shouting.
+pub const PRIMARY: Color32 = Color32::from_rgb(0x50, 0x2E, 0x0E);
+/// Label/icon colour *on* a [`PRIMARY`]-filled surface: near-white, ≈10:1.
+///
+/// This flipped when [`PRIMARY`] stopped being [`ACCENT`]. White text failed
+/// AA on the bright amber (1.9:1) and the label had to be the darkest neutral
+/// instead; on the dark brown it is white text that is correct and the dark
+/// neutral that would fail. [`tests::on_primary_and_on_error_clear_the_label_floor`]
+/// pins the new direction.
+pub const ON_PRIMARY: Color32 = ON_SURFACE;
 /// A muted, low-emphasis tint of [`PRIMARY`] for tonal surfaces (the Filled
-/// Tonal button's fill) — [`SURFACE_CONTAINER_HIGHEST`] blended 20% toward
-/// [`PRIMARY`], chosen as the lowest step that still reads as "related to
-/// the primary action" without becoming [`PRIMARY`] itself.
+/// Tonal button's fill).
+///
+/// Not derived by blending [`SURFACE_CONTAINER_HIGHEST`] toward [`PRIMARY`],
+/// which is what stage 1 did: now that [`PRIMARY`] is a *dark* brown, that
+/// blend lands within 1.02:1 of the surface it sits on — an invisible tint.
+/// A tonal container has to be lighter than its surface in a dark theme, so
+/// this is MD3's usual dark-scheme move instead: the primary hue at roughly
+/// tone 30, light enough to read as a distinct warm surface.
 /// Unused pending stage 4/a later screen: `md3::filled_tonal_button` has
 /// no stage 1-3 call site (see that function's doc comment).
 #[allow(dead_code)]
-pub const PRIMARY_CONTAINER: Color32 = mix(SURFACE_CONTAINER_HIGHEST, PRIMARY, 20);
+pub const PRIMARY_CONTAINER: Color32 = Color32::from_rgb(0x6B, 0x40, 0x18);
 /// Label/icon colour on [`PRIMARY_CONTAINER`]. Alias of [`ON_SURFACE`] —
 /// deliberately *not* [`PRIMARY`]/[`ACCENT`] itself, so a Filled Tonal
 /// button's text never paints the "armed" amber (see this section's header
@@ -741,7 +763,7 @@ pub fn apply(ctx: &egui::Context) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Relative luminance per WCAG 2.x.
@@ -757,7 +779,9 @@ mod tests {
         0.2126 * ch(c.r()) + 0.7152 * ch(c.g()) + 0.0722 * ch(c.b())
     }
 
-    fn contrast(a: Color32, b: Color32) -> f64 {
+    /// Shared with `md3.rs`'s tests, which check every button variant's
+    /// label against the fill it actually renders on.
+    pub(crate) fn contrast(a: Color32, b: Color32) -> f64 {
         let (x, y) = (luminance(a), luminance(b));
         let (hi, lo) = if x > y { (x, y) } else { (y, x) };
         (hi + 0.05) / (lo + 0.05)
@@ -863,8 +887,22 @@ mod tests {
         assert_eq!(ON_SURFACE_VARIANT, TEXT_DIM);
         assert_eq!(OUTLINE, STROKE_CARD);
         assert_eq!(OUTLINE_VARIANT, STROKE_SUBTLE);
-        assert_eq!(PRIMARY, ACCENT);
         assert_eq!(ERROR, DANGER);
+    }
+
+    /// The inverse of the line above, and the more important half: chrome's
+    /// [`PRIMARY`] must **not** be [`ACCENT`]. Stage 1 aliased them, which
+    /// put the "this channel is in my ears" amber on Settings' Apply button.
+    /// A future tidy-up that notices the two are both amber-ish and folds
+    /// them back together has to delete this test to do it.
+    #[test]
+    fn chrome_primary_is_not_the_grids_armed_amber() {
+        assert_ne!(PRIMARY, ACCENT);
+        assert!(
+            contrast(PRIMARY, ACCENT) >= 3.0,
+            "chrome primary and armed amber are only {:.2}:1 apart",
+            contrast(PRIMARY, ACCENT)
+        );
     }
 
     /// `on_surface`/`on_surface_variant` are aliases of already-covered
@@ -897,13 +935,17 @@ mod tests {
         }
     }
 
-    /// A filled/outlined MD3 role's white-text default is exactly the
-    /// footgun [`ON_PRIMARY`]/[`ON_ERROR`] exist to avoid — pin down that
-    /// [`ON_SURFACE`] (near-white) specifically fails on both, so nobody
-    /// "simplifies" `md3.rs` by reaching for it later.
+    /// [`ERROR`] is a *bright* fill, so the white-text default is exactly the
+    /// footgun [`ON_ERROR`] exists to avoid — pin down that [`ON_SURFACE`]
+    /// (near-white) specifically fails on it, so nobody "simplifies"
+    /// `md3.rs` by reaching for it later.
+    ///
+    /// [`PRIMARY`] used to be in here too, and deliberately isn't now: it is
+    /// a dark fill, so near-white is the *correct* label on it — which is
+    /// what [`ON_PRIMARY`] resolves to. That direction is covered by
+    /// [`on_primary_and_on_error_clear_the_label_floor`].
     #[test]
-    fn on_surface_is_not_a_safe_label_for_primary_or_error_fills() {
-        assert!(contrast(ON_SURFACE, PRIMARY) < 4.5);
+    fn on_surface_is_not_a_safe_label_for_an_error_fill() {
         assert!(contrast(ON_SURFACE, ERROR) < 4.5);
     }
 
