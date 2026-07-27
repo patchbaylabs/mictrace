@@ -258,7 +258,7 @@ fn draw_trend_polyline(ui: &mut egui::Ui, label: &str, values: &[f32]) {
     let painter = ui.painter();
     painter.rect_filled(rect, 2.0, ui.visuals().extreme_bg_color);
     let normalized = normalize_trend(values);
-    let stroke = egui::Stroke::new(1.5, egui::Color32::from_rgb(90, 170, 250));
+    let stroke = egui::Stroke::new(1.5, theme::INFO);
     if normalized.len() < 2 {
         if let Some(&only) = normalized.first() {
             let y = rect.bottom() - only * rect.height();
