@@ -19,6 +19,8 @@ use serde::{Deserialize, Serialize};
 use crate::alerts_panel::AlertSoundSettings;
 use crate::card_photo::{AppearanceSettings, PhotoStyle, PHOTO_OPACITY_RANGE};
 use crate::channel_card::CardZoom;
+use crate::md3;
+use crate::theme;
 
 /// A manual buffer-size choice starts here when the operator first
 /// unchecks "Auto" — a reasonable mid-range default (5.3 ms at 48 kHz) they
@@ -79,7 +81,7 @@ pub fn show(
     ui.heading("Settings — Audio");
     if audio_running {
         ui.colored_label(
-            egui::Color32::from_rgb(255, 179, 0),
+            theme::WARN,
             "Audio is running — device/buffer changes here apply the next time it's started \
              (Stop, then Start again).",
         );
@@ -109,65 +111,71 @@ pub fn show(
         .num_columns(2)
         .show(ui, |ui| {
             ui.label("Input device");
-            egui::ComboBox::from_id_salt("settings-input-device")
-                .selected_text(device_label(settings.input_device.as_deref()))
-                .show_ui(ui, |ui| {
+            md3::select(
+                "settings-input-device",
+                device_label(settings.input_device.as_deref()),
+            )
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(settings.input_device.is_none(), "System default")
+                    .clicked()
+                {
+                    settings.input_device = None;
+                }
+                for d in &inputs {
+                    let selected = settings.input_device.as_deref() == Some(d.name.as_str());
                     if ui
-                        .selectable_label(settings.input_device.is_none(), "System default")
+                        .selectable_label(selected, device_option_label(d))
                         .clicked()
                     {
-                        settings.input_device = None;
+                        settings.input_device = Some(d.name.clone());
                     }
-                    for d in &inputs {
-                        let selected = settings.input_device.as_deref() == Some(d.name.as_str());
+                }
+            });
+            ui.end_row();
+
+            ui.label("Output device");
+            md3::select(
+                "settings-output-device",
+                device_label(settings.output_device.as_deref()),
+            )
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(settings.output_device.is_none(), "System default")
+                    .clicked()
+                {
+                    settings.output_device = None;
+                }
+                for d in &outputs {
+                    let mismatched = input_rate.is_some_and(|rate| rate != d.sample_rate);
+                    let selected = settings.output_device.as_deref() == Some(d.name.as_str());
+                    ui.add_enabled_ui(!mismatched, |ui| {
                         if ui
                             .selectable_label(selected, device_option_label(d))
                             .clicked()
                         {
-                            settings.input_device = Some(d.name.clone());
+                            settings.output_device = Some(d.name.clone());
                         }
+                    });
+                    if mismatched {
+                        ui.small(format!(
+                            "↳ greyed out: this device defaults to {} Hz, input is {} Hz",
+                            d.sample_rate,
+                            input_rate.unwrap_or_default()
+                        ));
                     }
-                });
-            ui.end_row();
-
-            ui.label("Output device");
-            egui::ComboBox::from_id_salt("settings-output-device")
-                .selected_text(device_label(settings.output_device.as_deref()))
-                .show_ui(ui, |ui| {
-                    if ui
-                        .selectable_label(settings.output_device.is_none(), "System default")
-                        .clicked()
-                    {
-                        settings.output_device = None;
-                    }
-                    for d in &outputs {
-                        let mismatched = input_rate.is_some_and(|rate| rate != d.sample_rate);
-                        let selected = settings.output_device.as_deref() == Some(d.name.as_str());
-                        ui.add_enabled_ui(!mismatched, |ui| {
-                            if ui
-                                .selectable_label(selected, device_option_label(d))
-                                .clicked()
-                            {
-                                settings.output_device = Some(d.name.clone());
-                            }
-                        });
-                        if mismatched {
-                            ui.small(format!(
-                                "↳ greyed out: this device defaults to {} Hz, input is {} Hz",
-                                d.sample_rate,
-                                input_rate.unwrap_or_default()
-                            ));
-                        }
-                    }
-                });
+                }
+            });
             ui.end_row();
         });
 
     ui.separator();
-    ui.label("I/O buffer size");
+    md3::section_heading(ui, "I/O buffer size");
     let mut auto = settings.buffer_frames.is_none();
+    // Immediate on/off state, not a multi-select from a list -- MD3 switch,
+    // not checkbox (X.39).
     if ui
-        .checkbox(&mut auto, "Auto (match engine tick interval)")
+        .add(md3::switch(&mut auto, "Auto (match engine tick interval)"))
         .changed()
     {
         settings.buffer_frames = if auto {
@@ -177,7 +185,7 @@ pub fn show(
         };
     }
     if let Some(frames) = settings.buffer_frames.as_mut() {
-        ui.add(egui::Slider::new(frames, BUFFER_FRAMES_RANGE).text("frames"));
+        ui.add(md3::slider(frames, BUFFER_FRAMES_RANGE).text("frames"));
         if let Some(rate) = input_rate {
             ui.small(format!(
                 "≈ {:.1} ms at {} Hz — clamped to what the chosen device actually supports \
@@ -189,13 +197,18 @@ pub fn show(
     }
 
     ui.separator();
-    ui.label("Active input channels");
+    md3::section_heading(ui, "Active input channels");
     let mut apply = None;
     match selected_input.map(|d| d.channels) {
         Some(max_channels) => {
             let mut all = settings.active_input_channels.is_none();
+            // Same immediate-state reasoning as "Auto" above -- switch, not
+            // checkbox.
             if ui
-                .checkbox(&mut all, format!("All ({max_channels} available)"))
+                .add(md3::switch(
+                    &mut all,
+                    format!("All ({max_channels} available)"),
+                ))
                 .changed()
             {
                 settings.active_input_channels = if all {
@@ -211,14 +224,14 @@ pub fn show(
             }
             if let Some(count) = settings.active_input_channels.as_mut() {
                 *count = (*count).clamp(1, max_channels);
-                ui.add(egui::Slider::new(count, 1..=max_channels).text("channels"));
+                ui.add(md3::slider(count, 1..=max_channels).text("channels"));
             }
             // Without this the grid only picks the new count up the next time
             // audio starts, so checking your work meant a Stop/Start cycle —
             // clunky, and needlessly disruptive if audio is already running.
+            // The one recommended action on this screen -- Filled (X.39).
             ui.horizontal(|ui| {
-                if ui
-                    .button("Apply")
+                if md3::filled_button(ui, "Apply")
                     .on_hover_text("Resize the channel grid to this count now")
                     .clicked()
                 {
@@ -267,13 +280,13 @@ pub fn show_alerts(
     ui.heading("Settings — Alerts");
     ui.separator();
 
-    ui.label("Peak");
+    md3::section_heading(ui, "Peak");
     sound_row(ui, sound_settings, AlertKind::Peak);
 
     ui.separator();
-    ui.label("FD");
+    md3::section_heading(ui, "FD");
     sound_row(ui, sound_settings, AlertKind::Fd);
-    ui.add(egui::Slider::new(&mut thresholds.fd_score, 0..=100).text("threshold (score)"));
+    ui.add(md3::slider(&mut thresholds.fd_score, 0..=100).text("threshold (score)"));
     ui.label(
         "The shipped default (60) is a placeholder pending real calibration against a \
          fault corpus (spec/08 §8.8) -- with the placeholder fusion weights, no single \
@@ -284,14 +297,13 @@ pub fn show_alerts(
     );
 
     ui.separator();
-    ui.label("Silence");
+    md3::section_heading(ui, "Silence");
     sound_row(ui, sound_settings, AlertKind::Silence);
     ui.add(
-        egui::Slider::new(&mut thresholds.silence_dbfs, SILENCE_DBFS_RANGE)
-            .text("trigger level (dBFS)"),
+        md3::slider(&mut thresholds.silence_dbfs, SILENCE_DBFS_RANGE).text("trigger level (dBFS)"),
     );
     ui.add(
-        egui::Slider::new(&mut thresholds.silence_hold_s, SILENCE_HOLD_RANGE)
+        md3::slider(&mut thresholds.silence_hold_s, SILENCE_HOLD_RANGE)
             .text("hold before firing (s)"),
     );
     ui.label(
@@ -303,12 +315,15 @@ pub fn show_alerts(
 
 /// One kind's Sound row (label + cycling Off/Soft/Loud button) -- shared by
 /// every group in [`show_alerts`] so the click-to-cycle behavior stays in
-/// one place rather than copy-pasted per kind.
+/// one place rather than copy-pasted per kind. Outlined: this reads as a
+/// value chip (its label *is* the current setting) rather than a
+/// one-shot command, so it wants a visible boundary a borderless
+/// [`md3::text_button`] wouldn't give it (X.39).
 fn sound_row(ui: &mut egui::Ui, sound_settings: &mut AlertSoundSettings, kind: AlertKind) {
     ui.horizontal(|ui| {
         ui.label("Sound");
         let level = sound_settings.level_for(kind);
-        if ui.button(level.label()).clicked() {
+        if md3::outlined_button(ui, level.label()).clicked() {
             sound_settings.set_level_for(kind, level.cycle());
         }
     });
@@ -325,17 +340,16 @@ pub fn show_appearance(ui: &mut egui::Ui, settings: &mut AppearanceSettings) {
     // spec/05 §5.9's "grid zoom default". The toolbar's -/+ stepper writes
     // the same field, so this is the place to *set the show's* density and
     // that is the place to nudge it mid-session; both persist identically.
-    ui.label("Grid zoom");
-    ui.horizontal(|ui| {
-        for zoom in CardZoom::ALL {
-            if ui
-                .selectable_label(settings.card_zoom == zoom, zoom.label())
-                .clicked()
-            {
-                settings.card_zoom = zoom;
-            }
-        }
-    });
+    // A row of mutually-exclusive choices is exactly `md3::tabs` (X.39).
+    md3::section_heading(ui, "Grid zoom");
+    let zoom_labels: Vec<&str> = CardZoom::ALL.iter().map(|z| z.label()).collect();
+    let zoom_selected = CardZoom::ALL
+        .iter()
+        .position(|&z| z == settings.card_zoom)
+        .unwrap_or(0);
+    if let Some(i) = md3::tabs(ui, zoom_selected, &zoom_labels) {
+        settings.card_zoom = CardZoom::ALL[i];
+    }
     ui.small(
         "How large each channel card is drawn. Micro shows the actor name and level meter only \
          -- enough to fit a 128-channel show on one screen -- and each step up adds the dB \
@@ -343,17 +357,16 @@ pub fn show_appearance(ui: &mut egui::Ui, settings: &mut AppearanceSettings) {
     );
 
     ui.separator();
-    ui.label("Card photo style");
-    ui.horizontal(|ui| {
-        for style in [PhotoStyle::Thumbnail, PhotoStyle::FullBleed] {
-            if ui
-                .selectable_label(settings.photo_style == style, style.label())
-                .clicked()
-            {
-                settings.photo_style = style;
-            }
-        }
-    });
+    md3::section_heading(ui, "Card photo style");
+    const PHOTO_STYLES: [PhotoStyle; 2] = [PhotoStyle::Thumbnail, PhotoStyle::FullBleed];
+    let style_labels: Vec<&str> = PHOTO_STYLES.iter().map(|s| s.label()).collect();
+    let style_selected = PHOTO_STYLES
+        .iter()
+        .position(|&s| s == settings.photo_style)
+        .unwrap_or(0);
+    if let Some(i) = md3::tabs(ui, style_selected, &style_labels) {
+        settings.photo_style = PHOTO_STYLES[i];
+    }
     ui.small(
         "Thumbnail (default): the actor headshot sits behind the card at a modest opacity. \
          Full-bleed: the headshot fills the whole card at full prominence, with a darkening \
@@ -362,8 +375,8 @@ pub fn show_appearance(ui: &mut egui::Ui, settings: &mut AppearanceSettings) {
     );
 
     ui.separator();
-    ui.label("Photo opacity");
-    ui.add(egui::Slider::new(&mut settings.photo_opacity, PHOTO_OPACITY_RANGE).text("opacity"));
+    md3::section_heading(ui, "Photo opacity");
+    ui.add(md3::slider(&mut settings.photo_opacity, PHOTO_OPACITY_RANGE).text("opacity"));
     ui.small(
         "One slider for the whole grid (never per-card) so every card stays equally scannable \
          at a glance. Channels without an actor -- or without a headshot uploaded yet -- show \

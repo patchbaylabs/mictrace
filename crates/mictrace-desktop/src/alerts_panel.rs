@@ -35,6 +35,9 @@ use mictrace_core::marked_events::{MarkedEvent, MarkedEventId};
 use mictrace_core::project::ChannelEntry;
 use serde::{Deserialize, Serialize};
 
+use crate::md3;
+use crate::theme;
+
 /// Local-operator placeholder for `Acked`/`Dismissed`'s `by` field, pending
 /// M4's `ClientName` — mirrors `mictrace_core::alerts`' own documented scope
 /// cut for that field (it's a plain `String` there too).
@@ -356,9 +359,14 @@ pub fn likely_cause_label(cause: LikelyCause) -> &'static str {
 /// so their badge/marker looks exactly as it did before this task.
 pub fn likely_cause_color(cause: LikelyCause) -> egui::Color32 {
     match cause {
-        LikelyCause::Unknown => egui::Color32::GRAY,
-        LikelyCause::RfLink => egui::Color32::from_rgb(230, 160, 50),
-        LikelyCause::Hardware => egui::Color32::from_rgb(150, 110, 220),
+        LikelyCause::Unknown => theme::TEXT_DIM,
+        // "The likely cause is an RF problem" is the same concept
+        // theme::INFO's "RF, and only RF" already covers -- not a
+        // different one that happens to want a similar hue (see
+        // theme::CAUSE_HARDWARE's doc comment for the distinction this
+        // module draws).
+        LikelyCause::RfLink => theme::INFO,
+        LikelyCause::Hardware => theme::CAUSE_HARDWARE,
     }
 }
 
@@ -639,13 +647,20 @@ pub enum AlertAction {
     ContributeMark(MarkedEventId),
 }
 
+/// The `Some` arm's raw RGB is `AlertTint::rgb`'s own tuple, deliberately
+/// unchanged by X.39: it's shared verbatim with `channel_card::
+/// paint_alert_tint`'s grid card tint (`app.rs`'s call site), so this
+/// panel's kind label reads the exact colour the card itself is tinted --
+/// retuning it here without retuning the grid would desync the two.
+/// `None` (no open tint) is genuinely chrome-only, so it routes through
+/// [`theme::TEXT_DIM`] instead of a bare `Color32::GRAY` literal.
 fn tint_color(tint: Option<AlertTint>) -> egui::Color32 {
     match tint {
         Some(t) => {
             let (r, g, b) = t.rgb();
             egui::Color32::from_rgb(r, g, b)
         }
-        None => egui::Color32::GRAY,
+        None => theme::TEXT_DIM,
     }
 }
 
@@ -681,13 +696,17 @@ pub fn show(
         ui.separator();
         ui.label("Suggestions");
         for suggestion in suggestions {
-            ui.group(|ui| {
+            md3::card().show(ui, |ui| {
                 ui.small(suggestion.message());
                 ui.horizontal(|ui| {
-                    if ui.button("Apply").clicked() {
+                    // One of these renders per suggestion, so neither is
+                    // "the one recommended action" a Filled button marks
+                    // (X.39) -- that's "Ack all"/"Yes" below, the panel's
+                    // only singular bulk action.
+                    if md3::outlined_button(ui, "Apply").clicked() {
                         actions.push(AlertAction::ApplySuggestion(*suggestion));
                     }
-                    if ui.button("Not now").clicked() {
+                    if md3::text_button(ui, "Not now").clicked() {
                         actions.push(AlertAction::DismissSuggestion {
                             channel: suggestion.channel,
                             kind: suggestion.kind,
@@ -725,20 +744,28 @@ fn show_alert_rows(
     ui.horizontal(|ui| {
         if *ack_all_confirm {
             ui.label("Ack all open alerts?");
-            if ui.button("Yes").clicked() {
+            // The confirm prompt's recommended path forward -- Filled;
+            // Cancel is the lowest emphasis available (X.39). Never shown
+            // at the same time as "Ack all" below (mutually exclusive on
+            // `ack_all_confirm`), so this panel never has two Filled
+            // buttons on screen at once.
+            if md3::filled_button(ui, "Yes").clicked() {
                 actions.push(AlertAction::AckAll(
                     rows.iter().filter(|r| r.ackable).map(|r| r.id).collect(),
                 ));
                 *ack_all_confirm = false;
             }
-            if ui.button("Cancel").clicked() {
+            if md3::text_button(ui, "Cancel").clicked() {
                 *ack_all_confirm = false;
             }
-        } else if ui
-            .add_enabled(rows.iter().any(|r| r.ackable), egui::Button::new("Ack all"))
-            .clicked()
-        {
-            *ack_all_confirm = true;
+        } else {
+            let mut clicked = false;
+            ui.add_enabled_ui(rows.iter().any(|r| r.ackable), |ui| {
+                clicked = md3::filled_button(ui, "Ack all").clicked();
+            });
+            if clicked {
+                *ack_all_confirm = true;
+            }
         }
     });
 
@@ -747,7 +774,9 @@ fn show_alert_rows(
         .auto_shrink([false, false])
         .show(ui, |ui| {
             for row in rows {
-                ui.group(|ui| {
+                // One raised card per alert -- md3::card in place of
+                // egui's default `ui.group()` frame (X.39).
+                md3::card().show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.colored_label(tint_color(row.tint), row.kind_label);
                         ui.label(&row.channel_label);
@@ -768,30 +797,34 @@ fn show_alert_rows(
                     if let Some(capture) = row.fd_capture {
                         ui.horizontal(|ui| {
                             ui.small(fd_capture_label(capture));
-                            if ui.button("Export WAV").clicked() {
+                            // Per-row actions, several on screen at once --
+                            // the lowest emphasis available rather than a
+                            // bordered control repeated down the whole
+                            // list (X.39).
+                            if md3::text_button(ui, "Export WAV").clicked() {
                                 actions.push(AlertAction::ExportFdCapture(row.id));
                             }
                             // On an `Active` row Dismiss below already frees
                             // the capture; this is the only way to free one
                             // on a `Cleared` row (spec/08 §8.10), which has
                             // no ack/dismiss buttons at all.
-                            if ui.button("Discard capture").clicked() {
+                            if md3::text_button(ui, "Discard capture").clicked() {
                                 actions.push(AlertAction::FreeCapture(row.id));
                             }
                         });
                     }
                     ui.horizontal(|ui| {
-                        if ui.button("▶ replay").clicked() {
+                        if md3::text_button(ui, "▶ replay").clicked() {
                             actions.push(AlertAction::ReplayJump {
                                 channel: row.channel,
                                 at: row.replay_at,
                             });
                         }
                         if row.ackable {
-                            if ui.button("ack").clicked() {
+                            if md3::text_button(ui, "ack").clicked() {
                                 actions.push(AlertAction::Ack(row.id));
                             }
-                            if ui.button("dismiss").clicked() {
+                            if md3::text_button(ui, "dismiss").clicked() {
                                 actions.push(AlertAction::Dismiss(row.id));
                             }
                         }
@@ -800,7 +833,8 @@ fn show_alert_rows(
                         // the consent-gated *.mtfixture export dialog.
                         // Server-mode only (`row.contribute_allowed`'s own
                         // doc comment).
-                        if row.contribute_allowed && ui.button("Contribute…").clicked() {
+                        if row.contribute_allowed && md3::text_button(ui, "Contribute…").clicked()
+                        {
                             actions.push(AlertAction::Contribute(row.id));
                         }
                     });
@@ -821,7 +855,7 @@ fn show_mark_rows(ui: &mut egui::Ui, mark_rows: &[MarkRowVm], actions: &mut Vec<
         .max_height(200.0)
         .show(ui, |ui| {
             for row in mark_rows {
-                ui.group(|ui| {
+                md3::card().show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(&row.channel_label);
                         ui.small(&row.class_label);
@@ -832,7 +866,7 @@ fn show_mark_rows(ui: &mut egui::Ui, mark_rows: &[MarkRowVm], actions: &mut Vec<
                     // always server-mode-only here (`app.rs` only ever
                     // feeds `mark_rows` from the local session) — see
                     // `build_mark_rows`'s own doc comment.
-                    if ui.button("Contribute…").clicked() {
+                    if md3::text_button(ui, "Contribute…").clicked() {
                         actions.push(AlertAction::ContributeMark(row.id));
                     }
                 });

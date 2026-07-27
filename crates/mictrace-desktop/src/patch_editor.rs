@@ -11,6 +11,8 @@
 use mictrace_core::patch::{MonitorBus, OutputPatch, Patch};
 use mictrace_core::project::ChannelEntry;
 
+use crate::md3;
+
 /// Which half of the patch editor is showing.
 ///
 /// Input and output patching are different jobs at different times — input
@@ -52,8 +54,14 @@ pub fn show(
     ui.horizontal(|ui| {
         ui.heading("Patch editor");
         ui.separator();
-        ui.selectable_value(tab, PatchTab::Input, "Input patch");
-        ui.selectable_value(tab, PatchTab::Output, "Output patch");
+        let selected = matches!(tab, PatchTab::Output) as usize;
+        if let Some(i) = md3::tabs(ui, selected, &["Input patch", "Output patch"]) {
+            *tab = if i == 0 {
+                PatchTab::Input
+            } else {
+                PatchTab::Output
+            };
+        }
     });
     ui.separator();
 
@@ -74,15 +82,15 @@ pub fn show(
 /// the shape that can express everything without a second concept.
 fn show_output(ui: &mut egui::Ui, patch: &mut OutputPatch, device_output_count: u16) {
     ui.horizontal(|ui| {
-        if ui
-            .button("Outputs 1-2")
+        // Bulk tools, not the screen's one recommended action -- outlined
+        // (X.39).
+        if md3::outlined_button(ui, "Outputs 1-2")
             .on_hover_text("Left to output 1, right to output 2 — the conventional pair")
             .clicked()
         {
             *patch = OutputPatch::stereo_front();
         }
-        if ui
-            .button("Silence all")
+        if md3::outlined_button(ui, "Silence all")
             .on_hover_text("Route nothing; local monitoring is muted")
             .clicked()
         {
@@ -117,25 +125,27 @@ fn show_output(ui: &mut egui::Ui, patch: &mut OutputPatch, device_output_count: 
                         // `OutputPatch` — same split the input grid uses.
                         ui.label(format!("Output {}", output + 1));
                         let current = patch.bus_for_output(output);
-                        egui::ComboBox::from_id_salt(("patch-output", output))
-                            .selected_text(match current {
+                        md3::select(
+                            ("patch-output", output),
+                            match current {
                                 Some(MonitorBus::Left) => "Monitor L",
                                 Some(MonitorBus::Right) => "Monitor R",
                                 None => "Silent",
-                            })
-                            .show_ui(ui, |ui| {
-                                if ui.selectable_label(current.is_none(), "Silent").clicked() {
-                                    patch.clear_output(output);
+                            },
+                        )
+                        .show_ui(ui, |ui| {
+                            if ui.selectable_label(current.is_none(), "Silent").clicked() {
+                                patch.clear_output(output);
+                            }
+                            for (bus, label) in [
+                                (MonitorBus::Left, "Monitor L"),
+                                (MonitorBus::Right, "Monitor R"),
+                            ] {
+                                if ui.selectable_label(current == Some(bus), label).clicked() {
+                                    patch.set(output, bus);
                                 }
-                                for (bus, label) in [
-                                    (MonitorBus::Left, "Monitor L"),
-                                    (MonitorBus::Right, "Monitor R"),
-                                ] {
-                                    if ui.selectable_label(current == Some(bus), label).clicked() {
-                                        patch.set(output, bus);
-                                    }
-                                }
-                            });
+                            }
+                        });
                         ui.end_row();
                     }
                 });
@@ -150,8 +160,9 @@ fn show_input(
 ) -> Vec<(u16, String)> {
     let mut renames = Vec::new();
     ui.horizontal(|ui| {
-        if ui
-            .button("Map 1:1")
+        // Bulk tool, not the screen's one recommended action -- outlined
+        // (X.39).
+        if md3::outlined_button(ui, "Map 1:1")
             .on_hover_text("Device input N -> channel N, for every channel")
             .clicked()
         {
@@ -188,28 +199,30 @@ fn show_input(
                         // (matching the engine's device-ring indexing) — only the
                         // label shown here is 1-indexed, to read consistently with
                         // `channel.name`'s "Ch N" convention.
-                        egui::ComboBox::from_id_salt(("patch-input", channel.id))
-                            .selected_text(match current {
+                        md3::select(
+                            ("patch-input", channel.id),
+                            match current {
                                 Some(input) => format!("Input {}", input + 1),
                                 None => "Unpatched".to_string(),
-                            })
-                            .show_ui(ui, |ui| {
+                            },
+                        )
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(current.is_none(), "Unpatched")
+                                .clicked()
+                            {
+                                patch.unpatch_channel(channel.id);
+                            }
+                            for input in 0..device_input_count {
+                                let selected = current == Some(input);
                                 if ui
-                                    .selectable_label(current.is_none(), "Unpatched")
+                                    .selectable_label(selected, format!("Input {}", input + 1))
                                     .clicked()
                                 {
-                                    patch.unpatch_channel(channel.id);
+                                    patch.set(input, channel.id);
                                 }
-                                for input in 0..device_input_count {
-                                    let selected = current == Some(input);
-                                    if ui
-                                        .selectable_label(selected, format!("Input {}", input + 1))
-                                        .clicked()
-                                    {
-                                        patch.set(input, channel.id);
-                                    }
-                                }
-                            });
+                            }
+                        });
                         ui.end_row();
                     }
                 });

@@ -30,7 +30,17 @@ mictrace-engine and mictrace-proto are MIT OR Apache-2.0.";
 pub fn show(ui: &mut egui::Ui) {
     ui.vertical_centered(|ui| {
         ui.add_space(8.0);
-        ui.heading("mictrace");
+        // A one-off MD3 Title Large rather than `ui.heading` (which already
+        // renders at that size via `theme::apply`'s `TextStyle::Heading`
+        // wiring) — this label sits inside a `vertical_centered` block next
+        // to plain body text, not at the top of a panel, so it wants to be
+        // reached for explicitly rather than inherit whatever the ambient
+        // heading style happens to be (X.39).
+        ui.label(
+            egui::RichText::new("mictrace")
+                .font(crate::theme::title_large())
+                .color(crate::theme::ON_SURFACE),
+        );
         ui.label(format!(
             "{} ({} build)",
             crate::version::VERSION,
