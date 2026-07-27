@@ -218,6 +218,36 @@ pub fn outlined_button(ui: &mut egui::Ui, label: impl Into<String>) -> egui::Res
     )
 }
 
+/// A destructive action. Not one of MD3's five emphasis levels — MD3
+/// reserves a separate `error` role precisely for this, layered on top of
+/// whichever emphasis level a screen would otherwise use. This app only
+/// has one shape that's ever wanted it so far
+/// (`network_settings.rs`'s per-client Revoke, the first real caller), so
+/// it's one constructor rather than an `error: bool` flag threaded through
+/// all five: same shape as [`outlined_button`] (transparent at rest, an
+/// outline that lifts on hover, never a solid fill) but in
+/// [`theme::ERROR`] instead of [`theme::PRIMARY`] — a destructive control
+/// shouldn't also claim a view's one-[`filled_button`] slot, especially
+/// when several rows in the same list (one per paired client) each carry
+/// one. `theme::ERROR`'s own doc comment covers why the label is the same
+/// red as the outline here, unlike [`outlined_button`]'s neutral
+/// [`theme::ON_SURFACE`] label: this control's entire point is to read as
+/// "wrong/irreversible" at a glance, the same reasoning `theme::DANGER`
+/// gets on the channel grid.
+pub fn danger_button(ui: &mut egui::Ui, label: impl Into<String>) -> egui::Response {
+    variant_button(
+        ui,
+        label,
+        [
+            Color32::TRANSPARENT,
+            theme::mix(theme::SURFACE_CONTAINER, theme::ERROR, theme::STATE_HOVER),
+            theme::mix(theme::SURFACE_CONTAINER, theme::ERROR, theme::STATE_PRESSED),
+        ],
+        Some((1.0, theme::ERROR)),
+        theme::ERROR,
+    )
+}
+
 /// The lowest-emphasis action — no fill, no border, just a label that picks
 /// up a faint tint on hover/press.
 ///
@@ -474,18 +504,23 @@ mod tests {
         assert_eq!(at_rest, under_pointer, "outlined button resized on hover");
     }
 
-    /// Same footprint guarantee for every other variant — cheaper than
-    /// the outlined case since none of them touch `bg_stroke.width` at
-    /// all (constant `0.0` in every state), but worth pinning down that
-    /// `variant_button`'s shared plumbing doesn't regress for any of them.
+    /// Same footprint guarantee for every other variant. Most of them are
+    /// cheaper than the outlined case since they never touch
+    /// `bg_stroke.width` at all (constant `0.0` in every state), but
+    /// [`danger_button`] has the identical constant-nonzero-width outline
+    /// [`outlined_button`] does (both built the same way, just a different
+    /// colour), so it belongs in this list for the same reason, not the
+    /// dedicated test above: pinning down that `variant_button`'s shared
+    /// plumbing doesn't regress for any of them.
     #[test]
     fn every_button_variant_footprint_does_not_move_on_hover() {
         type Variant = fn(&mut egui::Ui, &str) -> egui::Response;
-        let variants: [(&str, Variant); 5] = [
+        let variants: [(&str, Variant); 6] = [
             ("filled", |ui, s| filled_button(ui, s)),
             ("filled_tonal", |ui, s| filled_tonal_button(ui, s)),
             ("elevated", |ui, s| elevated_button(ui, s)),
             ("outlined", |ui, s| outlined_button(ui, s)),
+            ("danger", |ui, s| danger_button(ui, s)),
             ("text", |ui, s| text_button(ui, s)),
         ];
         for (name, make) in variants {
@@ -563,6 +598,7 @@ mod tests {
             ),
             ("elevated", theme::ON_SURFACE, theme::SURFACE_CONTAINER_HIGH),
             ("outlined", theme::ON_SURFACE, theme::SURFACE_CONTAINER),
+            ("danger", theme::ERROR, theme::SURFACE_CONTAINER),
             ("text", theme::ON_SURFACE, theme::SURFACE_CONTAINER),
         ] {
             let ratio = theme::tests::contrast(label, fill);

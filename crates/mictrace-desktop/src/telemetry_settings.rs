@@ -30,6 +30,8 @@ use mictrace_core::telemetry_cfg::{
 };
 use mictrace_proto::{ChannelId, TelemetrySourceEntry, TelemetrySourceKind, TelemetryUpdate};
 
+use crate::md3;
+
 /// One operator action from this screen — translated 1:1 into a
 /// `Command::{SetReceiverBinding,UpsertTelemetrySource,RemoveTelemetrySource}`
 /// by `app.rs`'s `apply_pending_telemetry_actions` (this module's own doc
@@ -325,10 +327,12 @@ fn show_sources_section(
                 for source in sources {
                     ui.label(&source.label);
                     ui.label(kind_summary(&source.kind));
-                    if ui.button("Edit").clicked() {
+                    if md3::outlined_button(ui, "Edit").clicked() {
                         *form = TelemetrySourceForm::edit(source);
                     }
-                    if ui.button("Remove").clicked() {
+                    // Destructive -- danger, not outlined (X.39), same role
+                    // as `network_settings.rs`'s Revoke.
+                    if md3::danger_button(ui, "Remove").clicked() {
                         actions.push(TelemetryAction::RemoveSource(source.source_id.clone()));
                     }
                     ui.end_row();
@@ -346,23 +350,21 @@ fn show_sources_section(
         .num_columns(2)
         .show(ui, |ui| {
             ui.label("Kind");
-            egui::ComboBox::from_id_salt("telemetry-source-kind")
-                .selected_text(form.kind.label())
-                .show_ui(ui, |ui| {
-                    for choice in SourceKindChoice::ALL {
-                        if ui
-                            .selectable_value(&mut form.kind, choice, choice.label())
-                            .changed()
-                        {
-                            // A fresh kind pick resets the port to that
-                            // protocol's conventional default (spec/05
-                            // §5.9's "port (defaulted per kind: 2202/45)")
-                            // rather than leaving the previous kind's port
-                            // sitting there looking chosen.
-                            form.port = choice.default_port();
-                        }
+            md3::select("telemetry-source-kind", form.kind.label()).show_ui(ui, |ui| {
+                for choice in SourceKindChoice::ALL {
+                    if ui
+                        .selectable_value(&mut form.kind, choice, choice.label())
+                        .changed()
+                    {
+                        // A fresh kind pick resets the port to that
+                        // protocol's conventional default (spec/05
+                        // §5.9's "port (defaulted per kind: 2202/45)")
+                        // rather than leaving the previous kind's port
+                        // sitting there looking chosen.
+                        form.port = choice.default_port();
                     }
-                });
+                }
+            });
             ui.end_row();
 
             ui.label("Label");
@@ -381,39 +383,43 @@ fn show_sources_section(
 
             if form.kind == SourceKindChoice::ShureSlp {
                 ui.label("Family");
-                egui::ComboBox::from_id_salt("telemetry-shure-family")
-                    .selected_text(match form.shure_family {
+                md3::select(
+                    "telemetry-shure-family",
+                    match form.shure_family {
                         ShureSlpFamily::UlxQlx => "ULX-D / QLX-D",
                         ShureSlpFamily::Ad => "Axient Digital",
                         ShureSlpFamily::Slx => "SLX-D",
-                    })
-                    .show_ui(ui, |ui| {
-                        for (family, label) in [
-                            (ShureSlpFamily::UlxQlx, "ULX-D / QLX-D"),
-                            (ShureSlpFamily::Ad, "Axient Digital"),
-                            (ShureSlpFamily::Slx, "SLX-D"),
-                        ] {
-                            ui.selectable_value(&mut form.shure_family, family, label);
-                        }
-                    });
+                    },
+                )
+                .show_ui(ui, |ui| {
+                    for (family, label) in [
+                        (ShureSlpFamily::UlxQlx, "ULX-D / QLX-D"),
+                        (ShureSlpFamily::Ad, "Axient Digital"),
+                        (ShureSlpFamily::Slx, "SLX-D"),
+                    ] {
+                        ui.selectable_value(&mut form.shure_family, family, label);
+                    }
+                });
                 ui.end_row();
             }
 
             if form.kind == SourceKindChoice::SennheiserSsc {
                 ui.label("Family");
-                egui::ComboBox::from_id_salt("telemetry-sennheiser-family")
-                    .selected_text(match form.sennheiser_family {
+                md3::select(
+                    "telemetry-sennheiser-family",
+                    match form.sennheiser_family {
                         SennheiserSscFamily::EwDx => "EW-DX",
                         SennheiserSscFamily::Digital6000 => "Digital 6000",
-                    })
-                    .show_ui(ui, |ui| {
-                        for (family, label) in [
-                            (SennheiserSscFamily::EwDx, "EW-DX"),
-                            (SennheiserSscFamily::Digital6000, "Digital 6000"),
-                        ] {
-                            ui.selectable_value(&mut form.sennheiser_family, family, label);
-                        }
-                    });
+                    },
+                )
+                .show_ui(ui, |ui| {
+                    for (family, label) in [
+                        (SennheiserSscFamily::EwDx, "EW-DX"),
+                        (SennheiserSscFamily::Digital6000, "Digital 6000"),
+                    ] {
+                        ui.selectable_value(&mut form.sennheiser_family, family, label);
+                    }
+                });
                 ui.end_row();
             }
 
@@ -423,14 +429,16 @@ fn show_sources_section(
         });
 
     ui.horizontal(|ui| {
-        if ui
-            .add_enabled(form.is_valid(), egui::Button::new("Save"))
-            .clicked()
-        {
+        // The one recommended action in this form -- Filled (X.39).
+        let mut save_clicked = false;
+        ui.add_enabled_ui(form.is_valid(), |ui| {
+            save_clicked = md3::filled_button(ui, "Save").clicked();
+        });
+        if save_clicked {
             actions.extend(form.save_actions());
             *form = TelemetrySourceForm::default();
         }
-        if form.editing_source_id.is_some() && ui.button("Cancel edit").clicked() {
+        if form.editing_source_id.is_some() && md3::text_button(ui, "Cancel edit").clicked() {
             *form = TelemetrySourceForm::default();
         }
     });
@@ -473,31 +481,29 @@ fn show_bindings_section(
                     }
                     None => "Unbound".to_string(),
                 };
-                egui::ComboBox::from_id_salt(("telemetry-binding", channel.id))
-                    .selected_text(selected_text)
-                    .show_ui(ui, |ui| {
-                        if ui.selectable_label(current.is_none(), "Unbound").clicked() {
-                            actions.push(TelemetryAction::SetBinding {
-                                channel: channel.id,
-                                binding: None,
+                md3::select(("telemetry-binding", channel.id), selected_text).show_ui(ui, |ui| {
+                    if ui.selectable_label(current.is_none(), "Unbound").clicked() {
+                        actions.push(TelemetryAction::SetBinding {
+                            channel: channel.id,
+                            binding: None,
+                        });
+                    }
+                    for source in sources {
+                        let count = kind_channel_count(&source.kind);
+                        for rx in 0..count {
+                            let selected = current.is_some_and(|entry| {
+                                entry.source_id == source.source_id && entry.rx_channel == rx
                             });
-                        }
-                        for source in sources {
-                            let count = kind_channel_count(&source.kind);
-                            for rx in 0..count {
-                                let selected = current.is_some_and(|entry| {
-                                    entry.source_id == source.source_id && entry.rx_channel == rx
+                            let label = format!("{} rx {}", source.label, rx + 1);
+                            if ui.selectable_label(selected, label).clicked() {
+                                actions.push(TelemetryAction::SetBinding {
+                                    channel: channel.id,
+                                    binding: Some((source.source_id.clone(), rx)),
                                 });
-                                let label = format!("{} rx {}", source.label, rx + 1);
-                                if ui.selectable_label(selected, label).clicked() {
-                                    actions.push(TelemetryAction::SetBinding {
-                                        channel: channel.id,
-                                        binding: Some((source.source_id.clone(), rx)),
-                                    });
-                                }
                             }
                         }
-                    });
+                    }
+                });
                 ui.end_row();
             }
         });
