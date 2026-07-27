@@ -1931,7 +1931,20 @@ correction mechanism, and the tick loop's scheduling behaviour.
       watermark. That is ~50ms of standing input latency, silently over the
       M1.12 ≤10ms budget, invisible to every counter that currently exists.
       Still needs a bounded catch-up budget and a soak that actually produces
-      stalls to verify against, neither of which X.8 needed.)\_
+      stalls to verify against, neither of which X.8 needed.
+
+     **2026-07-26 update — a narrow negative, and the counter that looks
+      like it measures this doesn't.** The 4h32m/38-channel soak in X.29(l)
+      showed occupancy tracking pure clock drift for the whole session (two
+      independent slope derivations agreeing to 2.6%); accumulated forgiven
+      ticks would have appeared as a step above that line, so the deficit
+      did not fire on that rig over 4.5 h. But do not read that run's
+      `Ticks over budget: 0` as corroboration — per X.29(m) that count comes
+      from a histogram covering only part of the tick, while the
+      `next_tick = now` branch triggers on total wall time, so a tick that
+      overran in the unmeasured half is forgiven *and* counted as
+      in-budget. X.37 adds a direct counter for the branch, which is the
+      measurement this entry actually wants.)\_
 
 - [x] (2026-07-25) **X.26** Measure the audible/detection cost of X.8's
       hard-splice correction, and settle whether it false-positives FD
@@ -2298,14 +2311,212 @@ correction mechanism, and the tick loop's scheduling behaviour.
       48000 Hz × 128 rings × 22035s — one overrun per sample on ~128
       permanently-full spare inputs for the whole session. It's an
       instrumentation artifact, already fixed by X.21, and says nothing
-      about actual audio health.)\_
+      about actual audio health.
+
+     **(l) The 2026-07-26 run: a real show, 4h32m, 37 wireless mics,
+      everything clean — this is the soak (h) was waiting for.** Not a
+      dev-machine soak: the closing performance of a musical, full
+      audience, 37 wireless mics on real hardware, with an operator working
+      the UI for the duration. That last part is what makes it load-bearing
+      for (a) — see below. Provenance is solid: the binary is the tagged
+      `v0.0.5` release build, whose tag sits at a commit containing X.21,
+      X.22, X.25, X.27 and X.28, so this is the first real-hardware show
+      dump free of every instrumentation defect (k) and X.21 describe.
+      Rig cross-checked from the dump itself: `Replay RAM 1094.4 MB /
+      (48000 × 2 B × 300 s = 28.8 MB/ch)` = 38.0 channels, and
+      `3268571 ticks × 5 ms = 16342.855 s` matches session uptime exactly,
+      confirming the tick counters are engine-side and whole-session.
+      Results: **0 input xruns, 0 output
+      underruns, 0 ticks over budget**, output slips 2769 all-duplicate /
+      0 drop (0.169 samples/s = 3.5 ppm, one-directional — consistent with
+      (i)'s ~9 ppm real-hardware figure, nothing like the virtual rig's 351
+      underruns).
+
+     Input drift, derived the two independent ways (j) established, on a
+      third rig: (1) *time-to-first-pass* — pass ended at engine clock
+      9779.14 s, 5294 samples at 199.2/s = 26.5 s duration, so it started
+      ≈9752.7 s; climb 0→6144 over that span = **0.630 samples/s
+      (13.1 ppm)**. (2) *post-pass slope* — floor ≈720 (3 blocks) to the
+      dump's 58% × 8192 = 4751 samples, 4031 over 6563.7 s = **0.614
+      samples/s (12.8 ppm)**. Agreement within 2.6%. Third confirmation of
+      the constant-offset model, and a third *different* rate (12.8 ppm
+      here, 51 ppm virtual, ~9 ppm Dante output) — which is X.30's argument
+      for estimating the ratio rather than fixing a correction rate.
+
+     The finding that matters is not an xrun finding: **occupancy sat at
+      58% = 4751 samples = 99 ms of standing input latency** with every
+      counter in the dump green. Pass period on this rig is 5424/0.62 ≈
+      2h26m, so the sawtooth spends most of its wall time in the bad half.
+      X.30's value #1 (latency) is fully demonstrated here without the
+      burst/stall question in (a)/(h) being settled at all — that decision
+      procedure gates the *burst-headroom* justification, not the latency
+      one. Also a genuine negative for X.23: the two drift slopes agreeing
+      to 2.6% means occupancy tracked pure clock drift for the whole
+      session, and forgiven ticks would have shown as a step above that
+      line. Over 4.5 h of live show, the scheduling deficit did not fire.
+
+     **This run does NOT test (a) — see (p).** An earlier revision of this
+      entry read the show context as a strong negative for the
+      priority-inversion hypothesis. That was wrong: nobody worked the
+      *server* UI during this show, and no client was connected (client-side
+      setup failed), so the contention path (a) is about was never
+      exercised. (p) has the mechanism. The X.23 and X.30 conclusions above
+      stand — they rest on the drift-slope fit, which is independent of any
+      of this.
+
+     **(m) (h)'s discriminator measures the wrong window — fix the
+      instrument before running another soak.** `engine_thread.rs` takes
+      `tick_start` at the top of the loop but calls
+      `tick_load_for_thread.record(tick_start.elapsed())` *before*
+      `audio_taps.mix_tick`, the per-channel replay `append` loop, and the
+      entire FD + decimation loop (`FdChannel::process_block`,
+      `FdFusion::process`, `Decimator::process_block`, plus
+      `waveforms.append`/`timeline.append`) and `latest_fd.publish`. Two
+      consequences, both of which blunt (h):
+
+     - Of the six mutexes (a) names, only `SharedPatch` is inside the
+        measured window on every tick. `LatestMeters`/`LatestTransport` are
+        inside but sit behind the 30 Hz `next_meter_emit` gate, so they're
+        sampled on ~15% of ticks. `LatestFd`, `LatestWaveforms` and
+        `LatestTimeline` — the three the UI reads hardest — are entirely
+        outside it. A priority inversion on those would not move p99/p99.9
+        at all.
+      - `Ticks over budget` cannot detect X.23's phenomenon. That count is
+        derived from the histogram of the partial elapsed time, while the
+        `next_tick = now` forgiveness branch triggers on total wall time. A
+        tick whose *unmeasured* second half pushed it past 5 ms is both
+        forgiven and reported as under budget.
+
+     So (l)'s "p99.9 flat, over-budget zero" rules out consumer stall only
+      for the drain/meter/output half of the tick. Do not record (a) as
+      killed on that basis. X.37 moves the measurement and adds a direct
+      counter for the forgiveness branch; it is the prerequisite for the
+      next soak being worth running.
+
+     **(n) Peak occupancy and the X.7 sparkline only accumulate while the
+      Diagnostics window is open.** The 2026-07-26 dump reads `58% (peak
+      58%)`, but the drift pass at ~02:43 necessarily took the ring to the
+      75% watermark. `refresh_diagnostics_stats` — which does the
+      `occupancy_peak_frac.max(..)` update and the `occupancy_history.push`
+      — is only called under `if self.show_diagnostics` in `update()`, so
+      both the high-water mark and the ~20-minute history are dead whenever
+      the panel is closed. This is narrower than (g) assumed: (g) treats
+      the 250 ms sampling interval as the reason peak under-reads, but the
+      larger error is that peak covers only the window-open span, not the
+      session. The original dump's 97% peak is subject to the same caveat.
+      X.38 fixes it.
+
+     **(o) (b) is misattributed, and the dump behind (a) needs its
+      provenance checked before anything else is built on it.** Two
+      corrections to this entry's own evidence base, in the spirit of (f)
+      and (k):
+
+     - **The 351 output underruns in (b) are the virtual rig's, not the
+        field show's.** (b) says "351 in the same dump" meaning the 2h
+        field dump, but (i) — written later and explicitly contrasting the
+        two rigs — attributes 351 underruns to the Audition/virtual-device
+        rig and states the real-hardware/Dante run had **zero**. (l) is now
+        a second real-hardware run with zero. So (b) as written describes
+        an ownerless field problem that never happened in the field; it is
+        a virtual-device artifact, exactly as (i)'s "a virtual device has
+        no crystal of its own" predicts. Downgrade (b) accordingly — it
+        does not justify a deeper output ring or more pre-buffer on current
+        evidence.
+      - **Was the 5304-xrun figure ever valid?** That dump is the one that
+        *motivated* X.21, so it was produced by a binary predating X.21's
+        fix — which means (k)'s own criterion applies to it: pre-X.21
+        builds summed xruns and occupancy across permanently-full unpatched
+        rings. Its 97% occupancy peak doesn't match the 100% pinning X.21's
+        entry describes, so this isn't clear-cut either way. Cheap to
+        settle: check the version string that dump carried against the
+        `v0.0.5`/X.21 boundary established in (l). Worth settling, because
+        5304 xruns and 97% peak occupancy are the *entire* observational
+        basis for (a), (h) and X.30's burst-headroom justification. If it
+        was contaminated, there is currently no evidence of an input-xrun
+        problem on real hardware at all.
+
+     **(p) (a) names the wrong thread: the contending party is the T3
+      broadcast task, and it is gated on a client being connected.** This
+      is the difference between the two field runs, and it is why (l)
+      settles nothing about (a). Operator topology: the 5304-xrun run had
+      an operator working the **client**, not the server; the clean 4h32m
+      show had no operator on the server UI and no client connected at all.
+      Tracing what client presence actually costs the server:
+
+     - **Meters/timeline/waveform broadcast** (`net/broadcast.rs`, T3
+        task) takes `LatestMeters`, `LatestTimeline` and `LatestWaveforms`
+        — three of the six mutexes (a) names — on 30 Hz / 1 Hz / 30 Hz
+        cadences. All three arms check `ClientRegistry::is_empty()` first
+        and skip entirely when nobody is connected. So with zero clients
+        those three locks are touched *only* by the tick thread's own
+        publishes and cannot be contended; with one client connected, all
+        three cadences run unconditionally. **This is the single biggest
+        server-side consequence of client presence, and the 4h32m show had
+        it switched off for the whole session.**
+      - Note what this means for the original question of whether opening
+        windows/scrubbing on the client drives server work: for the
+        broadcast path, **no** — the gate is `is_empty()`, i.e. whether
+        *any* client is connected, not what that client is displaying. A
+        connected client sitting idle costs the server the same as a busy
+        one on this path.
+      - **Listen taps** (`ClientAudioTaps::mix_tick`) do run on the tick
+        thread every 5 ms and are driven by `set_listen`, so a client
+        choosing a channel to monitor adds genuine per-tick work. This one
+        *is* client-action-driven.
+      - **Scrubbing** (`Command::RequestReplay`) spawns a T3 task per
+        request; the replay rings are lock-free (`AtomicI16` samples,
+        `AtomicU64` cursors — `replay.rs` has no mutex), so a scrub cannot
+        block the tick thread on a lock. It does add memory/cache traffic
+        against the same allocation the tick thread is appending to.
+
+     **Restate (a) accordingly.** The hypothesis is not "a normal-priority
+      UI thread preempted inside a critical section" but "a normal-priority
+      **tokio worker** preempted inside one," which is a firmer worry than
+      the original: it is an unconditional 30 Hz cadence whenever any
+      client is connected, not sporadic human interaction. Partly
+      mitigating: `broadcast.rs` copies out and releases —
+      `meters.snapshot()`, `timeline.latest_row()`,
+      `waveforms.columns_since(.., &mut scratch)` — with all encoding and
+      datagram work outside the lock, so the critical sections are short
+      copies. (a)'s own argument is that critical-section length is not
+      what determines whether inversion bites, so this reduces the odds
+      without eliminating the mechanism.
+
+     One length-sensitive detail worth measuring rather than assuming:
+      `columns_since` copies `channel_count × up to WAVEFORM_POLL_CAP (64)`
+      columns into scratch *while holding* `LatestWaveforms`, at 30 Hz —
+      up to 2432 columns per poll at this show's 38 channels, and the
+      catch-up branch performs that copy **twice** in one iteration. It
+      scales linearly with channel count, so the 128-channel ceiling is
+      ~8192 columns per locked copy. That is the longest critical section
+      on the whole client path and the first thing to instrument if (a) is
+      pursued.
+
+     **Consequence for (h): the decision procedure is still unanswered.**
+      (l) is a no-client run and cannot discriminate producer-burst from
+      consumer-stall, because neither the broadcast locks nor the listen
+      taps were active. The test that would settle it is a session with a
+      client connected *and* an operator working it — the topology of the
+      5304-xrun run — which is currently blocked on client-side setup
+      working at all. X.37 is therefore back to being a genuine
+      prerequisite, not just hygiene.)\_
 
 - [ ] **X.30** Input drift: correct continuously (PI-controlled ASRC) instead
       of bang-bang at the high watermark
-      \_(Follow-on to X.8 and X.27. **Deferred until after an instrumented
-      soak** — X.29(h) is the decision procedure, and whether this is worth
-      building depends on which of producer-burst or consumer-stall that soak
-      confirms.
+      \_(Follow-on to X.8 and X.27. **The two justifications below have come
+      apart, and only one of them is still waiting on a soak** — updated
+      2026-07-26 after X.29(l). The *latency* case (value 1) is now
+      evidenced on its own: a clean 4h32m/38-channel real-hardware run with
+      0 xruns, 0 underruns and 0 over-budget ticks still sat at 99 ms of
+      standing input latency, ~10x the M1.12 ≤10 ms budget, on a ~2h26m
+      sawtooth. Nothing in X.29(h) has to resolve for that to be worth
+      fixing. The *burst-headroom* case (value 2) is still deferred and
+      still unmeasured: that run had no client connected, so per X.29(p) it
+      never exercised the path the burst/stall hypothesis is about, and
+      X.29(o) separately questions whether the 5304-xrun dump the argument
+      rests on was valid instrumentation. Do not justify this task on burst
+      headroom until X.29(h) is actually answered. **Build it for the
+      latency.**
 
      **The physics is fixed; only the distribution is a choice.** The total
       number of samples that must be removed is set by the clock ratio, not by
@@ -2615,6 +2826,122 @@ entry here exists because a field run raised a question the panel couldn't answe
       alert-correlation use, not a process-lifetime readout). Tests cover
       both lines appearing in `diagnostics_report`'s output, in both the
       audio-running and no-session cases.)\_
+
+- [x] (2026-07-26) **X.37** Tick load: measure the whole tick, and count the forgiveness
+      branch directly
+      \_(Prerequisite for the next instrumented soak — see X.29(m) for the
+      full write-up, and X.29(p) for why that soak is still owed: the clean
+      4h32m show ran with no client connected, so it never exercised the
+      contention path X.29(a)/(h) are about. Independently, this was
+      correctness of a readout an operator reads and trusts — the panel
+      reported 1% for a tick whose per-channel FD/decimation work went
+      uncounted. `engine_thread.rs` recorded `tick_start.elapsed()` before
+      `audio_taps.mix_tick`, the replay `append` loop, the FD + decimation
+      loop and `latest_fd.publish`, so X.25's percentiles and over-budget
+      count described only the drain/meter/output portion of the tick. That
+      made both of X.29(h)'s predictions untestable as written: three of the
+      six mutexes in X.29(a) sat outside the window, and a tick that overran
+      only in the unmeasured half was forgiven by `next_tick = now` while
+      still reporting as under budget.
+
+     **Shipped:**
+      - `tick_load_for_thread.record(..)` moved to the bottom of the loop
+        body, immediately before the `next_tick += TICK_INTERVAL` sleep
+        arithmetic, so the histogram covers everything between deadlines.
+        Reported load rises substantially as a result — the per-channel
+        FD/decimation loop was the largest uncounted piece — so pre-X.37
+        figures (the 1% / 0.10 ms in the 2026-07-26 dump) are **not** a
+        baseline to compare against. Purely a measurement change: nothing in
+        the loop was reordered and the tick does the same work in the same
+        order. `TickLoad`'s doc comment now states the window explicitly.
+      - `TickLoad` gained `deficit_count`/`deficit_cumulative_ns`/
+        `deficit_max_ns` (relaxed `AtomicU64`, same one-writer/no-lock shape
+        as the existing counters), fed by a tick-thread-only
+        `record_deficit(now - next_tick)` called from the `next_tick = now`
+        branch *before* the assignment, and zeroed by the existing
+        `TickLoad::reset` / "Reset stats" path. That is X.23's phenomenon
+        measured directly rather than inferred from a load histogram.
+
+     Surfaced as `Scheduling deficit (forgiven): N ticks · X ms discarded
+      (max Y ms)` in both the Diagnostics panel and the Copy-diagnostics
+      dump, via `tick_load_deficit_line` (same helper-plus-test shape as
+      X.25's `tick_load_over_budget_line`, and rendered directly beneath
+      it).
+
+     **How to read the two together** — recorded here because it is the
+      point of the pair, and it is easy to misread them as redundant. Now
+      that `record` covers the whole tick, over-budget counts ticks whose
+      *measured work* exceeded `TICK_INTERVAL`; the deficit counts deadlines
+      missed in *total wall-clock time*. `next_tick` advances by exactly one
+      interval per iteration and the loop sleeps until it, so there is no
+      accumulated slack to absorb an overrun — in steady state a genuinely
+      long tick trips both. **A deficit without a matching over-budget tick
+      is the interesting reading**: wall clock advanced past the deadline
+      while measured work did not, meaning time went somewhere outside this
+      thread's own processing — preemption, sleep overshoot, or a lock held
+      elsewhere. That is exactly X.29(a)'s "the tick's own work is fast, so
+      something is *blocking* the thread" signature, and no placement of
+      `record` can show it. `tick_load_deficit_line`'s doc comment carries
+      the same explanation for anyone reading the code first.
+
+     `cargo bench -p mictrace-engine --bench tick` is unaffected (it benches
+      `EngineTick::run_with`, not this loop) and was re-run to confirm.)\_
+
+- [x] (2026-07-26) **X.38** Diagnostics: track peak occupancy and the X.7 sparkline for the
+      whole session, not just while the window is open
+      \_(See X.29(n). `refresh_diagnostics_stats` owns both the
+      `occupancy_peak_frac.max(..)` update and the `occupancy_history.push`,
+      and `update()` only calls it under `if self.show_diagnostics` — so a
+      closed panel means no high-water mark and no history. The 2026-07-26
+      soak dump reads `peak 58%` for a session that provably reached the 75%
+      watermark during its drift pass, and the earlier field dump's 97% peak
+      carries the same caveat.
+
+     The sampling itself is cheap (`patched_input_xruns`/
+      `patched_input_occupancy_frac` over the patched rings, at 250 ms), so
+      the fix is to run the occupancy portion on its cadence independent of
+      panel visibility rather than to make the whole refresh unconditional —
+      `process_ram_bytes` already sets that precedent inside the same
+      function. Keep the patch lock scoped exactly as it is now (taken,
+      read, dropped before anything else) so this stays off the tick
+      thread's critical path.
+
+     **As built:** the occupancy `occupancy_history.push`/
+      `occupancy_peak_frac.max(..)` pair moved out of
+      `refresh_diagnostics_stats` into its own method,
+      `refresh_occupancy_stats` (own `DIAGNOSTICS_REFRESH_INTERVAL` throttle
+      field, same patch-lock-then-drop discipline), called unconditionally
+      every frame from `render_root` right alongside `evaluate_alerts`'s own
+      "must run regardless of panel visibility" call — not folded inline at
+      the top of `refresh_diagnostics_stats` as originally sketched, since
+      that function is itself still only ever called from `update()` under
+      `if self.show_diagnostics`, so code merely placed before its early
+      returns would not have run any more often than before. Splitting it
+      into its own always-called method is what actually decouples the
+      sampling cadence from panel visibility; `refresh_diagnostics_stats`
+      itself, and everything else in it (drift-pass logging, the full
+      `DiagnosticsStats` rebuild), stays exactly as gated as before.
+
+     **Two limitations survive this fix — know them before trusting a peak
+      figure.** First, the peak is still a UI-thread max over 250 ms
+      samples, so it under-reads excursions shorter than that (X.29(g)'s
+      original point, unchanged). Second, and newly relevant now that the
+      sampling hangs off `render_root`: that runs per *rendered frame*, and
+      egui only repaints on demand. A minimized, fully occluded, or
+      OS-throttled main window therefore still samples below 4 Hz — the fix
+      decouples sampling from the **Diagnostics panel** being open, not from
+      the **app window** being drawn. For the intended case (operator has
+      mictrace up during a show, Diagnostics panel closed) that is the whole
+      gap closed; for an unattended machine with the window buried it is
+      not.
+
+     Both limitations have the same honest fix — a peak tracked engine-side
+      on the tick thread, where it costs one relaxed `fetch_max` per tick
+      and cannot be gated on anything the UI does. Deliberately not built
+      here: this change was scoped to unblock the next instrumented soak
+      (X.29(n)/X.37), and a tick-thread peak is a different, self-contained
+      task worth doing on its own evidence rather than smuggled in. Open it
+      if a future dump's peak figure is again the thing in doubt.)\_
 
 ### Fault detection: quality and corpus tooling (spec/08)
 
