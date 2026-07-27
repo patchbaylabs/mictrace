@@ -38,6 +38,8 @@ use mictrace_core::mic_inventory::{
     ShowFingerprint,
 };
 
+use crate::md3;
+use crate::theme;
 use crate::timeline_window::fault_class_label;
 
 // --- Pure logic (unit-tested below) ----------------------------------------
@@ -187,8 +189,10 @@ pub fn show_chip(
     let label = chip_label(inventory, mic_link);
     ui.horizontal(|ui| {
         if let (Some(label), Some(id)) = (label, mic_link) {
-            if ui
-                .button(label)
+            // A chip -- outlined so it reads as its own findable element in
+            // the Timeline header rather than another plain toolbar button
+            // (X.39).
+            if md3::outlined_button(ui, label)
                 .on_hover_text("Mic asset -- click for fingerprint history")
                 .clicked()
             {
@@ -201,7 +205,7 @@ pub fn show_chip(
             "+ Mic"
         };
         ui.menu_button(menu_label, |ui| {
-            if label.is_some() && ui.button("Unlink").clicked() {
+            if label.is_some() && md3::text_button(ui, "Unlink").clicked() {
                 outcome.action = Some(MicLinkAction::Unlink);
                 ui.close();
             }
@@ -225,10 +229,12 @@ pub fn show_chip(
                 ui.label("Kind");
                 ui.text_edit_singleline(&mut form.kind);
             });
-            if ui
-                .add_enabled(form.is_valid(), egui::Button::new("Create + link"))
-                .clicked()
-            {
+            // The sub-form's one recommended action -- Filled (X.39).
+            let mut create_clicked = false;
+            ui.add_enabled_ui(form.is_valid(), |ui| {
+                create_clicked = md3::filled_button(ui, "Create + link").clicked();
+            });
+            if create_clicked {
                 outcome.action = Some(MicLinkAction::CreateAndLink {
                     label: form.label.clone(),
                     kind: form.kind.clone(),
@@ -310,10 +316,12 @@ pub fn show_history(
                 AdvisoryReason::FingerprintDrift(_) => "\u{26a0}", // "⚠"
                 AdvisoryReason::MarkedIncidents { .. } => "\u{2757}", // "❗"
             };
-            ui.colored_label(
-                egui::Color32::from_rgb(230, 170, 60),
-                format!("{icon} {}", advisory.message),
-            );
+            // One advisory per row -- md3::list_item's MD3-height row
+            // instead of a bare colored_label, so a list of several reads
+            // as distinct entries rather than a run-on paragraph (X.39).
+            md3::list_item(ui, |ui| {
+                ui.colored_label(theme::WARN, format!("{icon} {}", advisory.message));
+            });
         }
     }
     ui.separator();
