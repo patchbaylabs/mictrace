@@ -39,12 +39,21 @@
 use crate::theme;
 use egui::{Color32, Frame, RichText, Stroke, Vec2};
 
-/// MD3's 48dp minimum touch target — bigger than `theme.rs`'s app-wide
-/// `HIT_TARGET`/`interact_size` floor (32px, spec/05's own minimum), so
-/// applied per-widget here via `Button::min_size` rather than raised
-/// globally, which would make every dense control in the app (Settings'
-/// `Grid` rows, the toolbar) needlessly tall.
-const MIN_TOUCH_TARGET: Vec2 = Vec2::splat(48.0);
+/// The floor every button in this module is laid out against: 48px wide,
+/// [`theme::HIT_TARGET`] (32px) tall — i.e. exactly `theme.rs`'s app-wide
+/// `style.spacing.interact_size`.
+///
+/// **This deliberately diverges from MD3's 48dp minimum touch target.** Stage
+/// 2 used a square 48, which made an MD3 button visibly taller than the stock
+/// egui control beside it in the same Settings row — the opposite of what this
+/// module is for. Consolidating controls onto *one* size is the point of
+/// X.39; a button that is a head taller than its neighbour is not consolidated
+/// just because the number came from a spec.
+///
+/// 32px remains the normative floor: spec/05's design language says "hit
+/// targets ≥ 32 px (techs wear gloves, use touchscreens)", and matching
+/// `interact_size` means stock and MD3 controls clear it identically.
+const MIN_TOUCH_TARGET: Vec2 = Vec2::new(48.0, theme::HIT_TARGET);
 
 // ---------------------------------------------------------------------------
 // Buttons
@@ -93,8 +102,9 @@ fn variant_button(
 }
 
 /// The one recommended action in the current view. Solid [`theme::PRIMARY`]
-/// fill, dark label for contrast (see `theme::ON_PRIMARY`'s doc comment —
-/// white text fails WCAG AA against this fill).
+/// fill (the dark chrome brown-amber) with a near-white [`theme::ON_PRIMARY`]
+/// label at ≈10:1 — see `theme::PRIMARY`'s doc comment for why chrome's
+/// primary is deliberately dark and recessive rather than the grid's amber.
 pub fn filled_button(ui: &mut egui::Ui, label: impl Into<String>) -> egui::Response {
     variant_button(
         ui,
@@ -174,7 +184,7 @@ pub fn elevated_button(ui: &mut egui::Ui, label: impl Into<String>) -> egui::Res
             ),
         ],
         None,
-        theme::PRIMARY,
+        theme::ON_SURFACE,
     )
 }
 
@@ -195,12 +205,19 @@ pub fn outlined_button(ui: &mut egui::Ui, label: impl Into<String>) -> egui::Res
             ),
         ],
         Some((1.0, theme::OUTLINE)),
-        theme::PRIMARY,
+        theme::ON_SURFACE,
     )
 }
 
-/// The lowest-emphasis action — no fill, no border, just a coloured label
-/// that picks up a faint tint on hover/press.
+/// The lowest-emphasis action — no fill, no border, just a label that picks
+/// up a faint tint on hover/press.
+///
+/// The label is [`theme::ON_SURFACE`], not [`theme::PRIMARY`] as MD3 would
+/// have it. MD3 can use `primary` for a label on a transparent surface
+/// because its dark schemes put `primary` at a *light* tone; this app's is
+/// deliberately dark (see `theme::PRIMARY`), so the same role would render
+/// this label at 1.5:1 — invisible. Same reasoning in [`outlined_button`]
+/// and [`elevated_button`].
 ///
 /// No stage 1-3 call site: `settings.rs`'s one candidate for this
 /// (`sound_row`'s Off/Soft/Loud cycling control) reads better as
@@ -220,7 +237,7 @@ pub fn text_button(ui: &mut egui::Ui, label: impl Into<String>) -> egui::Respons
             ),
         ],
         None,
-        theme::PRIMARY,
+        theme::ON_SURFACE,
     )
 }
 
@@ -479,10 +496,14 @@ mod tests {
         }
     }
 
-    /// `min_size` enforces the 48dp touch target regardless of how short
-    /// the label is.
+    /// `min_size` enforces the hit-target floor regardless of how short the
+    /// label is — 48px wide, [`theme::HIT_TARGET`] tall.
+    ///
+    /// The height floor is spec/05's 32px, not MD3's 48dp; see
+    /// [`MIN_TOUCH_TARGET`] for why matching `interact_size` beats matching
+    /// MD3 here. The width floor stays 48 — that one costs nothing.
     #[test]
-    fn buttons_meet_the_48dp_minimum_touch_target() {
+    fn buttons_meet_the_minimum_hit_target() {
         let ctx = ctx();
         let mut rect = egui::Rect::NOTHING;
         let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -491,7 +512,62 @@ mod tests {
             });
         });
         assert!(rect.width() >= 48.0, "width {}", rect.width());
-        assert!(rect.height() >= 48.0, "height {}", rect.height());
+        assert!(
+            rect.height() >= theme::HIT_TARGET,
+            "height {} is under spec/05's 32px floor",
+            rect.height()
+        );
+    }
+
+    /// Every variant's label has to be readable on the fill it actually
+    /// sits on.
+    ///
+    /// This is the test that was missing when chrome's `PRIMARY` went from
+    /// the bright grid amber to a dark brown: `outlined_button`,
+    /// `text_button` and `elevated_button` all used `PRIMARY` as their
+    /// *label* colour — correct under MD3, whose dark schemes make `primary`
+    /// a light tone, and unreadable at 1.3-1.5:1 under ours, which makes it
+    /// a dark one. `outlined_button` was already live in `settings.rs`, so
+    /// this shipped broken for exactly as long as nothing checked it.
+    ///
+    /// Transparent-filled variants are checked against the chrome surface
+    /// they're drawn over, which is what "transparent" resolves to in every
+    /// panel this module is used in.
+    #[test]
+    fn every_variant_label_is_readable_on_its_own_fill() {
+        for (name, label, fill) in [
+            ("filled", theme::ON_PRIMARY, theme::PRIMARY),
+            (
+                "filled_tonal",
+                theme::ON_PRIMARY_CONTAINER,
+                theme::PRIMARY_CONTAINER,
+            ),
+            ("elevated", theme::ON_SURFACE, theme::SURFACE_CONTAINER_HIGH),
+            ("outlined", theme::ON_SURFACE, theme::SURFACE_CONTAINER),
+            ("text", theme::ON_SURFACE, theme::SURFACE_CONTAINER),
+        ] {
+            let ratio = theme::tests::contrast(label, fill);
+            assert!(
+                ratio >= 4.5,
+                "{name} button's label is only {ratio:.2}:1 on its fill"
+            );
+        }
+    }
+
+    /// The consolidation X.39 is actually for: an MD3 button and the stock
+    /// egui control beside it in the same Settings row have to be the same
+    /// height. Stage 2's square-48 target made the MD3 one a head taller.
+    #[test]
+    fn md3_and_stock_buttons_are_the_same_height() {
+        let ctx = ctx();
+        let (mut md3_h, mut stock_h) = (0.0, 0.0);
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                md3_h = filled_button(ui, "Go").rect.height();
+                stock_h = ui.button("Go").rect.height();
+            });
+        });
+        assert_eq!(md3_h, stock_h, "md3 {md3_h} vs stock {stock_h}");
     }
 
     /// Smoke-tests for the constructors `settings.rs` doesn't exercise
