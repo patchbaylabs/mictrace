@@ -115,6 +115,25 @@ pub const FD: Color32 = Color32::from_rgb(214, 138, 232);
 /// letting the history compete with the live level.
 pub const WAVEFORM: Color32 = Color32::from_rgb(92, 170, 158);
 
+/// spec/08 §8.3's `likely_cause` diagnosis badge, for the one cause with no
+/// existing role to alias: `mictrace_core::alerts::LikelyCause::Hardware`.
+/// Chrome-only (the alerts panel row and the Timeline window's alert-marker
+/// tick, `alerts_panel::likely_cause_color`) — never the grid's card tint,
+/// which has its own fixed palette in `alerts_panel::AlertTint::rgb`
+/// (shared with `channel_card::paint_alert_tint`, out of X.39's scope).
+///
+/// `LikelyCause::RfLink` doesn't need a new constant: it aliases [`INFO`]
+/// directly, since "the likely cause is an RF problem" is the same concept
+/// [`INFO`]'s "RF, and only RF" already covers, not a different one that
+/// happens to want a similar hue (the distinction the [`PRIMARY`]/[`ACCENT`]
+/// split exists to protect — see that section's header comment).
+/// `LikelyCause::Hardware` has no such existing concept to fold into, so it
+/// gets its own token instead of reusing [`FD`] (a sparkline's hue, not a
+/// general "something's wrong with the fault-detection pipeline" badge) or
+/// [`DANGER`]/[`WARN`] (both already mean something more specific than "a
+/// diagnosis guessed hardware").
+pub const CAUSE_HARDWARE: Color32 = Color32::from_rgb(150, 110, 220);
+
 // ---------------------------------------------------------------------------
 // Geometry
 // ---------------------------------------------------------------------------
@@ -824,6 +843,7 @@ pub(crate) mod tests {
             ("fd", FD),
             ("accent", ACCENT),
             ("accent_multi", ACCENT_MULTI),
+            ("cause_hardware", CAUSE_HARDWARE),
         ] {
             let ratio = contrast(color, BG_CARD);
             assert!(ratio >= 3.0, "{name} vs card is only {ratio:.2}:1");
@@ -838,6 +858,20 @@ pub(crate) mod tests {
             + (i32::from(ACCENT.g()) - i32::from(WARN.g())).abs()
             + (i32::from(ACCENT.b()) - i32::from(WARN.b())).abs();
         assert!(d >= 60, "accent and warn differ by only {d}");
+    }
+
+    /// [`CAUSE_HARDWARE`]'s own doc comment explains why it isn't just
+    /// [`FD`] reused: an FD sparkline's hue has to mean only "this is an FD
+    /// score" for it to stay findable across a full grid. If the two ever
+    /// drifted close enough to read as the same colour, a Timeline alert
+    /// marker tinted for "likely cause: hardware" sitting next to an FD
+    /// sparkline would undermine exactly that.
+    #[test]
+    fn hardware_cause_badge_is_distinct_from_the_fd_sparkline_hue() {
+        let d = (i32::from(CAUSE_HARDWARE.r()) - i32::from(FD.r())).abs()
+            + (i32::from(CAUSE_HARDWARE.g()) - i32::from(FD.g())).abs()
+            + (i32::from(CAUSE_HARDWARE.b()) - i32::from(FD.b())).abs();
+        assert!(d >= 60, "cause_hardware and fd differ by only {d}");
     }
 
     #[test]
