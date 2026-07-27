@@ -364,18 +364,25 @@ pub const PRIMARY_CONTAINER: Color32 = Color32::from_rgb(0x6B, 0x40, 0x18);
 #[allow(dead_code)]
 pub const ON_PRIMARY_CONTAINER: Color32 = ON_SURFACE;
 
-// The `ERROR*` roles have no call site yet: X.39 stages 1-3 don't touch a
-// screen with a genuinely destructive/error action (that's `network_settings`'s
-// Revoke and `alerts_panel`'s raw-RGB `AlertTint` — both explicitly named
-// in the X.39 plan's stage 4). Kept here now, not deferred, so the role
-// set is complete and every alias/derivation in this section uses the
-// same [`mix`] technique rather than adding it piecemeal later.
-/// Alias of [`DANGER`].
-#[allow(dead_code)]
+// The `ERROR*` roles had no call site through stage 3: X.39 stages 1-3
+// don't touch a screen with a genuinely destructive/error action (that's
+// `network_settings`'s Revoke and `alerts_panel`'s raw-RGB `AlertTint` —
+// both explicitly named in the X.39 plan's stage 4, and now wired up:
+// `md3::danger_button`/`network_settings.rs`, `alerts_panel::alert_tint`).
+// Kept here since stage 1, not deferred, so the role set is complete and
+// every alias/derivation in this section uses the same [`mix`] technique
+// rather than adding it piecemeal later.
+/// Alias of [`DANGER`]. Used directly (not through an `ON_ERROR`-style
+/// filled surface) by [`crate::md3::danger_button`] — an outlined control,
+/// same shape as [`crate::md3::outlined_button`], so its label and outline
+/// are both [`ERROR`] rather than a light label on an [`ERROR`] fill.
 pub const ERROR: Color32 = DANGER;
 /// Label/icon colour on an [`ERROR`]-filled surface — same reasoning as
 /// [`ON_PRIMARY`]: [`DANGER`] fails AA against white text (3.2:1) but
-/// clears it against the darkest neutral (5.0:1).
+/// clears it against the darkest neutral (5.0:1). Still no filled-error
+/// surface anywhere in the app ([`crate::md3::danger_button`] is outlined,
+/// not filled) — kept for the same "complete role set" reason as the rest
+/// of this block.
 #[allow(dead_code)]
 pub const ON_ERROR: Color32 = BG_APP;
 /// Low-emphasis tint of [`ERROR`], same derivation as [`PRIMARY_CONTAINER`].

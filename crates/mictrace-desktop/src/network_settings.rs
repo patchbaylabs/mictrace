@@ -30,6 +30,9 @@ use mictrace_server::net::interfaces::InterfaceInfo;
 use mictrace_server::net::pairing::{PairedClient, PendingPairing};
 use serde::{Deserialize, Serialize};
 
+use crate::md3;
+use crate::theme;
+
 /// One operator action from this screen — applied by `app.rs` against
 /// `MictraceApp::paired_clients` (and, if a session is running, the live
 /// `NetworkServer`) after this frame's rendering finishes.
@@ -131,12 +134,19 @@ fn show_listen_settings(
     ui.label("Listen on");
     if session_running {
         ui.colored_label(
-            egui::Color32::from_rgb(255, 179, 0),
+            theme::WARN,
             "Changes here apply the next time the session is started \
              (Stop, then Start again).",
         );
     }
-    ui.checkbox(&mut listen.all_interfaces, "All interfaces (default)");
+    // Immediate-effect state (it reveals/hides the per-interface list the
+    // instant it's toggled), not a selection reviewed as part of a form --
+    // switch, not checkbox (X.39), same reasoning as `settings.rs`'s Auto/
+    // All rows.
+    ui.add(md3::switch(
+        &mut listen.all_interfaces,
+        "All interfaces (default)",
+    ));
 
     if !listen.all_interfaces {
         if interfaces.is_empty() {
@@ -149,7 +159,10 @@ fn show_listen_settings(
                 } else {
                     format!("{} — {}", iface.name, iface.addr)
                 };
-                if ui.checkbox(&mut checked, label).changed() {
+                // Picking which of a set of interfaces to bind -- a
+                // multi-select reviewed as a group, not an independent
+                // on/off -- checkbox (X.39).
+                if ui.add(md3::checkbox(&mut checked, label)).changed() {
                     if checked {
                         listen.selected.push(iface.addr);
                     } else {
@@ -223,7 +236,7 @@ pub fn show(
                         .heading()
                         .strong(),
                 ));
-                if ui.button("Cancel").clicked() {
+                if md3::outlined_button(ui, "Cancel").clicked() {
                     actions.push(NetworkAction::CancelPending(request.id));
                 }
             });
@@ -258,10 +271,10 @@ pub fn show(
                         // `mictrace_server::net::pairing::Permissions`'s doc
                         // comment for why it isn't even a stored bit.
                         let mut listen = true;
-                        ui.add_enabled(false, egui::Checkbox::new(&mut listen, "listen"));
+                        ui.add_enabled(false, md3::checkbox(&mut listen, "listen"));
 
                         let mut mark = client.permissions.mark;
-                        if ui.checkbox(&mut mark, "mark").changed() {
+                        if ui.add(md3::checkbox(&mut mark, "mark")).changed() {
                             actions.push(NetworkAction::SetPermissions {
                                 fingerprint_hex: client.fingerprint_hex.clone(),
                                 mark,
@@ -269,7 +282,7 @@ pub fn show(
                             });
                         }
                         let mut edit = client.permissions.edit;
-                        if ui.checkbox(&mut edit, "edit").changed() {
+                        if ui.add(md3::checkbox(&mut edit, "edit")).changed() {
                             actions.push(NetworkAction::SetPermissions {
                                 fingerprint_hex: client.fingerprint_hex.clone(),
                                 mark: client.permissions.mark,
@@ -277,7 +290,11 @@ pub fn show(
                             });
                         }
                     });
-                    if ui.button("Revoke").clicked() {
+                    // The destructive action this screen is named for in
+                    // the X.39 plan -- danger-outlined, not filled (several
+                    // rows each carry one, so none of them is "the one
+                    // recommended action" a Filled button marks).
+                    if md3::danger_button(ui, "Revoke").clicked() {
                         actions.push(NetworkAction::Revoke(client.fingerprint_hex.clone()));
                     }
                     ui.end_row();
