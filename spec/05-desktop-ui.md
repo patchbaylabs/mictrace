@@ -24,6 +24,18 @@ Diagnostics            (xruns, tick load, client list, log ring, mDNS announce s
 Connect                (mDNS browse + manual host:port, client-mode connect — 03 §3.1, M4.4)
 ```
 
+Reached from the menu bar's **Show** menu (Patch Editor, Actors, Groups, then Notebook
+below a separator — the show's own content; the first three are server-mode only,
+disabled rather than hidden in client mode) and **Window** menu (Connect, Diagnostics —
+session/system surfaces, never mode-gated): macOS gets a native (`muda`) menu bar,
+other platforms an in-window egui fallback carrying the same items. Settings is the one
+exception — it stays a toolbar control (the ⚙ cog, beside Alerts) rather than a menu
+item, since device swaps and alert-threshold tweaks happen mid-show as often as the
+transport controls next to it, unlike the other six. macOS additionally carries
+**Settings… (⌘,)** in the app menu, the platform-conventional home for it — an *open*,
+not a toggle, unlike the Show/Window items; the cog and the window's close button are
+what close it. Other platforms have no app menu to put it in and get the cog only.
+
 ## 5.2 Channel Grid
 
 The heart of the app and the launch view: a responsive grid of **channel cards**,
@@ -319,8 +331,7 @@ listen-through + rights affirmation to include audio) — see
 
 The show's cast, in one place — **server mode only** (like Groups and the patch
 editor: the library is project state a client holds no copy of). Reachable from the
-toolbar's **Actors** button, the native Window menu (⌘⇧A), and a card's context menu
-→ "Edit actor…".
+**Show** menu (⌘⇧A) and a card's context menu → "Edit actor…".
 
 - A **"+ Add new actor"** button at the top of the window; each row carries a
   headshot thumbnail (initials placeholder until one is uploaded) beside **Name**,

@@ -86,6 +86,25 @@ pub(crate) fn variant_button(
     outline: Option<(f32, Color32)>,
     label_color: Color32,
 ) -> egui::Response {
+    variant_button_sized(ui, label, fill, outline, label_color, MIN_TOUCH_TARGET)
+}
+
+/// [`variant_button`] with the touch-target floor exposed instead of fixed
+/// at [`MIN_TOUCH_TARGET`]. `variant_button` itself is just this called with
+/// that constant — every one of MD3's five emphasis levels and the app.rs
+/// toolbar toggles (Start/Stop, Solo, Mic check, Alerts) want the MD3 floor,
+/// but the toolbar's ⚙ Settings button (app.rs) carries a single glyph, not
+/// a label, and wants the 28px-square footprint its neighbouring density
+/// steppers use instead — same scoped-`Style` mechanism either way, so this
+/// stays a size parameter rather than a second copy of the function body.
+pub(crate) fn variant_button_sized(
+    ui: &mut egui::Ui,
+    label: impl Into<String>,
+    fill: [Color32; 3],
+    outline: Option<(f32, Color32)>,
+    label_color: Color32,
+    min_size: Vec2,
+) -> egui::Response {
     let label = label.into();
     ui.scope(|ui| {
         let stroke = outline.map_or(Stroke::NONE, |(w, c)| Stroke::new(w, c));
@@ -104,7 +123,7 @@ pub(crate) fn variant_button(
         ui.add(
             egui::Button::new(RichText::new(label).color(label_color))
                 .corner_radius(theme::SHAPE_BUTTON)
-                .min_size(MIN_TOUCH_TARGET),
+                .min_size(min_size),
         )
     })
     .inner
@@ -475,7 +494,12 @@ mod tests {
     /// The stroke/fill trap this module's header comment walks through:
     /// an MD3 outlined button's footprint must not move when the pointer
     /// enters it. Modelled directly on `app.rs`'s
-    /// `connect_button_footprint_does_not_move_on_hover` (X.38).
+    /// `solo_button_footprint_does_not_move_on_hover` (X.38) — the toolbar's
+    /// original footprint-jitter regression test, `connect_button_footprint
+    /// _does_not_move_on_hover`, was deleted along with `connect_button`
+    /// itself when Connect moved from a toolbar button to a menu item
+    /// (TODO X.46); Solo's test covers the identical `md3::variant_button`
+    /// path and was never removed.
     #[test]
     fn outlined_button_footprint_does_not_move_on_hover() {
         fn measure(hover: bool) -> (f32, bool) {
