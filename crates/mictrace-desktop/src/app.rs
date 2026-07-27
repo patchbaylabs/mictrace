@@ -721,7 +721,7 @@ fn paint_actor_thumbnail(
             );
         }
         None => {
-            painter.rect_filled(rect, 4.0, egui::Color32::from_gray(48));
+            painter.rect_filled(rect, 4.0, theme::ACTOR_THUMB_PLACEHOLDER_BG);
             painter.text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
@@ -729,8 +729,8 @@ fn paint_actor_thumbnail(
                 // an actor, not a channel — so an unnamed row shows "?"
                 // rather than borrowing some other identity.
                 card_photo::initials_for(Some(actor.name.as_str()), "?"),
-                egui::FontId::proportional(24.0),
-                egui::Color32::from_gray(190),
+                theme::text(24.0),
+                theme::ACTOR_THUMB_PLACEHOLDER_TEXT,
             );
         }
     }
@@ -1285,7 +1285,7 @@ fn draw_occupancy_sparkline(ui: &mut egui::Ui, history: &[f32]) {
         .collect();
     painter.add(egui::Shape::line(
         points,
-        egui::Stroke::new(1.5, egui::Color32::from_rgb(90, 170, 250)),
+        egui::Stroke::new(1.5, theme::OCCUPANCY_SPARKLINE),
     ));
 }
 
@@ -2706,7 +2706,7 @@ fn paint_rf_lane(
     rf_history: &[TelemetrySample],
     window_secs: u64,
 ) {
-    painter.rect_filled(rect, 2.0, egui::Color32::from_gray(18));
+    painter.rect_filled(rect, 2.0, theme::TIMELINE_SUBLANE_BG);
     let now = Instant::now();
     let window = Duration::from_secs(window_secs.max(1));
     let visible = rf_samples_in_window(rf_history, now, window);
@@ -2721,13 +2721,7 @@ fn paint_rf_lane(
         for sample in visible {
             if let Some(quality) = sample.quality {
                 let x = x_for(sample.at);
-                let t = (f32::from(quality) / 5.0).clamp(0.0, 1.0);
-                let color = egui::Color32::from_rgba_unmultiplied(
-                    (30.0 + t * 40.0) as u8,
-                    (30.0 + t * 150.0) as u8,
-                    (30.0 + t * 40.0) as u8,
-                    150,
-                );
+                let color = theme::rf_quality_color(quality);
                 painter.line_segment(
                     [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
                     egui::Stroke::new(2.0, color),
@@ -2742,14 +2736,14 @@ fn paint_rf_lane(
         for segment in rf_line_segments(visible, |s| s.rf_a_dbm, x_for, dbm_to_y) {
             painter.add(egui::Shape::line(
                 segment,
-                egui::Stroke::new(1.5, egui::Color32::from_rgb(120, 200, 255)),
+                egui::Stroke::new(1.5, theme::RF_TRACE_A),
             ));
         }
         // B drawn dimmer, same hue as A (design note: "B same hue dimmer").
         for segment in rf_line_segments(visible, |s| s.rf_b_dbm, x_for, dbm_to_y) {
             painter.add(egui::Shape::line(
                 segment,
-                egui::Stroke::new(1.5, egui::Color32::from_rgb(70, 110, 150)),
+                egui::Stroke::new(1.5, theme::RF_TRACE_B),
             ));
         }
     }
@@ -2757,8 +2751,8 @@ fn paint_rf_lane(
         egui::pos2(rect.left() + 3.0, rect.top() + 2.0),
         egui::Align2::LEFT_TOP,
         "RF A/B (dBm) -120..-20",
-        egui::FontId::monospace(9.0),
-        egui::Color32::from_gray(150),
+        theme::mono(9.0),
+        theme::TIMELINE_LANE_LABEL,
     );
 }
 
@@ -8269,8 +8263,8 @@ impl MictraceApp {
         // both drive the same `TogglePlay` command and only one direction
         // does anything from the current state.
         let advancing = !transport_vm.in_replay || transport_vm.playing;
-        let amber = egui::Color32::from_rgb(255, 179, 0);
-        let live_green = egui::Color32::from_rgb(46, 200, 87);
+        let amber = theme::AMBER_ADVISORY;
+        let live_green = theme::LIVE_GREEN;
         let readout_color = if transport_vm.in_replay {
             amber
         } else {
@@ -8738,7 +8732,7 @@ impl MictraceApp {
                                             );
                                             if !replayable {
                                                 ui.colored_label(
-                                                    egui::Color32::from_rgb(220, 80, 80),
+                                                    theme::TIMELINE_STALE_SELECTION_WARNING,
                                                     "Selection has aged out of the replay \
                                                      window — creating a mark now would embed \
                                                      no audio.",
@@ -8827,14 +8821,14 @@ impl MictraceApp {
                             egui::Sense::click_and_drag(),
                         );
                         let painter = ui.painter();
-                        painter.rect_filled(rect, 2.0, egui::Color32::from_gray(20));
+                        painter.rect_filled(rect, 2.0, theme::TIMELINE_LEVEL_LANE_BG);
                         let width_px = rect.width().round().max(1.0) as usize;
                         let mut amps = Vec::new();
                         scrub_window_amplitudes(&columns, width_px, &mut amps);
                         let mid_y = rect.center().y;
                         let half_h = rect.height() / 2.0 - 1.0;
                         let stroke =
-                            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(120, 200, 140));
+                            egui::Stroke::new(1.0_f32, theme::TIMELINE_WAVEFORM_TRACE);
                         for (i, &(lo, hi)) in amps.iter().enumerate() {
                             let x = rect.left() + i as f32 + 0.5;
                             let y_lo = mid_y - lo.clamp(-1.0, 1.0) * half_h;
@@ -8847,7 +8841,7 @@ impl MictraceApp {
                                 egui::pos2(rect.left(), mid_y),
                                 egui::pos2(rect.right(), mid_y),
                             ],
-                            egui::Stroke::new(1.0_f32, egui::Color32::from_gray(60)),
+                            egui::Stroke::new(1.0_f32, theme::TIMELINE_MIDLINE),
                         );
 
                         // Playhead: where the shared replay cursor (or LIVE,
@@ -8861,7 +8855,7 @@ impl MictraceApp {
                                 egui::pos2(cursor_x, rect.top()),
                                 egui::pos2(cursor_x, rect.bottom()),
                             ],
-                            egui::Stroke::new(2.0_f32, egui::Color32::WHITE),
+                            egui::Stroke::new(2.0_f32, theme::TIMELINE_ON_DARK),
                         );
 
                         // Alert/marked-event marker pins (spec/05 §5.3:
@@ -8889,7 +8883,7 @@ impl MictraceApp {
                             "alert-marker-server",
                         );
                         let fault_marker_stroke =
-                            egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(90, 180, 255));
+                            egui::Stroke::new(2.0_f32, theme::TIMELINE_FAULT_MARKER);
                         for &at in &fault_marks {
                             let x = rect.left()
                                 + marker_fraction(at, live_edge, sample_rate, window_secs)
@@ -8976,7 +8970,10 @@ impl MictraceApp {
                                     egui::pos2(x1, rect.bottom()),
                                 ),
                                 0.0,
-                                egui::Color32::from_rgba_unmultiplied(120, 170, 255, 60),
+                                theme::with_alpha(
+                                    theme::TIMELINE_SELECTION_RGB,
+                                    theme::TIMELINE_SELECTION_DRAG_ALPHA,
+                                ),
                             );
                         }
                         if let Some(selection) = &state.selection {
@@ -8994,7 +8991,10 @@ impl MictraceApp {
                                     egui::pos2(rect.left() + f1 * rect.width(), rect.bottom()),
                                 ),
                                 0.0,
-                                egui::Color32::from_rgba_unmultiplied(120, 170, 255, 35),
+                                theme::with_alpha(
+                                    theme::TIMELINE_SELECTION_RGB,
+                                    theme::TIMELINE_SELECTION_COMMITTED_ALPHA,
+                                ),
                             );
                         }
 
@@ -9016,7 +9016,7 @@ impl MictraceApp {
                                         egui::pos2(cross_x, rect.top()),
                                         egui::pos2(cross_x, rect.bottom()),
                                     ],
-                                    egui::Stroke::new(1.0_f32, egui::Color32::from_gray(160)),
+                                    egui::Stroke::new(1.0_f32, theme::TIMELINE_CROSSHAIR_LINE),
                                 );
                                 let readout = crosshair_at(
                                     fraction,
@@ -9046,14 +9046,14 @@ impl MictraceApp {
                                         egui::vec2(label_width, 14.0),
                                     ),
                                     2.0,
-                                    egui::Color32::from_black_alpha(200),
+                                    theme::TIMELINE_CROSSHAIR_LABEL_BG,
                                 );
                                 painter.text(
                                     label_pos + egui::vec2(3.0, 1.0),
                                     egui::Align2::LEFT_TOP,
                                     label,
-                                    egui::FontId::monospace(10.0),
-                                    egui::Color32::WHITE,
+                                    theme::mono(10.0),
+                                    theme::TIMELINE_ON_DARK,
                                 );
                             }
                         }
@@ -9077,14 +9077,14 @@ impl MictraceApp {
                             egui::Sense::hover(),
                         );
                         let painter = ui.painter();
-                        painter.rect_filled(fd_rect, 2.0, egui::Color32::from_gray(18));
+                        painter.rect_filled(fd_rect, 2.0, theme::TIMELINE_SUBLANE_BG);
                         // `fd_points` was already snapshotted above (before
                         // the level lane's crosshair, which reads it too).
                         let fd_width_px = fd_rect.width().round().max(1.0) as usize;
                         fd_amplitudes(&fd_points, fd_width_px, &mut fd_amps);
                         let fd_count = fd_amps.len().max(1) as f32;
                         let fd_stroke =
-                            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(255, 179, 0));
+                            egui::Stroke::new(1.0_f32, theme::AMBER_ADVISORY);
                         for (i, &amp) in fd_amps.iter().enumerate() {
                             let height = (amp / 100.0).clamp(0.0, 1.0) * fd_rect.height();
                             if height <= 0.0 {
@@ -9107,28 +9107,28 @@ impl MictraceApp {
                                 egui::pos2(fd_rect.left(), threshold_y),
                                 egui::pos2(fd_rect.right(), threshold_y),
                             ],
-                            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(255, 179, 0)),
+                            egui::Stroke::new(1.0_f32, theme::AMBER_ADVISORY),
                         );
                         painter.text(
                             egui::pos2(fd_rect.left() + 3.0, fd_rect.top() + 2.0),
                             egui::Align2::LEFT_TOP,
                             "100",
-                            egui::FontId::monospace(9.0),
-                            egui::Color32::from_gray(150),
+                            theme::mono(9.0),
+                            theme::TIMELINE_LANE_LABEL,
                         );
                         painter.text(
                             egui::pos2(fd_rect.left() + 3.0, fd_rect.bottom() - 2.0),
                             egui::Align2::LEFT_BOTTOM,
                             "0",
-                            egui::FontId::monospace(9.0),
-                            egui::Color32::from_gray(150),
+                            theme::mono(9.0),
+                            theme::TIMELINE_LANE_LABEL,
                         );
                         painter.text(
                             egui::pos2(fd_rect.right() - 3.0, threshold_y),
                             egui::Align2::RIGHT_BOTTOM,
                             format!("FD threshold {fd_threshold}"),
-                            egui::FontId::monospace(9.0),
-                            egui::Color32::from_rgb(255, 179, 0),
+                            theme::mono(9.0),
+                            theme::AMBER_ADVISORY,
                         );
                         if let (Some(start), Some(current)) =
                             (state.drag_start_frac, state.drag_current_frac)
@@ -9141,7 +9141,10 @@ impl MictraceApp {
                                     egui::pos2(x1, fd_rect.bottom()),
                                 ),
                                 0.0,
-                                egui::Color32::from_rgba_unmultiplied(120, 170, 255, 60),
+                                theme::with_alpha(
+                                    theme::TIMELINE_SELECTION_RGB,
+                                    theme::TIMELINE_SELECTION_DRAG_ALPHA,
+                                ),
                             );
                         }
                         if let Some(selection) = &state.selection {
@@ -9165,7 +9168,10 @@ impl MictraceApp {
                                     ),
                                 ),
                                 0.0,
-                                egui::Color32::from_rgba_unmultiplied(120, 170, 255, 35),
+                                theme::with_alpha(
+                                    theme::TIMELINE_SELECTION_RGB,
+                                    theme::TIMELINE_SELECTION_COMMITTED_ALPHA,
+                                ),
                             );
                         }
 
@@ -9354,8 +9360,8 @@ impl MictraceApp {
         );
         let cursor_fraction = transport_vm.cursor_fraction;
         let advancing = !transport_vm.in_replay || transport_vm.playing;
-        let amber = egui::Color32::from_rgb(255, 179, 0);
-        let live_green = egui::Color32::from_rgb(46, 200, 87);
+        let amber = theme::AMBER_ADVISORY;
+        let live_green = theme::LIVE_GREEN;
         let readout_color = if transport_vm.in_replay {
             amber
         } else {
@@ -9623,13 +9629,13 @@ impl MictraceApp {
                         egui::Sense::click_and_drag(),
                     );
                     let painter = ui.painter();
-                    painter.rect_filled(rect, 2.0, egui::Color32::from_gray(20));
+                    painter.rect_filled(rect, 2.0, theme::TIMELINE_LEVEL_LANE_BG);
                     let width_px = rect.width().round().max(1.0) as usize;
                     let mut amps = Vec::new();
                     scrub_window_amplitudes(&columns, width_px, &mut amps);
                     let mid_y = rect.center().y;
                     let half_h = rect.height() / 2.0 - 1.0;
-                    let stroke = egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(120, 200, 140));
+                    let stroke = egui::Stroke::new(1.0_f32, theme::TIMELINE_WAVEFORM_TRACE);
                     for (i, &(lo, hi)) in amps.iter().enumerate() {
                         let x = rect.left() + i as f32 + 0.5;
                         let y_lo = mid_y - lo.clamp(-1.0, 1.0) * half_h;
@@ -9641,7 +9647,7 @@ impl MictraceApp {
                             egui::pos2(rect.left(), mid_y),
                             egui::pos2(rect.right(), mid_y),
                         ],
-                        egui::Stroke::new(1.0_f32, egui::Color32::from_gray(60)),
+                        egui::Stroke::new(1.0_f32, theme::TIMELINE_MIDLINE),
                     );
 
                     let cursor_x = rect.left() + cursor_fraction.clamp(0.0, 1.0) * rect.width();
@@ -9650,7 +9656,7 @@ impl MictraceApp {
                             egui::pos2(cursor_x, rect.top()),
                             egui::pos2(cursor_x, rect.bottom()),
                         ],
-                        egui::Stroke::new(2.0_f32, egui::Color32::WHITE),
+                        egui::Stroke::new(2.0_f32, theme::TIMELINE_ON_DARK),
                     );
 
                     let marker_len = 8.0_f32;
@@ -9666,7 +9672,7 @@ impl MictraceApp {
                         "alert-marker-client",
                     );
                     let fault_marker_stroke =
-                        egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(90, 180, 255));
+                        egui::Stroke::new(2.0_f32, theme::TIMELINE_FAULT_MARKER);
                     for &at in &fault_marks {
                         let x = rect.left()
                             + marker_fraction(at, live_edge, sample_rate, window_secs)
@@ -9731,7 +9737,10 @@ impl MictraceApp {
                                 egui::pos2(x1, rect.bottom()),
                             ),
                             0.0,
-                            egui::Color32::from_rgba_unmultiplied(120, 170, 255, 60),
+                            theme::with_alpha(
+                                theme::TIMELINE_SELECTION_RGB,
+                                theme::TIMELINE_SELECTION_DRAG_ALPHA,
+                            ),
                         );
                     }
                     if let Some(selection) = &state.selection {
@@ -9745,7 +9754,10 @@ impl MictraceApp {
                                 egui::pos2(rect.left() + f1 * rect.width(), rect.bottom()),
                             ),
                             0.0,
-                            egui::Color32::from_rgba_unmultiplied(120, 170, 255, 35),
+                            theme::with_alpha(
+                                theme::TIMELINE_SELECTION_RGB,
+                                theme::TIMELINE_SELECTION_COMMITTED_ALPHA,
+                            ),
                         );
                     }
 
@@ -9758,7 +9770,7 @@ impl MictraceApp {
                                     egui::pos2(cross_x, rect.top()),
                                     egui::pos2(cross_x, rect.bottom()),
                                 ],
-                                egui::Stroke::new(1.0_f32, egui::Color32::from_gray(160)),
+                                egui::Stroke::new(1.0_f32, theme::TIMELINE_CROSSHAIR_LINE),
                             );
                             let crosshair = crosshair_at(
                                 fraction,
@@ -9783,14 +9795,14 @@ impl MictraceApp {
                             painter.rect_filled(
                                 egui::Rect::from_min_size(label_pos, egui::vec2(label_width, 14.0)),
                                 2.0,
-                                egui::Color32::from_black_alpha(200),
+                                theme::TIMELINE_CROSSHAIR_LABEL_BG,
                             );
                             painter.text(
                                 label_pos + egui::vec2(3.0, 1.0),
                                 egui::Align2::LEFT_TOP,
                                 label,
-                                egui::FontId::monospace(10.0),
-                                egui::Color32::WHITE,
+                                theme::mono(10.0),
+                                theme::TIMELINE_ON_DARK,
                             );
                         }
                     }
@@ -9806,12 +9818,11 @@ impl MictraceApp {
                         egui::Sense::hover(),
                     );
                     let painter = ui.painter();
-                    painter.rect_filled(fd_rect, 2.0, egui::Color32::from_gray(18));
+                    painter.rect_filled(fd_rect, 2.0, theme::TIMELINE_SUBLANE_BG);
                     let fd_width_px = fd_rect.width().round().max(1.0) as usize;
                     fd_amplitudes(&fd_points, fd_width_px, &mut fd_amps);
                     let fd_count = fd_amps.len().max(1) as f32;
-                    let fd_stroke =
-                        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(255, 179, 0));
+                    let fd_stroke = egui::Stroke::new(1.0_f32, theme::AMBER_ADVISORY);
                     for (i, &amp) in fd_amps.iter().enumerate() {
                         let height = (amp / 100.0).clamp(0.0, 1.0) * fd_rect.height();
                         if height <= 0.0 {
@@ -9830,15 +9841,15 @@ impl MictraceApp {
                         egui::pos2(fd_rect.left() + 3.0, fd_rect.top() + 2.0),
                         egui::Align2::LEFT_TOP,
                         "100",
-                        egui::FontId::monospace(9.0),
-                        egui::Color32::from_gray(150),
+                        theme::mono(9.0),
+                        theme::TIMELINE_LANE_LABEL,
                     );
                     painter.text(
                         egui::pos2(fd_rect.left() + 3.0, fd_rect.bottom() - 2.0),
                         egui::Align2::LEFT_BOTTOM,
                         "0",
-                        egui::FontId::monospace(9.0),
-                        egui::Color32::from_gray(150),
+                        theme::mono(9.0),
+                        theme::TIMELINE_LANE_LABEL,
                     );
                     if let (Some(start), Some(current)) =
                         (state.drag_start_frac, state.drag_current_frac)
@@ -9851,7 +9862,10 @@ impl MictraceApp {
                                 egui::pos2(x1, fd_rect.bottom()),
                             ),
                             0.0,
-                            egui::Color32::from_rgba_unmultiplied(120, 170, 255, 60),
+                            theme::with_alpha(
+                                theme::TIMELINE_SELECTION_RGB,
+                                theme::TIMELINE_SELECTION_DRAG_ALPHA,
+                            ),
                         );
                     }
                     if let Some(selection) = &state.selection {
@@ -9865,7 +9879,10 @@ impl MictraceApp {
                                 egui::pos2(fd_rect.left() + f1 * fd_rect.width(), fd_rect.bottom()),
                             ),
                             0.0,
-                            egui::Color32::from_rgba_unmultiplied(120, 170, 255, 35),
+                            theme::with_alpha(
+                                theme::TIMELINE_SELECTION_RGB,
+                                theme::TIMELINE_SELECTION_COMMITTED_ALPHA,
+                            ),
                         );
                     }
 
@@ -9939,7 +9956,7 @@ fn paint_big_ltc(
         }
         ui.add_space(12.0);
         ui.colored_label(
-            egui::Color32::GRAY,
+            theme::LTC_FPS_LABEL,
             format!(
                 "{} fps{}",
                 vm.fps_label,
@@ -9948,16 +9965,13 @@ fn paint_big_ltc(
         );
         match &vm.state {
             LtcReadoutState::NoSignal => {
-                ui.colored_label(egui::Color32::from_rgb(120, 120, 120), "NO LTC SIGNAL");
+                ui.colored_label(theme::LTC_NO_SIGNAL_LABEL, "NO LTC SIGNAL");
             }
             LtcReadoutState::Locked => {
-                ui.colored_label(egui::Color32::from_rgb(46, 200, 87), "LOCK");
+                ui.colored_label(theme::LIVE_GREEN, "LOCK");
             }
             LtcReadoutState::Freewheel { age_label } => {
-                ui.colored_label(
-                    egui::Color32::from_rgb(255, 179, 0),
-                    format!("FREE {age_label}"),
-                );
+                ui.colored_label(theme::AMBER_ADVISORY, format!("FREE {age_label}"));
             }
         }
     });
@@ -9966,18 +9980,11 @@ fn paint_big_ltc(
     // just a dimmer on-color (and a dimmer off-color, so unlit segments
     // don't suddenly read brighter than the lit ones).
     let (on_color, off_color) = match &vm.state {
-        LtcReadoutState::NoSignal => (
-            egui::Color32::from_rgb(60, 60, 60),
-            egui::Color32::from_rgb(18, 18, 18),
-        ),
-        LtcReadoutState::Locked => (
-            egui::Color32::from_rgb(255, 140, 0),
-            egui::Color32::from_rgb(40, 26, 10),
-        ),
-        LtcReadoutState::Freewheel { .. } => (
-            egui::Color32::from_rgb(140, 90, 20),
-            egui::Color32::from_rgb(30, 22, 10),
-        ),
+        LtcReadoutState::NoSignal => (theme::LTC_SEG_NO_SIGNAL_ON, theme::LTC_SEG_NO_SIGNAL_OFF),
+        LtcReadoutState::Locked => (theme::LTC_SEG_LOCKED_ON, theme::LTC_SEG_LOCKED_OFF),
+        LtcReadoutState::Freewheel { .. } => {
+            (theme::LTC_SEG_FREEWHEEL_ON, theme::LTC_SEG_FREEWHEEL_OFF)
+        }
     };
 
     let rect = ui.available_rect_before_wrap();
@@ -10679,10 +10686,10 @@ impl MictraceApp {
                 });
             });
             if let Some(err) = &self.audio_error {
-                ui.colored_label(egui::Color32::RED, err);
+                ui.colored_label(theme::FATAL_ERROR, err);
             }
             if let Some(err) = &self.show_file_error {
-                ui.colored_label(egui::Color32::RED, err);
+                ui.colored_label(theme::FATAL_ERROR, err);
             }
             // M2.8's low-memory guard: advisory, so it's a warning banner
             // here (not routed through `audio_error`, which is red/fatal)
@@ -10690,7 +10697,7 @@ impl MictraceApp {
             // breakdown lives in Diagnostics.
             if self.audio.as_ref().is_some_and(|a| a.replay_low_memory) {
                 ui.colored_label(
-                    egui::Color32::from_rgb(255, 179, 0),
+                    theme::AMBER_ADVISORY,
                     "⚠ Replay RAM need exceeds available system RAM — some channels may lose \
                      replay (see Diagnostics)",
                 );
@@ -10712,16 +10719,13 @@ impl MictraceApp {
                             mictrace_server::net::client_session::ClientSessionState::Reconnecting {
                                 ..
                             },
-                        ) => egui::Color32::from_rgb(255, 179, 0),
-                        _ => egui::Color32::RED,
+                        ) => theme::AMBER_ADVISORY,
+                        _ => theme::FATAL_ERROR,
                     },
                     crate::connect_window::status_line(state.as_ref()),
                 );
                 if let Some(err) = &self.client_output_error {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(255, 179, 0),
-                        format!("⚠ no audio output: {err}"),
-                    );
+                    ui.colored_label(theme::AMBER_ADVISORY, format!("⚠ no audio output: {err}"));
                 }
                 // "You were denied" toast (spec/03 §3.6, TODO M4.9's design
                 // decision: non-modal, auto-expiring, ~5 s) — observed every
@@ -11404,7 +11408,7 @@ impl MictraceApp {
                     ctx.request_repaint_after(Duration::from_millis(66));
 
                     egui::CentralPanel::default()
-                        .frame(egui::Frame::NONE.fill(egui::Color32::BLACK))
+                        .frame(egui::Frame::NONE.fill(theme::LTC_WINDOW_BG))
                         .show(ui, |ui| {
                             paint_big_ltc(
                                 ui,
@@ -11715,7 +11719,7 @@ impl MictraceApp {
                                 );
                                 if vm.desynced {
                                     ui.colored_label(
-                                        egui::Color32::from_rgb(255, 179, 0),
+                                        theme::AMBER_ADVISORY,
                                         "⚠ state desynced from the server — reconnecting for a \
                                          fresh snapshot",
                                     );
@@ -11726,7 +11730,7 @@ impl MictraceApp {
                                     }
                                     (false, Some(err)) => {
                                         ui.colored_label(
-                                            egui::Color32::from_rgb(255, 179, 0),
+                                            theme::AMBER_ADVISORY,
                                             format!("Audio output: failed — {err}"),
                                         );
                                     }
@@ -11861,7 +11865,7 @@ impl MictraceApp {
                                 }
                                 if stats.drift_correcting {
                                     ui.colored_label(
-                                        egui::Color32::from_rgb(255, 179, 0),
+                                        theme::AMBER_ADVISORY,
                                         "⟳ correcting now — input backlog is being \
                                          walked back down to nominal",
                                     );
@@ -11872,7 +11876,7 @@ impl MictraceApp {
                                 ));
                                 if stats.replay_low_memory {
                                     ui.colored_label(
-                                        egui::Color32::from_rgb(255, 179, 0),
+                                        theme::AMBER_ADVISORY,
                                         "⚠ Replay RAM need exceeded available system RAM at \
                                          startup — some channels may have lost replay",
                                     );
@@ -11908,7 +11912,7 @@ impl MictraceApp {
                             }
                             Some(mictrace_server::net::mdns::MdnsStatus::Failed(err)) => {
                                 ui.colored_label(
-                                    egui::Color32::from_rgb(255, 179, 0),
+                                    theme::AMBER_ADVISORY,
                                     format!(
                                         "mDNS announce failed: {err} (manual host:port entry still \
                                          works)"
@@ -11970,7 +11974,7 @@ impl MictraceApp {
                             ));
                         }
                         if let Some(err) = &latency_error {
-                            ui.colored_label(egui::Color32::RED, err);
+                            ui.colored_label(theme::FATAL_ERROR, err);
                         }
                         ui.separator();
 

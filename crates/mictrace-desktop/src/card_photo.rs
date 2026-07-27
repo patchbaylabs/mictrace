@@ -57,6 +57,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::theme;
+
 /// Settings→Appearance (spec/05 §5.9): "card photo style (thumbnail /
 /// full-bleed) + global photo opacity, grid zoom default" — everything but
 /// the zoom-default knob (see this module's doc comment for why that's
@@ -389,7 +391,7 @@ fn paint_initials_placeholder(
     painter.rect_filled(
         rect,
         4.0,
-        egui::Color32::from_rgba_unmultiplied(60, 64, 70, alpha),
+        theme::with_alpha(theme::PHOTO_PLACEHOLDER_BG, alpha),
     );
     painter.text(
         rect.center(),
@@ -398,8 +400,8 @@ fn paint_initials_placeholder(
         // Sized to stay a *watermark*. At 0.28 of a large card this was
         // set bigger than the actor's own name, so the fallback for "no
         // headshot yet" outshouted the identity it was standing in for.
-        egui::FontId::proportional((rect.height() * 0.21).max(9.0)),
-        egui::Color32::from_rgba_unmultiplied(220, 222, 226, alpha),
+        theme::text((rect.height() * 0.21).max(9.0)),
+        theme::with_alpha(theme::PHOTO_PLACEHOLDER_TEXT, alpha),
     );
 }
 

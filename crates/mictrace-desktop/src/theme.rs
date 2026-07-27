@@ -680,6 +680,198 @@ pub const STATE_DISABLED_CONTENT: f32 = 0.38;
 pub const STATE_DISABLED_CONTAINER: f32 = 0.12;
 
 // ---------------------------------------------------------------------------
+// Diagnostic & legacy chrome — literals centralized from their call sites
+// ---------------------------------------------------------------------------
+//
+// Everything below this line was, until this pass, an `egui::Color32`
+// literal sitting inline at its point of use — the exact disease this
+// module's header comment describes ("the same amber appeared as
+// `(255, 179, 0)` in six places"). It still does, just not inline anymore:
+// these screens (the Timeline scrub windows, the Big LTC clock, Diagnostics'
+// warning banners, a handful of one-off placeholders) predate the grid/MD3
+// palette above and were never brought onto it. Deliberately **not** folded
+// into [`ACCENT`]/[`OK`]/[`WARN`]/etc. here — these are a visually distinct,
+// more oscilloscope-like register (near-black lane backgrounds, saturated
+// trace colours) than either the grid or MD3 chrome, and equalizing the
+// palettes is a real design decision for whoever next touches these screens,
+// not a side effect of just giving the values names. So this section is
+// pure centralization: same pixels, one place to find them.
+
+/// Generic "this fixed hue, at a caller-supplied opacity" helper — several
+/// of the constants below pair a fixed RGB with a per-call alpha (a photo
+/// overlay's opacity setting, a selection band's drag-vs-committed state),
+/// which needs `r()`/`g()`/`b()` pulled back out of a `Color32` rather than
+/// keeping a second, alpha-less literal in sync with it by hand.
+pub fn with_alpha(color: Color32, alpha: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
+}
+
+// --- Card / list placeholders -----------------------------------------
+
+/// `card_photo.rs`'s per-card initials placeholder panel (shown wherever
+/// there's no headshot texture yet) — paired with [`with_alpha`] since it
+/// fades with the same photo-opacity setting a real headshot would.
+pub const PHOTO_PLACEHOLDER_BG: Color32 = Color32::from_rgb(60, 64, 70);
+/// The initials text painted over [`PHOTO_PLACEHOLDER_BG`].
+pub const PHOTO_PLACEHOLDER_TEXT: Color32 = Color32::from_rgb(220, 222, 226);
+/// `app.rs`'s Actor Library row thumbnail — a smaller, separate placeholder
+/// tile from the card grid's own ([`PHOTO_PLACEHOLDER_BG`]), not unified
+/// with it here for the same "centralize, don't redesign" reason as the
+/// rest of this section.
+pub const ACTOR_THUMB_PLACEHOLDER_BG: Color32 = Color32::from_gray(48);
+/// The initials text painted over [`ACTOR_THUMB_PLACEHOLDER_BG`].
+pub const ACTOR_THUMB_PLACEHOLDER_TEXT: Color32 = Color32::from_gray(190);
+
+/// `channel_card.rs`'s dark halo behind the mic-check pip, so the pip
+/// itself survives landing on a bright patch of headshot.
+pub const MIC_CHECK_PIP_HALO: Color32 = Color32::from_black_alpha(140);
+
+/// `groups_panel.rs`'s ring around the currently-selected swatch in the
+/// group colour picker — white reads against any swatch hue, unlike a
+/// single fixed accent that would vanish against a similarly-hued swatch.
+pub const SWATCH_SELECTED_RING: Color32 = Color32::WHITE;
+
+/// Diagnostics' input-ring-occupancy sparkline trace.
+pub const OCCUPANCY_SPARKLINE: Color32 = Color32::from_rgb(90, 170, 250);
+
+// --- Alert card tints (`alerts_panel::AlertTint`) -----------------------
+//
+// spec/05 §5.2: "peak = red flash, FD = amber, silence = blue-grey" — the
+// whole-card tint, a different palette from the grid's own semantic
+// [`DANGER`]/[`WARN`]/[`FD`] tokens by design (`CAUSE_HARDWARE`'s doc
+// comment above already flags this split as "out of X.39's scope"; this is
+// that gap closed, values unchanged). `AlertTint::rgb` pulls these back out
+// as a plain `(u8, u8, u8)` tuple — its own doc comment explains why it
+// stays `Color32`-free at that API boundary.
+
+pub const ALERT_TINT_PEAK: Color32 = Color32::from_rgb(214, 64, 64);
+pub const ALERT_TINT_FD: Color32 = Color32::from_rgb(224, 168, 48);
+pub const ALERT_TINT_SILENCE: Color32 = Color32::from_rgb(108, 128, 150);
+
+// --- Mic Check overlay (`mic_check_view.rs`) ----------------------------
+
+/// Checked = the same green as the meter bars *in spirit*, not literally
+/// [`OK`] — this was hand-picked separately and the two have drifted;
+/// centralized as-is rather than quietly re-pointed at [`OK`], which would
+/// change how this screen actually renders.
+pub const MIC_CHECK_CHECKED: Color32 = Color32::from_rgb(46, 139, 60);
+pub const MIC_CHECK_UNCHECKED: Color32 = Color32::from_gray(70);
+/// Same caveat as [`MIC_CHECK_CHECKED`]: a separate amber from [`ACCENT`]/
+/// [`WARN`], not an alias of either.
+pub const MIC_CHECK_ATTENTION: Color32 = Color32::from_rgb(200, 130, 0);
+/// The "!" attention corner button's idle fill (armed fill reuses
+/// [`AMBER_ADVISORY`] below — same literal the code already used inline).
+pub const MIC_CHECK_ATTN_IDLE: Color32 = Color32::from_gray(50);
+/// Painted directly on a saturated state-colour tile (the card's own fill,
+/// or the attention badge): the card label, the keyboard-focus ring, and
+/// the "!" glyph all use plain white so they read on every tile colour.
+pub const MIC_CHECK_ON_TILE: Color32 = Color32::WHITE;
+
+// --- Diagnostics / chrome banners, Timeline & Big LTC windows -----------
+//
+// One shared amber and one shared green, reused across every diagnostic
+// screen below (the app's warning-banner colour, its "things are live/
+// locked" colour) — plus each window's own palette.
+
+/// The advisory-warning amber used throughout Diagnostics' banners
+/// (low-memory, desync, mDNS failure, drift-correcting, output errors),
+/// the Timeline window's FD trace/threshold/label and REPLAY readout, and
+/// the Big LTC window's Freewheel state. This is the exact literal this
+/// module's own header comment cites as the pre-theme duplication problem
+/// — still duplicated at every one of those call sites until this pass,
+/// just not inline anymore.
+pub const AMBER_ADVISORY: Color32 = Color32::from_rgb(255, 179, 0);
+/// "Live"/"locked" green shared by the Timeline window's LIVE readout and
+/// the Big LTC window's LOCK state.
+pub const LIVE_GREEN: Color32 = Color32::from_rgb(46, 200, 87);
+/// Blocking/fatal errors (audio failed to start, show file failed to load,
+/// disconnected) — deliberately brighter and more saturated than [`DANGER`],
+/// which the grid uses for a per-channel condition an operator works around
+/// mid-show; these banners mean the app itself can't proceed.
+pub const FATAL_ERROR: Color32 = Color32::RED;
+
+/// The Timeline scrub-plot's level lane background — shared between
+/// `show_waveform_windows` (server mode) and `show_network_waveform_window`
+/// (client mode), which paint the identical lane twice for the two data
+/// sources (spec/05 §5.2's client-mode parity rule).
+pub const TIMELINE_LEVEL_LANE_BG: Color32 = Color32::from_gray(20);
+/// The FD lane's and RF lane's background — one step darker than
+/// [`TIMELINE_LEVEL_LANE_BG`] in the original literals; kept distinct
+/// rather than unified since that's the difference actually on screen
+/// today.
+pub const TIMELINE_SUBLANE_BG: Color32 = Color32::from_gray(18);
+/// The level lane's bipolar waveform trace.
+pub const TIMELINE_WAVEFORM_TRACE: Color32 = Color32::from_rgb(120, 200, 140);
+/// The level lane's center baseline.
+pub const TIMELINE_MIDLINE: Color32 = Color32::from_gray(60);
+/// Painted directly over a Timeline lane's near-black background: the
+/// playhead cursor line and the crosshair readout's label text.
+pub const TIMELINE_ON_DARK: Color32 = Color32::WHITE;
+/// Marked-event ("Mark as fault") tick, on both the level lane and the FD
+/// lane.
+pub const TIMELINE_FAULT_MARKER: Color32 = Color32::from_rgb(90, 180, 255);
+/// Base hue for the drag-select band, both in progress and once committed
+/// — only the alpha differs (see [`TIMELINE_SELECTION_DRAG_ALPHA`]/
+/// [`TIMELINE_SELECTION_COMMITTED_ALPHA`]), paired via [`with_alpha`].
+pub const TIMELINE_SELECTION_RGB: Color32 = Color32::from_rgb(120, 170, 255);
+/// A drag still in progress reads more strongly than the band left behind
+/// once it's released — see [`TIMELINE_SELECTION_COMMITTED_ALPHA`].
+pub const TIMELINE_SELECTION_DRAG_ALPHA: u8 = 60;
+/// The band's resting opacity once a drag has committed to a selection.
+pub const TIMELINE_SELECTION_COMMITTED_ALPHA: u8 = 35;
+/// The hover crosshair's vertical line.
+pub const TIMELINE_CROSSHAIR_LINE: Color32 = Color32::from_gray(160);
+/// The crosshair readout's label background (text itself is
+/// [`TIMELINE_ON_DARK`]).
+pub const TIMELINE_CROSSHAIR_LABEL_BG: Color32 = Color32::from_black_alpha(200);
+/// Repeated-every-lane axis labels: "RF A/B (dBm) -120..-20", the FD lane's
+/// "100"/"0" scale ends.
+pub const TIMELINE_LANE_LABEL: Color32 = Color32::from_gray(150);
+/// The "Mark as fault" form's warning when the drag-selected range has aged
+/// out of the replay ring and can no longer embed audio.
+pub const TIMELINE_STALE_SELECTION_WARNING: Color32 = Color32::from_rgb(220, 80, 80);
+
+/// The RF lane's antenna-A trace.
+pub const RF_TRACE_A: Color32 = Color32::from_rgb(120, 200, 255);
+/// Antenna B: same hue as [`RF_TRACE_A`], dimmer (design note: "B same hue
+/// dimmer").
+pub const RF_TRACE_B: Color32 = Color32::from_rgb(70, 110, 150);
+
+/// The RF lane's quality heat-strip: a background tick per sample, dark at
+/// `quality == 0` up to a bright green at `quality >= 5`. `quality` is the
+/// receiver's raw 0..=5 reading (`TelemetrySample::quality`); out-of-range
+/// values clamp rather than panic, same "never a fake reading, but never a
+/// crash either" contract this lane's own caller documents.
+pub fn rf_quality_color(quality: u8) -> Color32 {
+    let t = (f32::from(quality) / 5.0).clamp(0.0, 1.0);
+    Color32::from_rgba_unmultiplied(
+        (30.0 + t * 40.0) as u8,
+        (30.0 + t * 150.0) as u8,
+        (30.0 + t * 40.0) as u8,
+        150,
+    )
+}
+
+/// The Big LTC Window's own background (spec/05 §5.5) — plain black, not
+/// [`BG_APP`]: the seven-segment digits are the whole point of this window
+/// and want maximum contrast, the same reasoning a broadcast countdown
+/// clock is lit on black rather than dark grey.
+pub const LTC_WINDOW_BG: Color32 = Color32::BLACK;
+/// The fps/DF readout in the LTC window's control row.
+pub const LTC_FPS_LABEL: Color32 = Color32::GRAY;
+/// "NO LTC SIGNAL".
+pub const LTC_NO_SIGNAL_LABEL: Color32 = Color32::from_rgb(120, 120, 120);
+/// Seven-segment on/off colours per lock state — dimmed lit/unlit pair for
+/// each of the three states (spec/05 §5.5: "freewheel shows dimmed
+/// digits").
+pub const LTC_SEG_NO_SIGNAL_ON: Color32 = Color32::from_rgb(60, 60, 60);
+pub const LTC_SEG_NO_SIGNAL_OFF: Color32 = Color32::from_rgb(18, 18, 18);
+pub const LTC_SEG_LOCKED_ON: Color32 = Color32::from_rgb(255, 140, 0);
+pub const LTC_SEG_LOCKED_OFF: Color32 = Color32::from_rgb(40, 26, 10);
+pub const LTC_SEG_FREEWHEEL_ON: Color32 = Color32::from_rgb(140, 90, 20);
+pub const LTC_SEG_FREEWHEEL_OFF: Color32 = Color32::from_rgb(30, 22, 10);
+
+// ---------------------------------------------------------------------------
 // Style installation
 // ---------------------------------------------------------------------------
 

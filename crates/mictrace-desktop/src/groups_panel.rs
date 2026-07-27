@@ -20,6 +20,7 @@ use mictrace_core::patch::ChannelId;
 use mictrace_core::project::ChannelEntry;
 
 use crate::md3;
+use crate::theme;
 
 /// One group's row, everything already resolved for painting (spec/05
 /// §5.10's ViewModel split — no core lookups happen inside [`show`]).
@@ -269,7 +270,7 @@ fn show_group_row(
                 ui.painter().rect_stroke(
                     rect,
                     2.0,
-                    egui::Stroke::new(2.0, egui::Color32::WHITE),
+                    egui::Stroke::new(2.0, theme::SWATCH_SELECTED_RING),
                     egui::StrokeKind::Inside,
                 );
             }
