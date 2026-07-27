@@ -357,10 +357,10 @@ pub fn slider<Num: egui::emath::Numeric>(
 
 /// A raised chrome surface — not used by the channel grid (`channel_card.rs`
 /// keeps its own custom-painted card geometry per X.32) but available for
-/// chrome that wants a card-like grouping (Actor Library rows, etc. — a
-/// later stage's call). No stage 1-3 call site; exercised by this module's
-/// own tests in the meantime.
-#[allow(dead_code)]
+/// chrome that wants a card-like grouping. No stage 1-3 call site;
+/// `actor_library_view.rs`'s per-cast-member rows (stage 4) are the first
+/// real caller — one raised card per person, in place of a bare
+/// `horizontal_top` and a trailing hairline `ui.separator()`.
 pub fn card() -> Frame {
     Frame::new()
         .fill(theme::SURFACE_CONTAINER_HIGH)
@@ -372,8 +372,8 @@ pub fn card() -> Frame {
 /// A single-row list entry: horizontal content, MD3's ~48dp row height,
 /// consistent padding. Stock `Frame` + `Ui::horizontal`. No stage 1-3
 /// call site (`settings.rs` uses `egui::Grid` rows, not a list) —
-/// candidate for the Actor Library / device lists in a later stage.
-#[allow(dead_code)]
+/// `mic_asset_view.rs`'s per-advisory rows (stage 4) are the first real
+/// caller.
 pub fn list_item<R>(
     ui: &mut egui::Ui,
     add_contents: impl FnOnce(&mut egui::Ui) -> R,
