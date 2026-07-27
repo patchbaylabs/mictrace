@@ -285,23 +285,34 @@ pub(crate) const fn mix(a: Color32, b: Color32, percent: u32) -> Color32 {
     )
 }
 
-/// The window itself. Alias of [`BG_APP`].
+/// The window itself. Alias of [`BG_APP`]. Unused pending stage 4 (no
+/// stage 1-3 call site paints a bare `SURFACE` rect directly — chrome
+/// widgets pick it up through `theme::apply`'s `Visuals::panel_fill`
+/// instead).
+#[allow(dead_code)]
 pub const SURFACE: Color32 = BG_APP;
 /// Toolbars, side panels, dialog chrome. Alias of [`BG_CHROME`].
 pub const SURFACE_CONTAINER: Color32 = BG_CHROME;
-/// A raised surface — cards, list rows at rest. Alias of [`BG_CARD`].
+/// A raised surface — cards, list rows at rest. Alias of [`BG_CARD`]. Used
+/// by [`crate::md3::card`], itself unused until a later stage's call site
+/// (see that function's doc comment).
+#[allow(dead_code)]
 pub const SURFACE_CONTAINER_HIGH: Color32 = BG_CARD;
 /// The most raised chrome surface — hovered rows, popovers. Alias of
-/// [`BG_CARD_HOVER`].
+/// [`BG_CARD_HOVER`]. Same status as [`SURFACE_CONTAINER_HIGH`].
+#[allow(dead_code)]
 pub const SURFACE_CONTAINER_HIGHEST: Color32 = BG_CARD_HOVER;
 /// Text/icons on any `surface*` role above. Alias of [`TEXT`].
 pub const ON_SURFACE: Color32 = TEXT;
 /// Supporting text/icons on any `surface*` role above. Alias of
-/// [`TEXT_DIM`].
+/// [`TEXT_DIM`]. Same status as [`SURFACE_CONTAINER_HIGH`].
+#[allow(dead_code)]
 pub const ON_SURFACE_VARIANT: Color32 = TEXT_DIM;
 /// Borders that need to read as structure. Alias of [`STROKE_CARD`].
 pub const OUTLINE: Color32 = STROKE_CARD;
-/// Borders that should recede. Alias of [`STROKE_SUBTLE`].
+/// Borders that should recede. Alias of [`STROKE_SUBTLE`]. Same status as
+/// [`SURFACE_CONTAINER_HIGH`].
+#[allow(dead_code)]
 pub const OUTLINE_VARIANT: Color32 = STROKE_SUBTLE;
 
 /// The one call-to-action colour. Alias of [`ACCENT`] — see this section's
@@ -317,22 +328,36 @@ pub const ON_PRIMARY: Color32 = BG_APP;
 /// Tonal button's fill) — [`SURFACE_CONTAINER_HIGHEST`] blended 20% toward
 /// [`PRIMARY`], chosen as the lowest step that still reads as "related to
 /// the primary action" without becoming [`PRIMARY`] itself.
+/// Unused pending stage 4/a later screen: `md3::filled_tonal_button` has
+/// no stage 1-3 call site (see that function's doc comment).
+#[allow(dead_code)]
 pub const PRIMARY_CONTAINER: Color32 = mix(SURFACE_CONTAINER_HIGHEST, PRIMARY, 20);
 /// Label/icon colour on [`PRIMARY_CONTAINER`]. Alias of [`ON_SURFACE`] —
 /// deliberately *not* [`PRIMARY`]/[`ACCENT`] itself, so a Filled Tonal
 /// button's text never paints the "armed" amber (see this section's header
-/// comment).
+/// comment). Same status as [`PRIMARY_CONTAINER`].
+#[allow(dead_code)]
 pub const ON_PRIMARY_CONTAINER: Color32 = ON_SURFACE;
 
+// The `ERROR*` roles have no call site yet: X.39 stages 1-3 don't touch a
+// screen with a genuinely destructive/error action (that's `network_settings`'s
+// Revoke and `alerts_panel`'s raw-RGB `AlertTint` — both explicitly named
+// in the X.39 plan's stage 4). Kept here now, not deferred, so the role
+// set is complete and every alias/derivation in this section uses the
+// same [`mix`] technique rather than adding it piecemeal later.
 /// Alias of [`DANGER`].
+#[allow(dead_code)]
 pub const ERROR: Color32 = DANGER;
 /// Label/icon colour on an [`ERROR`]-filled surface — same reasoning as
 /// [`ON_PRIMARY`]: [`DANGER`] fails AA against white text (3.2:1) but
 /// clears it against the darkest neutral (5.0:1).
+#[allow(dead_code)]
 pub const ON_ERROR: Color32 = BG_APP;
 /// Low-emphasis tint of [`ERROR`], same derivation as [`PRIMARY_CONTAINER`].
+#[allow(dead_code)]
 pub const ERROR_CONTAINER: Color32 = mix(SURFACE_CONTAINER_HIGHEST, ERROR, 20);
 /// Label/icon colour on [`ERROR_CONTAINER`]. Alias of [`ON_SURFACE`].
+#[allow(dead_code)]
 pub const ON_ERROR_CONTAINER: Color32 = ON_SURFACE;
 
 // ---------------------------------------------------------------------------
@@ -350,41 +375,66 @@ pub const ON_ERROR_CONTAINER: Color32 = ON_SURFACE;
 // size. Call sites that also need jitter-free digits (see [`mono`]) should
 // pass the same size to `mono()` instead of using these directly.
 
+// Roles below marked `#[allow(dead_code)]` have no stage 1-3 call site —
+// this app never needed Display (57sp-class headlines don't fit a
+// utility tool) or a Headline, and Settings only needed Title Medium
+// (`md3::section_heading`) of the three Title steps. Kept anyway: Stage 1
+// committed to the *complete* MD3 scale as reference helpers, not just
+// the five egui has a `TextStyle` slot for, and cutting the unused ones
+// now would mean re-deriving their sizes later instead of them just
+// sitting here ready.
+#[allow(dead_code)]
 pub const DISPLAY_LARGE_SIZE: f32 = 36.0;
+#[allow(dead_code)]
 pub const DISPLAY_MEDIUM_SIZE: f32 = 32.0;
+#[allow(dead_code)]
 pub const DISPLAY_SMALL_SIZE: f32 = 28.0;
+#[allow(dead_code)]
 pub const HEADLINE_LARGE_SIZE: f32 = 26.0;
+#[allow(dead_code)]
 pub const HEADLINE_MEDIUM_SIZE: f32 = 24.0;
+#[allow(dead_code)]
 pub const HEADLINE_SMALL_SIZE: f32 = 22.0;
 /// MD3 Title Large — also `TextStyle::Heading`'s size, see `apply()`.
 pub const TITLE_LARGE_SIZE: f32 = 22.0;
+/// MD3 Title Medium — used by `md3::section_heading`.
 pub const TITLE_MEDIUM_SIZE: f32 = 16.0;
+#[allow(dead_code)]
 pub const TITLE_SMALL_SIZE: f32 = 14.0;
+#[allow(dead_code)]
 pub const BODY_LARGE_SIZE: f32 = 16.0;
 /// MD3 Body Medium — also `TextStyle::Body`/`TextStyle::Monospace`'s size.
 pub const BODY_MEDIUM_SIZE: f32 = 14.0;
+#[allow(dead_code)]
 pub const BODY_SMALL_SIZE: f32 = 12.0;
 /// MD3 Label Large — also `TextStyle::Button`'s size.
 pub const LABEL_LARGE_SIZE: f32 = 14.0;
+#[allow(dead_code)]
 pub const LABEL_MEDIUM_SIZE: f32 = 12.0;
 /// MD3 Label Small — also `TextStyle::Small`'s size.
 pub const LABEL_SMALL_SIZE: f32 = 11.0;
 
+#[allow(dead_code)]
 pub fn display_large() -> FontId {
     text(DISPLAY_LARGE_SIZE)
 }
+#[allow(dead_code)]
 pub fn display_medium() -> FontId {
     text(DISPLAY_MEDIUM_SIZE)
 }
+#[allow(dead_code)]
 pub fn display_small() -> FontId {
     text(DISPLAY_SMALL_SIZE)
 }
+#[allow(dead_code)]
 pub fn headline_large() -> FontId {
     text(HEADLINE_LARGE_SIZE)
 }
+#[allow(dead_code)]
 pub fn headline_medium() -> FontId {
     text(HEADLINE_MEDIUM_SIZE)
 }
+#[allow(dead_code)]
 pub fn headline_small() -> FontId {
     text(HEADLINE_SMALL_SIZE)
 }
@@ -394,21 +444,25 @@ pub fn title_large() -> FontId {
 pub fn title_medium() -> FontId {
     text(TITLE_MEDIUM_SIZE)
 }
+#[allow(dead_code)]
 pub fn title_small() -> FontId {
     text(TITLE_SMALL_SIZE)
 }
+#[allow(dead_code)]
 pub fn body_large() -> FontId {
     text(BODY_LARGE_SIZE)
 }
 pub fn body_medium() -> FontId {
     text(BODY_MEDIUM_SIZE)
 }
+#[allow(dead_code)]
 pub fn body_small() -> FontId {
     text(BODY_SMALL_SIZE)
 }
 pub fn label_large() -> FontId {
     text(LABEL_LARGE_SIZE)
 }
+#[allow(dead_code)]
 pub fn label_medium() -> FontId {
     text(LABEL_MEDIUM_SIZE)
 }
@@ -424,11 +478,20 @@ pub fn label_small() -> FontId {
 // untouched by this scale — they stay exactly as they are. [`RADIUS_CONTROL`]
 // moves onto this scale's `SMALL` step (was a hand-picked `5`).
 
+// `SHAPE_SMALL` (`RADIUS_CONTROL`) and `SHAPE_FULL` (every `md3.rs` button)
+// are the two steps stage 1-3 actually needed; the rest of the scale is
+// kept complete for the same reason the type scale above is.
+#[allow(dead_code)]
 pub const SHAPE_NONE: u8 = 0;
+#[allow(dead_code)]
 pub const SHAPE_EXTRA_SMALL: u8 = 4;
 pub const SHAPE_SMALL: u8 = 8;
+/// Used by `md3::card`, itself unused until a later stage's call site.
+#[allow(dead_code)]
 pub const SHAPE_MEDIUM: u8 = 12;
+#[allow(dead_code)]
 pub const SHAPE_LARGE: u8 = 16;
+#[allow(dead_code)]
 pub const SHAPE_EXTRA_LARGE: u8 = 28;
 /// Fully rounded ("stadium"/pill). `CornerRadius` is a `u8`; egui clamps a
 /// corner radius to whatever the rect's shorter side allows, so a value
@@ -448,36 +511,46 @@ pub const SHAPE_FULL: u8 = u8::MAX;
 // surfaces that genuinely float over other chrome (menus, dialogs) rather
 // than sitting in the ladder.
 
+// None of these have a call site yet — `md3.rs`'s `elevated_button` doc
+// comment explains why: egui's stock `Button` has no shadow parameter to
+// hang one on. Kept ready for whichever future stage adds a
+// custom-painted MD3 surface that can actually use them.
+#[allow(dead_code)]
 pub const ELEVATION_0: egui::Shadow = egui::Shadow {
     offset: [0, 0],
     blur: 0,
     spread: 0,
     color: Color32::TRANSPARENT,
 };
+#[allow(dead_code)]
 pub const ELEVATION_1: egui::Shadow = egui::Shadow {
     offset: [0, 1],
     blur: 3,
     spread: 0,
     color: Color32::from_black_alpha(60),
 };
+#[allow(dead_code)]
 pub const ELEVATION_2: egui::Shadow = egui::Shadow {
     offset: [0, 1],
     blur: 5,
     spread: 0,
     color: Color32::from_black_alpha(70),
 };
+#[allow(dead_code)]
 pub const ELEVATION_3: egui::Shadow = egui::Shadow {
     offset: [0, 2],
     blur: 8,
     spread: 0,
     color: Color32::from_black_alpha(80),
 };
+#[allow(dead_code)]
 pub const ELEVATION_4: egui::Shadow = egui::Shadow {
     offset: [0, 2],
     blur: 10,
     spread: 0,
     color: Color32::from_black_alpha(90),
 };
+#[allow(dead_code)]
 pub const ELEVATION_5: egui::Shadow = egui::Shadow {
     offset: [0, 3],
     blur: 14,
@@ -510,10 +583,22 @@ pub const ELEVATION_5: egui::Shadow = egui::Shadow {
 // a disabled widget uniformly, so 38% (the more visible of the two, safer
 // for legibility) is what actually applies to both content and container.
 pub const STATE_HOVER: u32 = 8;
+/// Unused: egui's `WidgetState` only has three interactive states
+/// (Inactive/Hovered/Active — see `egui::widget_style::WidgetState`), and
+/// `Active` already covers pointer-down *and* focus *and* clicked, so
+/// nothing in this app can currently key a colour off "focused but not
+/// pressed" separately from [`STATE_PRESSED`]. Kept for the MD3 role name
+/// regardless, since a future custom-painted widget might distinguish them.
+#[allow(dead_code)]
 pub const STATE_FOCUS: u32 = 10;
 pub const STATE_PRESSED: u32 = 10;
+/// Unused: nothing in this app has a draggable MD3 surface yet.
+#[allow(dead_code)]
 pub const STATE_DRAGGED: u32 = 16;
 pub const STATE_DISABLED_CONTENT: f32 = 0.38;
+/// Unused — see the section comment above: egui's `disabled_alpha` has no
+/// separate content/container split for this to plug into.
+#[allow(dead_code)]
 pub const STATE_DISABLED_CONTAINER: f32 = 0.12;
 
 // ---------------------------------------------------------------------------
@@ -611,19 +696,18 @@ pub fn apply(ctx: &egui::Context) {
         // Roboto MD3 assumes; call sites that already wrap or already
         // truncate (e.g. the device `ComboBox`'s fixed-width selected
         // text) behave the same, just proportionally larger.
-        style.text_styles.insert(
-            egui::TextStyle::Heading,
-            text(TITLE_LARGE_SIZE), // MD3 Title Large
-        );
         style
             .text_styles
-            .insert(egui::TextStyle::Body, text(BODY_MEDIUM_SIZE)); // MD3 Body Medium
+            .insert(egui::TextStyle::Heading, title_large());
         style
             .text_styles
-            .insert(egui::TextStyle::Button, text(LABEL_LARGE_SIZE)); // MD3 Label Large
+            .insert(egui::TextStyle::Body, body_medium());
         style
             .text_styles
-            .insert(egui::TextStyle::Small, text(LABEL_SMALL_SIZE)); // MD3 Label Small
+            .insert(egui::TextStyle::Button, label_large());
+        style
+            .text_styles
+            .insert(egui::TextStyle::Small, label_small());
         style
             .text_styles
             .insert(egui::TextStyle::Monospace, mono(BODY_MEDIUM_SIZE)); // MD3 Body Medium
