@@ -81,11 +81,11 @@ fn variant_button(
             visuals.bg_fill = colour;
             visuals.bg_stroke = stroke;
             visuals.fg_stroke = Stroke::new(1.0, label_color);
-            visuals.corner_radius = egui::CornerRadius::same(theme::SHAPE_FULL);
+            visuals.corner_radius = egui::CornerRadius::same(theme::SHAPE_BUTTON);
         }
         ui.add(
             egui::Button::new(RichText::new(label).color(label_color))
-                .corner_radius(theme::SHAPE_FULL)
+                .corner_radius(theme::SHAPE_BUTTON)
                 .min_size(MIN_TOUCH_TARGET),
         )
     })

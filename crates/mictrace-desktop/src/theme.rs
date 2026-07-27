@@ -123,11 +123,14 @@ pub const WAVEFORM: Color32 = Color32::from_rgb(92, 170, 158);
 pub const HIT_TARGET: f32 = 32.0;
 pub const RADIUS_CARD: u8 = 6;
 pub const RADIUS_LANE: u8 = 2;
-/// X.39: was a hand-picked `5`; now the MD3 shape scale's `SMALL` step
-/// (see below) so chrome controls sit on the same scale outlined/filled
-/// buttons in `md3.rs` do, rather than one-off geometry the rest of the
-/// scale doesn't share.
-pub const RADIUS_CONTROL: u8 = SHAPE_SMALL;
+/// X.39: was a hand-picked `5`; now the MD3 shape scale's `EXTRA_SMALL` step
+/// (see below) so chrome controls sit on the same scale `md3.rs`'s buttons
+/// do, rather than one-off geometry the rest of the scale doesn't share.
+///
+/// Deliberately the same step as [`SHAPE_BUTTON`]: stock egui controls and
+/// MD3 controls appear side by side in the same panels, and two radii four
+/// pixels apart read as a mistake rather than a distinction.
+pub const RADIUS_CONTROL: u8 = SHAPE_BUTTON;
 
 // ---------------------------------------------------------------------------
 // Type
@@ -475,16 +478,17 @@ pub fn label_small() -> FontId {
 // ---------------------------------------------------------------------------
 //
 // [`RADIUS_CARD`]/[`RADIUS_LANE`] are grid geometry (X.32) and are
-// untouched by this scale — they stay exactly as they are. [`RADIUS_CONTROL`]
-// moves onto this scale's `SMALL` step (was a hand-picked `5`).
+// untouched by this scale — they stay exactly as they are.
+// [`RADIUS_CONTROL`] moves onto this scale's `EXTRA_SMALL` step (was a
+// hand-picked `5`), matching [`SHAPE_BUTTON`].
 
-// `SHAPE_SMALL` (`RADIUS_CONTROL`) and `SHAPE_FULL` (every `md3.rs` button)
-// are the two steps stage 1-3 actually needed; the rest of the scale is
-// kept complete for the same reason the type scale above is.
+// `SHAPE_EXTRA_SMALL` ([`SHAPE_BUTTON`], [`RADIUS_CONTROL`]) is the step
+// stages 1-3 actually needed; the rest of the scale is kept complete for the
+// same reason the type scale above is.
 #[allow(dead_code)]
 pub const SHAPE_NONE: u8 = 0;
-#[allow(dead_code)]
 pub const SHAPE_EXTRA_SMALL: u8 = 4;
+#[allow(dead_code)]
 pub const SHAPE_SMALL: u8 = 8;
 /// Used by `md3::card`, itself unused until a later stage's call site.
 #[allow(dead_code)]
@@ -497,7 +501,29 @@ pub const SHAPE_EXTRA_LARGE: u8 = 28;
 /// corner radius to whatever the rect's shorter side allows, so a value
 /// this large always resolves to "as round as the shape permits" rather
 /// than needing the control's height as an input.
+#[allow(dead_code)]
 pub const SHAPE_FULL: u8 = u8::MAX;
+
+/// The corner radius every `md3.rs` button variant uses.
+///
+/// **This deliberately diverges from MD3, which specifies [`SHAPE_FULL`]
+/// (stadium/pill) as a button's default shape — do not "correct" it back.**
+///
+/// Two reasons. This app's shape language is already set by the grid, which
+/// is its identity: cards at [`RADIUS_CARD`] (6), lanes at [`RADIUS_LANE`]
+/// (2). A pill in the toolbar above a grid of near-square cards reads as
+/// borrowed from another application. And a pill needs noticeably more
+/// horizontal padding before the label stops crowding the curve, which
+/// fights the grouped, dense toolbar X.32 deliberately tightened.
+///
+/// This is a supported MD3 move, not a violation of it: MD3 treats the shape
+/// scale as a brand-tunable token set, in the same way it expects the type
+/// scale to be re-rendered in a brand face (which is why the app is in
+/// DejaVu Sans Mono and not Roboto — see [`install_fonts`]).
+///
+/// One token, one edit: retuning the app's whole button shape means changing
+/// this line, not five call sites in `md3.rs`.
+pub const SHAPE_BUTTON: u8 = SHAPE_EXTRA_SMALL;
 
 // ---------------------------------------------------------------------------
 // MD3 — elevation
@@ -953,11 +979,14 @@ mod tests {
         }
     }
 
-    /// `RADIUS_CONTROL` moved onto the shape scale (X.39) — pin it to the
-    /// step the plan named rather than let it silently drift the next
-    /// time someone edits the scale.
+    /// `RADIUS_CONTROL` moved onto the shape scale (X.39) — pin it to
+    /// [`SHAPE_BUTTON`] specifically (not just "whatever `SHAPE_BUTTON`
+    /// happens to equal today") so stock egui controls and `md3.rs`
+    /// buttons are provably the same step, not two constants that
+    /// happened to match by coincidence.
     #[test]
-    fn radius_control_sits_on_the_shape_small_step() {
-        assert_eq!(RADIUS_CONTROL, SHAPE_SMALL);
+    fn radius_control_matches_the_button_shape() {
+        assert_eq!(RADIUS_CONTROL, SHAPE_BUTTON);
+        assert_eq!(RADIUS_CONTROL, SHAPE_EXTRA_SMALL);
     }
 }
