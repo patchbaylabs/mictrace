@@ -383,6 +383,12 @@ pub struct SscConfig {
     /// How often, in milliseconds, the background thread re-sends the query
     /// datagram.
     pub poll_interval_ms: u32,
+    /// The [`SourceId`] this source stamps on every sample, when the caller
+    /// has one to impose. `None` falls back to [`source_id_for`]'s
+    /// `sennheiser-ssc:<host>:<port>`. Same rationale as
+    /// [`crate::shure_slp::SlpConfig::source_id`] — identity belongs to
+    /// whoever configured the source, not to its current address.
+    pub source_id: Option<SourceId>,
 }
 
 impl SscConfig {
@@ -394,6 +400,7 @@ impl SscConfig {
             family,
             channels,
             poll_interval_ms: 500,
+            source_id: None,
         }
     }
 
@@ -408,10 +415,28 @@ impl SscConfig {
         self.poll_interval_ms = poll_interval_ms;
         self
     }
+
+    /// Stamp samples with a caller-supplied [`SourceId`] (builder-style) —
+    /// see [`SscConfig::source_id`] for why the caller's id has to win.
+    pub fn with_source_id(mut self, source_id: impl Into<SourceId>) -> Self {
+        self.source_id = Some(source_id.into());
+        self
+    }
 }
 
 fn source_id_for(host: &str, port: u16) -> SourceId {
     SourceId::new(format!("sennheiser-ssc:{host}:{port}"))
+}
+
+/// The id a source built from `config` stamps on its samples: the caller's
+/// if it supplied one, else [`source_id_for`]'s host/port derivation. Split
+/// out of [`SennheiserSscSource::new`] for the same "testable without a
+/// socket" reason as `shure_slp`'s twin.
+fn resolve_source_id(config: &SscConfig) -> SourceId {
+    config
+        .source_id
+        .clone()
+        .unwrap_or_else(|| source_id_for(&config.host, config.port))
 }
 
 // ---------------------------------------------------------------------------
@@ -835,7 +860,7 @@ impl SennheiserSscSource {
     /// a background thread; `poll()` returns an empty `Vec` until the first
     /// reply arrives.
     pub fn new(config: SscConfig) -> Self {
-        let id = source_id_for(&config.host, config.port);
+        let id = resolve_source_id(&config);
         let label = format!(
             "Sennheiser {} @ {}:{}",
             config.family.label(),
@@ -1022,6 +1047,31 @@ fn sleep_in_steps(total: Duration, shutdown: &AtomicBool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- Source identity ----
+
+    /// Same precedence rule as `shure_slp`'s twin — the caller's id wins, so
+    /// a configured source's bindings resolve against what it was configured
+    /// under rather than its current address.
+    #[test]
+    fn a_configured_source_id_overrides_the_address_derived_one() {
+        let config = SscConfig::new("10.0.0.9", SscFamily::EwDx, 2)
+            .with_port(45)
+            .with_source_id("sennheiser-ssc:AABBCCDD");
+        assert_eq!(
+            resolve_source_id(&config).as_str(),
+            "sennheiser-ssc:AABBCCDD"
+        );
+    }
+
+    #[test]
+    fn without_a_configured_id_the_address_derivation_still_applies() {
+        let config = SscConfig::new("10.0.0.9", SscFamily::EwDx, 2).with_port(45);
+        assert_eq!(
+            resolve_source_id(&config).as_str(),
+            "sennheiser-ssc:10.0.0.9:45"
+        );
+    }
 
     // ---- JSON parser ----
 
