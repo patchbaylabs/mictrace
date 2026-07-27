@@ -43,6 +43,8 @@ use mictrace_core::patch::ChannelId;
 use mictrace_core::project::ChannelEntry;
 
 use crate::card_photo::CardLabel;
+use crate::md3;
+use crate::theme;
 
 // --- Draft buffer ----------------------------------------------------------
 
@@ -399,9 +401,9 @@ pub fn show(
     ui.horizontal(|ui| {
         // spec/05 §5.11's "+ Add new actor": the button is the "+", the
         // label sits beside it so the affordance is legible rather than a
-        // bare glyph an operator has to hover to understand.
-        if ui
-            .button("  +  ")
+        // bare glyph an operator has to hover to understand. Outlined --
+        // this row's recommended action is Save, on the far side (X.39).
+        if md3::outlined_button(ui, "  +  ")
             .on_hover_text("Add a new actor to the cast")
             .clicked()
         {
@@ -409,40 +411,36 @@ pub fn show(
         }
         ui.label("Add new actor");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
-                .add_enabled(draft.is_dirty(), egui::Button::new("Save"))
-                .on_disabled_hover_text("No unsaved changes.")
-                .clicked()
-            {
+            // The one recommended action in this window -- Filled; Revert
+            // is the lowest emphasis available (X.39).
+            let (mut save_clicked, mut revert_clicked) = (false, false);
+            ui.add_enabled_ui(draft.is_dirty(), |ui| {
+                revert_clicked = md3::text_button(ui, "Revert").clicked();
+                save_clicked = md3::filled_button(ui, "Save").clicked();
+            });
+            if save_clicked {
                 actions.push(ActorAction::Save);
             }
-            if ui
-                .add_enabled(draft.is_dirty(), egui::Button::new("Revert"))
-                .on_disabled_hover_text("No unsaved changes.")
-                .clicked()
-            {
+            if revert_clicked {
                 actions.push(ActorAction::Revert);
             }
             if draft.is_dirty() {
-                ui.label(
-                    egui::RichText::new("● unsaved").color(egui::Color32::from_rgb(255, 179, 0)),
-                );
+                ui.label(egui::RichText::new("● unsaved").color(theme::WARN));
             }
         });
     });
     ui.horizontal(|ui| {
         ui.label("Cards show:");
-        for option in [CardLabel::ActorName, CardLabel::ActorRole] {
-            if ui
-                .selectable_label(*card_label == option, option.label())
-                .clicked()
-            {
-                *card_label = option;
-            }
+        // A mutually-exclusive pair -- md3::tabs (X.39).
+        let options = [CardLabel::ActorName, CardLabel::ActorRole];
+        let selected = options.iter().position(|&o| o == *card_label).unwrap_or(0);
+        let labels: Vec<&str> = options.iter().map(|o| o.label()).collect();
+        if let Some(i) = md3::tabs(ui, selected, &labels) {
+            *card_label = options[i];
         }
         ui.label(
             egui::RichText::new("(applies immediately — no Save needed)")
-                .color(egui::Color32::from_gray(140))
+                .color(theme::TEXT_FAINT)
                 .small(),
         );
     });
@@ -453,7 +451,7 @@ pub fn show(
         ui.vertical_centered(|ui| {
             ui.label(
                 egui::RichText::new("No actors yet — press + to add the first one.")
-                    .color(egui::Color32::from_gray(150)),
+                    .color(theme::TEXT_DIM),
             );
         });
         return actions;
@@ -463,63 +461,66 @@ pub fn show(
     egui::ScrollArea::vertical().show(ui, |ui| {
         for index in 0..draft.actors.len() {
             ui.push_id(index, |ui| {
-                ui.horizontal_top(|ui| {
-                    photo_thumb(ui, &draft.actors[index]);
-                    ui.vertical(|ui| {
-                        egui::Grid::new("actor-fields")
-                            .num_columns(2)
-                            .spacing([8.0, 4.0])
-                            .show(ui, |ui| {
-                                ui.label("Name");
-                                if ui
-                                    .text_edit_singleline(&mut draft.actors[index].name)
-                                    .changed()
-                                {
-                                    draft.mark_dirty();
-                                }
-                                ui.end_row();
-
-                                ui.label("Role");
-                                if ui
-                                    .text_edit_singleline(&mut draft.actors[index].role)
-                                    .changed()
-                                {
-                                    draft.mark_dirty();
-                                }
-                                ui.end_row();
-
-                                ui.label("Pronouns");
-                                if ui
-                                    .text_edit_singleline(&mut draft.actors[index].pronouns)
-                                    .changed()
-                                {
-                                    draft.mark_dirty();
-                                }
-                                ui.end_row();
-
-                                ui.label("Headshot");
-                                ui.horizontal(|ui| {
-                                    ui.label(draft.actors[index].photo_label());
-                                    if ui.button("Choose photo…").clicked() {
-                                        actions.push(ActorAction::PickPhoto(index));
-                                    }
-                                    if draft.actors[index].has_photo()
-                                        && ui.button("Remove photo").clicked()
+                // One raised card per cast member, in place of a bare
+                // `horizontal_top` + trailing `ui.separator()` -- md3::card
+                // reads better as "one person's record" than a hairline
+                // between otherwise-undifferentiated rows (X.39).
+                md3::card().show(ui, |ui| {
+                    ui.horizontal_top(|ui| {
+                        photo_thumb(ui, &draft.actors[index]);
+                        ui.vertical(|ui| {
+                            egui::Grid::new("actor-fields")
+                                .num_columns(2)
+                                .spacing([8.0, 4.0])
+                                .show(ui, |ui| {
+                                    ui.label("Name");
+                                    if ui
+                                        .text_edit_singleline(&mut draft.actors[index].name)
+                                        .changed()
                                     {
-                                        draft.actors[index].clear_photo();
                                         draft.mark_dirty();
                                     }
-                                });
-                                ui.end_row();
+                                    ui.end_row();
 
-                                ui.label("Channel");
-                                ui.horizontal(|ui| {
-                                    let current =
-                                        channel_label(choices, draft.actors[index].channel);
-                                    let mut assign_to = None;
-                                    egui::ComboBox::from_id_salt("actor-channel")
-                                        .selected_text(current)
-                                        .show_ui(ui, |ui| {
+                                    ui.label("Role");
+                                    if ui
+                                        .text_edit_singleline(&mut draft.actors[index].role)
+                                        .changed()
+                                    {
+                                        draft.mark_dirty();
+                                    }
+                                    ui.end_row();
+
+                                    ui.label("Pronouns");
+                                    if ui
+                                        .text_edit_singleline(&mut draft.actors[index].pronouns)
+                                        .changed()
+                                    {
+                                        draft.mark_dirty();
+                                    }
+                                    ui.end_row();
+
+                                    ui.label("Headshot");
+                                    ui.horizontal(|ui| {
+                                        ui.label(draft.actors[index].photo_label());
+                                        if md3::outlined_button(ui, "Choose photo…").clicked() {
+                                            actions.push(ActorAction::PickPhoto(index));
+                                        }
+                                        if draft.actors[index].has_photo()
+                                            && md3::text_button(ui, "Remove photo").clicked()
+                                        {
+                                            draft.actors[index].clear_photo();
+                                            draft.mark_dirty();
+                                        }
+                                    });
+                                    ui.end_row();
+
+                                    ui.label("Channel");
+                                    ui.horizontal(|ui| {
+                                        let current =
+                                            channel_label(choices, draft.actors[index].channel);
+                                        let mut assign_to = None;
+                                        md3::select("actor-channel", current).show_ui(ui, |ui| {
                                             if ui
                                                 .selectable_label(
                                                     draft.actors[index].channel.is_none(),
@@ -542,24 +543,26 @@ pub fn show(
                                                 }
                                             }
                                         });
-                                    if let Some(target) = assign_to {
-                                        draft.assign_channel(index, target);
-                                    }
+                                        if let Some(target) = assign_to {
+                                            draft.assign_channel(index, target);
+                                        }
+                                    });
+                                    ui.end_row();
                                 });
-                                ui.end_row();
-                            });
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                        if ui
-                            .button("Delete")
-                            .on_hover_text("Remove this actor from the cast")
-                            .clicked()
-                        {
-                            remove_index = Some(index);
-                        }
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                            // Destructive -- danger, not a plain button (X.39),
+                            // same role as network_settings.rs's Revoke.
+                            if md3::danger_button(ui, "Delete")
+                                .on_hover_text("Remove this actor from the cast")
+                                .clicked()
+                            {
+                                remove_index = Some(index);
+                            }
+                        });
                     });
                 });
-                ui.separator();
+                ui.add_space(8.0);
             });
         }
     });

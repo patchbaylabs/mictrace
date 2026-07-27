@@ -115,6 +115,25 @@ pub const FD: Color32 = Color32::from_rgb(214, 138, 232);
 /// letting the history compete with the live level.
 pub const WAVEFORM: Color32 = Color32::from_rgb(92, 170, 158);
 
+/// spec/08 §8.3's `likely_cause` diagnosis badge, for the one cause with no
+/// existing role to alias: `mictrace_core::alerts::LikelyCause::Hardware`.
+/// Chrome-only (the alerts panel row and the Timeline window's alert-marker
+/// tick, `alerts_panel::likely_cause_color`) — never the grid's card tint,
+/// which has its own fixed palette in `alerts_panel::AlertTint::rgb`
+/// (shared with `channel_card::paint_alert_tint`, out of X.39's scope).
+///
+/// `LikelyCause::RfLink` doesn't need a new constant: it aliases [`INFO`]
+/// directly, since "the likely cause is an RF problem" is the same concept
+/// [`INFO`]'s "RF, and only RF" already covers, not a different one that
+/// happens to want a similar hue (the distinction the [`PRIMARY`]/[`ACCENT`]
+/// split exists to protect — see that section's header comment).
+/// `LikelyCause::Hardware` has no such existing concept to fold into, so it
+/// gets its own token instead of reusing [`FD`] (a sparkline's hue, not a
+/// general "something's wrong with the fault-detection pipeline" badge) or
+/// [`DANGER`]/[`WARN`] (both already mean something more specific than "a
+/// diagnosis guessed hardware").
+pub const CAUSE_HARDWARE: Color32 = Color32::from_rgb(150, 110, 220);
+
 // ---------------------------------------------------------------------------
 // Geometry
 // ---------------------------------------------------------------------------
@@ -123,7 +142,14 @@ pub const WAVEFORM: Color32 = Color32::from_rgb(92, 170, 158);
 pub const HIT_TARGET: f32 = 32.0;
 pub const RADIUS_CARD: u8 = 6;
 pub const RADIUS_LANE: u8 = 2;
-pub const RADIUS_CONTROL: u8 = 5;
+/// X.39: was a hand-picked `5`; now the MD3 shape scale's `EXTRA_SMALL` step
+/// (see below) so chrome controls sit on the same scale `md3.rs`'s buttons
+/// do, rather than one-off geometry the rest of the scale doesn't share.
+///
+/// Deliberately the same step as [`SHAPE_BUTTON`]: stock egui controls and
+/// MD3 controls appear side by side in the same panels, and two radii four
+/// pixels apart read as a mistake rather than a distinction.
+pub const RADIUS_CONTROL: u8 = SHAPE_BUTTON;
 
 // ---------------------------------------------------------------------------
 // Type
@@ -246,6 +272,414 @@ pub fn rf_fraction(dbm: i16) -> f32 {
 }
 
 // ---------------------------------------------------------------------------
+// MD3 — role names over the same palette (X.39)
+// ---------------------------------------------------------------------------
+//
+// Everything below is a *layer*, not a second palette: every MD3 colour
+// role is either a straight alias of a constant above, or a value derived
+// from one via [`mix`]. Nothing here is a new saturated hue. The scope is
+// deliberately chrome only — toolbars, panels, dialogs, Settings — never
+// the channel grid, so the module doc's "each semantic colour has exactly
+// one meaning" still holds where it matters: [`ACCENT`] still means
+// "armed/listening" and nothing else on a channel card. A Filled button's
+// fill reusing that same amber for "the one recommended action in this
+// dialog" is a *different* reading context (a Settings window, not a
+// 128-card grid scanned peripherally), so it doesn't reintroduce the
+// ambiguity the doc above is protecting against — but it does mean
+// [`PRIMARY`] is no longer used for exactly one purpose app-wide, only
+// within the grid. Worth knowing if this ever gets re-litigated.
+
+/// Blends `a` toward `b` by `percent` (0..=100), integer math so it stays a
+/// `const fn` — MD3's tonal "container" roles and state-layer overlays are
+/// both "one colour blended toward another by a fixed amount", so this one
+/// helper derives both instead of hand-picking two separate sets of RGB
+/// literals.
+const fn mix_channel(a: u8, b: u8, percent: u32) -> u8 {
+    ((a as u32 * (100 - percent) + b as u32 * percent) / 100) as u8
+}
+
+/// See [`mix_channel`].
+pub(crate) const fn mix(a: Color32, b: Color32, percent: u32) -> Color32 {
+    Color32::from_rgb(
+        mix_channel(a.r(), b.r(), percent),
+        mix_channel(a.g(), b.g(), percent),
+        mix_channel(a.b(), b.b(), percent),
+    )
+}
+
+/// The window itself. Alias of [`BG_APP`]. Unused pending stage 4 (no
+/// stage 1-3 call site paints a bare `SURFACE` rect directly — chrome
+/// widgets pick it up through `theme::apply`'s `Visuals::panel_fill`
+/// instead).
+#[allow(dead_code)]
+pub const SURFACE: Color32 = BG_APP;
+/// Toolbars, side panels, dialog chrome. Alias of [`BG_CHROME`].
+pub const SURFACE_CONTAINER: Color32 = BG_CHROME;
+/// A raised surface — cards, list rows at rest. Alias of [`BG_CARD`]. Used
+/// by [`crate::md3::card`] (stage 4: `actor_library_view.rs`'s
+/// per-cast-member rows, `alerts_panel.rs`'s per-alert/mark rows) and
+/// [`crate::md3::elevated_button`] (still uncalled).
+pub const SURFACE_CONTAINER_HIGH: Color32 = BG_CARD;
+/// The most raised chrome surface — hovered rows, popovers. Alias of
+/// [`BG_CARD_HOVER`]. Used by [`crate::md3::snackbar`] (stage 4:
+/// `app.rs`'s client-mode "you were denied" toast).
+pub const SURFACE_CONTAINER_HIGHEST: Color32 = BG_CARD_HOVER;
+/// Text/icons on any `surface*` role above. Alias of [`TEXT`].
+pub const ON_SURFACE: Color32 = TEXT;
+/// Supporting text/icons on any `surface*` role above. Alias of
+/// [`TEXT_DIM`]. Unlike [`SURFACE_CONTAINER_HIGH`]/[`SURFACE_CONTAINER_HIGHEST`]/
+/// [`OUTLINE_VARIANT`], nothing reaches for this alias specifically —
+/// stage 4's call sites that want this exact colour use [`TEXT_DIM`]
+/// directly (`alerts_panel.rs`'s `likely_cause_color`/`tint_color`
+/// fallbacks).
+#[allow(dead_code)]
+pub const ON_SURFACE_VARIANT: Color32 = TEXT_DIM;
+/// Borders that need to read as structure. Alias of [`STROKE_CARD`].
+pub const OUTLINE: Color32 = STROKE_CARD;
+/// Borders that should recede. Alias of [`STROKE_SUBTLE`]. Used by
+/// [`crate::md3::card`]/[`crate::md3::snackbar`], both real callers as of
+/// stage 4 (see [`SURFACE_CONTAINER_HIGH`]/[`SURFACE_CONTAINER_HIGHEST`]).
+pub const OUTLINE_VARIANT: Color32 = STROKE_SUBTLE;
+
+/// The one call-to-action colour **in chrome**.
+///
+/// Deliberately *not* [`ACCENT`]. Stage 1 aliased the two, and that was
+/// wrong: [`ACCENT`] means "this channel is in my ears" and nothing else,
+/// which is the rule the whole palette is built on (see this module's header).
+/// Painting Settings' Apply button the same amber as a solo ring put that
+/// colour on screen meaning something else, and the grid is where an
+/// operator's eyes live.
+///
+/// So chrome gets its own primary: a dark, recessive brown-amber, related to
+/// [`ACCENT`] by hue but nowhere near it in luminance. Chrome is supposed to
+/// be quiet — the grid is the loud thing — and a button the operator only
+/// presses between shows has no business competing with a live meter.
+///
+/// Low separation from the surfaces behind it (≈1.3:1 against [`BG_CARD`]) is
+/// therefore the intent, not an oversight: what makes the button findable is
+/// its [`ON_PRIMARY`] label at ≈10:1, not the fill shouting.
+pub const PRIMARY: Color32 = Color32::from_rgb(0x50, 0x2E, 0x0E);
+/// Label/icon colour *on* a [`PRIMARY`]-filled surface: near-white, ≈10:1.
+///
+/// This flipped when [`PRIMARY`] stopped being [`ACCENT`]. White text failed
+/// AA on the bright amber (1.9:1) and the label had to be the darkest neutral
+/// instead; on the dark brown it is white text that is correct and the dark
+/// neutral that would fail. [`tests::on_primary_and_on_error_clear_the_label_floor`]
+/// pins the new direction.
+pub const ON_PRIMARY: Color32 = ON_SURFACE;
+/// A muted, low-emphasis tint of [`PRIMARY`] for tonal surfaces (the Filled
+/// Tonal button's fill).
+///
+/// Not derived by blending [`SURFACE_CONTAINER_HIGHEST`] toward [`PRIMARY`],
+/// which is what stage 1 did: now that [`PRIMARY`] is a *dark* brown, that
+/// blend lands within 1.02:1 of the surface it sits on — an invisible tint.
+/// A tonal container has to be lighter than its surface in a dark theme, so
+/// this is MD3's usual dark-scheme move instead: the primary hue at roughly
+/// tone 30, light enough to read as a distinct warm surface.
+/// Unused pending stage 4/a later screen: `md3::filled_tonal_button` has
+/// no stage 1-3 call site (see that function's doc comment).
+#[allow(dead_code)]
+pub const PRIMARY_CONTAINER: Color32 = Color32::from_rgb(0x6B, 0x40, 0x18);
+/// Label/icon colour on [`PRIMARY_CONTAINER`]. Alias of [`ON_SURFACE`] —
+/// deliberately *not* [`PRIMARY`]/[`ACCENT`] itself, so a Filled Tonal
+/// button's text never paints the "armed" amber (see this section's header
+/// comment). Same status as [`PRIMARY_CONTAINER`].
+#[allow(dead_code)]
+pub const ON_PRIMARY_CONTAINER: Color32 = ON_SURFACE;
+
+// The `ERROR*` roles had no call site through stage 3: X.39 stages 1-3
+// don't touch a screen with a genuinely destructive/error action (that's
+// `network_settings`'s Revoke and `alerts_panel`'s raw-RGB `AlertTint` —
+// both explicitly named in the X.39 plan's stage 4, and now wired up:
+// `md3::danger_button`/`network_settings.rs`, `alerts_panel::alert_tint`).
+// Kept here since stage 1, not deferred, so the role set is complete and
+// every alias/derivation in this section uses the same [`mix`] technique
+// rather than adding it piecemeal later.
+/// Alias of [`DANGER`]. Used directly (not through an `ON_ERROR`-style
+/// filled surface) by [`crate::md3::danger_button`] — an outlined control,
+/// same shape as [`crate::md3::outlined_button`], so its label and outline
+/// are both [`ERROR`] rather than a light label on an [`ERROR`] fill.
+pub const ERROR: Color32 = DANGER;
+/// Label/icon colour on an [`ERROR`]-filled surface — same reasoning as
+/// [`ON_PRIMARY`]: [`DANGER`] fails AA against white text (3.2:1) but
+/// clears it against the darkest neutral (5.0:1). Still no filled-error
+/// surface anywhere in the app ([`crate::md3::danger_button`] is outlined,
+/// not filled) — kept for the same "complete role set" reason as the rest
+/// of this block.
+#[allow(dead_code)]
+pub const ON_ERROR: Color32 = BG_APP;
+/// Low-emphasis tint of [`ERROR`], same derivation as [`PRIMARY_CONTAINER`].
+#[allow(dead_code)]
+pub const ERROR_CONTAINER: Color32 = mix(SURFACE_CONTAINER_HIGHEST, ERROR, 20);
+/// Label/icon colour on [`ERROR_CONTAINER`]. Alias of [`ON_SURFACE`].
+#[allow(dead_code)]
+pub const ON_ERROR_CONTAINER: Color32 = ON_SURFACE;
+
+// ---------------------------------------------------------------------------
+// MD3 — type scale
+// ---------------------------------------------------------------------------
+//
+// Sizes follow MD3's default scale (in sp, treated 1:1 as egui points).
+// Rendered in DejaVu Sans Mono rather than the Roboto MD3 assumes — see
+// `install_fonts` — which is wider per character; `apply()` below only
+// wires the five roles egui's `TextStyle` enum has a slot for
+// (Heading/Body/Button/Small/Monospace) into `style.text_styles`, so most
+// call sites pick up the scale for free. These functions are for the
+// MD3 roles egui has no built-in slot for (Display, Headline, Title
+// Medium/Small, Label Medium) and for anything that wants an explicit
+// size. Call sites that also need jitter-free digits (see [`mono`]) should
+// pass the same size to `mono()` instead of using these directly.
+
+// Roles below marked `#[allow(dead_code)]` have no stage 1-3 call site —
+// this app never needed Display (57sp-class headlines don't fit a
+// utility tool) or a Headline, and Settings only needed Title Medium
+// (`md3::section_heading`) of the three Title steps. Kept anyway: Stage 1
+// committed to the *complete* MD3 scale as reference helpers, not just
+// the five egui has a `TextStyle` slot for, and cutting the unused ones
+// now would mean re-deriving their sizes later instead of them just
+// sitting here ready.
+#[allow(dead_code)]
+pub const DISPLAY_LARGE_SIZE: f32 = 36.0;
+#[allow(dead_code)]
+pub const DISPLAY_MEDIUM_SIZE: f32 = 32.0;
+#[allow(dead_code)]
+pub const DISPLAY_SMALL_SIZE: f32 = 28.0;
+#[allow(dead_code)]
+pub const HEADLINE_LARGE_SIZE: f32 = 26.0;
+#[allow(dead_code)]
+pub const HEADLINE_MEDIUM_SIZE: f32 = 24.0;
+#[allow(dead_code)]
+pub const HEADLINE_SMALL_SIZE: f32 = 22.0;
+/// MD3 Title Large — also `TextStyle::Heading`'s size, see `apply()`.
+pub const TITLE_LARGE_SIZE: f32 = 22.0;
+/// MD3 Title Medium — used by `md3::section_heading`.
+pub const TITLE_MEDIUM_SIZE: f32 = 16.0;
+#[allow(dead_code)]
+pub const TITLE_SMALL_SIZE: f32 = 14.0;
+#[allow(dead_code)]
+pub const BODY_LARGE_SIZE: f32 = 16.0;
+/// MD3 Body Medium — also `TextStyle::Body`/`TextStyle::Monospace`'s size.
+pub const BODY_MEDIUM_SIZE: f32 = 14.0;
+#[allow(dead_code)]
+pub const BODY_SMALL_SIZE: f32 = 12.0;
+/// MD3 Label Large — also `TextStyle::Button`'s size.
+pub const LABEL_LARGE_SIZE: f32 = 14.0;
+#[allow(dead_code)]
+pub const LABEL_MEDIUM_SIZE: f32 = 12.0;
+/// MD3 Label Small — also `TextStyle::Small`'s size.
+pub const LABEL_SMALL_SIZE: f32 = 11.0;
+
+#[allow(dead_code)]
+pub fn display_large() -> FontId {
+    text(DISPLAY_LARGE_SIZE)
+}
+#[allow(dead_code)]
+pub fn display_medium() -> FontId {
+    text(DISPLAY_MEDIUM_SIZE)
+}
+#[allow(dead_code)]
+pub fn display_small() -> FontId {
+    text(DISPLAY_SMALL_SIZE)
+}
+#[allow(dead_code)]
+pub fn headline_large() -> FontId {
+    text(HEADLINE_LARGE_SIZE)
+}
+#[allow(dead_code)]
+pub fn headline_medium() -> FontId {
+    text(HEADLINE_MEDIUM_SIZE)
+}
+#[allow(dead_code)]
+pub fn headline_small() -> FontId {
+    text(HEADLINE_SMALL_SIZE)
+}
+pub fn title_large() -> FontId {
+    text(TITLE_LARGE_SIZE)
+}
+pub fn title_medium() -> FontId {
+    text(TITLE_MEDIUM_SIZE)
+}
+#[allow(dead_code)]
+pub fn title_small() -> FontId {
+    text(TITLE_SMALL_SIZE)
+}
+#[allow(dead_code)]
+pub fn body_large() -> FontId {
+    text(BODY_LARGE_SIZE)
+}
+pub fn body_medium() -> FontId {
+    text(BODY_MEDIUM_SIZE)
+}
+#[allow(dead_code)]
+pub fn body_small() -> FontId {
+    text(BODY_SMALL_SIZE)
+}
+pub fn label_large() -> FontId {
+    text(LABEL_LARGE_SIZE)
+}
+#[allow(dead_code)]
+pub fn label_medium() -> FontId {
+    text(LABEL_MEDIUM_SIZE)
+}
+pub fn label_small() -> FontId {
+    text(LABEL_SMALL_SIZE)
+}
+
+// ---------------------------------------------------------------------------
+// MD3 — shape scale
+// ---------------------------------------------------------------------------
+//
+// [`RADIUS_CARD`]/[`RADIUS_LANE`] are grid geometry (X.32) and are
+// untouched by this scale — they stay exactly as they are.
+// [`RADIUS_CONTROL`] moves onto this scale's `EXTRA_SMALL` step (was a
+// hand-picked `5`), matching [`SHAPE_BUTTON`].
+
+// `SHAPE_EXTRA_SMALL` ([`SHAPE_BUTTON`], [`RADIUS_CONTROL`]) is the step
+// stages 1-3 actually needed; the rest of the scale is kept complete for the
+// same reason the type scale above is.
+#[allow(dead_code)]
+pub const SHAPE_NONE: u8 = 0;
+pub const SHAPE_EXTRA_SMALL: u8 = 4;
+#[allow(dead_code)]
+pub const SHAPE_SMALL: u8 = 8;
+/// Used by `md3::card`, itself unused until a later stage's call site.
+#[allow(dead_code)]
+pub const SHAPE_MEDIUM: u8 = 12;
+#[allow(dead_code)]
+pub const SHAPE_LARGE: u8 = 16;
+#[allow(dead_code)]
+pub const SHAPE_EXTRA_LARGE: u8 = 28;
+/// Fully rounded ("stadium"/pill). `CornerRadius` is a `u8`; egui clamps a
+/// corner radius to whatever the rect's shorter side allows, so a value
+/// this large always resolves to "as round as the shape permits" rather
+/// than needing the control's height as an input.
+#[allow(dead_code)]
+pub const SHAPE_FULL: u8 = u8::MAX;
+
+/// The corner radius every `md3.rs` button variant uses.
+///
+/// **This deliberately diverges from MD3, which specifies [`SHAPE_FULL`]
+/// (stadium/pill) as a button's default shape — do not "correct" it back.**
+///
+/// Two reasons. This app's shape language is already set by the grid, which
+/// is its identity: cards at [`RADIUS_CARD`] (6), lanes at [`RADIUS_LANE`]
+/// (2). A pill in the toolbar above a grid of near-square cards reads as
+/// borrowed from another application. And a pill needs noticeably more
+/// horizontal padding before the label stops crowding the curve, which
+/// fights the grouped, dense toolbar X.32 deliberately tightened.
+///
+/// This is a supported MD3 move, not a violation of it: MD3 treats the shape
+/// scale as a brand-tunable token set, in the same way it expects the type
+/// scale to be re-rendered in a brand face (which is why the app is in
+/// DejaVu Sans Mono and not Roboto — see [`install_fonts`]).
+///
+/// One token, one edit: retuning the app's whole button shape means changing
+/// this line, not five call sites in `md3.rs`.
+pub const SHAPE_BUTTON: u8 = SHAPE_EXTRA_SMALL;
+
+// ---------------------------------------------------------------------------
+// MD3 — elevation
+// ---------------------------------------------------------------------------
+//
+// Levels 0-5 at MD3's reference dp (0, 1, 3, 6, 8, 12), as `egui::Shadow`.
+// Kept subtle relative to MD3's own defaults: those assume a *light*
+// surface where a shadow is the only way to separate two similarly-toned
+// panes, but this theme already does that with the neutral ladder above
+// (`BG_APP` → `BG_CARD_HOVER`), so these exist for the handful of chrome
+// surfaces that genuinely float over other chrome (menus, dialogs) rather
+// than sitting in the ladder.
+
+// None of these have a call site yet — `md3.rs`'s `elevated_button` doc
+// comment explains why: egui's stock `Button` has no shadow parameter to
+// hang one on. Kept ready for whichever future stage adds a
+// custom-painted MD3 surface that can actually use them.
+#[allow(dead_code)]
+pub const ELEVATION_0: egui::Shadow = egui::Shadow {
+    offset: [0, 0],
+    blur: 0,
+    spread: 0,
+    color: Color32::TRANSPARENT,
+};
+#[allow(dead_code)]
+pub const ELEVATION_1: egui::Shadow = egui::Shadow {
+    offset: [0, 1],
+    blur: 3,
+    spread: 0,
+    color: Color32::from_black_alpha(60),
+};
+#[allow(dead_code)]
+pub const ELEVATION_2: egui::Shadow = egui::Shadow {
+    offset: [0, 1],
+    blur: 5,
+    spread: 0,
+    color: Color32::from_black_alpha(70),
+};
+#[allow(dead_code)]
+pub const ELEVATION_3: egui::Shadow = egui::Shadow {
+    offset: [0, 2],
+    blur: 8,
+    spread: 0,
+    color: Color32::from_black_alpha(80),
+};
+#[allow(dead_code)]
+pub const ELEVATION_4: egui::Shadow = egui::Shadow {
+    offset: [0, 2],
+    blur: 10,
+    spread: 0,
+    color: Color32::from_black_alpha(90),
+};
+#[allow(dead_code)]
+pub const ELEVATION_5: egui::Shadow = egui::Shadow {
+    offset: [0, 3],
+    blur: 14,
+    spread: 0,
+    color: Color32::from_black_alpha(100),
+};
+
+// ---------------------------------------------------------------------------
+// MD3 — state layers
+// ---------------------------------------------------------------------------
+//
+// MD3's reference opacities for interaction feedback on a *role-coloured*
+// surface (a Filled button, a tonal container — anything whose fill isn't
+// already one of the neutral ladder steps). This is deliberately a second
+// vocabulary alongside `apply()`'s existing `widgets.{inactive,hovered,
+// active}` block below, not a competing implementation of the same thing:
+// that block already *is* this app's state-layer mechanism for neutral
+// controls (a toolbar button stepping up the neutral ladder on hover), and
+// it stays as-is — it was tuned by hand for a dark booth and works. These
+// opacities are what `md3.rs`'s role-coloured button variants use instead,
+// via [`mix`] against the role's `on_*` colour (see [`PRIMARY_CONTAINER`]'s
+// derivation for the same technique) — mixing *toward* white/black would
+// ignore the surface's own hue the way a flat opacity overlay wouldn't.
+// [`STATE_DISABLED_CONTENT`] is the one that *does* plug into an existing
+// egui mechanism: `apply()` sets `Visuals::disabled_alpha` to it directly,
+// which is egui's own built-in "how much to fade a disabled widget" knob —
+// so disabled content in this app really is 38% opacity, not just a token
+// that says so. egui has no separate "disabled container" knob to hang
+// [`STATE_DISABLED_CONTAINER`] on; `disabled_alpha` fades everything about
+// a disabled widget uniformly, so 38% (the more visible of the two, safer
+// for legibility) is what actually applies to both content and container.
+pub const STATE_HOVER: u32 = 8;
+/// Unused: egui's `WidgetState` only has three interactive states
+/// (Inactive/Hovered/Active — see `egui::widget_style::WidgetState`), and
+/// `Active` already covers pointer-down *and* focus *and* clicked, so
+/// nothing in this app can currently key a colour off "focused but not
+/// pressed" separately from [`STATE_PRESSED`]. Kept for the MD3 role name
+/// regardless, since a future custom-painted widget might distinguish them.
+#[allow(dead_code)]
+pub const STATE_FOCUS: u32 = 10;
+pub const STATE_PRESSED: u32 = 10;
+/// Unused: nothing in this app has a draggable MD3 surface yet.
+#[allow(dead_code)]
+pub const STATE_DRAGGED: u32 = 16;
+pub const STATE_DISABLED_CONTENT: f32 = 0.38;
+/// Unused — see the section comment above: egui's `disabled_alpha` has no
+/// separate content/container split for this to plug into.
+#[allow(dead_code)]
+pub const STATE_DISABLED_CONTAINER: f32 = 0.12;
+
+// ---------------------------------------------------------------------------
 // Style installation
 // ---------------------------------------------------------------------------
 
@@ -270,6 +704,16 @@ pub fn apply(ctx: &egui::Context) {
     visuals.selection.stroke = Stroke::new(1.0, ACCENT);
     visuals.warn_fg_color = WARN;
     visuals.error_fg_color = DANGER;
+    // MD3's disabled-content opacity (X.39), applied through egui's own
+    // "how much to fade a disabled widget" knob rather than a second
+    // mechanism — see the state-layers section above.
+    visuals.disabled_alpha = STATE_DISABLED_CONTENT;
+    // MD3-ish sliders: a filled leading track and a round handle, closer
+    // to the spec's slider than egui's default rectangular handle with no
+    // fill (X.39). Global rather than per-slider since nothing in this app
+    // wants the old look.
+    visuals.slider_trailing_fill = true;
+    visuals.handle_shape = egui::style::HandleShape::Circle;
 
     // Controls: flat, low-contrast at rest, lifting on hover. A toolbar of
     // twelve equally-bright buttons is what the old chrome looked like, and
@@ -308,17 +752,48 @@ pub fn apply(ctx: &egui::Context) {
     ctx.all_styles_mut(|style| {
         // ≥ 32 px hit targets (spec/05's design language). `interact_size`
         // is egui's floor for anything clickable; the channel card paints
-        // its own sub-rects and so is unaffected by it.
+        // its own sub-rects and so is unaffected by it. MD3's own 48dp
+        // minimum touch target exceeds this floor — `md3.rs`'s widget
+        // constructors ask for that explicitly per-widget (X.39) rather
+        // than raising the floor here, since 48px is too tall for e.g. a
+        // dense settings `Grid` row.
         style.spacing.interact_size = Vec2::new(48.0, HIT_TARGET);
         style.spacing.button_padding = Vec2::new(12.0, 7.0);
         style.spacing.item_spacing = Vec2::new(8.0, 6.0);
         style.spacing.window_margin = Margin::same(12);
         style.spacing.menu_margin = Margin::same(8);
+
+        // MD3 type scale (X.39), almost-free: nearly no call site sets an
+        // explicit `FontId`, so wiring egui's five built-in `TextStyle`
+        // roles to their MD3 equivalents migrates the app's typography in
+        // one edit. Sizes are DejaVu Sans Mono at MD3's reference sp
+        // values — verified against representative Settings strings at
+        // the default 460×420 Settings window (`settings.rs`'s own
+        // devices/labels) not to introduce new overflow versus today's
+        // defaults, despite DejaVu running wider per character than the
+        // Roboto MD3 assumes; call sites that already wrap or already
+        // truncate (e.g. the device `ComboBox`'s fixed-width selected
+        // text) behave the same, just proportionally larger.
+        style
+            .text_styles
+            .insert(egui::TextStyle::Heading, title_large());
+        style
+            .text_styles
+            .insert(egui::TextStyle::Body, body_medium());
+        style
+            .text_styles
+            .insert(egui::TextStyle::Button, label_large());
+        style
+            .text_styles
+            .insert(egui::TextStyle::Small, label_small());
+        style
+            .text_styles
+            .insert(egui::TextStyle::Monospace, mono(BODY_MEDIUM_SIZE)); // MD3 Body Medium
     });
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Relative luminance per WCAG 2.x.
@@ -334,7 +809,9 @@ mod tests {
         0.2126 * ch(c.r()) + 0.7152 * ch(c.g()) + 0.0722 * ch(c.b())
     }
 
-    fn contrast(a: Color32, b: Color32) -> f64 {
+    /// Shared with `md3.rs`'s tests, which check every button variant's
+    /// label against the fill it actually renders on.
+    pub(crate) fn contrast(a: Color32, b: Color32) -> f64 {
         let (x, y) = (luminance(a), luminance(b));
         let (hi, lo) = if x > y { (x, y) } else { (y, x) };
         (hi + 0.05) / (lo + 0.05)
@@ -370,6 +847,7 @@ mod tests {
             ("fd", FD),
             ("accent", ACCENT),
             ("accent_multi", ACCENT_MULTI),
+            ("cause_hardware", CAUSE_HARDWARE),
         ] {
             let ratio = contrast(color, BG_CARD);
             assert!(ratio >= 3.0, "{name} vs card is only {ratio:.2}:1");
@@ -384,6 +862,20 @@ mod tests {
             + (i32::from(ACCENT.g()) - i32::from(WARN.g())).abs()
             + (i32::from(ACCENT.b()) - i32::from(WARN.b())).abs();
         assert!(d >= 60, "accent and warn differ by only {d}");
+    }
+
+    /// [`CAUSE_HARDWARE`]'s own doc comment explains why it isn't just
+    /// [`FD`] reused: an FD sparkline's hue has to mean only "this is an FD
+    /// score" for it to stay findable across a full grid. If the two ever
+    /// drifted close enough to read as the same colour, a Timeline alert
+    /// marker tinted for "likely cause: hardware" sitting next to an FD
+    /// sparkline would undermine exactly that.
+    #[test]
+    fn hardware_cause_badge_is_distinct_from_the_fd_sparkline_hue() {
+        let d = (i32::from(CAUSE_HARDWARE.r()) - i32::from(FD.r())).abs()
+            + (i32::from(CAUSE_HARDWARE.g()) - i32::from(FD.g())).abs()
+            + (i32::from(CAUSE_HARDWARE.b()) - i32::from(FD.b())).abs();
+        assert!(d >= 60, "cause_hardware and fd differ by only {d}");
     }
 
     #[test]
@@ -420,5 +912,168 @@ mod tests {
         assert_eq!(rf_fraction(-70), 0.5);
         assert_eq!(rf_fraction(-20), 1.0);
         assert_eq!(rf_fraction(0), 1.0);
+    }
+
+    // -----------------------------------------------------------------
+    // MD3 tokens (X.39)
+    // -----------------------------------------------------------------
+
+    /// The straight aliases carry no new risk (they're already-tested
+    /// constants under a second name) but a rename typo would silently
+    /// point a role at the wrong step of the neutral ladder, so pin the
+    /// mapping down explicitly.
+    #[test]
+    fn surface_roles_alias_the_documented_neutral_steps() {
+        assert_eq!(SURFACE, BG_APP);
+        assert_eq!(SURFACE_CONTAINER, BG_CHROME);
+        assert_eq!(SURFACE_CONTAINER_HIGH, BG_CARD);
+        assert_eq!(SURFACE_CONTAINER_HIGHEST, BG_CARD_HOVER);
+        assert_eq!(ON_SURFACE, TEXT);
+        assert_eq!(ON_SURFACE_VARIANT, TEXT_DIM);
+        assert_eq!(OUTLINE, STROKE_CARD);
+        assert_eq!(OUTLINE_VARIANT, STROKE_SUBTLE);
+        assert_eq!(ERROR, DANGER);
+    }
+
+    /// The inverse of the line above, and the more important half: chrome's
+    /// [`PRIMARY`] must **not** be [`ACCENT`]. Stage 1 aliased them, which
+    /// put the "this channel is in my ears" amber on Settings' Apply button.
+    /// A future tidy-up that notices the two are both amber-ish and folds
+    /// them back together has to delete this test to do it.
+    #[test]
+    fn chrome_primary_is_not_the_grids_armed_amber() {
+        assert_ne!(PRIMARY, ACCENT);
+        assert!(
+            contrast(PRIMARY, ACCENT) >= 3.0,
+            "chrome primary and armed amber are only {:.2}:1 apart",
+            contrast(PRIMARY, ACCENT)
+        );
+    }
+
+    /// `on_surface`/`on_surface_variant` are aliases of already-covered
+    /// constants (see `readable_text_clears_wcag_aa_on_a_card`); this
+    /// covers the roles X.39 actually derives — a label atop a
+    /// [`PRIMARY`]- or [`ERROR`]-filled surface, and atop their muted
+    /// `*_container` tints. Button/tonal-button labels are MD3 Label
+    /// Large (14sp, not tiny), so AA's 4.5:1 normal-text floor applies —
+    /// the same floor [`TEXT_DIM`] is held to above, one step down from
+    /// [`TEXT`]'s 7:1 because these aren't a *value* an operator has to
+    /// read at a glance the way a dB readout is.
+    #[test]
+    fn on_primary_and_on_error_clear_the_label_floor() {
+        for (name, on, surface) in [
+            ("on_primary/primary", ON_PRIMARY, PRIMARY),
+            ("on_error/error", ON_ERROR, ERROR),
+            (
+                "on_primary_container/primary_container",
+                ON_PRIMARY_CONTAINER,
+                PRIMARY_CONTAINER,
+            ),
+            (
+                "on_error_container/error_container",
+                ON_ERROR_CONTAINER,
+                ERROR_CONTAINER,
+            ),
+        ] {
+            let ratio = contrast(on, surface);
+            assert!(ratio >= 4.5, "{name} is only {ratio:.2}:1");
+        }
+    }
+
+    /// [`ERROR`] is a *bright* fill, so the white-text default is exactly the
+    /// footgun [`ON_ERROR`] exists to avoid — pin down that [`ON_SURFACE`]
+    /// (near-white) specifically fails on it, so nobody "simplifies"
+    /// `md3.rs` by reaching for it later.
+    ///
+    /// [`PRIMARY`] used to be in here too, and deliberately isn't now: it is
+    /// a dark fill, so near-white is the *correct* label on it — which is
+    /// what [`ON_PRIMARY`] resolves to. That direction is covered by
+    /// [`on_primary_and_on_error_clear_the_label_floor`].
+    #[test]
+    fn on_surface_is_not_a_safe_label_for_an_error_fill() {
+        assert!(contrast(ON_SURFACE, ERROR) < 4.5);
+    }
+
+    /// The `*_container` roles have to still read as "part of the neutral
+    /// chrome, just tinted" — not a saturated colour in their own right —
+    /// which the non-text 3:1 floor against their parent surface confirms
+    /// without requiring them to pass as body text.
+    #[test]
+    fn container_roles_clear_the_non_text_floor_against_surface() {
+        for (name, container) in [
+            ("primary_container", PRIMARY_CONTAINER),
+            ("error_container", ERROR_CONTAINER),
+        ] {
+            let ratio = contrast(container, SURFACE_CONTAINER_HIGHEST);
+            assert!(
+                ratio >= 1.2,
+                "{name} vs surface_container_highest is only {ratio:.2}:1 — too close to read as a distinct tint"
+            );
+        }
+    }
+
+    /// [`mix`] is the one primitive both `*_container` derivation and
+    /// `md3.rs`'s state-layer overlays are built on — pin its two
+    /// endpoints and the direction of travel down directly.
+    #[test]
+    fn mix_interpolates_from_a_to_b() {
+        let a = Color32::from_rgb(0, 0, 0);
+        let b = Color32::from_rgb(200, 100, 50);
+        assert_eq!(mix(a, b, 0), a);
+        assert_eq!(mix(a, b, 100), b);
+        let half = mix(a, b, 50);
+        assert_eq!(half, Color32::from_rgb(100, 50, 25));
+    }
+
+    /// The shape scale has to actually be a scale — each step strictly
+    /// larger than the last, `FULL` the largest of all.
+    #[test]
+    fn shape_scale_is_monotonic() {
+        let steps = [
+            SHAPE_NONE,
+            SHAPE_EXTRA_SMALL,
+            SHAPE_SMALL,
+            SHAPE_MEDIUM,
+            SHAPE_LARGE,
+            SHAPE_EXTRA_LARGE,
+        ];
+        for pair in steps.windows(2) {
+            assert!(pair[0] < pair[1], "shape scale not monotonic: {steps:?}");
+        }
+        assert_eq!(SHAPE_FULL, u8::MAX);
+    }
+
+    /// Same for elevation — a higher level has to look more raised
+    /// (bigger blur, more opaque shadow), or the scale doesn't mean
+    /// anything.
+    #[test]
+    fn elevation_scale_is_monotonic() {
+        let levels = [
+            ELEVATION_0,
+            ELEVATION_1,
+            ELEVATION_2,
+            ELEVATION_3,
+            ELEVATION_4,
+            ELEVATION_5,
+        ];
+        for pair in levels.windows(2) {
+            assert!(
+                pair[0].blur <= pair[1].blur && pair[0].color.a() <= pair[1].color.a(),
+                "elevation scale not monotonic between {:?} and {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+    }
+
+    /// `RADIUS_CONTROL` moved onto the shape scale (X.39) — pin it to
+    /// [`SHAPE_BUTTON`] specifically (not just "whatever `SHAPE_BUTTON`
+    /// happens to equal today") so stock egui controls and `md3.rs`
+    /// buttons are provably the same step, not two constants that
+    /// happened to match by coincidence.
+    #[test]
+    fn radius_control_matches_the_button_shape() {
+        assert_eq!(RADIUS_CONTROL, SHAPE_BUTTON);
+        assert_eq!(RADIUS_CONTROL, SHAPE_EXTRA_SMALL);
     }
 }

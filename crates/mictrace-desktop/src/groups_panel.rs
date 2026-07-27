@@ -19,6 +19,8 @@ use mictrace_core::groups::{Group, GroupColor, GroupId, PALETTE};
 use mictrace_core::patch::ChannelId;
 use mictrace_core::project::ChannelEntry;
 
+use crate::md3;
+
 /// One group's row, everything already resolved for painting (spec/05
 /// §5.10's ViewModel split — no core lookups happen inside [`show`]).
 #[derive(Debug, Clone, PartialEq)]
@@ -190,13 +192,15 @@ pub fn show(
             ui.label("New group");
             ui.horizontal(|ui| {
                 ui.text_edit_singleline(&mut state.new_group_name);
-                if ui
-                    .add_enabled(
-                        !state.new_group_name.trim().is_empty(),
-                        egui::Button::new("+ Create"),
-                    )
-                    .clicked()
-                {
+                // The one recommended action in this panel -- Filled
+                // (X.39). Every per-group "Save snapshot" below is
+                // outlined instead, since several of those can be on
+                // screen at once.
+                let mut create_clicked = false;
+                ui.add_enabled_ui(!state.new_group_name.trim().is_empty(), |ui| {
+                    create_clicked = md3::filled_button(ui, "+ Create").clicked();
+                });
+                if create_clicked {
                     actions.push(GroupAction::Create {
                         name: state.new_group_name.trim().to_string(),
                         color: GroupColor::default(),
@@ -311,10 +315,14 @@ fn show_group_row(
     let draft = state.snapshot_name_drafts.entry(group.id).or_default();
     ui.horizontal(|ui| {
         ui.text_edit_singleline(draft);
-        if ui
-            .add_enabled(!draft.trim().is_empty(), egui::Button::new("Save snapshot"))
-            .clicked()
-        {
+        // Outlined, not Filled: one of these renders per group, so none of
+        // them is "the one recommended action" a Filled button marks
+        // (X.39) -- that's "+ Create" above.
+        let mut save_clicked = false;
+        ui.add_enabled_ui(!draft.trim().is_empty(), |ui| {
+            save_clicked = md3::outlined_button(ui, "Save snapshot").clicked();
+        });
+        if save_clicked {
             actions.push(GroupAction::SaveSnapshot {
                 group: group.id,
                 name: draft.trim().to_string(),

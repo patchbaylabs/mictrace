@@ -19,6 +19,7 @@ mod fd_capture_store;
 mod groups_panel;
 mod keymap;
 mod ltc_window;
+mod md3;
 mod mic_asset_view;
 mod mic_check_view;
 #[cfg(target_os = "macos")]
