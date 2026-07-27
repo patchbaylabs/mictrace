@@ -125,6 +125,34 @@ pub fn classify(fctn: &str) -> Option<DeviceClass> {
     }
 }
 
+/// Maps a device's self-reported `MODEL` (from the confirm probe) to what
+/// mictrace should do with it, or `None` for a model we don't recognize.
+///
+/// [`classify`] is the primary path and stays authoritative wherever an
+/// announcement exists. This is the fallback for a device found by the
+/// active sweep, which never announced and therefore has no `acn-fctn` to
+/// key off — without it every swept device is assumed to be a receiver,
+/// which puts an eight-bay charger in the bindable list and lets its bays
+/// claim the logical channels the real receivers should own.
+///
+/// `None` means "keep whatever the caller already assumed"; it is *not* a
+/// negative answer. Only models we have a committed capture for appear
+/// here, for the same reason [`classify`] lists only captured functions —
+/// inventing SLX-D or Axient model strings would be a guess dressed up as
+/// support.
+pub fn classify_model(model: &str) -> Option<DeviceClass> {
+    match model.trim() {
+        "SBRC" => Some(DeviceClass::Charger),
+        "ULXD4Q" => Some(DeviceClass::Receiver {
+            nominal_channels: 4,
+        }),
+        "ULXD4D" => Some(DeviceClass::Receiver {
+            nominal_channels: 2,
+        }),
+        _ => None,
+    }
+}
+
 /// Parses one announce datagram, or returns `None` if `payload` isn't one.
 ///
 /// Rejects rather than guesses: every header field is cross-checked against
@@ -275,6 +303,41 @@ mod tests {
         let announce = parse_announce(YAMAHA).expect("fixture parses");
         assert_eq!(announce.fctn, "Yamaha Console");
         assert_eq!(classify(&announce.fctn), None);
+    }
+
+    /// The sweep path has no `acn-fctn`, so the model is the only thing
+    /// standing between an eight-bay charger and the bindable receiver list.
+    #[test]
+    fn a_charger_model_classifies_as_a_charger() {
+        assert_eq!(classify_model("SBRC"), Some(DeviceClass::Charger));
+        assert_eq!(
+            classify_model("SBRC     "),
+            Some(DeviceClass::Charger),
+            "the wire pads MODEL to a fixed width"
+        );
+    }
+
+    #[test]
+    fn receiver_models_classify_as_receivers() {
+        assert_eq!(
+            classify_model("ULXD4Q"),
+            Some(DeviceClass::Receiver {
+                nominal_channels: 4
+            })
+        );
+        assert_eq!(
+            classify_model("ULXD4D"),
+            Some(DeviceClass::Receiver {
+                nominal_channels: 2
+            })
+        );
+    }
+
+    #[test]
+    fn an_uncaptured_model_is_not_guessed_at() {
+        for model in ["AD4Q", "SLXD4", "", "Yamaha Console"] {
+            assert_eq!(classify_model(model), None, "{model} has no capture");
+        }
     }
 
     /// The `cid` tail is a constant, so identity must come from the prefix.
