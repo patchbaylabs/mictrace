@@ -285,10 +285,7 @@ fn run_scan(
                 mictrace_telemetry::discovery::sweep::SHURE_SLP_PORT,
             ),
             device_key: Some(device.announce.device_key.clone()),
-            kind: match device.class {
-                DeviceClass::Receiver { .. } => DiscoveredKind::Receiver,
-                DeviceClass::Charger => DiscoveredKind::Charger,
-            },
+            kind: Some(kind_of(device.class)),
             method: DiscoveryMethod::Announced,
         })
         .collect();
@@ -338,8 +335,10 @@ fn run_scan(
                 addr: hit,
                 device_key: None,
                 // A sweep hit proves only that something answers on :2202;
-                // the confirm probe decides what it actually is.
-                kind: DiscoveredKind::Receiver,
+                // the confirm probe decides what it actually is, so this is
+                // the assumption `to_source` overrides once the device has
+                // reported its model. `None` marks "nothing told us yet".
+                kind: None,
                 method: DiscoveryMethod::Swept,
             });
         }
@@ -366,8 +365,17 @@ fn run_scan(
 struct Candidate {
     addr: SocketAddrV4,
     device_key: Option<String>,
-    kind: DiscoveredKind,
+    /// What the announcement said this is, or `None` for a swept device
+    /// that never announced. See [`to_source`] for how `None` is resolved.
+    kind: Option<DiscoveredKind>,
     method: DiscoveryMethod,
+}
+
+fn kind_of(class: DeviceClass) -> DiscoveredKind {
+    match class {
+        DeviceClass::Receiver { .. } => DiscoveredKind::Receiver,
+        DeviceClass::Charger => DiscoveredKind::Charger,
+    }
 }
 
 fn confirm_all(
@@ -449,8 +457,40 @@ fn to_source(candidate: &Candidate, confirmed: &ConfirmedDevice) -> DiscoveredSo
         port: candidate.addr.port(),
         channels: confirmed.channels,
         channel_names: confirmed.channel_names.clone(),
-        kind: candidate.kind,
+        kind: resolve_kind(candidate, confirmed),
         method: candidate.method,
+    }
+}
+
+/// What kind of device this is, preferring the announcement and falling back
+/// to the model the device reported for itself.
+///
+/// A swept device carries no `acn-fctn`, so without the model fallback every
+/// sweep hit on :2202 was assumed to be a receiver — including an SBRC
+/// charger, whose eight bays then appeared as bindable RF channels and could
+/// claim the logical channels the real receivers should own. That is not
+/// hypothetical on a rack where the announce multicast doesn't reach the
+/// scanning machine (a blocked local-network permission, a switch not
+/// forwarding the group): the sweep is exactly the path an operator turns to
+/// in that case, so it is the path most likely to be misclassifying.
+///
+/// An unrecognized model keeps the receiver assumption rather than hiding
+/// the device: the sweep exists to find gear we have no capture for, and a
+/// family we can't name is far more likely to be a receiver than a charger.
+fn resolve_kind(candidate: &Candidate, confirmed: &ConfirmedDevice) -> DiscoveredKind {
+    if let Some(kind) = candidate.kind {
+        return kind;
+    }
+    match discovery::classify_model(&confirmed.model) {
+        Some(class) => kind_of(class),
+        None => {
+            tracing::debug!(
+                model = %confirmed.model,
+                addr = %candidate.addr,
+                "discovery: swept device reports an unrecognized model; assuming receiver"
+            );
+            DiscoveredKind::Receiver
+        }
     }
 }
 
@@ -511,6 +551,68 @@ mod tests {
         assert_eq!(device.label(), "ULXD4Q @ 10.249.2.39");
         device.name = "Y005".to_string();
         assert_eq!(device.label(), "Y005");
+    }
+
+    fn candidate(kind: Option<DiscoveredKind>, method: DiscoveryMethod) -> Candidate {
+        Candidate {
+            addr: SocketAddrV4::new(Ipv4Addr::new(10, 249, 2, 137), 2202),
+            device_key: None,
+            kind,
+            method,
+        }
+    }
+
+    fn confirmed(model: &str, channels: u16) -> ConfirmedDevice {
+        ConfirmedDevice {
+            model: model.to_string(),
+            firmware: "1.1.6.0".to_string(),
+            name: "SBRC 1".to_string(),
+            channels,
+            channel_names: vec![String::new(); usize::from(channels)],
+        }
+    }
+
+    /// The regression this exists for: a swept charger has no announcement
+    /// to classify it, and assuming "receiver" put its eight bays in the
+    /// bindable list where they could claim real channels.
+    #[test]
+    fn a_swept_charger_is_not_mistaken_for_a_receiver() {
+        let source = to_source(
+            &candidate(None, DiscoveryMethod::Swept),
+            &confirmed("SBRC", 8),
+        );
+        assert_eq!(source.kind, DiscoveredKind::Charger);
+    }
+
+    #[test]
+    fn a_swept_receiver_is_still_a_receiver() {
+        let source = to_source(
+            &candidate(None, DiscoveryMethod::Swept),
+            &confirmed("ULXD4Q", 4),
+        );
+        assert_eq!(source.kind, DiscoveredKind::Receiver);
+    }
+
+    /// The sweep's whole purpose is finding gear we have no capture for, so
+    /// an unknown model must stay usable rather than being hidden.
+    #[test]
+    fn a_swept_device_with_an_uncaptured_model_stays_bindable() {
+        let source = to_source(
+            &candidate(None, DiscoveryMethod::Swept),
+            &confirmed("AD4Q", 4),
+        );
+        assert_eq!(source.kind, DiscoveredKind::Receiver);
+    }
+
+    /// The announcement is the better signal and must win: `acn-fctn` is
+    /// what the device says it *does*, and it's already been classified.
+    #[test]
+    fn an_announcement_outranks_the_model_fallback() {
+        let source = to_source(
+            &candidate(Some(DiscoveredKind::Charger), DiscoveryMethod::Announced),
+            &confirmed("ULXD4Q", 4),
+        );
+        assert_eq!(source.kind, DiscoveredKind::Charger);
     }
 
     #[test]
