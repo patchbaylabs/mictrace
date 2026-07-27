@@ -3273,7 +3273,17 @@ ever mutating gear the operator may not own.
       `shure-slp:{host}:{port}` form, so a DHCP lease change can't orphan every
       binding in the show file (04 §4.5.1). Existing manually-added sources keep
       their ids untouched — no migration, no rewrite in place. Unit-tested only; it
-      composes the two paths X.14/X.15 validated rather than adding I/O of its own.)_
+      composes the two paths X.14/X.15 validated rather than adding I/O of its own.
+      **Corrected 2026-07-27:** minting the id here was only half the job —
+      `telemetry_poller::build_source` threw `config.source_id` away and let each
+      source derive `shure-slp:{host}:{port}` for itself, so every scan-created
+      source stamped samples with an id no binding matched and `resolve_sample`
+      published `channel: None` from a healthy receiver. Manually-added sources
+      hid it: the desktop form derives its id the same way, so those two agreed by
+      coincidence. `SlpConfig`/`SscConfig` now carry an optional `source_id` the
+      poller always sets, for the mock arm too. Verified against the ULX-D rack —
+      battery/RF/quality on the card for a source configured under
+      `shure-slp:DDA1C0DD`.)_
 
 - [x] (2026-07-24) **X.17** Settings→Telemetry **Scan** sub-panel + bulk assign (05 §5.9),
       consuming X.16

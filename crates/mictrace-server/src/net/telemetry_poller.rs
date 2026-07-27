@@ -109,43 +109,100 @@ impl TelemetryPollerHandle {
 /// background connection thread inside `::new` and return immediately
 /// (never blocking this call) — see `ShureSlpSource`/`SennheiserSscSource`'s
 /// own doc comments.
+///
+/// ## The configured `source_id` is imposed on every kind
+///
+/// Each source type can mint an id for itself from its host/port, and each
+/// one used to. That silently broke every binding made against a
+/// *discovered* source: `DiscoveredSource::source_id` is hardware-derived
+/// (`shure-slp:DDA1C0DD`) precisely so a DHCP lease change can't orphan a
+/// show file's bindings (spec/04 §4.5.1), but the source it built stamped
+/// samples `shure-slp:10.249.2.39:2202`. [`resolve_sample`] then looked the
+/// sample's id up in the binding table, matched nothing, and published
+/// `channel: None` — a healthy, connected, actively-polling receiver whose
+/// telemetry reached no card. Manually-added sources were unaffected only
+/// because the desktop form derives its id from host/port too, so the two
+/// agreed by coincidence rather than by construction.
+///
+/// So the config's id wins here for all three kinds, including the mock —
+/// "these two happen to agree today" is exactly the reasoning that failed.
 fn build_source(config: &TelemetrySourceConfig) -> Box<dyn ReceiverSource> {
     match &config.kind {
-        TelemetrySourceKind::MockDemo { channels } => {
-            Box::new(MockSource::demo(*channels, RealClock::new()))
-        }
+        TelemetrySourceKind::MockDemo { channels } => Box::new(
+            MockSource::demo(*channels, RealClock::new()).with_source_id(config.source_id.clone()),
+        ),
         TelemetrySourceKind::ShureSlp {
             host,
             port,
             family,
             channels,
-        } => {
-            use mictrace_core::telemetry_cfg::ShureSlpFamily as CoreFamily;
-            use mictrace_telemetry::shure_slp::SlpFamily;
-            let family = match family {
-                CoreFamily::UlxQlx => SlpFamily::UlxQlx,
-                CoreFamily::Ad => SlpFamily::Ad,
-                CoreFamily::Slx => SlpFamily::Slx,
-            };
-            let config = SlpConfig::new(host.clone(), family, *channels).with_port(*port);
-            Box::new(ShureSlpSource::new(config))
-        }
+        } => Box::new(ShureSlpSource::new(slp_config_for(
+            &config.source_id,
+            host,
+            *port,
+            *family,
+            *channels,
+        ))),
         TelemetrySourceKind::SennheiserSsc {
             host,
             port,
             family,
             channels,
-        } => {
-            use mictrace_core::telemetry_cfg::SennheiserSscFamily as CoreFamily;
-            use mictrace_telemetry::sennheiser_ssc::SscFamily;
-            let family = match family {
-                CoreFamily::EwDx => SscFamily::EwDx,
-                CoreFamily::Digital6000 => SscFamily::Digital6000,
-            };
-            let config = SscConfig::new(host.clone(), family, *channels).with_port(*port);
-            Box::new(SennheiserSscSource::new(config))
-        }
+        } => Box::new(SennheiserSscSource::new(ssc_config_for(
+            &config.source_id,
+            host,
+            *port,
+            *family,
+            *channels,
+        ))),
     }
+}
+
+/// The [`SlpConfig`] `build_source`'s Shure arm hands to
+/// [`ShureSlpSource::new`].
+///
+/// Pure, and separate from `build_source`, so the `source_id` passthrough is
+/// asserted without constructing a source — `ShureSlpSource::new` spawns a
+/// real connection thread, which is why this module's tests don't build one
+/// (see the note in the test module).
+fn slp_config_for(
+    source_id: &str,
+    host: &str,
+    port: u16,
+    family: mictrace_core::telemetry_cfg::ShureSlpFamily,
+    channels: u16,
+) -> SlpConfig {
+    use mictrace_core::telemetry_cfg::ShureSlpFamily as CoreFamily;
+    use mictrace_telemetry::shure_slp::SlpFamily;
+    let family = match family {
+        CoreFamily::UlxQlx => SlpFamily::UlxQlx,
+        CoreFamily::Ad => SlpFamily::Ad,
+        CoreFamily::Slx => SlpFamily::Slx,
+    };
+    SlpConfig::new(host, family, channels)
+        .with_port(port)
+        .with_source_id(source_id)
+}
+
+/// The [`SscConfig`] `build_source`'s Sennheiser arm hands to
+/// [`SennheiserSscSource::new`]. Same pure-for-testability split as
+/// [`slp_config_for`].
+fn ssc_config_for(
+    source_id: &str,
+    host: &str,
+    port: u16,
+    family: mictrace_core::telemetry_cfg::SennheiserSscFamily,
+    channels: u16,
+) -> SscConfig {
+    use mictrace_core::telemetry_cfg::SennheiserSscFamily as CoreFamily;
+    use mictrace_telemetry::sennheiser_ssc::SscFamily;
+    let family = match family {
+        CoreFamily::EwDx => SscFamily::EwDx,
+        CoreFamily::Digital6000 => SscFamily::Digital6000,
+    };
+    SscConfig::new(host, family, channels)
+        .with_port(port)
+        .with_source_id(source_id)
 }
 
 fn build_sources(configs: &[TelemetrySourceConfig]) -> Vec<Box<dyn ReceiverSource>> {
@@ -360,6 +417,105 @@ mod tests {
         assert_eq!(sources.len(), 2);
         assert_eq!(sources[0].describe().channels, 2);
         assert_eq!(sources[1].describe().channels, 3);
+    }
+
+    /// The regression this module's `build_source` doc comment describes: a
+    /// discovered receiver's `source_id` is hardware-derived, so the source
+    /// must stamp *that* on its samples rather than deriving one from
+    /// host/port. When it didn't, `resolve_sample` matched nothing and every
+    /// scan-created source published `channel: None` from a healthy
+    /// receiver. Uses the real discovery-minted id shape (`shure-slp:` +
+    /// `DiscoveredSource::device_key`), not a host/port one, so the two
+    /// can't silently agree the way they did for manually-added sources.
+    #[test]
+    fn a_shure_source_carries_the_configured_id_not_one_derived_from_its_address() {
+        use mictrace_core::telemetry_cfg::ShureSlpFamily;
+        let slp = slp_config_for(
+            "shure-slp:DDA1C0DD",
+            "10.249.2.39",
+            2202,
+            ShureSlpFamily::UlxQlx,
+            4,
+        );
+        assert_eq!(
+            slp.source_id.as_ref().map(|id| id.as_str()),
+            Some("shure-slp:DDA1C0DD"),
+            "the hardware-derived id must survive into the source"
+        );
+        assert_ne!(
+            slp.source_id.as_ref().map(|id| id.as_str()),
+            Some("shure-slp:10.249.2.39:2202"),
+            "deriving from host/port is the bug this guards"
+        );
+        // The connection details still come from the config.
+        assert_eq!(slp.host, "10.249.2.39");
+        assert_eq!(slp.port, 2202);
+        assert_eq!(slp.channels, 4);
+    }
+
+    #[test]
+    fn a_sennheiser_source_carries_the_configured_id_too() {
+        use mictrace_core::telemetry_cfg::SennheiserSscFamily;
+        let ssc = ssc_config_for(
+            "sennheiser-ssc:AABBCCDD",
+            "10.0.0.9",
+            45,
+            SennheiserSscFamily::EwDx,
+            2,
+        );
+        assert_eq!(
+            ssc.source_id.as_ref().map(|id| id.as_str()),
+            Some("sennheiser-ssc:AABBCCDD")
+        );
+        assert_eq!(ssc.host, "10.0.0.9");
+        assert_eq!(ssc.channels, 2);
+    }
+
+    /// The mock arm gets the same treatment, so the invariant is "every
+    /// source stamps its configured id" rather than "two of three do".
+    #[test]
+    fn a_mock_source_carries_the_configured_id_even_when_it_is_not_the_default() {
+        let config = TelemetrySourceConfig {
+            source_id: "mock:rehearsal".into(),
+            label: "Demo receiver".into(),
+            kind: TelemetrySourceKind::MockDemo { channels: 2 },
+        };
+        let mut source = build_source(&config);
+        assert_eq!(source.describe().id.as_str(), "mock:rehearsal");
+        assert!(
+            source
+                .poll()
+                .iter()
+                .all(|s| s.receiver.source_id.as_str() == "mock:rehearsal"),
+            "describe() and the samples must agree, or bindings resolve against the wrong one"
+        );
+    }
+
+    /// End-to-end at the layer that actually broke: a binding written
+    /// against a discovery-minted id resolves the sample a source built from
+    /// that same config produces.
+    #[test]
+    fn a_binding_made_against_a_discovered_source_id_resolves_its_samples() {
+        let config = TelemetrySourceConfig {
+            source_id: "mock:DDA1C0DD".into(),
+            label: "Y005-ULXD1-4".into(),
+            kind: TelemetrySourceKind::MockDemo { channels: 4 },
+        };
+        let mut bindings = BindingTable::new();
+        bindings.set(7, config.source_id.clone(), 0);
+
+        let mut source = build_source(&config);
+        let samples = source.poll();
+        let resolved: Vec<_> = samples
+            .iter()
+            .map(|s| resolve_sample(s, &bindings))
+            .collect();
+
+        assert_eq!(
+            resolved.iter().filter(|u| u.channel == Some(7)).count(),
+            1,
+            "the bound receiver channel must resolve to its logical channel"
+        );
     }
 
     // `ShureSlp`/`SennheiserSsc` are deliberately not constructed in tests:

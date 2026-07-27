@@ -113,6 +113,21 @@ pub struct SlpConfig {
     /// config of 0 can't spin the socket. See
     /// [`DEFAULT_RF_POLL_INTERVAL_MS`] for why the default is what it is.
     pub rf_poll_interval_ms: u32,
+    /// The [`SourceId`] this source stamps on every sample, when the caller
+    /// has one to impose. `None` falls back to [`source_id_for`]'s
+    /// `shure-slp:<host>:<port>`.
+    ///
+    /// Identity belongs to whoever configured the source, not to this
+    /// struct's connection details: a discovered receiver's id is derived
+    /// from its hardware key so a DHCP lease change can't orphan the
+    /// bindings in a show file (spec/04 §4.5.1). Minting an address-derived
+    /// id here regardless would quietly undo that — the sample would carry
+    /// `shure-slp:10.249.2.39:2202` while the binding table holds
+    /// `shure-slp:DDA1C0DD`, and `channel_for` would match neither, so
+    /// every scan-created source polled a healthy receiver and resolved
+    /// nothing. See `mictrace_server::net::telemetry_poller::build_source`,
+    /// the caller this exists for.
+    pub source_id: Option<SourceId>,
 }
 
 impl SlpConfig {
@@ -125,6 +140,7 @@ impl SlpConfig {
             family,
             channels,
             rf_poll_interval_ms: DEFAULT_RF_POLL_INTERVAL_MS,
+            source_id: None,
         }
     }
 
@@ -137,6 +153,13 @@ impl SlpConfig {
     /// Override the RF `GET` cadence (builder-style).
     pub fn with_rf_poll_interval_ms(mut self, rf_poll_interval_ms: u32) -> Self {
         self.rf_poll_interval_ms = rf_poll_interval_ms;
+        self
+    }
+
+    /// Stamp samples with a caller-supplied [`SourceId`] (builder-style) —
+    /// see [`SlpConfig::source_id`] for why the caller's id has to win.
+    pub fn with_source_id(mut self, source_id: impl Into<SourceId>) -> Self {
+        self.source_id = Some(source_id.into());
         self
     }
 }
@@ -157,6 +180,19 @@ pub const MIN_RF_POLL_INTERVAL_MS: u32 = 250;
 
 fn source_id_for(host: &str, port: u16) -> SourceId {
     SourceId::new(format!("shure-slp:{host}:{port}"))
+}
+
+/// The id a source built from `config` stamps on its samples: the caller's
+/// if it supplied one, else [`source_id_for`]'s host/port derivation.
+///
+/// Split out of [`ShureSlpSource::new`] so the precedence is testable
+/// without opening a socket — `new` spawns a real connection thread, and
+/// this crate's tests stay pure (see this module's test-module comment).
+fn resolve_source_id(config: &SlpConfig) -> SourceId {
+    config
+        .source_id
+        .clone()
+        .unwrap_or_else(|| source_id_for(&config.host, config.port))
 }
 
 // ---------------------------------------------------------------------------
@@ -836,7 +872,7 @@ impl ShureSlpSource {
     /// happens on a background thread; `poll()` returns an empty `Vec`
     /// until it succeeds.
     pub fn new(config: SlpConfig) -> Self {
-        let id = source_id_for(&config.host, config.port);
+        let id = resolve_source_id(&config);
         let label = format!(
             "Shure {} @ {}:{}",
             config.family.label(),
@@ -1140,6 +1176,31 @@ fn write_framed(stream: &mut TcpStream, framed: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- Source identity ----
+
+    /// A caller-supplied id wins over the host/port derivation. This is what
+    /// keeps a *discovered* receiver's hardware-derived id (spec/04 §4.5.1)
+    /// intact all the way to the sample, so a show file's bindings survive a
+    /// DHCP lease change instead of resolving against an address that moved.
+    #[test]
+    fn a_configured_source_id_overrides_the_address_derived_one() {
+        let config = SlpConfig::new("10.249.2.39", SlpFamily::UlxQlx, 4)
+            .with_port(2202)
+            .with_source_id("shure-slp:DDA1C0DD");
+        assert_eq!(resolve_source_id(&config).as_str(), "shure-slp:DDA1C0DD");
+    }
+
+    /// Without one, the derivation stands — standalone use (the examples,
+    /// a manually-added source) has no other id to offer.
+    #[test]
+    fn without_a_configured_id_the_address_derivation_still_applies() {
+        let config = SlpConfig::new("10.249.2.39", SlpFamily::UlxQlx, 4).with_port(2202);
+        assert_eq!(
+            resolve_source_id(&config).as_str(),
+            "shure-slp:10.249.2.39:2202"
+        );
+    }
 
     // ---- Framer ----
 
