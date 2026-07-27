@@ -3458,4 +3458,19 @@ consistent; snapshot round-trip; fusion + drift tests).
       whichever future stage paints a custom MD3 surface that can actually
       use them. `md3::filled_tonal_button`/`::elevated_button` still carry
       `#[allow(dead_code)]` — no migrated screen so far wanted a second
-      colour-committed emphasis level between outlined and filled.)_
+      colour-committed emphasis level between outlined and filled.
+
+      Two stragglers turned up in review and were fixed here:
+      `settings.rs`'s "audio is running" caveat was still
+      `Color32::from_rgb(255, 179, 0)` — the literal value `theme.rs`'s
+      module doc opens by naming as the problem it exists to solve, and a
+      *different* amber from `ACCENT`, so the app was carrying two — now
+      `theme::WARN`; and `mic_asset_view.rs`'s trend sparkline used
+      `(90, 170, 250)`, a near-duplicate of `theme::INFO`, now `INFO`.
+      **Still outstanding, worth its own pass:** 42 raw `from_rgb` literals
+      remain in `app.rs`, all inside custom-painted visualisations
+      (`draw_occupancy_sparkline`, `paint_rf_lane`, `show_waveform_windows`,
+      `show_network_waveform_window`) — the same carve-out as
+      `channel_card.rs` and out of this task's chrome scope, but
+      `(255, 179, 0)` appears there too, so the second amber is not fully
+      gone from the tree.)_
