@@ -1737,6 +1737,12 @@ struct WindowSizes {
     /// carries a headshot thumbnail beside a four-field form plus a channel
     /// picker.
     actor_library: egui::Vec2,
+    /// Groups window (spec/05 §5.1, TODO M5.9) — moved from a docked sidebar
+    /// panel to its own deferred viewport.
+    groups: egui::Vec2,
+    /// Notebook window (spec/05 §5.1/§5.7, TODO M5.11) — same move as
+    /// `groups`.
+    notebook: egui::Vec2,
 }
 
 impl Default for WindowSizes {
@@ -1754,6 +1760,8 @@ impl Default for WindowSizes {
             connect: egui::vec2(520.0, 480.0),
             mic_history: egui::vec2(480.0, 460.0),
             actor_library: egui::vec2(620.0, 560.0),
+            groups: egui::vec2(360.0, 520.0),
+            notebook: egui::vec2(380.0, 520.0),
         }
     }
 }
@@ -1964,23 +1972,33 @@ pub struct MictraceApp {
     /// snapshots`'s own doc comment), so this stays local state exactly like
     /// `mic_inventory` before M5.8's chip UI existed.
     snapshots: Arc<Mutex<Vec<Snapshot>>>,
-    /// Groups sidebar panel toggle (spec/05 §5.1) — same "docked panel,
-    /// toggled from the toolbar" shape as `show_alerts_panel`.
+    /// Groups window toggle (spec/05 §5.1) — a deferred viewport like the
+    /// Actor Library/Diagnostics windows, toggled from the menu bar's Show
+    /// menu.
     show_groups_panel: bool,
-    /// The Groups panel's own text-field drafts (new group name, rename,
-    /// snapshot name) — a plain field, not `Arc<Mutex<>>`, since this panel
-    /// renders inline in `ui()` (never a deferred viewport), same reasoning
-    /// as `alert_ack_all_confirm`.
-    groups_panel_state: GroupsPanelState,
-    /// Notebook sidebar panel toggle (spec/05 §5.1/§5.7, TODO M5.11) — same
-    /// "docked panel, toggled from the toolbar" shape as `show_groups_panel`.
-    /// Available in both modes (spec/07's M6 note that iOS notebook rides
-    /// the same command path — client mode isn't a special case here).
+    /// The Groups window's own text-field drafts (new group name, rename,
+    /// snapshot name) — `Arc<Mutex<>>` since this now renders in its own
+    /// deferred viewport, whose `'static` closure can't borrow `self`
+    /// directly, same reasoning as `actor_library_draft`.
+    groups_panel_state: Arc<Mutex<GroupsPanelState>>,
+    /// [`GroupAction`]s the Groups window's deferred-viewport closure
+    /// produced this frame, queued for `apply_pending_group_actions` to
+    /// apply through `dispatch_command` next — same "closure can't call
+    /// `&mut self`" reasoning as `pending_ui_commands`.
+    pending_group_actions: Arc<Mutex<Vec<GroupAction>>>,
+    /// Notebook window toggle (spec/05 §5.1/§5.7, TODO M5.11) — a deferred
+    /// viewport like `show_groups_panel`. Available in both modes (spec/07's
+    /// M6 note that iOS notebook rides the same command path — client mode
+    /// isn't a special case here).
     show_notebook_panel: bool,
-    /// The Notebook panel's own filter/search/composer draft state — same
-    /// "plain field, not `Arc<Mutex<>>`, since this panel renders inline"
-    /// reasoning as `groups_panel_state`.
-    notebook_panel_state: NotebookPanelState,
+    /// The Notebook window's own filter/search/composer draft state —
+    /// `Arc<Mutex<>>`, same deferred-viewport reasoning as
+    /// `groups_panel_state`.
+    notebook_panel_state: Arc<Mutex<NotebookPanelState>>,
+    /// [`NotebookAction`]s the Notebook window's deferred-viewport closure
+    /// produced this frame, queued for `apply_pending_notebook_actions` —
+    /// same reasoning as `pending_group_actions`.
+    pending_notebook_actions: Arc<Mutex<Vec<NotebookAction>>>,
     /// spec/05 §5.2's card context menu "Edit actor…" (TODO M5.11): `Some`
     /// while the modal is open, carrying which channel it's editing. A
     /// plain field, not `Arc<Mutex<>>`, same reasoning as
@@ -2927,9 +2945,11 @@ impl MictraceApp {
             groups: Arc::new(Mutex::new(groups)),
             snapshots: Arc::new(Mutex::new(snapshots)),
             show_groups_panel: false,
-            groups_panel_state: GroupsPanelState::default(),
+            groups_panel_state: Arc::new(Mutex::new(GroupsPanelState::default())),
+            pending_group_actions: Arc::new(Mutex::new(Vec::new())),
             show_notebook_panel: false,
-            notebook_panel_state: NotebookPanelState::default(),
+            notebook_panel_state: Arc::new(Mutex::new(NotebookPanelState::default())),
+            pending_notebook_actions: Arc::new(Mutex::new(Vec::new())),
             actor_edit_target: None,
             actor_edit_form: ActorEditForm::default(),
             telemetry_source_form: Arc::new(Mutex::new(TelemetrySourceForm::default())),
@@ -5784,11 +5804,17 @@ impl MictraceApp {
         }
     }
 
-    /// Renders the Groups sidebar (spec/05 §5.1's "Sidebar: Groups / Alerts /
-    /// Notebook", spec/04 §4.1/§4.4, TODO M5.9) when open — group create/
-    /// rename/color/membership/reorder and per-group snapshot save/recall,
-    /// server-mode-only (this call site's own doc comment covers why).
-    fn render_groups_panel(&mut self, ui: &mut egui::Ui) {
+    /// Renders the Groups window (spec/05 §5.1, spec/04 §4.1/§4.4, TODO
+    /// M5.9) when open — group create/rename/color/membership/reorder and
+    /// per-group snapshot save/recall, server-mode-only (this call site's
+    /// own doc comment covers why). A deferred viewport like the Actor
+    /// Library/Diagnostics windows rather than a docked sidebar panel
+    /// (TODO.md's "pop up as separate windows, not a sidebar" note): the
+    /// `'static` closure can't call `&mut self` methods, so the view-model
+    /// is snapshotted fresh into it every frame and whatever [`GroupAction`]s
+    /// it produces are queued into `pending_group_actions` for
+    /// `apply_pending_group_actions` to apply next.
+    fn render_groups_panel(&mut self, ctx: &egui::Context) {
         if !self.show_groups_panel {
             return;
         }
@@ -5798,13 +5824,61 @@ impl MictraceApp {
             let snapshots_guard = self.snapshots.lock().unwrap_or_else(|p| p.into_inner());
             groups_panel::build_groups_panel_vm(&groups_guard, &channels_guard, &snapshots_guard)
         };
-        let mut actions = Vec::new();
-        egui::Panel::right("groups-panel")
-            .resizable(true)
-            .default_size(340.0)
-            .show(ui, |ui| {
-                actions = groups_panel::show(ui, &vm, &mut self.groups_panel_state);
-            });
+        let state = self.groups_panel_state.clone();
+        let pending_actions = self.pending_group_actions.clone();
+        let pending_commands = self.pending_ui_commands.clone();
+        let window_sizes = self.window_sizes.clone();
+        let initial_size = window_sizes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .groups;
+        ctx.show_viewport_deferred(
+            egui::ViewportId::from_hash_of("groups-panel"),
+            egui::ViewportBuilder::default()
+                .with_title("Groups")
+                .with_inner_size(initial_size),
+            move |ui, _class| {
+                let ctx = ui.ctx().clone();
+                if let Some(rect) = ctx.input(|i| i.viewport().inner_rect) {
+                    window_sizes
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .groups = rect.size();
+                }
+                if ctx.input(|i| i.viewport().close_requested()) {
+                    pending_commands
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .push(UiCommand::CloseGroupsPanel);
+                    ctx.request_repaint_of(egui::ViewportId::ROOT);
+                }
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let mut state_guard = state.lock().unwrap_or_else(|p| p.into_inner());
+                    let actions = groups_panel::show(ui, &vm, &mut state_guard);
+                    drop(state_guard);
+                    if !actions.is_empty() {
+                        pending_actions
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .extend(actions);
+                        ctx.request_repaint_of(egui::ViewportId::ROOT);
+                    }
+                });
+            },
+        );
+    }
+
+    /// Drains [`pending_group_actions`](Self::pending_group_actions) and
+    /// applies each through `apply_group_action` — same "closure can't call
+    /// `&mut self`, so it queues instead" drain as
+    /// `apply_pending_network_actions`.
+    fn apply_pending_group_actions(&mut self) {
+        let actions: Vec<GroupAction> = std::mem::take(
+            &mut *self
+                .pending_group_actions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()),
+        );
         for action in actions {
             self.apply_group_action(action);
         }
@@ -5912,23 +5986,71 @@ impl MictraceApp {
         }
     }
 
-    /// Renders the Notebook sidebar (spec/05 §5.1's "Sidebar: Groups /
-    /// Alerts / Notebook", §5.7, TODO M5.11) when open — reverse-
-    /// chronological entries, tag/auto/manual filters, live search, and the
-    /// `[Add note]` composer. Available in both modes (this fn's own
-    /// `notebook_entries_for_panel` call resolves either).
-    fn render_notebook_panel(&mut self, ui: &mut egui::Ui) {
+    /// Renders the Notebook window (spec/05 §5.1/§5.7, TODO M5.11) when
+    /// open — reverse-chronological entries, tag/auto/manual filters, live
+    /// search, and the `[Add note]` composer. Available in both modes (this
+    /// fn's own `notebook_entries_for_panel` call resolves either). A
+    /// deferred viewport rather than a docked sidebar panel, same
+    /// "TODO.md's separate-window note" reasoning as `render_groups_panel`.
+    fn render_notebook_panel(&mut self, ctx: &egui::Context) {
         if !self.show_notebook_panel {
             return;
         }
         let entries = self.notebook_entries_for_panel();
-        let mut actions = Vec::new();
-        egui::Panel::right("notebook-panel")
-            .resizable(true)
-            .default_size(340.0)
-            .show(ui, |ui| {
-                actions = notebook_panel::show(ui, &entries, &mut self.notebook_panel_state);
-            });
+        let state = self.notebook_panel_state.clone();
+        let pending_actions = self.pending_notebook_actions.clone();
+        let pending_commands = self.pending_ui_commands.clone();
+        let window_sizes = self.window_sizes.clone();
+        let initial_size = window_sizes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .notebook;
+        ctx.show_viewport_deferred(
+            egui::ViewportId::from_hash_of("notebook-panel"),
+            egui::ViewportBuilder::default()
+                .with_title("Notebook")
+                .with_inner_size(initial_size),
+            move |ui, _class| {
+                let ctx = ui.ctx().clone();
+                if let Some(rect) = ctx.input(|i| i.viewport().inner_rect) {
+                    window_sizes
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .notebook = rect.size();
+                }
+                if ctx.input(|i| i.viewport().close_requested()) {
+                    pending_commands
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .push(UiCommand::CloseNotebookPanel);
+                    ctx.request_repaint_of(egui::ViewportId::ROOT);
+                }
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let mut state_guard = state.lock().unwrap_or_else(|p| p.into_inner());
+                    let actions = notebook_panel::show(ui, &entries, &mut state_guard);
+                    drop(state_guard);
+                    if !actions.is_empty() {
+                        pending_actions
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .extend(actions);
+                        ctx.request_repaint_of(egui::ViewportId::ROOT);
+                    }
+                });
+            },
+        );
+    }
+
+    /// Drains [`pending_notebook_actions`](Self::pending_notebook_actions)
+    /// and applies each through `apply_notebook_action` — same drain shape
+    /// as `apply_pending_group_actions`.
+    fn apply_pending_notebook_actions(&mut self) {
+        let actions: Vec<NotebookAction> = std::mem::take(
+            &mut *self
+                .pending_notebook_actions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()),
+        );
         for action in actions {
             self.apply_notebook_action(action);
         }
@@ -5948,9 +6070,13 @@ impl MictraceApp {
                 });
             }
             NotebookAction::ClearFilters => {
-                self.notebook_panel_state.filter_tag = None;
-                self.notebook_panel_state.filter_auto = None;
-                self.notebook_panel_state.search_text.clear();
+                let mut state = self
+                    .notebook_panel_state
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                state.filter_tag = None;
+                state.filter_auto = None;
+                state.search_text.clear();
             }
         }
     }
@@ -7193,6 +7319,14 @@ impl MictraceApp {
                 self.show_actor_library = false;
                 return;
             }
+            UiCommand::CloseGroupsPanel => {
+                self.show_groups_panel = false;
+                return;
+            }
+            UiCommand::CloseNotebookPanel => {
+                self.show_notebook_panel = false;
+                return;
+            }
             UiCommand::SaveActorLibrary => {
                 self.save_actor_library();
                 return;
@@ -7334,6 +7468,8 @@ impl MictraceApp {
             | UiCommand::TransportSeek(_)
             | UiCommand::ClosePatchEditor
             | UiCommand::CloseActorLibrary
+            | UiCommand::CloseGroupsPanel
+            | UiCommand::CloseNotebookPanel
             | UiCommand::SaveActorLibrary
             | UiCommand::RevertActorLibrary
             | UiCommand::PickActorPhoto(_)
@@ -10402,6 +10538,11 @@ impl MictraceApp {
         // The Connect window's Connect/SubmitPairingCode/Disconnect clicks
         // (see `pending_connect_actions`'s doc comment).
         self.apply_pending_connect_actions();
+        // The Groups/Notebook windows' create/rename/recolor/… and
+        // add-note/clear-filters clicks (see `pending_group_actions`/
+        // `pending_notebook_actions`'s doc comments).
+        self.apply_pending_group_actions();
+        self.apply_pending_notebook_actions();
         // `--connect=<host[:port]>` (TODO M4.8) -- a no-op after the first
         // frame it ever runs on (`pending_cli_connect` is `take()`n).
         self.apply_cli_connect();
@@ -10459,6 +10600,17 @@ impl MictraceApp {
         // contribute_allowed`'s doc comment).
         let contribute_dialog_ctx = ui.ctx().clone();
         self.render_contribute_dialog(&contribute_dialog_ctx);
+        // Groups/Notebook windows (spec/05 §5.1, TODO M5.9/M5.11) — deferred
+        // viewports like the Actor Library/Diagnostics windows, so (unlike
+        // the alerts sidebar below) they don't need to be docked into `ui`
+        // before the central panel; ordering here is irrelevant. Notebook
+        // works in both modes (`render_notebook_panel`'s own doc comment);
+        // Groups is server-mode-only (`render_groups_panel`'s own doc
+        // comment).
+        self.render_notebook_panel(&ctx);
+        if !client_mode {
+            self.render_groups_panel(&ctx);
+        }
         // Docked before the central panel so it claims its slice of `ui`
         // first (spec/05 §5.1's sidebar is part of the Main Window, not a
         // separate viewport — see `render_alerts_panel`'s doc comment).
@@ -10527,22 +10679,6 @@ impl MictraceApp {
                 .as_ref()
                 .map(|a| a.meters.snapshot())
                 .unwrap_or_default();
-            // Groups panel (spec/05 §5.1, TODO M5.9) — server-mode-only,
-            // same "management surface, not just display" scope cut
-            // `mic_asset_view`'s M5.8 doc comment already established
-            // (create/rename/color/membership/reorder/snapshot save-recall
-            // all mutate through `dispatch_command`, which only a server-
-            // mode instance's own UI reaches directly here — a client would
-            // need its own `Command` round trip, not built yet). Docked
-            // before the alerts panel so both claim their slice of `ui`
-            // before the central grid panel, same ordering rationale
-            // `render_alerts_panel`'s own doc comment gives.
-            self.render_groups_panel(ui);
-            // Notebook panel (spec/05 §5.1/§5.7, TODO M5.11) — unlike Groups,
-            // available in both modes (`render_notebook_panel`'s own doc
-            // comment), docked the same "before the central grid panel"
-            // ordering as Groups/Alerts.
-            self.render_notebook_panel(ui);
             // Actor-edit modal (spec/05 §5.2's card context menu "Edit
             // actor…", TODO M5.11) — renders as an ordinary `egui::Window`
             // over the main viewport, not a deferred viewport, so it can

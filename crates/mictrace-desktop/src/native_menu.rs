@@ -62,14 +62,14 @@ pub enum MenuAction {
     /// toolbar's "Actors" button used to open. Server-mode only, same
     /// reasoning as `PatchEditor`.
     ActorLibrary,
-    /// Show → Groups (spec/05 §5.1) — the same panel the toolbar's "Groups"
-    /// button used to toggle. Server-mode only, same reasoning as
-    /// `PatchEditor`.
+    /// Show → Groups (spec/05 §5.1) — a deferred-viewport window, same
+    /// shape as `ActorLibrary` (moved off a docked sidebar panel per
+    /// TODO.md's "pop up as separate windows" note). Server-mode only, same
+    /// reasoning as `PatchEditor`.
     Groups,
-    /// Show → Notebook (spec/05 §5.7) — the same panel the toolbar's
-    /// "Notebook" button used to toggle. Works in both modes, unlike the
-    /// three above — sits below a separator in the Show menu rather than
-    /// being grouped with them.
+    /// Show → Notebook (spec/05 §5.7) — same deferred-viewport move as
+    /// `Groups`. Works in both modes, unlike the three above — sits below a
+    /// separator in the Show menu rather than being grouped with them.
     Notebook,
     /// Window → Connect (spec/03 §3.1, TODO M4.4) — the same window the
     /// toolbar's "Connect" button used to open.
