@@ -122,6 +122,13 @@ pub enum UiCommand {
     /// Leaves mic check mode (spec/05 §5.6's [Done]): Escape while the mode
     /// is active, plus the mic-check header's own [Done] button.
     CloseMicCheckMode,
+    /// Closes the Groups window (spec/05 §5.1, TODO M5.9). Not key-bound —
+    /// same `close_requested` path as `ClosePatchEditor`, plus the window's
+    /// own "✕" button.
+    CloseGroupsPanel,
+    /// Closes the Notebook window (spec/05 §5.1/§5.7, TODO M5.11). Not
+    /// key-bound — same `close_requested` path as `ClosePatchEditor`.
+    CloseNotebookPanel,
 }
 
 /// Maps a key press to a `UiCommand`, or `None` if this key isn't bound.

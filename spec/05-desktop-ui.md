@@ -13,8 +13,10 @@ keyboard.
 ```
 Main Window
  ├─ Channel Grid (primary view)
- ├─ Sidebar: Groups / Alerts / Notebook (tabbed)
+ ├─ Sidebar: Alerts (badge count)
  └─ Transport strip: listen mode, replay scrubber, output device, LTC mini-display
+Groups Window          (own window, not docked — create/rename/color/reorder, per-group snapshots)
+Notebook Window        (own window, not docked — reverse-chronological entries, filters, composer)
 Timeline Window        (per channel, at most one open at a time)
 Big LTC Window         (borderless, resizable to projector-size)
 Mic Check Overlay      (modal mode over the grid)
@@ -28,8 +30,10 @@ Reached from the menu bar's **Show** menu (Patch Editor, Actors, Groups, then No
 below a separator — the show's own content; the first three are server-mode only,
 disabled rather than hidden in client mode) and **Window** menu (Connect, Diagnostics —
 session/system surfaces, never mode-gated): macOS gets a native (`muda`) menu bar,
-other platforms an in-window egui fallback carrying the same items. Settings is the one
-exception — it stays a toolbar control (the ⚙ cog, beside Alerts) rather than a menu
+other platforms an in-window egui fallback carrying the same items. Groups and Notebook
+each open as their own OS window (a deferred viewport, same shape as Actor Library)
+rather than a docked sidebar tab — only Alerts stays docked in the sidebar. Settings is
+the one exception — it stays a toolbar control (the ⚙ cog, beside Alerts) rather than a menu
 item, since device swaps and alert-threshold tweaks happen mid-show as often as the
 transport controls next to it, unlike the other six. macOS additionally carries
 **Settings… (⌘,)** in the app menu, the platform-conventional home for it — an *open*,
@@ -205,7 +209,7 @@ stage and check in parallel.
 
 ## 5.7 Notebook
 
-Sidebar tab + full pane. Reverse-chronological entries, each tagged to Show, Channel,
+Own window (§5.1), not a docked sidebar tab. Reverse-chronological entries, each tagged to Show, Channel,
 or Actor; filter chips by tag. Entry composer: target picker + text, ⌘↵ saves.
 Auto-entries (mic-check sessions, snapshot recalls, alert acks) render in a muted
 style, distinguishable from human notes. Search box filters live.
