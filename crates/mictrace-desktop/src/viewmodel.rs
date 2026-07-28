@@ -68,6 +68,10 @@ pub struct ChannelCardVm {
     /// selected (spec/05 §5.2), `None` for a family that doesn't report it
     /// or a channel that isn't bound.
     pub antennas: Option<mictrace_proto::Antennas>,
+    /// Which telemetry layout this channel's receiver family uses. Resolved
+    /// from the bound source's configured family; [`TelemetryProfile`]'s
+    /// default for an unbound channel, which draws nothing either way.
+    pub telemetry_profile: TelemetryProfile,
     /// Battery level, percent (spec/05 §5.2's "🔋 74%").
     pub battery: Option<u8>,
     /// Whether the bound receiver channel currently reports an RF carrier
@@ -170,6 +174,134 @@ pub struct ChannelTelemetryVm {
     pub antennas: Option<mictrace_proto::Antennas>,
     pub battery: Option<u8>,
     pub carrier: Option<bool>,
+    pub profile: TelemetryProfile,
+}
+
+/// Which telemetry a receiver family actually reports, and therefore what
+/// its card's telemetry strip draws (spec/05 §5.2).
+///
+/// The strip is one row and about 100 px wide at [`CardZoom::Normal`], so
+/// it can't carry every field every family might report. It also must not
+/// draw a field a family doesn't really have: the quality dots came off the
+/// ULX-D card at X.47 precisely because that value was
+/// `shure_slp::derive_quality` re-encoding the RF bar beside it, not
+/// anything the receiver said.
+///
+/// So the layout is chosen per family rather than per available field.
+/// A family gets a profile only once there is a capture proving what it
+/// reports — [`TelemetryProfile::RfAndBattery`] is the honest default for
+/// anything else, and adding a family means adding a variant here, not
+/// loosening a rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TelemetryProfile {
+    /// RF level + battery only. The default for a family we have no capture
+    /// for, and the real answer for Shure SLX-D (no antenna status, no
+    /// quality) and Sennheiser EW-DX / Digital 6000.
+    #[default]
+    RfAndBattery,
+    /// Shure ULX-D / QLX-D: RF + the diversity A/B antenna + battery.
+    ///
+    /// No quality dots. The receiver reports no quality property at all, so
+    /// the only value available is derived from the same dBm the RF bar
+    /// already shows.
+    UlxdQlxd,
+    /// Shure Axient Digital: RF A/B + a real 0-5 quality + the diversity
+    /// antenna + battery.
+    ///
+    /// AD is the one family that reports quality itself. It arrives only in
+    /// a `SAMPLE` frame, i.e. only when some other control system has push
+    /// metering enabled (mictrace stopped enabling it at X.18), so the dots
+    /// are drawn when the value is actually present rather than
+    /// unconditionally. Unvalidated against hardware — no AD rig has been
+    /// captured yet.
+    Axient,
+    /// The scripted demo source. Its quality is a value the script sets
+    /// directly rather than an RF re-encoding, so the dots mean something
+    /// here; it has no antennas to be diverse between.
+    Mock,
+}
+
+impl TelemetryProfile {
+    /// Whether this family's quality value is its own rather than derived
+    /// from RF, and so worth drawing.
+    pub fn shows_quality(self) -> bool {
+        matches!(self, TelemetryProfile::Axient | TelemetryProfile::Mock)
+    }
+
+    /// Whether this family reports which diversity antenna is selected.
+    pub fn shows_antennas(self) -> bool {
+        matches!(self, TelemetryProfile::UlxdQlxd | TelemetryProfile::Axient)
+    }
+
+    /// The profile for a server-mode source config.
+    pub fn from_core_kind(kind: &mictrace_core::telemetry_cfg::TelemetrySourceKind) -> Self {
+        use mictrace_core::telemetry_cfg::{ShureSlpFamily, TelemetrySourceKind};
+        match kind {
+            TelemetrySourceKind::MockDemo { .. } => TelemetryProfile::Mock,
+            TelemetrySourceKind::ShureSlp { family, .. } => match family {
+                ShureSlpFamily::UlxQlx => TelemetryProfile::UlxdQlxd,
+                ShureSlpFamily::Ad => TelemetryProfile::Axient,
+                ShureSlpFamily::Slx => TelemetryProfile::RfAndBattery,
+            },
+            TelemetrySourceKind::SennheiserSsc { .. } => TelemetryProfile::RfAndBattery,
+        }
+    }
+
+    /// The profile for a client-mode source entry off the wire. Mirrors
+    /// [`TelemetryProfile::from_core_kind`] arm for arm, so a card looks the
+    /// same in both modes (spec/05 §5.2's client-mode card parity).
+    ///
+    /// Unlike its core twin this needs a wildcard arm: `mictrace-proto`'s
+    /// enums are `#[non_exhaustive]` for forward-compat, so adding a family
+    /// to the core enum alone won't fail this match — it will quietly fall
+    /// through to [`TelemetryProfile::RfAndBattery`]. That fallback is the
+    /// safe direction (draw only what every receiver reports), but it is a
+    /// fallback, not a guarantee: a new family needs an arm in *both*
+    /// functions, and only the core one will tell you so.
+    pub fn from_wire_kind(kind: &mictrace_proto::TelemetrySourceKind) -> Self {
+        use mictrace_proto::{ShureSlpFamily, TelemetrySourceKind};
+        match kind {
+            TelemetrySourceKind::MockDemo { .. } => TelemetryProfile::Mock,
+            TelemetrySourceKind::ShureSlp { family, .. } => match family {
+                ShureSlpFamily::UlxQlx => TelemetryProfile::UlxdQlxd,
+                ShureSlpFamily::Ad => TelemetryProfile::Axient,
+                ShureSlpFamily::Slx => TelemetryProfile::RfAndBattery,
+                _ => TelemetryProfile::RfAndBattery,
+            },
+            TelemetrySourceKind::SennheiserSsc { .. } => TelemetryProfile::RfAndBattery,
+            _ => TelemetryProfile::RfAndBattery,
+        }
+    }
+}
+
+/// `source_id -> profile` for every configured source, server mode.
+pub fn profiles_from_configs(
+    sources: &[mictrace_core::telemetry_cfg::TelemetrySourceConfig],
+) -> HashMap<String, TelemetryProfile> {
+    sources
+        .iter()
+        .map(|s| {
+            (
+                s.source_id.clone(),
+                TelemetryProfile::from_core_kind(&s.kind),
+            )
+        })
+        .collect()
+}
+
+/// `source_id -> profile` for every source in a client's state mirror.
+pub fn profiles_from_entries(
+    sources: &[mictrace_proto::TelemetrySourceEntry],
+) -> HashMap<String, TelemetryProfile> {
+    sources
+        .iter()
+        .map(|s| {
+            (
+                s.source_id.clone(),
+                TelemetryProfile::from_wire_kind(&s.kind),
+            )
+        })
+        .collect()
 }
 
 impl ChannelCardVm {
@@ -180,21 +312,30 @@ impl ChannelCardVm {
     /// spec/05 §5.2's rule holds: a receiver saying "no transmitter" and no
     /// receiver at all must never look alike.
     ///
-    /// Deliberately does **not** consult `quality`. It is still populated
-    /// and still feeds alert fusion, but nothing draws it since X.47 — a
-    /// channel whose only telemetry is a derived quality value would
-    /// otherwise reserve the strip and then paint it empty.
+    /// Asks what the strip will actually *draw*, not what happens to be
+    /// populated — so the two optional indicators are checked against this
+    /// channel's [`TelemetryProfile`], exactly as `paint_telemetry` does.
+    ///
+    /// Both halves matter. `quality` is populated on every family but only
+    /// drawn on the ones that measure it, so a ULX-D channel whose sole
+    /// telemetry was a derived quality value must not reserve the strip and
+    /// then paint it empty. Equally, an Axient channel reporting only
+    /// quality must not fall through to the unbound baseline.
     pub fn has_telemetry(&self) -> bool {
+        let draws_quality = self.quality.is_some() && self.telemetry_profile.shows_quality();
+        let draws_antennas = self.antennas.is_some() && self.telemetry_profile.shows_antennas();
         self.rf_a_dbm.is_some()
             || self.rf_b_dbm.is_some()
-            || self.antennas.is_some()
             || self.battery.is_some()
+            || draws_quality
+            || draws_antennas
     }
 }
 
 pub fn join_channel_telemetry(
     channel: u32,
     telemetry: &[mictrace_proto::TelemetryUpdate],
+    profiles: &HashMap<String, TelemetryProfile>,
 ) -> ChannelTelemetryVm {
     let channel_id = channel as mictrace_proto::ChannelId;
     match telemetry.iter().find(|u| u.channel == Some(channel_id)) {
@@ -205,6 +346,10 @@ pub fn join_channel_telemetry(
             antennas: update.antennas,
             battery: update.battery,
             carrier: Some(update.carrier),
+            // A source polled but not in the config list can only be one
+            // mid-removal; the default draws RF and battery, never a field
+            // we'd be guessing at.
+            profile: profiles.get(&update.source_id).copied().unwrap_or_default(),
         },
         None => ChannelTelemetryVm::default(),
     }
@@ -255,12 +400,18 @@ pub fn card_title(card: &ChannelCardVm, label: crate::card_photo::CardLabel) -> 
 /// headshot the card renders (spec/04 §4.1, TODO X.31) — this is where
 /// spec/05 §5.2's "actor-first" card composes its two halves: the actor's
 /// name from the library, the channel's own name from the patch editor.
+// Eight, one per independent source of card state. Same
+// `build_network_channel_cards` already carries below: bundling them into a
+// params struct would just move the same list somewhere the borrow checker
+// makes harder to assemble from separate `Mutex` guards.
+#[allow(clippy::too_many_arguments)]
 pub fn build_channel_cards(
     channels: &[ChannelEntry],
     meters: &[MeterFrame],
     selection: &ListenSelection,
     alert_tints: &HashMap<u32, AlertTint>,
     telemetry: &[mictrace_proto::TelemetryUpdate],
+    telemetry_profiles: &HashMap<String, TelemetryProfile>,
     groups: &[Group],
     actor_library: &mictrace_core::actor::ActorLibrary,
 ) -> Vec<ChannelCardVm> {
@@ -275,7 +426,7 @@ pub fn build_channel_cards(
                 }
                 _ => ListenState::None,
             };
-            let tele = join_channel_telemetry(u32::from(ch.id), telemetry);
+            let tele = join_channel_telemetry(u32::from(ch.id), telemetry, telemetry_profiles);
             let group_color = groups::group_for_channel(groups, ch.id)
                 .and_then(|gid| groups.iter().find(|g| g.id == gid))
                 .map(|g| g.color);
@@ -293,6 +444,7 @@ pub fn build_channel_cards(
                 rf_b_dbm: tele.rf_b_dbm,
                 quality: tele.quality,
                 antennas: tele.antennas,
+                telemetry_profile: tele.profile,
                 group_color,
                 battery: tele.battery,
                 carrier: tele.carrier,
@@ -356,6 +508,7 @@ pub fn build_network_channel_cards(
     selection: &ListenSelection,
     alert_tints: &HashMap<u32, AlertTint>,
     telemetry: &[mictrace_proto::TelemetryUpdate],
+    telemetry_profiles: &HashMap<String, TelemetryProfile>,
     groups: &[mictrace_proto::GroupEntry],
 ) -> Vec<ChannelCardVm> {
     channels
@@ -375,7 +528,7 @@ pub fn build_network_channel_cards(
                 }
                 None => true,
             };
-            let tele = join_channel_telemetry(channel, telemetry);
+            let tele = join_channel_telemetry(channel, telemetry, telemetry_profiles);
             let group_color = groups
                 .iter()
                 .find(|g| g.members.contains(&ch.id))
@@ -393,6 +546,7 @@ pub fn build_network_channel_cards(
                 rf_b_dbm: tele.rf_b_dbm,
                 quality: tele.quality,
                 antennas: tele.antennas,
+                telemetry_profile: tele.profile,
                 group_color,
                 battery: tele.battery,
                 carrier: tele.carrier,
@@ -1000,6 +1154,7 @@ mod tests {
             rf_b_dbm: None,
             quality: None,
             antennas: None,
+            telemetry_profile: TelemetryProfile::default(),
             group_color: None,
             battery: None,
             carrier: None,
@@ -1019,6 +1174,7 @@ mod tests {
     #[test]
     fn a_reported_but_idle_antenna_pair_counts_as_telemetry() {
         let mut card = titled_card(None, None);
+        card.telemetry_profile = TelemetryProfile::UlxdQlxd;
         card.antennas = Some(mictrace_proto::Antennas { a: false, b: false });
         assert!(card.has_telemetry(), "`XX` is a reading, not its absence");
 
@@ -1033,13 +1189,96 @@ mod tests {
     /// strip has content — a ULX-D channel whose only telemetry is a derived
     /// quality value would reserve the strip and then paint nothing into it.
     #[test]
-    fn quality_alone_no_longer_fills_the_strip() {
+    fn derived_quality_alone_does_not_fill_the_strip() {
         let mut card = titled_card(None, None);
+        card.telemetry_profile = TelemetryProfile::UlxdQlxd;
         card.quality = Some(4);
         assert!(
             !card.has_telemetry(),
-            "quality still feeds alert fusion, but draws nothing on the card"
+            "ULX-D quality is derived from RF; it feeds alerts but draws nothing"
         );
+
+        // The same value on a family that actually measures it does fill it.
+        card.telemetry_profile = TelemetryProfile::Axient;
+        assert!(
+            card.has_telemetry(),
+            "Axient reports quality itself, so its card draws it"
+        );
+    }
+
+    /// Each family draws what it actually reports. The pair that matters:
+    /// ULX-D spends the slot on the antenna it reports and never on the
+    /// quality it doesn't, and Axient — which reports both — keeps quality.
+    #[test]
+    fn each_family_profile_draws_only_what_that_family_reports() {
+        use mictrace_core::telemetry_cfg::{ShureSlpFamily, TelemetrySourceKind};
+        let shure = |family| TelemetrySourceKind::ShureSlp {
+            host: "10.249.2.39".into(),
+            port: 2202,
+            family,
+            channels: 4,
+        };
+
+        let ulxd = TelemetryProfile::from_core_kind(&shure(ShureSlpFamily::UlxQlx));
+        assert_eq!(ulxd, TelemetryProfile::UlxdQlxd);
+        assert!(ulxd.shows_antennas());
+        assert!(!ulxd.shows_quality(), "ULX-D's quality is derived from RF");
+
+        let axient = TelemetryProfile::from_core_kind(&shure(ShureSlpFamily::Ad));
+        assert_eq!(axient, TelemetryProfile::Axient);
+        assert!(axient.shows_quality(), "AD reports a real 0-5 quality");
+        assert!(axient.shows_antennas());
+
+        // SLX-D reports neither, so it must claim neither.
+        let slx = TelemetryProfile::from_core_kind(&shure(ShureSlpFamily::Slx));
+        assert_eq!(slx, TelemetryProfile::RfAndBattery);
+        assert!(!slx.shows_quality());
+        assert!(!slx.shows_antennas());
+    }
+
+    /// Client mode has to reach the same layout from the wire twin of the
+    /// same config, or spec/05 §5.2's card parity breaks.
+    #[test]
+    fn the_wire_and_core_family_mappings_agree() {
+        use mictrace_core::telemetry_cfg::{
+            ShureSlpFamily as CoreFamily, TelemetrySourceKind as CoreKind,
+        };
+        use mictrace_proto::{ShureSlpFamily as WireFamily, TelemetrySourceKind as WireKind};
+
+        for (core, wire) in [
+            (CoreFamily::UlxQlx, WireFamily::UlxQlx),
+            (CoreFamily::Ad, WireFamily::Ad),
+            (CoreFamily::Slx, WireFamily::Slx),
+        ] {
+            let from_core = TelemetryProfile::from_core_kind(&CoreKind::ShureSlp {
+                host: "h".into(),
+                port: 2202,
+                family: core,
+                channels: 4,
+            });
+            let from_wire = TelemetryProfile::from_wire_kind(&WireKind::ShureSlp {
+                host: "h".into(),
+                port: 2202,
+                family: wire,
+                channels: 4,
+            });
+            assert_eq!(from_core, from_wire, "{core:?} must map the same way");
+        }
+
+        assert_eq!(
+            TelemetryProfile::from_core_kind(&CoreKind::MockDemo { channels: 2 }),
+            TelemetryProfile::from_wire_kind(&WireKind::MockDemo { channels: 2 })
+        );
+    }
+
+    /// A source that is polled but no longer in the config list (mid-removal)
+    /// must fall back to the layout that draws only what every receiver
+    /// reports, never to one that would invent a field.
+    #[test]
+    fn an_unknown_source_falls_back_to_the_safe_layout() {
+        assert_eq!(TelemetryProfile::default(), TelemetryProfile::RfAndBattery);
+        assert!(!TelemetryProfile::default().shows_quality());
+        assert!(!TelemetryProfile::default().shows_antennas());
     }
 
     /// The antenna pair rides the same join every other telemetry field
@@ -1058,13 +1297,17 @@ mod tests {
         )
         .with_antennas(Some(mictrace_proto::Antennas { a: true, b: false }));
 
-        let joined = join_channel_telemetry(0, std::slice::from_ref(&update));
+        let profiles = profiles_from_configs(&[]);
+        let joined = join_channel_telemetry(0, std::slice::from_ref(&update), &profiles);
         assert_eq!(
             joined.antennas,
             Some(mictrace_proto::Antennas { a: true, b: false })
         );
         // An unbound channel resolves to the empty default, antennas included.
-        assert_eq!(join_channel_telemetry(9, &[update]).antennas, None);
+        assert_eq!(
+            join_channel_telemetry(9, &[update], &profiles).antennas,
+            None
+        );
     }
 
     #[test]
@@ -1161,6 +1404,7 @@ mod tests {
             &ListenSelection::None,
             &no_tints(),
             &[],
+            &HashMap::new(),
             &[],
         );
         assert_eq!(cards[0].actor_role.as_deref(), Some("Stage Manager"));
@@ -1188,6 +1432,7 @@ mod tests {
             &ListenSelection::None,
             &no_tints(),
             &[],
+            &HashMap::new(),
             &[],
             &no_actors(),
         );
@@ -1217,6 +1462,7 @@ mod tests {
             &ListenSelection::None,
             &no_tints(),
             &[],
+            &HashMap::new(),
             &[],
         );
         assert_eq!(network_cards[0].mic_check, CardMicCheck::Checked);
@@ -1231,6 +1477,7 @@ mod tests {
             &ListenSelection::None,
             &no_tints(),
             &[],
+            &HashMap::new(),
             &[],
             &no_actors(),
         );
@@ -1254,6 +1501,7 @@ mod tests {
             &ListenSelection::None,
             &no_tints(),
             &[],
+            &HashMap::new(),
             &[],
             &no_actors(),
         );
@@ -1272,6 +1520,7 @@ mod tests {
             &ListenSelection::solo(2),
             &no_tints(),
             &[],
+            &HashMap::new(),
             &[],
             &no_actors(),
         );
@@ -1285,6 +1534,7 @@ mod tests {
             &multi,
             &no_tints(),
             &[],
+            &HashMap::new(),
             &[],
             &no_actors(),
         );
@@ -1302,6 +1552,7 @@ mod tests {
             &ListenSelection::None,
             &tints,
             &[],
+            &HashMap::new(),
             &[],
             &no_actors(),
         );
@@ -1333,6 +1584,7 @@ mod tests {
             &ListenSelection::None,
             &no_tints(),
             &[],
+            &HashMap::new(),
             &[],
             &library,
         );
@@ -1360,6 +1612,7 @@ mod tests {
             &ListenSelection::None,
             &no_tints(),
             &[],
+            &HashMap::new(),
             &[],
             &library,
         );
@@ -1382,6 +1635,7 @@ mod tests {
             &ListenSelection::None,
             &no_tints(),
             &[],
+            &HashMap::new(),
             &[],
             &no_actors(),
         );
@@ -1425,6 +1679,7 @@ mod tests {
             &ListenSelection::None,
             &no_tints(),
             &[],
+            &HashMap::new(),
             &[],
         );
         assert_eq!(cards[0].actor_name, Some("Anna".to_string()));
@@ -1455,6 +1710,7 @@ mod tests {
             &ListenSelection::None,
             &no_tints(),
             &telemetry,
+            &HashMap::new(),
             &[],
             &no_actors(),
         );
@@ -1481,6 +1737,7 @@ mod tests {
             &ListenSelection::None,
             &no_tints(),
             &[],
+            &HashMap::new(),
             &[],
             &no_actors(),
         );
@@ -1519,17 +1776,17 @@ mod tests {
                 false,
             ),
         ];
-        let bound = join_channel_telemetry(4, &telemetry);
+        let bound = join_channel_telemetry(4, &telemetry, &HashMap::new());
         assert_eq!(bound.rf_a_dbm, Some(-40));
         assert_eq!(bound.rf_b_dbm, Some(-42));
         assert_eq!(bound.quality, Some(5));
         assert_eq!(bound.battery, Some(90));
         assert_eq!(bound.carrier, Some(true));
 
-        let unbound = join_channel_telemetry(7, &telemetry);
+        let unbound = join_channel_telemetry(7, &telemetry, &HashMap::new());
         assert_eq!(unbound, ChannelTelemetryVm::default());
 
-        let empty = join_channel_telemetry(4, &[]);
+        let empty = join_channel_telemetry(4, &[], &HashMap::new());
         assert_eq!(empty, ChannelTelemetryVm::default());
     }
 
@@ -2265,6 +2522,7 @@ mod tests {
             &ListenSelection::None,
             &no_tints(),
             &[],
+            &HashMap::new(),
             &[],
         );
         assert_eq!(cards.len(), 2);
@@ -2289,6 +2547,7 @@ mod tests {
             &ListenSelection::None,
             &no_tints(),
             &[],
+            &HashMap::new(),
             &[],
         );
         assert_eq!(cards[1].rms_db, -18.2);
@@ -2310,6 +2569,7 @@ mod tests {
             &ListenSelection::None,
             &no_tints(),
             &[],
+            &HashMap::new(),
             &[],
         );
         // clock=0, estimated now = 10_000_000 samples (~208s) later --
@@ -2327,6 +2587,7 @@ mod tests {
             &ListenSelection::solo(2),
             &no_tints(),
             &[],
+            &HashMap::new(),
             &[],
         );
         assert_eq!(cards[0].listen, ListenState::None);
@@ -2345,6 +2606,7 @@ mod tests {
             &ListenSelection::None,
             &tints,
             &[],
+            &HashMap::new(),
             &[],
         );
         assert_eq!(cards[0].alert_tint, None);
@@ -2371,6 +2633,7 @@ mod tests {
             &ListenSelection::None,
             &no_tints(),
             &telemetry,
+            &HashMap::new(),
             &[],
         );
         assert_eq!(cards[0].rf_a_dbm, None);

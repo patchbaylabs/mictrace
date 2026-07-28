@@ -10735,6 +10735,14 @@ impl MictraceApp {
                 .as_ref()
                 .map(|m| m.snapshot.groups.clone())
                 .unwrap_or_default();
+            // Which telemetry layout each card uses (spec/05 §5.2) comes off
+            // the mirror's own source list, the same wire-synced state group
+            // colours above come from — so a card's strip is identical in
+            // both modes without the client needing its own config.
+            let telemetry_profiles = mirror
+                .as_ref()
+                .map(|m| crate::viewmodel::profiles_from_entries(&m.snapshot.telemetry_sources))
+                .unwrap_or_default();
             let cards = build_network_channel_cards(
                 &channels,
                 meters.as_ref(),
@@ -10743,6 +10751,7 @@ impl MictraceApp {
                 &self.selection,
                 &alert_tints,
                 &self.telemetry_now,
+                &telemetry_profiles,
                 &network_groups,
             );
             (alert_badge, cards)
@@ -10764,12 +10773,19 @@ impl MictraceApp {
                 let channels_guard = self.channels.lock().unwrap_or_else(|p| p.into_inner());
                 let groups_guard = self.groups.lock().unwrap_or_else(|p| p.into_inner());
                 let library_guard = self.actor_library.lock().unwrap_or_else(|p| p.into_inner());
+                let telemetry_profiles = crate::viewmodel::profiles_from_configs(
+                    &self
+                        .telemetry_sources
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner()),
+                );
                 build_channel_cards(
                     &channels_guard,
                     &meters,
                     &self.selection,
                     &alert_tints,
                     &self.telemetry_now,
+                    &telemetry_profiles,
                     &groups_guard,
                     &library_guard,
                 )
@@ -12574,6 +12590,7 @@ mod tests {
             &ListenSelection::None,
             &HashMap::new(),
             &[],
+            &HashMap::new(),
             &[],
             &mictrace_core::actor::ActorLibrary::default(),
         );

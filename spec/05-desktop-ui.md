@@ -60,16 +60,32 @@ Full card contents:
 └────────────────────────────┘
 ```
 
-**Card telemetry strip: RF, antenna, battery — not quality.** The strip drew `quality`
-as five dots until X.47. On every receiver family mictrace has hardware for, that was
-the RF bar beside it a second time: ULX-D/QLX-D and SLX-D report no quality property,
-so it was derived from the same dBm using the reference implementation's own 5-bar RF
-thresholds. Only Axient Digital reports a real value, and only in a `SAMPLE` frame,
-which requires the push metering X.18 stopped enabling. The slot now carries the
-diversity antenna instead — `A◯ B⬤`, filled = the antenna currently carrying the
-transmitter — which is a genuinely distinct signal and one ULX-D reports directly
-(`RF_ANTENNA`, §4.5). `quality` remains part of the data model and still feeds §8.3's
-RF-correlation fusion; it is simply not drawn on the card.
+**Card telemetry strip: one layout per receiver family.** The strip is one row and
+~100 px wide at Normal zoom, so it can't carry every field every family might report —
+and it must not draw a field a family doesn't really have. Contents are therefore
+chosen by a per-family *profile*, not by which fields happen to be populated:
+
+| Profile | Families | Strip contents |
+|---|---|---|
+| `UlxdQlxd` | Shure ULX-D, QLX-D | RF · diversity antenna `A◯ B⬤` · battery |
+| `Axient` | Shure Axient Digital | RF A/B · quality `●●●●○` · diversity antenna · battery |
+| `RfAndBattery` | Shure SLX-D, Sennheiser EW-DX / D6000, anything uncaptured | RF · battery |
+| `Mock` | scripted demo source | RF · quality · battery |
+
+Quality is the field this exists for. ULX-D/QLX-D and SLX-D report no quality property
+at all, so the value mictrace holds for them is derived from the same dBm the RF bar
+already shows, using the reference implementation's own 5-bar RF thresholds — drawing
+it would be the same number twice. Axient Digital *does* measure quality (0–5, in a
+`SAMPLE` frame, so only when some other control system has push metering enabled), so
+its profile keeps the dots. ULX-D spends that space on the diversity antenna instead:
+`A◯ B⬤`, filled = the antenna currently carrying the transmitter, which ULX-D reports
+directly (`RF_ANTENNA`, §4.5) and which Axient reports too.
+
+`quality` remains part of the data model on every family and still feeds §8.3's
+RF-correlation fusion — what a profile draws never changes what alerts see.
+
+A new receiver family gets a profile once there is a capture proving what it reports;
+until then it takes `RfAndBattery`, which draws only what every receiver has.
 
 Sampled at the RF poll cadence (1 Hz), far slower than a receiver actually switches
 antennas, so the indicator answers "which antenna is carrying this pack" rather than

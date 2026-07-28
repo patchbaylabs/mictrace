@@ -752,20 +752,23 @@ pub fn paint_history_lane(
 /// the battery. The strip carries a hover tooltip for anyone reading the
 /// card for the first time.
 ///
-/// ## Why the quality dots are gone
+/// ## The strip's contents depend on the receiver family
 ///
-/// The strip used to draw `quality` as five dots. On every family we have
-/// hardware for, that was the RF bar beside it drawn a second time:
-/// `shure_slp::derive_quality` maps dBm into five buckets for ULX-D/QLX-D
-/// and SLX-D, using (its own comment) "the same thresholds the reference
-/// implementation uses for its 5-bar RF display". Only Axient Digital
-/// reports a real quality value, and only in a `SAMPLE` frame — which needs
-/// push metering, which mictrace stopped enabling at X.18. So the dots were
-/// a redundant RF readout mislabelled as audio quality.
+/// Which fields are drawn comes from [`ChannelCardVm::telemetry_profile`],
+/// not from which happen to be populated — see [`TelemetryProfile`].
 ///
-/// `quality` itself is untouched and still populated: `alerts.rs`'s
+/// The distinction matters most for quality. ULX-D/QLX-D and SLX-D report
+/// no quality property at all; `shure_slp::derive_quality` synthesises one
+/// from dBm using (its own comment) "the same thresholds the reference
+/// implementation uses for its 5-bar RF display", so drawing it would put
+/// the RF bar's own number next to the RF bar. Axient Digital *does* report
+/// a real 0-5 value, so its profile draws the dots — and the ULX-D profile
+/// spends that space on the diversity antenna instead, which is a genuinely
+/// separate signal that ULX-D reports and AD also has.
+///
+/// `quality` is untouched and still populated on every family: `alerts.rs`'s
 /// RF-correlation fusion reads it (spec/08 §8.3's "quality drop" clause), so
-/// dropping it from the card changes nothing about alerting.
+/// what a profile draws never changes what alerts see.
 ///
 /// An unbound channel — no telemetry source, or no reading yet — gets a
 /// faint baseline rather than fake zeroed bars, so "this receiver says the
@@ -811,6 +814,35 @@ pub fn paint_telemetry(painter: &Painter, ui: &Ui, rect: Rect, card: &ChannelCar
         x += 5.5;
     }
 
+    // Quality: five dots, the one place the spec's own glyph vocabulary
+    // survives — painted, not typed, because egui's bundled font has no ●.
+    //
+    // Only for families whose quality is their own measurement
+    // (`TelemetryProfile::shows_quality`). On ULX-D/QLX-D and SLX-D the
+    // value exists but is `derive_quality` re-encoding the RF bar beside
+    // it, so drawing it would be the same number twice.
+    if let Some(quality) = card
+        .quality
+        .filter(|_| card.telemetry_profile.shows_quality())
+    {
+        x += 4.0;
+        let r = (h * 0.16).clamp(1.8, 2.6);
+        let step = r * 2.0 + 2.0;
+        for i in 0..5u8 {
+            let c = pos2(x + r + step * f32::from(i), rect.center().y);
+            if i < quality.min(5) {
+                painter.circle_filled(c, r, theme::OK.gamma_multiply(alpha));
+            } else {
+                painter.circle_stroke(
+                    c,
+                    r,
+                    Stroke::new(1.0, theme::TEXT_FAINT.gamma_multiply(alpha)),
+                );
+            }
+        }
+        x += step * 5.0;
+    }
+
     // Diversity antenna: `A◯ B⬤`, filled = the antenna the receiver is
     // currently listening on. Labelled beside each circle rather than above
     // it — the strip is 13 px tall, and a stacked label would leave both
@@ -819,7 +851,10 @@ pub fn paint_telemetry(painter: &Painter, ui: &Ui, rect: Rect, card: &ChannelCar
     // Sampled at the RF poll's 1 Hz, far slower than the receiver actually
     // switches, so this reads as "which antenna is carrying this pack" and
     // not as a faithful trace of every flip.
-    if let Some(antennas) = card.antennas {
+    if let Some(antennas) = card
+        .antennas
+        .filter(|_| card.telemetry_profile.shows_antennas())
+    {
         x += 4.0;
         let r = (h * 0.22).clamp(2.4, 3.4);
         let font = theme::mono((h * 0.62).clamp(8.0, 10.0));
