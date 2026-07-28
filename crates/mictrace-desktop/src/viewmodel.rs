@@ -419,13 +419,7 @@ pub fn build_channel_cards(
         .iter()
         .map(|ch| {
             let meter = meters.iter().find(|m| m.channel == u32::from(ch.id));
-            let listen = match selection {
-                ListenSelection::Solo(c) if *c == u32::from(ch.id) => ListenState::Soloed,
-                ListenSelection::Multi(trims) if trims.contains_key(&u32::from(ch.id)) => {
-                    ListenState::Multi
-                }
-                _ => ListenState::None,
-            };
+            let listen = listen_state_for(selection, u32::from(ch.id));
             let tele = join_channel_telemetry(u32::from(ch.id), telemetry, telemetry_profiles);
             let group_color = groups::group_for_channel(groups, ch.id)
                 .and_then(|gid| groups.iter().find(|g| g.id == gid))
@@ -517,11 +511,7 @@ pub fn build_network_channel_cards(
             let channel = u32::from(ch.id);
             let frame = meters
                 .and_then(|snapshot| snapshot.batch.frames.iter().find(|f| f.channel == ch.id));
-            let listen = match selection {
-                ListenSelection::Solo(c) if *c == channel => ListenState::Soloed,
-                ListenSelection::Multi(trims) if trims.contains_key(&channel) => ListenState::Multi,
-                _ => ListenState::None,
-            };
+            let listen = listen_state_for(selection, channel);
             let stale = match meters {
                 Some(snapshot) => {
                     network_meters_stale(snapshot.clock, estimated_server_now, sample_rate)
@@ -996,6 +986,58 @@ pub fn crosshair_at(
     }
 }
 
+/// Which listen ring a card wears (spec/05 §5.2): amber [`ListenState::
+/// Soloed`] when this channel is the whole selection, green
+/// [`ListenState::Multi`] when it's one member of a sum.
+///
+/// Shared by [`build_channel_cards`] and [`build_network_channel_cards`]
+/// rather than inlined in each: spec/05 §5.2's client-mode parity rule is
+/// that "a card must look the same on every screen in the booth", and two
+/// copies of this match are two places for server and client mode to drift
+/// apart.
+fn listen_state_for(selection: &ListenSelection, channel: u32) -> ListenState {
+    match selection {
+        ListenSelection::Solo(c) if *c == channel => ListenState::Soloed,
+        ListenSelection::Multi(trims) if trims.contains_key(&channel) => ListenState::Multi,
+        _ => ListenState::None,
+    }
+}
+
+/// Collapses a multi-listen trim map to the narrowest [`ListenSelection`]
+/// that describes the same audio, so the card ring colour is a function of
+/// *what the operator hears* and nothing else (spec/05 §5.2's amber solo
+/// ring vs. `ACCENT_MULTI`'s "one member of a sum"): empty → `None`, a lone
+/// member at unity → `Solo`, anything else → `Multi`.
+///
+/// Without this, `Multi` was sticky — whittling a mix back down to one
+/// channel left `Multi({ch: 1.0})`, which sounds identical to `Solo(ch)`
+/// through [`mictrace_engine::mixbus::mix`] but paints a green ring, while
+/// the *same* audible state reached via the keyboard's `ToggleSoloFocused`
+/// or a scrub window's `SoloChannel` painted amber. The ring was reporting
+/// selection history rather than the one question it exists to answer.
+///
+/// The unity check is deliberate: `Multi` carries a per-channel trim that
+/// `Solo` has no field for, so a lone member at anything other than 1.0
+/// stays `Multi` rather than being silently promoted to unity gain. Nothing
+/// in the desktop UI sets a non-unity trim today ([`apply_card_click`]
+/// inserts 1.0), but the wire type round-trips them (spec/03 §3.2) and
+/// collapsing one would be an audible change made by a colour-consistency
+/// fix, which is not a trade this function is allowed to make.
+fn normalize_multi(trims: HashMap<u32, f32>) -> ListenSelection {
+    if trims.is_empty() {
+        return ListenSelection::None;
+    }
+    let lone_unity_member = trims
+        .iter()
+        .find(|(_, &trim)| trim == 1.0)
+        .map(|(&channel, _)| channel)
+        .filter(|_| trims.len() == 1);
+    match lone_unity_member {
+        Some(channel) => ListenSelection::solo(channel),
+        None => ListenSelection::Multi(trims),
+    }
+}
+
 /// Applies a listen-toggle click to the current selection
 /// (spec/05-desktop-ui.md §5.2): plain (`multi_modifier = false`) = exclusive
 /// solo (click the soloed channel again to release it); multi
@@ -1006,6 +1048,11 @@ pub fn crosshair_at(
 /// `ToggleMultiFocused`'s keyboard path and — via its `multi_modifier = true`
 /// arm — [`apply_solo_mode_click`]'s "subsequent clicks are additive
 /// toggles" behavior while grid Solo mode is armed.
+///
+/// Both arms return the narrowest selection describing the audio they
+/// produce ([`normalize_multi`]), so a multi-toggle that leaves one channel
+/// at unity is a `Solo` — the two arms can't disagree about what a card
+/// showing one channel in the operator's ears looks like.
 pub fn apply_card_click(
     current: &ListenSelection,
     channel: u32,
@@ -1020,11 +1067,7 @@ pub fn apply_card_click(
         if trims.remove(&channel).is_none() {
             trims.insert(channel, 1.0);
         }
-        if trims.is_empty() {
-            ListenSelection::None
-        } else {
-            ListenSelection::Multi(trims)
-        }
+        normalize_multi(trims)
     } else {
         match current {
             ListenSelection::Solo(c) if *c == channel => ListenSelection::None,
@@ -1804,11 +1847,11 @@ mod tests {
 
     #[test]
     fn cmd_click_builds_and_toggles_multi_listen() {
+        // A multi-toggle onto an empty selection is one channel at unity —
+        // audibly a solo, so `normalize_multi` says so rather than leaving a
+        // one-member `Multi` that would paint the green sum ring.
         let selection = apply_card_click(&ListenSelection::None, 5, true);
-        let ListenSelection::Multi(trims) = &selection else {
-            panic!("expected Multi, got {selection:?}");
-        };
-        assert_eq!(trims.get(&5), Some(&1.0));
+        assert_eq!(selection, ListenSelection::Solo(5));
 
         let selection = apply_card_click(&selection, 7, true);
         let ListenSelection::Multi(trims) = &selection else {
@@ -1816,8 +1859,10 @@ mod tests {
         };
         assert_eq!(trims.len(), 2);
 
-        // Toggling the last two members off returns to None.
+        // Toggling the last two members off returns to None — via `Solo(7)`
+        // on the way down, since dropping 5 leaves one channel at unity.
         let selection = apply_card_click(&selection, 5, true);
+        assert_eq!(selection, ListenSelection::Solo(7));
         let selection = apply_card_click(&selection, 7, true);
         assert_eq!(selection, ListenSelection::None);
     }
@@ -2384,16 +2429,39 @@ mod tests {
 
         // Clicking a solo'd/listened card again (still not the first click)
         // drops it back out, per spec/05 §5.2's "clicking a solo'd card
-        // drops it back out." (Stays a single-entry `Multi`, not collapsed
-        // back to `Solo` — `apply_card_click`'s own multi-toggle path never
-        // does that collapse either, see `cmd_click_builds_and_toggles_
-        // multi_listen`.)
+        // drops it back out." What's left is one channel at unity, so it
+        // collapses back to `Solo` (`normalize_multi`) — the operator hears
+        // exactly what a first armed click on 7 would have given them, and
+        // the ring says amber in both cases instead of depending on which
+        // route got them there.
         let selection = apply_solo_mode_click(&selection, 3, false);
-        let ListenSelection::Multi(trims) = &selection else {
-            panic!("expected Multi, got {selection:?}");
-        };
-        assert_eq!(trims.len(), 1);
-        assert!(trims.contains_key(&7));
+        assert_eq!(selection, ListenSelection::Solo(7));
+    }
+
+    /// The colour rule this normalization exists for (spec/05 §5.2): amber
+    /// solo ring = one channel in your ears, `ACCENT_MULTI` green = a sum.
+    /// Whittling a mix down to one member used to leave `ListenState::Multi`
+    /// — a green ring over audio identical to a solo — so the ring reported
+    /// how the operator got there rather than what they hear.
+    #[test]
+    fn whittling_a_multi_listen_down_to_one_channel_paints_the_amber_solo_ring() {
+        let selection = apply_solo_mode_click(&ListenSelection::None, 1, true);
+        let selection = apply_solo_mode_click(&selection, 2, false);
+        assert_eq!(listen_state_for(&selection, 1), ListenState::Multi);
+        assert_eq!(listen_state_for(&selection, 2), ListenState::Multi);
+
+        let selection = apply_solo_mode_click(&selection, 2, false);
+        assert_eq!(listen_state_for(&selection, 1), ListenState::Soloed);
+        assert_eq!(listen_state_for(&selection, 2), ListenState::None);
+    }
+
+    /// A lone member at a non-unity trim is *not* audibly a solo — `Solo`
+    /// has nowhere to put the trim, so promoting it would change the gain.
+    /// It keeps the sum ring, which is honest: it isn't unity-gain listen.
+    #[test]
+    fn a_lone_non_unity_trim_stays_a_multi_rather_than_silently_going_to_unity() {
+        let selection = apply_card_click(&ListenSelection::multi([(3, 0.5), (9, 1.0)]), 9, true);
+        assert_eq!(selection, ListenSelection::multi([(3, 0.5)]));
     }
 
     #[test]
