@@ -58,9 +58,16 @@ pub struct ChannelCardVm {
     /// when the bound receiver only reports a single antenna (diversity-less
     /// hardware) — see `mictrace_proto::TelemetryUpdate::rf_b_dbm`.
     pub rf_b_dbm: Option<i16>,
-    /// Audio/RF quality, normalized 0-5 across protocols (spec/05 §5.2's "Q
-    /// ●●●●○").
+    /// Audio/RF quality, normalized 0-5 across protocols.
+    ///
+    /// No longer drawn on the card — see `channel_card::paint_telemetry`.
+    /// It is still live and still feeds `alerts.rs`'s RF-correlation fusion
+    /// (spec/08 §8.3), so this is not dead state.
     pub quality: Option<u8>,
+    /// Which diversity antennas the bound receiver channel currently has
+    /// selected (spec/05 §5.2), `None` for a family that doesn't report it
+    /// or a channel that isn't bound.
+    pub antennas: Option<mictrace_proto::Antennas>,
     /// Battery level, percent (spec/05 §5.2's "🔋 74%").
     pub battery: Option<u8>,
     /// Whether the bound receiver channel currently reports an RF carrier
@@ -160,8 +167,29 @@ pub struct ChannelTelemetryVm {
     pub rf_a_dbm: Option<i16>,
     pub rf_b_dbm: Option<i16>,
     pub quality: Option<u8>,
+    pub antennas: Option<mictrace_proto::Antennas>,
     pub battery: Option<u8>,
     pub carrier: Option<bool>,
+}
+
+impl ChannelCardVm {
+    /// Whether this channel has *any* telemetry worth drawing a strip for.
+    ///
+    /// Drives `channel_card::paint_telemetry`'s choice between the strip and
+    /// its faint "nothing is telling me about this channel" baseline, so
+    /// spec/05 §5.2's rule holds: a receiver saying "no transmitter" and no
+    /// receiver at all must never look alike.
+    ///
+    /// Deliberately does **not** consult `quality`. It is still populated
+    /// and still feeds alert fusion, but nothing draws it since X.47 — a
+    /// channel whose only telemetry is a derived quality value would
+    /// otherwise reserve the strip and then paint it empty.
+    pub fn has_telemetry(&self) -> bool {
+        self.rf_a_dbm.is_some()
+            || self.rf_b_dbm.is_some()
+            || self.antennas.is_some()
+            || self.battery.is_some()
+    }
 }
 
 pub fn join_channel_telemetry(
@@ -174,6 +202,7 @@ pub fn join_channel_telemetry(
             rf_a_dbm: update.rf_a_dbm,
             rf_b_dbm: update.rf_b_dbm,
             quality: update.quality,
+            antennas: update.antennas,
             battery: update.battery,
             carrier: Some(update.carrier),
         },
@@ -263,6 +292,7 @@ pub fn build_channel_cards(
                 rf_a_dbm: tele.rf_a_dbm,
                 rf_b_dbm: tele.rf_b_dbm,
                 quality: tele.quality,
+                antennas: tele.antennas,
                 group_color,
                 battery: tele.battery,
                 carrier: tele.carrier,
@@ -362,6 +392,7 @@ pub fn build_network_channel_cards(
                 rf_a_dbm: tele.rf_a_dbm,
                 rf_b_dbm: tele.rf_b_dbm,
                 quality: tele.quality,
+                antennas: tele.antennas,
                 group_color,
                 battery: tele.battery,
                 carrier: tele.carrier,
@@ -968,6 +999,7 @@ mod tests {
             rf_a_dbm: None,
             rf_b_dbm: None,
             quality: None,
+            antennas: None,
             group_color: None,
             battery: None,
             carrier: None,
@@ -980,6 +1012,61 @@ mod tests {
 
     /// spec/05 §5.2's actor-first header: an assigned actor's name leads,
     /// ahead of the channel's own name.
+    /// A receiver reporting `XX` — "no transmitter on this channel" — is
+    /// telling us something, and must draw the strip (two hollow circles)
+    /// rather than the unbound baseline. spec/05 §5.2: "the battery is flat"
+    /// and "nothing is telling me about this channel" can never look alike.
+    #[test]
+    fn a_reported_but_idle_antenna_pair_counts_as_telemetry() {
+        let mut card = titled_card(None, None);
+        card.antennas = Some(mictrace_proto::Antennas { a: false, b: false });
+        assert!(card.has_telemetry(), "`XX` is a reading, not its absence");
+
+        card.antennas = None;
+        assert!(
+            !card.has_telemetry(),
+            "nothing reported at all is the baseline case"
+        );
+    }
+
+    /// Quality is no longer drawn (X.47), so it must not decide whether the
+    /// strip has content — a ULX-D channel whose only telemetry is a derived
+    /// quality value would reserve the strip and then paint nothing into it.
+    #[test]
+    fn quality_alone_no_longer_fills_the_strip() {
+        let mut card = titled_card(None, None);
+        card.quality = Some(4);
+        assert!(
+            !card.has_telemetry(),
+            "quality still feeds alert fusion, but draws nothing on the card"
+        );
+    }
+
+    /// The antenna pair rides the same join every other telemetry field
+    /// does, keyed on the resolved binding.
+    #[test]
+    fn joining_telemetry_carries_the_antenna_pair() {
+        let update = mictrace_proto::TelemetryUpdate::new(
+            "shure-slp:DDA1C0DD".into(),
+            1,
+            Some(0),
+            Some(86),
+            Some(-47),
+            None,
+            Some(4),
+            true,
+        )
+        .with_antennas(Some(mictrace_proto::Antennas { a: true, b: false }));
+
+        let joined = join_channel_telemetry(0, std::slice::from_ref(&update));
+        assert_eq!(
+            joined.antennas,
+            Some(mictrace_proto::Antennas { a: true, b: false })
+        );
+        // An unbound channel resolves to the empty default, antennas included.
+        assert_eq!(join_channel_telemetry(9, &[update]).antennas, None);
+    }
+
     #[test]
     fn card_title_leads_with_the_actor_name() {
         let card = titled_card(Some("Cole Drolet"), Some("Stage Manager"));

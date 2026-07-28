@@ -3928,6 +3928,52 @@ running `make dev` against real hardware.
       Actor Library's "reachable from" line drops the toolbar Actors button and the old
       "native Window menu" wording in favour of "the Show menu (⌘⇧A)".)_
 
+- [x] (2026-07-27) **X.47** Card telemetry strip: drop the derived quality dots, show
+      ULX-D diversity antenna instead (04 §4.5, 05 §5.2) — **`PROTO_VER` 1 → 2**
+      _(The five quality dots were the RF bar beside them drawn twice. ULX-D/QLX-D and
+      SLX-D report no quality property at all, so `shure_slp::derive_quality` mapped
+      dBm into five buckets using — per its own comment — "the same thresholds the
+      reference implementation uses for its 5-bar RF display". Only Axient Digital
+      reports a real value, and only over `SAMPLE`, which needs the push metering X.18
+      stopped enabling. So the dots were a second RF readout labelled "audio quality"
+      in the card's own tooltip.
+
+      The slot now carries `RF_ANTENNA`, which ULX-D reports directly and which was
+      already being polled and parsed — `antennas_from_status` splits the
+      position-encoded status (`AX`/`XB`/`AB`/`XX`, slot 0 = A, slot 1 = B, `X` =
+      inactive) into an A/B pair. It was previously read only to derive the `carrier`
+      bool and then discarded. Quadversity's C/D are deliberately not surfaced: no such
+      rig has been captured and the card has two indicators. Carrier is unaffected — it
+      still reads the raw status string, so a C/D-only lock is still a lock.
+
+      Labels sit *beside* their circles, not above as first sketched: the strip is
+      13 px tall (16 at Large) and a stacked label leaves both rows under 7 px. Growing
+      the strip was the alternative and was rejected — it is reserved before the
+      waveform absorbs the slack, so every card at every zoom would have lost ~9 px of
+      waveform for an indicator most channels don't populate.
+
+      `quality` is **not** removed from the data model. `alerts.rs` reads it for
+      08 §8.3's RF-correlation fusion ("either antenna below `rf_min_dbm` or quality
+      drop"), so it stays populated and alert behaviour is unchanged; it is only no
+      longer drawn on the card. `ChannelCardVm::has_telemetry` therefore ignores it,
+      or a channel whose sole telemetry was a derived quality value would reserve the
+      strip and paint nothing into it.
+
+      **Wire break.** `TelemetryUpdate` gains `antennas: Option<Antennas>`. Postcard is
+      not self-describing and `Event::Telemetry` carries a `Vec` of these, so the extra
+      field shifts every element after the first — a v1 peer decodes element 0 and then
+      misparses the rest rather than failing cleanly. Not amendable in place like the
+      §3.3 additions before it; `PROTO_VER` 1 → 2, spec/03 updated in the same commit
+      per Cross-cutting X.5. Added via a `with_antennas` builder rather than a ninth
+      parameter on `TelemetryUpdate::new`, which already carries
+      `#[allow(clippy::too_many_arguments)]` at eight.
+
+      Antenna availability confirmed against the lab ULX-D rack before building:
+      the one channel with a pack on it reported `AX`, all 31 empty channels across
+      eight receivers reported `XX`. **Not yet verified: an actual A→B switch** —
+      2590 samples at ~6 Hz over 30 s held `AX` with a stationary pack. Needs someone
+      walking a transmitter around.)_
+
 ### Embedded chat: sidestage (no spec section yet — X.39)
 
 In-app booth comms: A2 ↔ deck ↔ FOH text without alt-tabbing out of mictrace mid-show.

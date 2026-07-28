@@ -68,7 +68,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::{ReceiverRef, ReceiverSource, SourceId, SourceInfo, SourceProtocol, TelemetrySample};
+use crate::{
+    Antennas, ReceiverRef, ReceiverSource, SourceId, SourceInfo, SourceProtocol, TelemetrySample,
+};
 
 // ---------------------------------------------------------------------------
 // Config
@@ -291,6 +293,9 @@ pub struct ChannelSample {
     pub rf_a_dbm: Option<i16>,
     pub rf_b_dbm: Option<i16>,
     pub quality: Option<u8>,
+    /// The A/B pair from this family's antenna status field, or `None` for a
+    /// family that reports no antenna at all (SLX-D).
+    pub antennas: Option<Antennas>,
     pub carrier: bool,
 }
 
@@ -419,6 +424,27 @@ fn antenna_has_carrier(antenna: &str) -> bool {
     antenna.chars().any(|c| c != 'X' && c != 'x')
 }
 
+/// Split an `RF_ANTENNA` status string into the A/B pair the card shows.
+///
+/// The value is position-encoded, one character per antenna: slot 0 is A,
+/// slot 1 is B, and `X` means that antenna is not the one selected. So `AX`
+/// is "on A", `XB` is "on B", `AB` is both (diversity holding two), and `XX`
+/// is no transmitter at all — which is [`Antennas::NONE`], a real answer
+/// rather than a missing one.
+///
+/// Read positionally rather than by looking for the letters `A`/`B`
+/// anywhere in the string: a quadversity value like `XXCX` must not be
+/// mistaken for antenna A being active just because some slot is occupied.
+/// C/D are deliberately not surfaced — see [`Antennas`].
+fn antennas_from_status(antenna: &str) -> Antennas {
+    let mut chars = antenna.chars();
+    let active = |c: Option<char>| c.is_some_and(|c| c != 'X' && c != 'x');
+    Antennas {
+        a: active(chars.next()),
+        b: active(chars.next()),
+    }
+}
+
 /// ULX-D/QLX-D: `[0]` antenna (2 chars), `[1]` RF level raw (see
 /// [`rf_offset`]), `[2]` audio level raw (unused).
 fn parse_sample_ulx_qlx(channel: u16, fields: &[&str]) -> Option<ChannelSample> {
@@ -434,6 +460,7 @@ fn parse_sample_ulx_qlx(channel: u16, fields: &[&str]) -> Option<ChannelSample> 
         rf_a_dbm: Some(dbm),
         rf_b_dbm: None,
         quality: Some(derive_quality(dbm)),
+        antennas: Some(antennas_from_status(antenna)),
         carrier: antenna_has_carrier(antenna),
     })
 }
@@ -468,6 +495,7 @@ fn parse_sample_ad(channel: u16, fields: &[&str]) -> Option<ChannelSample> {
         rf_a_dbm: Some((level_a + offset) as i16),
         rf_b_dbm: Some((level_b + offset) as i16),
         quality,
+        antennas: Some(antennas_from_status(antenna)),
         carrier: antenna_has_carrier(antenna),
     })
 }
@@ -487,6 +515,7 @@ fn parse_sample_slx(channel: u16, fields: &[&str]) -> Option<ChannelSample> {
         rf_a_dbm: Some(dbm),
         rf_b_dbm: None,
         quality: Some(derive_quality(dbm)),
+        antennas: None,
         carrier: dbm > CARRIER_DBM_THRESHOLD,
     })
 }
@@ -698,6 +727,9 @@ fn polled_reading(family: SlpFamily, channel: u16, state: &ChannelState) -> Opti
         rf_a_dbm: Some(dbm),
         rf_b_dbm: None,
         quality: Some(derive_quality(dbm)),
+        // The same `RF_ANTENNA` reply `carrier` was just derived from. `None`
+        // only for SLX-D, which reports no antenna at all.
+        antennas: state.rf_antenna.as_deref().map(antennas_from_status),
         carrier,
     })
 }
@@ -717,11 +749,9 @@ fn reports_native_quality(family: SlpFamily) -> bool {
 /// - `rf_b`: `SAMPLE` only — nothing else reports it.
 /// - `quality`: the receiver's own value on families that report one, else
 ///   derived from whichever `rf_a` won.
-fn merge_reading(
-    family: SlpFamily,
-    channel: u16,
-    state: &ChannelState,
-) -> (Option<i16>, Option<i16>, Option<u8>, bool) {
+/// - `antennas`: polled if available, else `SAMPLE` — both read the same
+///   receiver field, so either is equally authoritative.
+fn merge_reading(family: SlpFamily, channel: u16, state: &ChannelState) -> MergedReading {
     let polled = polled_reading(family, channel, state);
     let sample = state.sample.as_ref();
 
@@ -735,12 +765,33 @@ fn merge_reading(
             .and_then(|p| p.quality)
             .or_else(|| sample.and_then(|s| s.quality)),
     };
+    let antennas = polled
+        .and_then(|p| p.antennas)
+        .or_else(|| sample.and_then(|s| s.antennas));
     let carrier = match (polled, sample) {
         (Some(polled), _) => polled.carrier,
         (None, Some(sample)) => sample.carrier,
         (None, None) => false,
     };
-    (rf_a_dbm, rf_b_dbm, quality, carrier)
+    MergedReading {
+        rf_a_dbm,
+        rf_b_dbm,
+        quality,
+        antennas,
+        carrier,
+    }
+}
+
+/// What [`merge_reading`] resolved for one channel. A struct rather than the
+/// tuple this used to return: at five fields, three of them `Option`, the
+/// positional form was one reordered binding away from silently swapping
+/// `quality` and `antennas` at the call site.
+struct MergedReading {
+    rf_a_dbm: Option<i16>,
+    rf_b_dbm: Option<i16>,
+    quality: Option<u8>,
+    antennas: Option<Antennas>,
+    carrier: bool,
 }
 
 /// Convert accumulated [`ReceiverState`] into one [`TelemetrySample`] per
@@ -762,18 +813,18 @@ pub fn to_samples(
         .map(|channel| {
             let channel_state = state.channels.get(&channel).unwrap_or(&empty);
             let battery = battery_percent(channel_state);
-            let (rf_a_dbm, rf_b_dbm, quality, carrier) =
-                merge_reading(family, channel, channel_state);
+            let merged = merge_reading(family, channel, channel_state);
             TelemetrySample {
                 receiver: ReceiverRef {
                     source_id: source_id.clone(),
                     rx_channel: channel,
                 },
                 battery,
-                rf_a_dbm,
-                rf_b_dbm,
-                quality,
-                carrier,
+                rf_a_dbm: merged.rf_a_dbm,
+                rf_b_dbm: merged.rf_b_dbm,
+                quality: merged.quality,
+                antennas: merged.antennas,
+                carrier: merged.carrier,
             }
         })
         .collect()
@@ -1200,6 +1251,51 @@ mod tests {
             resolve_source_id(&config).as_str(),
             "shure-slp:10.249.2.39:2202"
         );
+    }
+
+    // ---- Diversity antenna ----
+
+    /// The position encoding is the whole contract: slot 0 is A, slot 1 is
+    /// B, `X` means "not this one". Values verified against the lab ULX-D
+    /// rack, where the one channel with a pack on it reported `AX` and every
+    /// empty channel reported `XX`.
+    #[test]
+    fn antenna_status_splits_into_the_a_b_pair() {
+        assert_eq!(antennas_from_status("AX"), Antennas::new(true, false));
+        assert_eq!(antennas_from_status("XB"), Antennas::new(false, true));
+        assert_eq!(antennas_from_status("AB"), Antennas::new(true, true));
+        assert_eq!(antennas_from_status("XX"), Antennas::NONE);
+    }
+
+    /// Read by position, never by searching for the letters. A quadversity
+    /// value with only C active must not light up A just because slot 2 is
+    /// occupied — `antenna_has_carrier` still sees the lock, so carrier and
+    /// the A/B display disagree here on purpose.
+    #[test]
+    fn a_quadversity_value_does_not_light_up_a_or_b() {
+        assert_eq!(antennas_from_status("XXCX"), Antennas::NONE);
+        assert!(
+            antenna_has_carrier("XXCX"),
+            "carrier still sees C, even though the card shows neither A nor B"
+        );
+        assert_eq!(antennas_from_status("ABCD"), Antennas::new(true, true));
+    }
+
+    /// `XX` is a real answer ("no transmitter"), not a missing one — the
+    /// card draws two hollow circles rather than falling back to its
+    /// nothing-bound baseline.
+    #[test]
+    fn no_transmitter_is_reported_rather_than_absent() {
+        let none = Antennas::NONE;
+        assert!(!none.any());
+        assert_ne!(Some(none), None::<Antennas>);
+    }
+
+    /// A short or empty status can't panic or read past its end.
+    #[test]
+    fn a_truncated_status_yields_no_active_antenna() {
+        assert_eq!(antennas_from_status(""), Antennas::NONE);
+        assert_eq!(antennas_from_status("A"), Antennas::new(true, false));
     }
 
     // ---- Framer ----

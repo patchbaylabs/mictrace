@@ -31,7 +31,7 @@
 //! │▎▇▇▇▇▇▇▇▇▏░░░░░░┊     -18.2   │  level — zone meter, peak tick, dB
 //! │▎▁▂▄▆▄▂▁▁▁▃▅▂▁▁▁▂▄▂▁▁▄▆▄▂▁    │  ~60 s of audio
 //! │▎▁▁▂▁▆▁▁▁▁▂▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁    │  fault-detection score
-//! │▎▂▄▆ ▂▃▁  ●●●●○      ▇▇▇ 74%  │  RF · quality · battery
+//! │▎▂▄▆ ▂▃▁  A◯ B⬤      ▇▇▇ 74%  │  RF · antenna · battery
 //! └──────────────────────────────┘
 //! ```
 //!
@@ -741,27 +741,38 @@ pub fn paint_history_lane(
     }
 }
 
-/// RF · quality · battery, in one strip (spec/05 §5.2's "RF A ▂▄▆  B ▂▃▁
-/// Q ●●●●○" and "🔋 74%").
+/// RF · diversity antenna · battery, in one strip (spec/05 §5.2).
 ///
 /// The spec mock labels these rows `RF` and `🔋`; this doesn't. Those labels
 /// are constant across all 128 cards, so they carry no information once the
 /// card has been read twice — and dropping them is what buys the whole strip
 /// enough width to be legible at [`CardZoom::Normal`]. Shape and colour do
-/// the disambiguating instead: blue vertical bars are RF, green dots are
-/// quality, a horizontal pill with a percentage is the battery. The strip
-/// carries a hover tooltip for anyone reading the card for the first time.
+/// the disambiguating instead: blue vertical bars are RF, a labelled pair of
+/// circles is the diversity antenna, a horizontal pill with a percentage is
+/// the battery. The strip carries a hover tooltip for anyone reading the
+/// card for the first time.
+///
+/// ## Why the quality dots are gone
+///
+/// The strip used to draw `quality` as five dots. On every family we have
+/// hardware for, that was the RF bar beside it drawn a second time:
+/// `shure_slp::derive_quality` maps dBm into five buckets for ULX-D/QLX-D
+/// and SLX-D, using (its own comment) "the same thresholds the reference
+/// implementation uses for its 5-bar RF display". Only Axient Digital
+/// reports a real quality value, and only in a `SAMPLE` frame — which needs
+/// push metering, which mictrace stopped enabling at X.18. So the dots were
+/// a redundant RF readout mislabelled as audio quality.
+///
+/// `quality` itself is untouched and still populated: `alerts.rs`'s
+/// RF-correlation fusion reads it (spec/08 §8.3's "quality drop" clause), so
+/// dropping it from the card changes nothing about alerting.
 ///
 /// An unbound channel — no telemetry source, or no reading yet — gets a
 /// faint baseline rather than fake zeroed bars, so "this receiver says the
 /// battery is flat" and "nothing is telling me about this channel" can never
 /// look alike.
 pub fn paint_telemetry(painter: &Painter, ui: &Ui, rect: Rect, card: &ChannelCardVm, dimmed: bool) {
-    let has_any = card.rf_a_dbm.is_some()
-        || card.rf_b_dbm.is_some()
-        || card.quality.is_some()
-        || card.battery.is_some();
-    if !has_any {
+    if !card.has_telemetry() {
         let y = rect.center().y;
         painter.line_segment(
             [pos2(rect.left(), y), pos2(rect.right(), y)],
@@ -800,16 +811,35 @@ pub fn paint_telemetry(painter: &Painter, ui: &Ui, rect: Rect, card: &ChannelCar
         x += 5.5;
     }
 
-    // Quality: five dots, the one place the spec's own glyph vocabulary
-    // survives — painted, not typed, because egui's bundled font has no ●.
-    if let Some(quality) = card.quality {
+    // Diversity antenna: `A◯ B⬤`, filled = the antenna the receiver is
+    // currently listening on. Labelled beside each circle rather than above
+    // it — the strip is 13 px tall, and a stacked label would leave both
+    // rows under 7 px.
+    //
+    // Sampled at the RF poll's 1 Hz, far slower than the receiver actually
+    // switches, so this reads as "which antenna is carrying this pack" and
+    // not as a faithful trace of every flip.
+    if let Some(antennas) = card.antennas {
         x += 4.0;
-        let r = (h * 0.16).clamp(1.8, 2.6);
-        let step = r * 2.0 + 2.0;
-        for i in 0..5u8 {
-            let c = pos2(x + r + step * f32::from(i), rect.center().y);
-            if i < quality.min(5) {
-                painter.circle_filled(c, r, theme::OK.gamma_multiply(alpha));
+        let r = (h * 0.22).clamp(2.4, 3.4);
+        let font = theme::mono((h * 0.62).clamp(8.0, 10.0));
+        for (label, active) in [("A", antennas.a), ("B", antennas.b)] {
+            let galley = single_line(
+                ui,
+                label,
+                font.clone(),
+                theme::TEXT_FAINT.gamma_multiply(alpha),
+                rect.width(),
+            );
+            let text_w = galley.size().x;
+            painter.galley(
+                pos2(x, rect.center().y - galley.size().y / 2.0),
+                galley,
+                theme::TEXT_FAINT.gamma_multiply(alpha),
+            );
+            let c = pos2(x + text_w + 2.0 + r, rect.center().y);
+            if active {
+                painter.circle_filled(c, r, theme::INFO.gamma_multiply(alpha));
             } else {
                 painter.circle_stroke(
                     c,
@@ -817,8 +847,8 @@ pub fn paint_telemetry(painter: &Painter, ui: &Ui, rect: Rect, card: &ChannelCar
                     Stroke::new(1.0, theme::TEXT_FAINT.gamma_multiply(alpha)),
                 );
             }
+            x += text_w + 2.0 + r * 2.0 + 5.0;
         }
-        x += step * 5.0;
     }
 
     // Battery: right-aligned, so it lands in the same place on every card
@@ -853,7 +883,9 @@ pub fn paint_telemetry(painter: &Painter, ui: &Ui, rect: Rect, card: &ChannelCar
         ui.id().with(("telemetry", card.channel)),
         egui::Sense::hover(),
     )
-    .on_hover_text("RF antennas · audio quality · transmitter battery");
+    .on_hover_text(
+        "RF level per antenna · which diversity antenna is active · transmitter battery",
+    );
 }
 
 /// spec/05 §5.2's "bright accent highlight ring around every solo'd card so
