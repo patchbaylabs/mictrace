@@ -440,17 +440,27 @@ pub fn paint_alert_tint(painter: &Painter, rect: Rect, rgb: (u8, u8, u8), pulse:
 /// swatch.
 pub fn paint_group_edge(painter: &Painter, layout: &CardLayout, color: Option<GroupColor>) {
     let Some(color) = color else { return };
-    // Rounded on the card's side only, so the stripe reads as part of the
-    // card's edge rather than a separate floating bar.
-    let radius = egui::CornerRadius {
-        nw: theme::RADIUS_CARD,
-        sw: theme::RADIUS_CARD,
-        ne: 0,
-        se: 0,
-    };
-    painter.rect_filled(
-        layout.group_edge.shrink2(vec2(0.0, 1.0)),
-        radius,
+    // The stripe can't round its own corners to match the card's. It is
+    // [`GROUP_EDGE_W`] (4 px) wide and the card's corners are
+    // [`theme::RADIUS_CARD`] (6 px), and egui clamps a corner radius to half
+    // the rect's shortest side — so asking for a 6 px curve on a 4 px-wide
+    // rect yielded a 2 px one, and the stripe's nearly-square top-left
+    // poked out past the card's much rounder corner.
+    //
+    // So paint the *card's* shape in the group colour and clip it to the
+    // stripe's column: the outer edge is the card's own curve by
+    // construction rather than an approximation of it, and can't drift if
+    // either constant changes. The stripe tapers away over the corner
+    // exactly as the card's fill does.
+    //
+    // Intersecting with the painter's existing clip rect rather than
+    // replacing it — `with_clip_rect` overwrites, and the grid scrolls, so
+    // replacing would let a half-scrolled card paint its stripe outside the
+    // viewport.
+    let clip = layout.group_edge.intersect(painter.clip_rect());
+    painter.with_clip_rect(clip).rect_filled(
+        layout.outer,
+        theme::RADIUS_CARD,
         Color32::from_rgba_unmultiplied(color.r, color.g, color.b, color.a),
     );
 }
@@ -880,6 +890,36 @@ mod tests {
 
     fn layout_at(zoom: CardZoom) -> CardLayout {
         CardLayout::new(Rect::from_min_size(pos2(0.0, 0.0), zoom.size()), zoom)
+    }
+
+    /// `paint_group_edge` clips the card's own rounded shape to the stripe
+    /// column instead of rounding the stripe itself, which only works while
+    /// the stripe shares the card's left, top and bottom edges — offset any
+    /// of them and the clipped curve stops being the card's curve.
+    #[test]
+    fn the_group_stripe_is_flush_with_the_card_edges_it_borrows_the_curve_from() {
+        for zoom in CardZoom::ALL {
+            let l = layout_at(zoom);
+            assert_eq!(l.group_edge.left(), l.outer.left(), "{zoom:?}");
+            assert_eq!(l.group_edge.top(), l.outer.top(), "{zoom:?}");
+            assert_eq!(l.group_edge.bottom(), l.outer.bottom(), "{zoom:?}");
+            assert_eq!(l.group_edge.width(), GROUP_EDGE_W, "{zoom:?}");
+        }
+    }
+
+    /// Why the clip exists at all. egui clamps a corner radius to half the
+    /// rect's shortest side, so a stripe this narrow can never render the
+    /// card's radius itself — it rendered a squarer corner that jutted out
+    /// past the card's rounded one. If the stripe ever gets wide enough to
+    /// round itself honestly, this fails and the clip can be reconsidered.
+    #[test]
+    fn the_stripe_is_too_narrow_to_round_itself_to_the_cards_radius() {
+        assert!(
+            GROUP_EDGE_W / 2.0 < f32::from(theme::RADIUS_CARD),
+            "a {GROUP_EDGE_W} px stripe clamps to {} px of radius, not {}",
+            GROUP_EDGE_W / 2.0,
+            theme::RADIUS_CARD
+        );
     }
 
     /// Nothing may be laid out past the square the grid reserved for it —
