@@ -4238,12 +4238,23 @@ running `make dev` against real hardware.
       waveform absorbs the slack, so every card at every zoom would have lost ~9 px of
       waveform for an indicator most channels don't populate.
 
-      `quality` is **not** removed from the data model. `alerts.rs` reads it for
-      08 §8.3's RF-correlation fusion ("either antenna below `rf_min_dbm` or quality
-      drop"), so it stays populated and alert behaviour is unchanged; it is only no
-      longer drawn on the card. `ChannelCardVm::has_telemetry` therefore ignores it,
-      or a channel whose sole telemetry was a derived quality value would reserve the
-      strip and paint nothing into it.
+      `quality` is **not** removed from the data model or from the card generally — it
+      is drawn for the families that actually measure it. `viewmodel::TelemetryProfile`
+      picks the strip's contents per receiver family (`UlxdQlxd` = RF + antenna +
+      battery, `Axient` = RF A/B + quality + antenna + battery, `RfAndBattery` for
+      SLX-D/Sennheiser/anything uncaptured, `Mock` for the scripted source whose
+      quality is a real scripted value). Resolved from the bound source's configured
+      family — server mode from `TelemetrySourceConfig`, client mode from the state
+      mirror's `TelemetrySourceEntry` list, so 05 §5.2's card parity holds without a
+      wire field for it. `alerts.rs` still reads `quality` for 08 §8.3's fusion on
+      every family, so what a profile draws never changes what alerts see;
+      `ChannelCardVm::has_telemetry` asks what will actually be *drawn* rather than
+      what is populated, so neither a derived-quality-only ULX-D channel reserves an
+      empty strip nor a quality-only Axient channel falls through to the unbound
+      baseline. Adding a family means adding a profile arm once there is a capture
+      proving what it reports — `from_wire_kind` needs a wildcard arm because
+      `mictrace-proto`'s enums are `#[non_exhaustive]`, so only the core mapping will
+      fail to compile when a family is added; both must be updated together.
 
       **Wire break.** `TelemetryUpdate` gains `antennas: Option<Antennas>`. Postcard is
       not self-describing and `Event::Telemetry` carries a `Vec` of these, so the extra
