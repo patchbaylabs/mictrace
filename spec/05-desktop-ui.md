@@ -55,10 +55,25 @@ Full card contents:
 │                           ▌│
 │ ▐▐▐▐▐▐▐▍  -18.2   ▲ -6.1   │ ← live RMS bar, value, peak-hold
 │ ▁▂▄▆▄▂▁▁▁▃▅▂▁▁▁▂▄▂▁▁▄▆▄▂▁  │ ← half-waveform: last ~60 s, flat when silent
-│ RF A ▂▄▆  B ▂▃▁   Q ●●●●○  │ ← live receiver telemetry: antennas + quality
+│ RF A ▂▄▆  B ▂▃▁   A◯ B⬤   │ ← RF level per antenna + which one is active
 │ 🔋 74%   FD ▁▁▂▁▆▁        │ ← battery, FD sparkline
 └────────────────────────────┘
 ```
+
+**Card telemetry strip: RF, antenna, battery — not quality.** The strip drew `quality`
+as five dots until X.47. On every receiver family mictrace has hardware for, that was
+the RF bar beside it a second time: ULX-D/QLX-D and SLX-D report no quality property,
+so it was derived from the same dBm using the reference implementation's own 5-bar RF
+thresholds. Only Axient Digital reports a real value, and only in a `SAMPLE` frame,
+which requires the push metering X.18 stopped enabling. The slot now carries the
+diversity antenna instead — `A◯ B⬤`, filled = the antenna currently carrying the
+transmitter — which is a genuinely distinct signal and one ULX-D reports directly
+(`RF_ANTENNA`, §4.5). `quality` remains part of the data model and still feeds §8.3's
+RF-correlation fusion; it is simply not drawn on the card.
+
+Sampled at the RF poll cadence (1 Hz), far slower than a receiver actually switches
+antennas, so the indicator answers "which antenna is carrying this pack" rather than
+tracing every flip.
 
 - **Header**: the assigned actor's **name** leads, joined to the channel's own name
   — "Anna Reyes — Lav 12". A grid-wide toggle in the Actor Library (§5.11) switches
@@ -160,6 +175,9 @@ Body: stacked, time-aligned lanes over the last **5 minutes**, right edge = now:
 1. **Audio level** — min/max waveform from decimated series, alert markers pinned.
 2. **FD score** — 0–100 area chart with the threshold line.
 3. **RF A / RF B** — two overlaid lines (dBm) + quality as a background heat strip.
+   (The *card* strip drops the quality dots — see the note below — but the timeline
+   lane keeps quality, where a background heat strip against two dBm lines reads as
+   correlation rather than as the same number twice.)
 
 Interactions: hover = crosshair with values at that instant; click = set replay cursor
 and start replaying that channel from that moment (transport strip shows replay state);

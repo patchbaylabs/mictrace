@@ -228,6 +228,11 @@ fn resolve_sample(sample: &TelemetrySample, bindings: &BindingTable) -> Telemetr
         sample.quality,
         sample.carrier,
     )
+    .with_antennas(
+        sample
+            .antennas
+            .map(|a| mictrace_proto::Antennas { a: a.a, b: a.b }),
+    )
 }
 
 /// Spawns the T3 telemetry-polling task on `runtime` (this module's own doc
@@ -341,6 +346,7 @@ mod tests {
             rf_a_dbm: Some(-45),
             rf_b_dbm: Some(-48),
             quality: Some(5),
+            antennas: Some(mictrace_telemetry::Antennas::new(true, false)),
             carrier: true,
         }
     }

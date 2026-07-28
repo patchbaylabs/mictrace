@@ -207,6 +207,12 @@ impl ChannelScript {
             rf_a_dbm,
             rf_b_dbm,
             quality,
+            // The scripted source models a receiver's *readings*, not its
+            // hardware: there is no antenna to be diverse between, and
+            // inventing an A/B flip would put a moving indicator on demo
+            // cards that corresponds to nothing. `ChannelScript` can grow a
+            // real antenna effect if a UI needs one to develop against.
+            antennas: None,
             carrier,
         }
     }

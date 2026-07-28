@@ -816,6 +816,10 @@ pub fn to_samples(
                 rf_a_dbm,
                 rf_b_dbm,
                 quality,
+                // Neither EW-DX nor Digital 6000 exposes which diversity
+                // antenna is selected in the SSC tree this reads, so this is
+                // "not reported" rather than `Antennas::NONE`.
+                antennas: None,
                 carrier,
             }
         })

@@ -215,6 +215,18 @@ advertises its own version in mDNS so the client can warn before connecting. All
 `#[non_exhaustive]`; unknown-variant tolerance via postcard's forward-compat pattern
 (wrap deltas in tagged bytes).
 
+**`PROTO_VER` is 2.** History:
+
+- **1** — initial landing (M4).
+- **2** — `TelemetryUpdate` gained `antennas: Option<Antennas>`, the diversity A/B
+  pair a receiver reports per channel (§4.5, rendered per §5.2). Unlike the additive
+  amendments listed below, this one is *not* forward-compatible and could not be made
+  in place: postcard is not self-describing, `Event::Telemetry` carries a `Vec` of
+  these, and an extra field per element shifts every element after the first. A v1
+  peer decodes element 0 and then misparses the remainder rather than failing
+  cleanly, which is precisely the silent-corruption case the version handshake
+  exists to prevent.
+
 Wire details (v1, `mictrace-proto`):
 
 - Control frames: 4-byte little-endian `u32` length prefix + postcard bytes; 16 MiB
