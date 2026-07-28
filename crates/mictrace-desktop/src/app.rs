@@ -1027,6 +1027,21 @@ struct DiagnosticsStats {
     tick_load_deficit_count: u64,
     tick_load_deficit_cumulative: Duration,
     tick_load_deficit_max: Duration,
+    /// Session-cumulative seconds during which at least one client was
+    /// connected (TODO X.39), including the currently-open span if a client
+    /// is connected right now. Accumulated registry-side
+    /// (`ClientRegistry::connected_seconds`, `mictrace-server`'s
+    /// `net/registry.rs`) from connect/disconnect events, never sampled
+    /// here — see `client_connected_line`'s doc comment for why this exists
+    /// (X.29(q)'s gap) and what it answers (X.29(p)'s broadcast-lock
+    /// contention window). `0.0` when no client has ever connected this
+    /// session, including when networking itself is disabled or no audio
+    /// session is running.
+    client_connected_seconds: f64,
+    /// High-water mark of concurrently connected clients since the last
+    /// reset (or session start) — falls out of the same registry-side
+    /// bookkeeping as `client_connected_seconds` for free (TODO X.39).
+    client_peak_concurrent: u64,
     /// Total replay RAM occupied by this session's rings (spec/01 §memory
     /// budget, M2.2).
     replay_ram_bytes: u64,
@@ -1348,6 +1363,7 @@ fn diagnostics_report(
             let _ = writeln!(out, "  {}", tick_load_percentiles_line(stats));
             let _ = writeln!(out, "  {}", tick_load_over_budget_line(stats));
             let _ = writeln!(out, "  {}", tick_load_deficit_line(stats));
+            let _ = writeln!(out, "{}", client_connected_line(stats));
             let _ = writeln!(out, "{}", drift_summary_line(stats));
             if let Some(detail) = drift_detail_line(stats) {
                 let _ = writeln!(out, "  {detail}");
@@ -1538,6 +1554,41 @@ fn tick_load_deficit_line(stats: &DiagnosticsStats) -> String {
         },
         tick_load_ms(Some(stats.tick_load_deficit_cumulative)),
         tick_load_ms(Some(stats.tick_load_deficit_max)),
+    )
+}
+
+/// Diagnostics' session-cumulative "at least one client connected" line
+/// (TODO X.39) — the direct answer to X.29(q)'s residual gap: a dump could
+/// prove a client *was* connected at dump time (an untimestamped log line
+/// with no matching disconnect) but couldn't bound *how long* any client
+/// had been connected across the session. That matters because X.29(p)
+/// established `net/broadcast.rs`'s 30 Hz/1 Hz/30 Hz `LatestMeters`/
+/// `LatestTimeline`/`LatestWaveforms` arms all gate on
+/// `ClientRegistry::is_empty()` and only run while at least one client is
+/// connected — so this line *is* "how long was that contention path
+/// active," in seconds, computable directly from a dump rather than
+/// reconstructed from log-ring guesswork.
+///
+/// **How to read it:** compare against `session_uptime_line` above it — the
+/// fraction of the session this duration covers is an upper bound on how
+/// much of the session ran with the broadcast locks live (an upper bound,
+/// not exact, because a connected-but-idle client still gates those arms
+/// open the whole time it's connected — X.29(p)'s "no" answer to whether
+/// client activity, as opposed to mere presence, drives this path).
+/// Accumulated registry-side (`ClientRegistry`'s `ConnectedTime`, driven by
+/// connect/disconnect events on `net::connection`'s per-connection tasks),
+/// never sampled on a UI timer and never derived from the log ring — so,
+/// unlike TODO X.38's pre-fix occupancy peak, this is correct whether or
+/// not the Diagnostics panel has ever been opened or a frame ever painted.
+/// Peak concurrent clients falls out of the same bookkeeping for free.
+///
+/// Reads `Client-connected time: 00:00:00 (peak 0 concurrent)` when no
+/// client has ever connected this session, rather than an absent line.
+fn client_connected_line(stats: &DiagnosticsStats) -> String {
+    format!(
+        "Client-connected time: {} (peak {} concurrent)",
+        format_duration_hms(Duration::from_secs_f64(stats.client_connected_seconds)),
+        stats.client_peak_concurrent,
     )
 }
 
@@ -3965,6 +4016,21 @@ impl MictraceApp {
             tick_load_deficit_count: session.tick_load.deficit_count(),
             tick_load_deficit_cumulative: session.tick_load.deficit_cumulative(),
             tick_load_deficit_max: session.tick_load.deficit_max(),
+            // TODO X.39: read straight off `ClientRegistry` (a plain
+            // relaxed load, no lock) rather than anything sampled here —
+            // see `ConnectedTime`'s doc comment (`net/registry.rs`) for why
+            // the accumulation itself never touches this refresh cadence at
+            // all, unlike TODO X.38's pre-fix occupancy peak.
+            client_connected_seconds: session
+                .network
+                .as_ref()
+                .map(|server| server.registry().connected_seconds())
+                .unwrap_or(0.0),
+            client_peak_concurrent: session
+                .network
+                .as_ref()
+                .map(|server| server.registry().peak_concurrent_clients())
+                .unwrap_or(0),
             replay_ram_bytes: session.replay_ram_bytes,
             replay_low_memory: session.replay_low_memory,
             spare_input,
@@ -4015,6 +4081,13 @@ impl MictraceApp {
         // all "since reset" like everything else here, unlike
         // `DriftStats::last_pass_end`'s deliberate timestamp exception.
         session.tick_load.reset();
+        // TODO X.39: cumulative/peak client-connected-time counters, same
+        // "since reset" convention as everything else here — see
+        // `ClientRegistry::reset_connected_time`'s doc comment for why a
+        // currently-open span survives this rather than vanishing.
+        if let Some(server) = session.network.as_ref() {
+            server.registry().reset_connected_time();
+        }
         self.occupancy_history.clear();
         self.occupancy_peak_frac = 0.0;
         self.diagnostics_stats = None;
@@ -12090,6 +12163,13 @@ impl MictraceApp {
                                 ui.small(tick_load_percentiles_line(&stats));
                                 ui.small(tick_load_over_budget_line(&stats));
                                 ui.small(tick_load_deficit_line(&stats));
+                                // Session-cumulative client-connected time
+                                // (TODO X.39) — sits right under the tick-load
+                                // deficit line deliberately: X.29(p)/(q) tie
+                                // this figure directly to whether the
+                                // broadcast-lock contention path the deficit
+                                // counter is watching for was even active.
+                                ui.small(client_connected_line(&stats));
                                 // Drift-correction activity (TODO X.22).
                                 // Sits directly under the occupancy readout's
                                 // subject matter: occupancy says where the
@@ -12776,6 +12856,8 @@ mod tests {
             tick_load_deficit_count: 0,
             tick_load_deficit_cumulative: Duration::ZERO,
             tick_load_deficit_max: Duration::ZERO,
+            client_connected_seconds: 0.0,
+            client_peak_concurrent: 0,
             replay_ram_bytes: 0,
             replay_low_memory: false,
             spare_input: None,
@@ -12932,6 +13014,56 @@ mod tests {
         assert!(
             report.contains("Scheduling deficit (forgiven): 2 ticks"),
             "the Copy-diagnostics dump must carry the same deficit line the panel shows: {report}"
+        );
+    }
+
+    // --- TODO X.39: session-cumulative client-connected time.
+
+    #[test]
+    fn client_connected_line_reads_as_zero_when_no_client_ever_connected() {
+        let stats = drift_stats_fixture(0, 0, 0, None, false);
+        let line = client_connected_line(&stats);
+        assert_eq!(line, "Client-connected time: 00:00:00 (peak 0 concurrent)");
+    }
+
+    #[test]
+    fn client_connected_line_formats_duration_and_peak() {
+        let stats = DiagnosticsStats {
+            // 1h02m03s.
+            client_connected_seconds: 3_723.0,
+            client_peak_concurrent: 2,
+            ..drift_stats_fixture(0, 0, 0, None, false)
+        };
+        let line = client_connected_line(&stats);
+        assert_eq!(line, "Client-connected time: 01:02:03 (peak 2 concurrent)");
+    }
+
+    #[test]
+    fn client_connected_line_truncates_sub_second_remainder() {
+        // Whole-seconds formatting (`format_duration_hms`, TODO X.28) —
+        // matches every other wall-clock-scale duration in this panel, not
+        // `format_engine_clock`'s millisecond precision.
+        let stats = DiagnosticsStats {
+            client_connected_seconds: 59.9,
+            client_peak_concurrent: 1,
+            ..drift_stats_fixture(0, 0, 0, None, false)
+        };
+        let line = client_connected_line(&stats);
+        assert_eq!(line, "Client-connected time: 00:00:59 (peak 1 concurrent)");
+    }
+
+    #[test]
+    fn diagnostics_report_includes_the_client_connected_line() {
+        let stats = DiagnosticsStats {
+            client_connected_seconds: 125.0,
+            client_peak_concurrent: 2,
+            ..drift_stats_fixture(1, 5424, 5424, Some(178_728_000), false)
+        };
+        let report = diagnostics_report(Some(&stats), None, Duration::from_secs(1), &[]);
+        assert!(
+            report.contains("Client-connected time: 00:02:05 (peak 2 concurrent)"),
+            "the Copy-diagnostics dump must carry the same client-connected line the panel \
+             shows: {report}"
         );
     }
 
