@@ -1944,7 +1944,31 @@ correction mechanism, and the tick loop's scheduling behaviour.
       `next_tick = now` branch triggers on total wall time, so a tick that
       overran in the unmeasured half is forgiven *and* counted as
       in-budget. X.37 adds a direct counter for the branch, which is the
-      measurement this entry actually wants.)\_
+      measurement this entry actually wants.
+
+     **2026-07-27 update — that counter now exists, and it reads zero on
+      real hardware with clients connected.** The v0.0.6 soak in X.29(q)
+      (3h27m, 38 channels, 2488030 ticks, clients connected and worked, on
+      the tagged build that *is* the X.37/X.38 merge) reports
+      `Scheduling deficit (forgiven): 0 ticks · 0.00 ms discarded (max
+      0.00 ms)`. That is this entry's phenomenon measured rather than
+      inferred from a drift slope — not one `next_tick = now` iteration in
+      2.49 M ticks — alongside `0 / 2488030` over-budget ticks and a
+      whole-tick p99.9 of 0.92 ms (18% of the 5 ms deadline). Two
+      consecutive real-hardware shows now say the deficit does not fire in
+      the field.
+
+     **Keep this open, but the justification has narrowed to the
+      dev-machine case.** The 2026-07-25 repro above (another app launched
+      mid-session, occupancy 0% → 29%, ~10 forgiven ticks, ~50 ms of
+      standing latency that never recovers) is now the entire evidence base,
+      and it is a contended-shared-workstation scenario rather than a
+      show-machine one. The cheap next step is to re-run exactly that repro
+      on a v0.0.6+ build and read the new counter: if it catches the 29%
+      step, this entry is specifically about contended machines and should
+      be rescoped to say so; if it reads zero there too, the step had some
+      other cause and this entry has no evidence left at all. Do that before
+      designing a catch-up budget.)\_
 
 - [x] (2026-07-25) **X.26** Measure the audible/detection cost of X.8's
       hard-splice correction, and settle whether it false-positives FD
@@ -2499,7 +2523,120 @@ correction mechanism, and the tick loop's scheduling behaviour.
       client connected *and* an operator working it — the topology of the
       5304-xrun run — which is currently blocked on client-side setup
       working at all. X.37 is therefore back to being a genuine
-      prerequisite, not just hygiene.)\_
+      prerequisite, not just hygiene. **Run and answered — see (q).**
+
+     **(q) The 2026-07-27 v0.0.6 run: the soak (h) and (p) were waiting
+      for — clients connected, whole-tick instrumentation, and every
+      contention counter reads zero.** Provenance: the `v0.0.6` tag is
+      commit 20e8194, the X.37/X.38 merge itself, so this is the first dump
+      whose tick-load histogram covers the *whole* tick and whose
+      peak-occupancy figure survives a closed Diagnostics panel. Rig
+      cross-checked from the dump by (l)'s method: `Replay RAM 1094.4 MB /
+      (48000 × 2 B × 300 s = 28.8 MB/ch)` = 38.0 channels, and
+      `2488030 ticks × 5 ms = 12440.15 s` matches the 03:27:20.150
+      audio-session uptime exactly. 3h27m, 48 kHz, 240-frame buffers both
+      directions.
+
+     *Headline counters:* **0 input xruns, 0 output underruns,
+      0 / 2488030 ticks over budget, 0 forgiven ticks (0.00 ms
+      discarded)**. Whole-tick load avg 0.30 ms · p50 0.33 · p99 0.79 ·
+      p99.9 0.92 · peak 1.90 ms — p99.9 is 18% of the 5 ms deadline, and
+      the single worst tick in 3.5 h reached 38%. Output slips 1809,
+      all-duplicate / 0 drop.
+
+     **(a)/(p): the priority-inversion hypothesis did not bite, and this
+      run did exercise its path.** Clients were connected — two distinct
+      peers in the log ring (`Audio-Workstation.local` and
+      `Coles-MacBook-Pro.local`, the latter pairing and reconnecting five
+      times), and `Audio-Workstation.local:60048` has no matching
+      disconnect, so a client was connected at dump time. Per (p) that
+      makes `broadcast.rs`'s 30 Hz / 1 Hz / 30 Hz `LatestMeters` /
+      `LatestTimeline` / `LatestWaveforms` arms run unconditionally — the
+      exact contention (p) restated (a) around. X.37's pairing rule is what
+      makes the reading conclusive rather than merely quiet: a deficit
+      *without* a matching over-budget tick is the signature of time spent
+      outside this thread's own processing, and **both** counters are zero,
+      so there was no preemption, sleep overshoot or externally-held lock
+      anywhere in 2.49 M deadlines. Downgrade (a) — the mechanism remains
+      real in principle, but it has now failed to appear on the one topology
+      it was hypothesised for.
+
+     *What this run still cannot say* — recorded so the next one closes the
+      gap: the log ring carries no timestamps, so the dump cannot bound *how
+      long* a client was connected, and nothing reports whether any client
+      had a listen tap engaged (`set_listen` — the one genuinely
+      client-action-driven per-tick cost in (p)). "Broadcast active for a
+      substantial but unmeasured fraction of 3h27m" is the honest reading,
+      not "38 channels × 30 Hz for 3.5 h". **X.39 (2026-07-27) closes the
+      first half of this**: a session-cumulative client-connected-seconds
+      counter, accumulated in `ClientRegistry` itself off connect/disconnect
+      events rather than sampled or reconstructed from the log ring, now
+      makes the next dump self-contained on this point. The listen-tap
+      question is untouched and remains open.
+
+     *(h) is answered in a third way: there was nothing to discriminate.*
+      Both of its branches predict a nonzero xrun count, and this run has
+      zero — with 46 ms of headroom still unused at the worst moment of the
+      session (peak 73% leaves 2212 samples). Together with (l) and (i)'s
+      Dante run that is three real-hardware sessions with zero input xruns,
+      which makes (o)'s unsettled question about the 5304-xrun dump's
+      provenance look decidedly more like the instrumentation artifact (k)
+      describes than a live problem. This does not contradict the
+      *mechanism* in (a); it removes the observation that motivated it.
+
+     *(b) gets a third real-hardware zero.* 1809 duplicate slips / 0 drops
+      over 12440 s = 0.145 samples/s = **3.03 ppm**, one-directional, 0
+      underruns — in line with (l)'s 3.5 ppm on the same rig. (o)'s
+      downgrade of (b) to a virtual-device artifact stands.
+
+     *Input drift, derived the two ways (j) established — fourth run, third
+      rig:* (1) *time-to-first-pass* — the session's single pass ended at
+      engine clock 10070.255 s having removed 5344 samples at one per tick
+      = 26.7 s, so it started ≈10043.5 s; climb 0→6144 over that span =
+      **0.612 samples/s (12.74 ppm)**. (2) *post-pass slope* — floor 720
+      (3 blocks) to the dump's 26% × 8192 = 2130 samples, 1410 over
+      2369.9 s = **0.595 samples/s (12.39 ppm)**. Agreement within 2.8%,
+      and within 3% of (l)'s 12.8-13.1 ppm on the same rig the day before.
+      The constant-offset model now holds on four runs across three rigs.
+
+     **Input and output drift are not the same clock pair on this rig — do
+      not use one to estimate the other.** 12.4-12.7 ppm in versus 3.03 ppm
+      out is a 4x spread, and (l) shows the same 4x (12.8-13.1 in / 3.5
+      out) without remarking on it. That is unlike the show behind X.8,
+      where 15.8 ppm in and 18.5 ppm out agreed to ~15% and that agreement
+      was the whole argument for "both rings drifting against the same input
+      sample clock". Separate input and output devices have separate
+      crystals, so X.30's controller must estimate the input ratio from
+      input occupancy and never from the output slip counter.
+
+     **X.38 is verified working, and its residual limitation shows up in
+      the same figure.** The dump reads `26% (peak 73%)` — peak now exceeds
+      current, which no pre-X.38 dump could express ((l) read `58% (peak
+      58%)` for a session that provably touched 75%). The peak lands at 73%
+      rather than the 6144-sample/75% watermark the pass necessarily
+      crossed: exactly the 250 ms UI-thread sampling error X.38's "two
+      limitations survive this fix" note put on the record.
+
+     **The X.30 latency case, now with a measured top to the sawtooth.**
+      44 ms of standing input latency at dump time (26%), 125 ms at the
+      session peak (73%), against M1.12's ≤10 ms budget, on a
+      (6144−720)/0.60 ≈ 2h30m pass period — with every counter in the dump
+      green. Second real-hardware confirmation of (l)'s finding, and the
+      first where the high end of the sawtooth is observed rather than
+      inferred from where the watermark sits.
+
+     **One thing this run newly exposes that nothing tracks: the
+      128-channel *whole* tick is unmeasured.** X.37 moved the histogram to
+      cover the per-channel FD/decimation/replay-append work, while the
+      CI bench gate covers `EngineTick::run_with` only — so the figure now
+      shown in the panel has no ceiling test behind it. At 38 channels avg
+      0.30 ms / peak 1.90 ms is comfortable; scaled naively by 128/38 that
+      peak is 6.4 ms, past the deadline. Linear extrapolation of a single
+      worst-case tick is weak evidence and this is not a prediction — but
+      it is the first sign that the benched `run_with` ceiling and the real
+      tick's ceiling have diverged, and it bears on X.23's catch-up budget
+      arithmetic, which is stated in `run_with` blocks. Needs its own entry
+      if it is to be tracked.)\_
 
 - [ ] **X.30** Input drift: correct continuously (PI-controlled ASRC) instead
       of bang-bang at the high watermark
@@ -2517,6 +2654,71 @@ correction mechanism, and the tick loop's scheduling behaviour.
       rests on was valid instrumentation. Do not justify this task on burst
       headroom until X.29(h) is actually answered. **Build it for the
       latency.**
+
+     **2026-07-27 update after X.29(q) — the latency case is confirmed a
+      second time with a measured peak, and the burst-headroom case is now
+      weaker, not just unproven.** The v0.0.6 soak (3h27m, 38 channels,
+      clients connected — the topology X.29(p) said (l) was missing) sat at
+      44 ms of standing input latency at dump time and **125 ms at its
+      session peak**, every counter green. That peak is the first *observed*
+      top to the sawtooth rather than one inferred from where the 75%
+      watermark sits (X.38 is what made the figure trustworthy — X.29(q)).
+      Value 1 needs nothing further. Value 2 moved the other way: that run
+      exercised the
+      broadcast-contention path for hours and produced 0 input xruns, 0
+      forgiven ticks and 46 ms of *unused* headroom at the worst moment, so
+      on current real-hardware evidence there is no burst to buy headroom
+      against. Treat value 2 as a free side effect of the design, not a
+      justification.
+
+     **Stop justifying this against the literal ≤10 ms bar — M1's gate
+      already knowingly accepted breaking it, so that framing is spent.**
+      Both the 2026-07-26 paragraph above ("~10x the M1.12 ≤10 ms budget")
+      and an earlier revision of this one ("12x") lean on a bar the project
+      deliberately closed M1 without meeting: M1.12's gate records ~68-70 ms
+      round trip, ~7x over, accepted because two field checks found it
+      practically imperceptible for an A2 spotting a dying mic. Another
+      multiple of the same bar persuades nobody who read that gate.
+
+     **The argument that replaces it is stronger and is new: M1.12's
+      number is a floor that structurally cannot include this latency, so
+      show-time latency has never actually been measured.**
+      `latency.rs::run_loopback_test` (1) flushes the ring to empty
+      immediately before queuing each impulse — deliberately, so a previous
+      impulse can't be read as leading data — and (2) by its own documented
+      threading requirement runs on an *unpatched* input
+      (`Patch::first_unpatched_input`), a ring the tick thread never drains
+      and which X.8's compensator, scoped to the rings a tick is about to
+      drain, therefore never acts on. So the ~68-70 ms figure is the
+      hardware path with the backlog zeroed, on a ring that by construction
+      has none. The 44-125 ms of standing occupancy in X.29(q) sits *on top
+      of* it for everything on the real path — meters, FD, replay, and the
+      solo/monitor mix, all of which are fed by the tick thread's drain of a
+      patched ring. Real operator-visible latency during that show was
+      therefore ~110 ms at best and ~195 ms at the sawtooth's peak, and no
+      measurement in this repo reports that number.
+
+     That also retro-explains M1.12's own puzzle, which it closed as "not a
+      contradiction, most likely": the controlled Audition A/B found a
+      subtle difference *detectable* under focused listening while the
+      acoustic-PA check found none. Neither check recorded ring occupancy,
+      and the sawtooth spans 15→125 ms — so the two checks may simply have
+      run at different points on it. **This is not grounds to reopen
+      M1.12** (its gate is closed by choice, and the hardware-path number it
+      reports is correct for what it measures); it is grounds to state that
+      the engine's latency contribution is *not* "already at its practical
+      floor: 5 ms tick + 5 ms hardware buffer" as that entry concluded. It
+      is that floor plus a drift backlog varying 8x over ~2.5 h. Whoever
+      builds this should re-run the loopback test on a *patched* ring, or
+      report occupancy alongside the round-trip figure, so the fix has a
+      before/after number on the path that matters.
+
+     A fourth drift rate, and a constraint on how the controller measures:
+      X.29(q) puts this rig at 12.4-12.7 ppm on the input side while its
+      output slips at 3.03 ppm — a 4x spread on the same machine in the same
+      session. Estimate the input ratio from input-ring occupancy only; the
+      output slip counter is a different clock pair and is not a proxy for
+      it.
 
      **The physics is fixed; only the distribution is a choice.** The total
       number of samples that must be removed is set by the clock ratio, not by
@@ -2942,6 +3144,90 @@ entry here exists because a field run raised a question the panel couldn't answe
       (X.29(n)/X.37), and a tick-thread peak is a different, self-contained
       task worth doing on its own evidence rather than smuggled in. Open it
       if a future dump's peak figure is again the thing in doubt.)\_
+
+- [x] (2026-07-27) **X.39** Diagnostics: session-cumulative client-connected-seconds
+      counter, plus peak concurrent clients (05 §5.1)
+      \_(X.29(q)'s residual gap: the 2026-07-27 v0.0.6 soak proved a client
+      *was* connected at dump time (`Audio-Workstation.local:60048` had no
+      matching disconnect anywhere in the log ring) but the log ring carries
+      no timestamps, so the dump could not bound *how long* any client had
+      been connected across the session. That matters specifically because
+      of X.29(p): `net/broadcast.rs`'s 30 Hz/1 Hz/30 Hz `LatestMeters`/
+      `LatestTimeline`/`LatestWaveforms` arms all gate on
+      `ClientRegistry::is_empty()` and only run while at least one client is
+      connected — so "was the broadcast-lock contention path active, and for
+      how much of the session" is exactly what client-connected-seconds
+      answers, and until now it could only be guessed at from an
+      untimestamped log ring ("substantial but unmeasured", the honest
+      reading X.29(q) settled for).
+
+     **Shipped:** `ClientRegistry` (`net/registry.rs`) gained a private
+      `ConnectedTime` accumulator — three relaxed `AtomicU64`s
+      (`span_start_nanos`, `closed_nanos`, `peak_concurrent`), same
+      one-writer-per-field shape as `TickLoad`'s deficit counters (X.37) —
+      updated from `insert`/`remove` while still holding `inner`'s existing
+      `Mutex`, so no new lock is introduced: the transition math just rides
+      the lock that already serializes the connection table. `insert`
+      records the empty→non-empty transition (opens a span the first time
+      the table goes from 0 to 1 entries) and unconditionally `fetch_max`s
+      `peak_concurrent`; `remove` records the non-empty→empty transition
+      (closes the span and folds its elapsed time into `closed_nanos`, only
+      when the table's length *after* the removal is exactly 0) — so with
+      two clients connected, the first one disconnecting does **not** end
+      the span, only the last one leaving does. The read path
+      (`connected_seconds`, a plain relaxed load off the UI thread) adds the
+      still-open span's elapsed time on every call, so the figure is correct
+      at any dump moment, not only after the last disconnect. Timestamps are
+      nanoseconds since a process-wide `OnceLock<Instant>` epoch, never
+      wall-clock — this is an elapsed-time figure like every other duration
+      in the panel, not a timestamp to correlate against anything.
+
+     Deliberately **not** X.38's trap. Nothing here is sampled on a UI timer
+      or read from the log ring: the accumulation happens entirely inside
+      `ClientRegistry::insert`/`remove`, which run on `net::connection`'s
+      per-connection tokio tasks regardless of whether the Diagnostics panel
+      is open, the main window is drawn, or `refresh_diagnostics_stats` is
+      ever called at all — `mictrace-desktop` only ever *reads* the
+      already-accumulated total. X.38 had to pull occupancy sampling out of
+      a panel-gated refresh into its own always-called method to get that
+      property after the fact; this has it by construction.
+
+     Surfaced as `Client-connected time: HH:MM:SS (peak N concurrent)` via
+      `client_connected_line` (same helper-plus-test shape as X.25's
+      `tick_load_over_budget_line`/X.37's `tick_load_deficit_line`),
+      rendered directly beneath the scheduling-deficit line in both the
+      Diagnostics panel and Copy diagnostics — deliberately paired with it,
+      since X.29(p)/(q) tie this figure directly to whether the
+      broadcast-lock contention path the deficit counter is watching for was
+      even active. `format_duration_hms` (X.28) renders the duration — whole
+      seconds, matching every other wall-clock-scale figure in the panel,
+      not `format_engine_clock`'s sample-accurate millisecond form (that one
+      is for correlating against alert/timeline timestamps, which this
+      figure has nothing to do with). Reads `Client-connected time: 00:00:00
+      (peak 0 concurrent)` when no client has ever connected this session,
+      rather than an absent line.
+
+     "Reset stats" zeroes `closed_nanos`/`peak_concurrent` exactly like
+      every other counter here (`ClientRegistry::reset_connected_time`,
+      wired alongside `TickLoad::reset`/`DriftStats::reset` in
+      `reset_diagnostics_counters`); a currently-open span survives the
+      reset and restarts at the reset instant (mirroring `DriftStats::
+      last_pass_end`'s "state still in progress survives a reset"
+      precedent) rather than vanishing, so a client connected straight
+      through a reset click doesn't silently stop counting. Accepted corner
+      case, not engineered around, per this task's own "skip if it
+      complicates the design" guidance for the peak figure: `peak_concurrent`
+      resets to 0 unconditionally, so if N clients stay connected across a
+      reset with no further connect/disconnect for the rest of the session,
+      the panel under-reports the peak until the next transition — the same
+      class of staleness `input_occupancy_peak_frac` already accepts
+      (X.29(g)), not a new kind of imprecision.
+
+     Answers X.29(q)'s gap **in part**. Whether any client had a listen tap
+      engaged (`set_listen`, the one genuinely client-action-driven per-tick
+      cost X.29(p) names) is orthogonal to connection presence and remains
+      unreported — explicitly out of scope here, and still recorded as open
+      in X.29(q).)\_
 
 ### Fault detection: quality and corpus tooling (spec/08)
 
