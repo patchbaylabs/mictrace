@@ -25,7 +25,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use mictrace_proto::{encode_datagram, ChannelId, ClientKind, DatagramHeader, Event};
@@ -95,6 +95,172 @@ struct ReplayTask {
     cancel: Arc<AtomicBool>,
 }
 
+/// Process-wide monotonic reference point for [`ConnectedTime`]'s
+/// nanosecond bookkeeping. Not wall-clock (an `Instant`, not a
+/// `SystemTime`) — only ever used to compute elapsed deltas between two
+/// `Instant::now()` reads, never rendered directly, so a single lazily-
+/// initialized epoch shared by every `ClientRegistry` in the process is
+/// exactly as good as a per-registry one and avoids storing an extra field
+/// that would need to survive `#[derive(Clone)]` unchanged.
+fn connected_time_epoch() -> Instant {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    *EPOCH.get_or_init(Instant::now)
+}
+
+/// Sentinel `span_start_nanos` value meaning "no client is connected right
+/// now" — realistic elapsed nanoseconds for any show (even a multi-day one)
+/// stay many orders of magnitude below `u64::MAX`, so this can't collide
+/// with a genuine timestamp.
+const NO_OPEN_SPAN: u64 = u64::MAX;
+
+/// Session-cumulative "at least one client was connected" tracker (TODO
+/// X.39) — the direct answer to X.29(q)'s residual gap: a dump could prove
+/// a client *was* connected at dump time but not bound *how long* any
+/// client had been connected across the session. That matters because
+/// X.29(p) established `net/broadcast.rs`'s 30 Hz/1 Hz/30 Hz
+/// `LatestMeters`/`LatestTimeline`/`LatestWaveforms` arms all gate on
+/// [`ClientRegistry::is_empty`] and only run while at least one client is
+/// connected — so this counter *is* "how long was that contention path
+/// active," in seconds, computable from a dump with no need to reconstruct
+/// it from an untimestamped log ring.
+///
+/// Every mutation happens inside [`ClientRegistry::insert`]/[`remove`](
+/// ClientRegistry::remove), still holding that method's own `inner` lock —
+/// no separate lock is introduced, and the empty↔non-empty transitions are
+/// observed in exactly the order the connection table itself changes (two
+/// concurrent connects/disconnects can't race each other into recording the
+/// wrong transition, because only one caller is ever inside that critical
+/// section at a time). Reads (`connected_seconds`/`peak_concurrent_clients`)
+/// are plain relaxed loads, no lock, safe to poll from the UI thread at any
+/// cadence — and unlike TODO X.38's occupancy peak/history (which had to be
+/// pulled out of a panel-gated refresh into its own always-called method to
+/// stop losing data while the Diagnostics window was closed), this never
+/// depended on UI-thread sampling in the first place: the accumulation
+/// happens on `net::connection`'s per-connection tokio tasks the moment a
+/// client connects or disconnects, whether or not anyone is looking.
+#[derive(Debug)]
+struct ConnectedTime {
+    /// Nanoseconds since [`connected_time_epoch`] at which the current
+    /// empty→non-empty span began, or [`NO_OPEN_SPAN`] if no client is
+    /// connected right now.
+    span_start_nanos: AtomicU64,
+    /// Sum of every *closed* span's duration, in nanoseconds. Deliberately
+    /// does not include the currently-open span, if any — that's added in
+    /// on read (`connected_seconds_at`) so the figure is correct at any
+    /// read moment, not only after the last disconnect.
+    closed_nanos: AtomicU64,
+    /// High-water mark of concurrently connected clients (`fetch_max` in
+    /// `record_insert_at`) — falls out of the same transition bookkeeping
+    /// for free (TODO X.39's "only if it's cheap" peak-clients ask).
+    peak_concurrent: AtomicU64,
+}
+
+impl Default for ConnectedTime {
+    fn default() -> Self {
+        Self {
+            span_start_nanos: AtomicU64::new(NO_OPEN_SPAN),
+            closed_nanos: AtomicU64::new(0),
+            peak_concurrent: AtomicU64::new(0),
+        }
+    }
+}
+
+impl ConnectedTime {
+    fn now_nanos() -> u64 {
+        Instant::now()
+            .duration_since(connected_time_epoch())
+            .as_nanos()
+            .min(u128::from(u64::MAX - 1)) as u64
+    }
+
+    /// Called from `ClientRegistry::insert` with the table's length *after*
+    /// the insert, still holding `inner`'s lock. `now_nanos` is a parameter
+    /// (rather than always reading `Self::now_nanos()` internally) purely
+    /// so unit tests can drive deterministic, non-sleeping timelines; the
+    /// real call sites use `record_insert`, the zero-argument wrapper below.
+    fn record_insert_at(&self, count: usize, now_nanos: u64) {
+        self.peak_concurrent
+            .fetch_max(count as u64, Ordering::Relaxed);
+        if count == 1 {
+            // Empty -> non-empty: a new span begins.
+            self.span_start_nanos.store(now_nanos, Ordering::Relaxed);
+        }
+    }
+
+    fn record_insert(&self, count: usize) {
+        self.record_insert_at(count, Self::now_nanos());
+    }
+
+    /// Called from `ClientRegistry::remove` with the table's length *after*
+    /// the removal, still holding `inner`'s lock. Only closes the open span
+    /// on the non-empty -> empty transition (`count == 0`) — with two
+    /// clients connected, the first disconnect must NOT end the span, only
+    /// the last one leaving does. See `record_insert_at` for why `now_nanos`
+    /// is a parameter.
+    fn record_remove_at(&self, count: usize, now_nanos: u64) {
+        if count == 0 {
+            let start = self.span_start_nanos.swap(NO_OPEN_SPAN, Ordering::Relaxed);
+            if start != NO_OPEN_SPAN {
+                self.closed_nanos
+                    .fetch_add(now_nanos.saturating_sub(start), Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn record_remove(&self, count: usize) {
+        self.record_remove_at(count, Self::now_nanos());
+    }
+
+    /// Session-cumulative seconds during which at least one client was
+    /// connected, including the currently-open span if one is in progress —
+    /// correct at any read moment, not only after the last disconnect.
+    fn connected_seconds_at(&self, now_nanos: u64) -> f64 {
+        let closed = self.closed_nanos.load(Ordering::Relaxed);
+        let start = self.span_start_nanos.load(Ordering::Relaxed);
+        let open = if start == NO_OPEN_SPAN {
+            0
+        } else {
+            now_nanos.saturating_sub(start)
+        };
+        closed.saturating_add(open) as f64 / 1_000_000_000.0
+    }
+
+    fn connected_seconds(&self) -> f64 {
+        self.connected_seconds_at(Self::now_nanos())
+    }
+
+    fn peak_concurrent_clients(&self) -> u64 {
+        self.peak_concurrent.load(Ordering::Relaxed)
+    }
+
+    /// "Reset stats" hook. Zeroes `closed_nanos`/`peak_concurrent` exactly
+    /// like every other Diagnostics counter resets, but a currently-open
+    /// span survives — restarted at `now_nanos` rather than dropped —
+    /// mirroring `DriftStats::last_pass_end`'s "state still in progress
+    /// survives a reset" precedent: a client connected straight through a
+    /// "Reset stats" click shouldn't silently stop being counted.
+    ///
+    /// `peak_concurrent` resets unconditionally to 0, even if clients are
+    /// connected right now — accepted rather than engineered around (this
+    /// task's own "skip if it complicates the design" guidance for the peak
+    /// figure): if N clients stay connected across a reset with no further
+    /// connect/disconnect for the rest of the session, the peak
+    /// under-reports until the next transition. Same class of staleness
+    /// `input_occupancy_peak_frac` already accepts (TODO X.29(g)), not a
+    /// new kind of imprecision.
+    fn reset_at(&self, now_nanos: u64) {
+        self.closed_nanos.store(0, Ordering::Relaxed);
+        self.peak_concurrent.store(0, Ordering::Relaxed);
+        if self.span_start_nanos.load(Ordering::Relaxed) != NO_OPEN_SPAN {
+            self.span_start_nanos.store(now_nanos, Ordering::Relaxed);
+        }
+    }
+
+    fn reset(&self) {
+        self.reset_at(Self::now_nanos());
+    }
+}
+
 /// Shared handle: every clone refers to the same underlying table (`Arc`
 /// inside), matching `engine_thread`'s `LatestMeters`-style latest-wins
 /// handle types so this reads like the rest of the codebase's shared-state
@@ -103,6 +269,9 @@ struct ReplayTask {
 pub struct ClientRegistry {
     inner: Arc<Mutex<HashMap<ClientId, Entry>>>,
     next_id: Arc<AtomicU64>,
+    /// TODO X.39: session-cumulative "at least one client connected" time
+    /// and peak concurrent clients. See [`ConnectedTime`]'s doc comment.
+    connected_time: Arc<ConnectedTime>,
 }
 
 impl ClientRegistry {
@@ -131,15 +300,24 @@ impl ClientRegistry {
             fingerprint_hex,
         };
         let (outbound_tx, outbound_rx) = mpsc::channel(OUTBOUND_QUEUE_CAPACITY);
-        self.inner.lock().unwrap_or_else(|p| p.into_inner()).insert(
-            id,
-            Entry {
-                info,
-                connection,
-                outbound_tx,
-                replay_tasks: HashMap::new(),
-            },
-        );
+        {
+            let mut table = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            table.insert(
+                id,
+                Entry {
+                    info,
+                    connection,
+                    outbound_tx,
+                    replay_tasks: HashMap::new(),
+                },
+            );
+            // TODO X.39: record the empty->non-empty transition (and the
+            // peak-concurrent high-water mark) while `table`'s guard is
+            // still held, so this observes the table mutation in the same
+            // serialized order every other insert/remove does — see
+            // `ConnectedTime`'s doc comment.
+            self.connected_time.record_insert(table.len());
+        }
         (id, outbound_rx)
     }
 
@@ -150,11 +328,18 @@ impl ClientRegistry {
     /// next write to the now-closed connection anyway, but aborting is
     /// immediate and tidier than waiting for that to happen.
     pub(crate) fn remove(&self, id: ClientId) {
-        let entry = self
-            .inner
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&id);
+        let entry = {
+            let mut table = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let entry = table.remove(&id);
+            // TODO X.39: same "while the table's guard is still held"
+            // requirement as `insert` above — see `ConnectedTime`'s doc
+            // comment. Harmless to call even on the "id already gone" race
+            // this method's own doc comment notes: the table's length is
+            // unchanged by a no-op removal, so `record_remove_at` only ever
+            // closes a span when this really was the transition to empty.
+            self.connected_time.record_remove(table.len());
+            entry
+        };
         if let Some(entry) = entry {
             // The connection is already gone (or on its way out) by the
             // time this runs, so there's no client left to observe a
@@ -268,6 +453,30 @@ impl ClientRegistry {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// TODO X.39: session-cumulative seconds during which at least one
+    /// client was connected, including the currently-open span if one is in
+    /// progress right now — see [`ConnectedTime`]'s doc comment for why
+    /// this is what answers X.29(q)'s gap. A plain relaxed read, no lock.
+    pub fn connected_seconds(&self) -> f64 {
+        self.connected_time.connected_seconds()
+    }
+
+    /// TODO X.39: high-water mark of concurrently connected clients since
+    /// the last reset (or session start). A plain relaxed read, no lock.
+    pub fn peak_concurrent_clients(&self) -> u64 {
+        self.connected_time.peak_concurrent_clients()
+    }
+
+    /// TODO X.39: "Reset stats" hook — zeroes the cumulative/peak counters
+    /// exactly like every other Diagnostics counter's reset, keeping a
+    /// currently-open span alive across the click (restarted at the reset
+    /// instant rather than dropped). See [`ConnectedTime::reset_at`]'s doc
+    /// comment for the full rationale, including the accepted peak-reset
+    /// corner case.
+    pub fn reset_connected_time(&self) {
+        self.connected_time.reset();
     }
 
     /// Sends one datagram (spec/03 §3.2's `DatagramHeader` + payload) to
@@ -483,5 +692,100 @@ mod tests {
             t: 0,
             server_clock: 0,
         });
+    }
+
+    /// TODO X.39's accumulator (`ConnectedTime`), exercised directly via its
+    /// count-based `record_insert_at`/`record_remove_at` -- `insert`/
+    /// `remove` themselves need a live `quinn::Connection` (this module's
+    /// own "can't exercise `insert` directly" note above), but the
+    /// transition bookkeeping under test here only ever depends on the
+    /// resulting table *length*, not on anything connection-specific. Uses
+    /// the `_at` variants with hand-picked nanosecond timestamps rather than
+    /// real sleeps, so this is deterministic and fast, never flaky.
+    mod connected_time {
+        use super::*;
+
+        const SEC: u64 = 1_000_000_000;
+
+        #[test]
+        fn never_connected_reads_zero() {
+            let ct = ConnectedTime::default();
+            assert_eq!(ct.connected_seconds_at(50 * SEC), 0.0);
+            assert_eq!(ct.peak_concurrent_clients(), 0);
+        }
+
+        #[test]
+        fn open_span_is_included_at_read_time_even_before_any_disconnect() {
+            let ct = ConnectedTime::default();
+            ct.record_insert_at(1, 10 * SEC);
+            // No disconnect yet -- the span is still open. A read "now"
+            // must include the elapsed time of the in-progress span, not
+            // just the (empty) closed total.
+            assert_eq!(ct.connected_seconds_at(13 * SEC), 3.0);
+            assert_eq!(ct.peak_concurrent_clients(), 1);
+        }
+
+        #[test]
+        fn overlapping_clients_keep_the_span_open_until_the_last_one_leaves() {
+            let ct = ConnectedTime::default();
+            // First client connects at t=0.
+            ct.record_insert_at(1, 0);
+            // Second client connects at t=5s while the first is still up.
+            ct.record_insert_at(2, 5 * SEC);
+            // First client disconnects at t=8s -- one client (the second)
+            // remains, so the span must NOT close here.
+            ct.record_remove_at(1, 8 * SEC);
+            assert_eq!(
+                ct.connected_seconds_at(8 * SEC),
+                8.0,
+                "span must still be open with one client remaining"
+            );
+            // Last client disconnects at t=20s -- now the span closes.
+            ct.record_remove_at(0, 20 * SEC);
+            assert_eq!(ct.connected_seconds_at(20 * SEC), 20.0);
+            // A read well after the last disconnect must not keep growing.
+            assert_eq!(ct.connected_seconds_at(100 * SEC), 20.0);
+            assert_eq!(ct.peak_concurrent_clients(), 2);
+        }
+
+        #[test]
+        fn multiple_connect_disconnect_cycles_accumulate_across_gaps() {
+            let ct = ConnectedTime::default();
+            // First cycle: connected [0, 4s) -- 4s.
+            ct.record_insert_at(1, 0);
+            ct.record_remove_at(0, 4 * SEC);
+            // Gap with nobody connected: [4s, 9s) -- must not accumulate.
+            // Second cycle: connected [9s, 15s) -- 6s.
+            ct.record_insert_at(1, 9 * SEC);
+            ct.record_remove_at(0, 15 * SEC);
+            assert_eq!(ct.connected_seconds_at(15 * SEC), 10.0);
+            // Reading well after the second disconnect must stay flat.
+            assert_eq!(ct.connected_seconds_at(60 * SEC), 10.0);
+        }
+
+        #[test]
+        fn reset_zeroes_totals_and_peak_but_keeps_an_open_span_alive() {
+            let ct = ConnectedTime::default();
+            ct.record_insert_at(1, 0);
+            ct.record_remove_at(0, 4 * SEC);
+            // A closed span exists (4s) and peak is 1.
+            assert_eq!(ct.connected_seconds_at(4 * SEC), 4.0);
+            assert_eq!(ct.peak_concurrent_clients(), 1);
+            ct.reset_at(4 * SEC);
+            assert_eq!(ct.connected_seconds_at(4 * SEC), 0.0);
+            assert_eq!(ct.peak_concurrent_clients(), 0);
+
+            // Now with a client connected straight through the reset.
+            ct.record_insert_at(1, 10 * SEC);
+            ct.reset_at(20 * SEC);
+            // The open span restarts at the reset instant rather than being
+            // dropped -- reads 0 right at the reset, and grows from there.
+            assert_eq!(ct.connected_seconds_at(20 * SEC), 0.0);
+            assert_eq!(ct.connected_seconds_at(25 * SEC), 5.0);
+            // Disconnecting afterward must still close the (restarted) span
+            // correctly.
+            ct.record_remove_at(0, 30 * SEC);
+            assert_eq!(ct.connected_seconds_at(100 * SEC), 10.0);
+        }
     }
 }
