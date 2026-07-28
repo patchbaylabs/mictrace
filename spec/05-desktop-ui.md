@@ -156,6 +156,15 @@ tracing every flip.
     glance. Clicking several cards builds a multi-listen sum (02 §monitor mix);
     clicking a solo'd card drops it back out. First click after arming replaces
     the selection (exclusive); subsequent clicks are additive toggles.
+  - **The ring colour is a function of what the operator hears, never of how
+    they got there**: amber (the armed/listening accent) means this channel is
+    the *whole* selection, the second listen colour means it is one member of a
+    sum. A selection that is down to one channel at unity gain is a solo and
+    must paint amber — whether the operator arrived there by a first armed
+    click, by the keyboard, from an alert jump, or by whittling a multi-listen
+    mix back down one card at a time. Identical audio may not paint two
+    different rings; a lone member at a *non-unity* trim is not unity-gain
+    listen and keeps the sum colour.
   - **Solo mode off**: a single click on a card opens that channel's **Timeline
     Window** (5.3) — the replay buffer; rewind, playback, scrub, export live
     there. Clicks are "inspect", not "listen". Only one Timeline Window may be
