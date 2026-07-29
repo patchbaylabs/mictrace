@@ -3182,6 +3182,35 @@ impl MictraceApp {
         };
         let screen = wiz.screen;
 
+        // The wizard's layout is designed down to `setup_wizard::
+        // MIN_INNER_SIZE` and no further (that constant's doc comment), so
+        // for as long as it's active the OS window enforces that floor —
+        // and if the window is currently *smaller* (reopened from the menu
+        // after the operator shrank the grid), grow it once to fit. Once
+        // per wizard, not per frame (`window_sized`'s doc comment); the
+        // constraint itself is released in the `WizardExit::Close` arm
+        // below so the grid keeps its freedom to shrink.
+        if !wiz.window_sized {
+            wiz.window_sized = true;
+            let ctx = ui.ctx();
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(
+                setup_wizard::MIN_INNER_SIZE,
+            ));
+            // Same `viewport().inner_rect` read every window-size-
+            // remembering viewport closure in this file uses; `None`
+            // (headless test contexts) just skips the one-shot grow.
+            let current = ctx.input(|i| i.viewport().inner_rect).map(|r| r.size());
+            if let Some(current) = current {
+                if current.x < setup_wizard::MIN_INNER_SIZE.x
+                    || current.y < setup_wizard::MIN_INNER_SIZE.y
+                {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
+                        current.max(setup_wizard::MIN_INNER_SIZE),
+                    ));
+                }
+            }
+        }
+
         if setup_wizard::shows_rail(screen) {
             egui::Panel::left("wizard-rail")
                 .exact_size(246.0)
@@ -3221,14 +3250,15 @@ impl MictraceApp {
                 // The I/O screen alone gets a horizontal scrollbar: its
                 // embedded Settings panels (Audio, Telemetry Scan, the
                 // patch editor) have minimum widths sized for the Settings
-                // window, wider than this pane at the app's 640px initial
-                // window size — horizontal scroll keeps them reachable
-                // instead of clipped at the window edge. Every other
-                // screen fits and stays vertical-only. The screen is part
-                // of the salt so each screen keeps its own scroll state —
-                // one shared offset would carry the I/O screen's
-                // horizontal scroll position into screens that can't
-                // scroll back.
+                // window. `setup_wizard::MIN_INNER_SIZE` is chosen so they
+                // fit without it — this is the safety net for the case
+                // where the OS didn't honor the floor (some tiling window
+                // managers ignore min-size hints), not a path a normal
+                // resize can reach. Every other screen fits and stays
+                // vertical-only. The screen is part of the salt so each
+                // screen keeps its own scroll state — one shared offset
+                // would carry the I/O screen's horizontal scroll position
+                // into screens that can't scroll back.
                 let scroll = if screen == WizardScreen::ServerIo {
                     egui::ScrollArea::both()
                 } else {
@@ -3257,8 +3287,19 @@ impl MictraceApp {
 
         match exit {
             WizardExit::Continue => self.setup_wizard = Some(wiz),
-            WizardExit::Close => self.setup_wizard = None,
+            WizardExit::Close => {
+                self.setup_wizard = None;
+                // Release the wizard's minimum-size floor (set in the
+                // `window_sized` block above) — zero means unconstrained,
+                // the same state the window launches in.
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::Vec2::ZERO));
+            }
             WizardExit::Restart => {
+                // Deliberately keeps the fresh state's `window_sized:
+                // false`: re-asserting the (already-satisfied) floor once
+                // is harmless, and it means Restart and first activation
+                // share one code path.
                 self.setup_wizard = Some(setup_wizard::SetupWizardState::new());
             }
         }

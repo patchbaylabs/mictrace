@@ -84,7 +84,15 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(window_title())
-            .with_inner_size([640.0, 480.0])
+            // Sized so both launch views open usable without a manual
+            // resize: the first-run setup wizard (spec/05 §5.13) needs
+            // `setup_wizard::MIN_INNER_SIZE` to show its embedded Settings
+            // panels un-clipped, and the channel grid fits a realistic
+            // first row count at this size too. The wizard also *enforces*
+            // its minimum while it's open (`render_setup_wizard`), but the
+            // enforced floor is released when it closes — this is just the
+            // starting size.
+            .with_inner_size([1100.0, 760.0])
             .with_icon(load_app_icon()),
         ..Default::default()
     };
