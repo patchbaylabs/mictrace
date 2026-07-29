@@ -23,6 +23,8 @@ use mictrace_core::mic_check::{self, CheckState, Progress};
 use mictrace_core::patch::ChannelId;
 use mictrace_core::project::ChannelEntry;
 
+use crate::theme;
+
 /// One channel's big tri-state button, everything resolved for painting.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MicCheckCardVm {
@@ -97,9 +99,9 @@ pub enum MicCheckAction {
 /// uses, Unchecked = neutral grey.
 pub fn state_visual(state: &CheckState) -> (&'static str, egui::Color32) {
     match state {
-        CheckState::Unchecked => ("UNCHECKED", egui::Color32::from_gray(70)),
-        CheckState::Checked { .. } => ("CHECKED", egui::Color32::from_rgb(46, 139, 60)),
-        CheckState::Attention => ("ATTENTION", egui::Color32::from_rgb(200, 130, 0)),
+        CheckState::Unchecked => ("UNCHECKED", theme::MIC_CHECK_UNCHECKED),
+        CheckState::Checked { .. } => ("CHECKED", theme::MIC_CHECK_CHECKED),
+        CheckState::Attention => ("ATTENTION", theme::MIC_CHECK_ATTENTION),
     }
 }
 
@@ -183,21 +185,22 @@ fn show_card(ui: &mut egui::Ui, card: &MicCheckCardVm, actions: &mut Vec<MicChec
         state_label,
         by_line
     );
-    let button = egui::Button::new(egui::RichText::new(text).color(egui::Color32::WHITE))
+    let button = egui::Button::new(egui::RichText::new(text).color(theme::MIC_CHECK_ON_TILE))
         .fill(fill)
         .min_size(CARD_SIZE);
     let response = ui.add(button);
     if response.clicked() {
         actions.push(MicCheckAction::Tap(card.channel));
     }
-    // Focus ring (spec/05 §5.6's keyboard focus) — same bright accent the
-    // grid's solo ring uses, so "where the keyboard is" reads identically
-    // across modes.
+    // Focus ring (spec/05 §5.6's keyboard focus). Plain white, not the
+    // grid's [`theme::ACCENT`] solo ring — it has to read against any of
+    // the three tile fills above, including one close to ACCENT itself
+    // ([`theme::MIC_CHECK_ATTENTION`]).
     if card.focused {
         ui.painter().rect_stroke(
             response.rect.shrink(1.0),
             4.0,
-            egui::Stroke::new(2.0, egui::Color32::from_rgb(255, 255, 255)),
+            egui::Stroke::new(2.0, theme::MIC_CHECK_ON_TILE),
             egui::StrokeKind::Inside,
         );
     }
@@ -212,17 +215,17 @@ fn show_card(ui: &mut egui::Ui, card: &MicCheckCardVm, actions: &mut Vec<MicChec
         attn_rect,
         3.0,
         if matches!(card.state, CheckState::Attention) {
-            egui::Color32::from_rgb(255, 179, 0)
+            theme::AMBER_ADVISORY
         } else {
-            egui::Color32::from_gray(50)
+            theme::MIC_CHECK_ATTN_IDLE
         },
     );
     ui.painter().text(
         attn_rect.center(),
         egui::Align2::CENTER_CENTER,
         "!",
-        egui::FontId::proportional(14.0),
-        egui::Color32::WHITE,
+        theme::text(14.0),
+        theme::MIC_CHECK_ON_TILE,
     );
     if attn_response
         .on_hover_text("Mark attention (a) — checked but has an issue")

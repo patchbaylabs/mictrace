@@ -806,6 +806,15 @@ pub struct TelemetryUpdate {
     pub rf_b_dbm: Option<i16>,
     /// Audio/RF quality, normalized to 0-5 across protocols.
     pub quality: Option<u8>,
+    /// Which diversity antennas the receiver currently has selected, for
+    /// families that report it. `None` means "not reported"; `Some` with
+    /// both flags false means "reported, neither active" (no transmitter).
+    ///
+    /// Landed at PROTO_VER 2 (TODO X.47). Postcard is not self-describing,
+    /// so this field shifts every element of
+    /// [`crate::Event::Telemetry`]'s `Vec` — a v1 peer would misparse from
+    /// the second element on. That is the whole reason for the bump.
+    pub antennas: Option<Antennas>,
     pub carrier: bool,
 }
 
@@ -829,9 +838,34 @@ impl TelemetryUpdate {
             rf_a_dbm,
             rf_b_dbm,
             quality,
+            antennas: None,
             carrier,
         }
     }
+
+    /// Attach the diversity-antenna pair (builder-style).
+    ///
+    /// Deliberately not another parameter on [`TelemetryUpdate::new`], which
+    /// already carries `#[allow(clippy::too_many_arguments)]` at eight — a
+    /// ninth positional `Option` next to `quality`'s `Option<u8>` is a
+    /// transposition waiting to happen, and every existing call site would
+    /// have had to change to say "no antennas".
+    pub fn with_antennas(mut self, antennas: Option<Antennas>) -> Self {
+        self.antennas = antennas;
+        self
+    }
+}
+
+/// Which diversity antennas a receiver has selected for one channel —
+/// wire twin of `mictrace_telemetry::Antennas`, mirrored by shape rather
+/// than by import (this crate depends on nothing of ours).
+///
+/// A and B only; see that type's doc comment for why quadversity's C/D are
+/// not carried and why that doesn't affect `carrier`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Antennas {
+    pub a: bool,
+    pub b: bool,
 }
 
 /// One binding-table row inside a [`StateSnapshot`]/

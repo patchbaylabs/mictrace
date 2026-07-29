@@ -207,6 +207,12 @@ impl ChannelScript {
             rf_a_dbm,
             rf_b_dbm,
             quality,
+            // The scripted source models a receiver's *readings*, not its
+            // hardware: there is no antenna to be diverse between, and
+            // inventing an A/B flip would put a moving indicator on demo
+            // cards that corresponds to nothing. `ChannelScript` can grow a
+            // real antenna effect if a UI needs one to develop against.
+            antennas: None,
             carrier,
         }
     }
@@ -256,6 +262,19 @@ impl MockSource {
         }
 
         Self::new(SourceId::new("mock:demo"), "Demo receiver", scripts, clock)
+    }
+
+    /// Replace the id this source stamps on its samples (builder-style).
+    ///
+    /// [`MockSource::demo`] hard-codes `mock:demo`, which happens to match
+    /// what the desktop's source form mints — but "happens to match" is the
+    /// same reasoning that let the Shure sources drift from their
+    /// configured id (see [`crate::shure_slp::SlpConfig::source_id`]). This
+    /// lets the poller impose the configured id on every kind uniformly
+    /// rather than on two of three.
+    pub fn with_source_id(mut self, id: impl Into<SourceId>) -> Self {
+        self.id = id.into();
+        self
     }
 }
 

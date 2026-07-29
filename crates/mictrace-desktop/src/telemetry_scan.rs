@@ -32,7 +32,9 @@ use mictrace_server::telemetry_discovery::{
     ScanReport, ScanState,
 };
 
+use crate::md3;
 use crate::telemetry_settings::TelemetryAction;
+use crate::theme;
 
 /// How a bulk add maps discovered receiver channels onto logical channels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -386,7 +388,7 @@ pub fn show(
     let mut actions = Vec::new();
     panel.poll(configured);
 
-    ui.label("Scan for receivers");
+    md3::section_heading(ui, "Scan for receivers");
 
     // --- interface picker + scan controls -------------------------------
     let interfaces: Vec<_> = enumerate_interfaces()
@@ -412,33 +414,42 @@ pub fn show(
                     .unwrap_or_else(|| addr.to_string())
             })
             .unwrap_or_else(|| "none".to_string());
-        egui::ComboBox::from_id_salt("telemetry-scan-interface")
-            .selected_text(selected)
-            .show_ui(ui, |ui| {
-                for (name, addr) in &interfaces {
-                    ui.selectable_value(
-                        &mut panel.interface,
-                        Some(*addr),
-                        format!("{name} — {addr}"),
-                    );
-                }
-            });
+        md3::select("telemetry-scan-interface", selected).show_ui(ui, |ui| {
+            for (name, addr) in &interfaces {
+                ui.selectable_value(
+                    &mut panel.interface,
+                    Some(*addr),
+                    format!("{name} — {addr}"),
+                );
+            }
+        });
     });
 
     ui.horizontal(|ui| {
         let scanning = panel.is_scanning();
-        if ui
-            .add_enabled(!scanning, egui::Button::new("Scan network"))
-            .clicked()
-        {
+        // Outlined, not Filled: this panel's Filled slot belongs to the
+        // confirmation prompt's Confirm button below when one is showing
+        // (a scan's results and a pending confirmation can be on screen
+        // at the same time), and "at most one Filled per view" (X.39)
+        // means picking one, not letting both light up together.
+        let mut start_clicked = false;
+        ui.add_enabled_ui(!scanning, |ui| {
+            start_clicked = md3::outlined_button(ui, "Scan network").clicked();
+        });
+        if start_clicked {
             panel.start();
         }
-        if scanning && ui.button("Stop").clicked() {
+        if scanning && md3::outlined_button(ui, "Stop").clicked() {
             if let Some(handle) = &panel.handle {
                 handle.cancel();
             }
         }
-        ui.checkbox(&mut panel.sweep_subnet, "Also probe this subnet");
+        // Part of the scan's own config, reviewed together with the Scan
+        // button click -- checkbox, not switch (X.39).
+        ui.add(md3::checkbox(
+            &mut panel.sweep_subnet,
+            "Also probe this subnet",
+        ));
     });
     if panel.sweep_subnet {
         ui.small(
@@ -454,7 +465,7 @@ pub fn show(
         });
     }
     if let Some(error) = &panel.error {
-        ui.colored_label(egui::Color32::from_rgb(220, 120, 120), error);
+        ui.colored_label(theme::DANGER, error);
     }
 
     // --- results --------------------------------------------------------
@@ -498,10 +509,16 @@ pub fn show(
 
         ui.horizontal(|ui| {
             let label = format!("Add {} selected", plan.sources.len());
-            if ui
-                .add_enabled(!plan.is_empty(), egui::Button::new(label))
-                .clicked()
-            {
+            // Outlined, not Filled: a click here can itself open the
+            // confirmation prompt below (`needs_confirmation`), which has
+            // its own Filled Confirm -- both would be on screen at once if
+            // this were Filled too, breaking the one-recommended-action
+            // convention (X.39).
+            let mut add_clicked = false;
+            ui.add_enabled_ui(!plan.is_empty(), |ui| {
+                add_clicked = md3::outlined_button(ui, label).clicked();
+            });
+            if add_clicked {
                 if plan.needs_confirmation() {
                     panel.pending = Some(plan.clone());
                 } else {
@@ -518,11 +535,13 @@ pub fn show(
         ui.separator();
         ui.label(format!("This will {}.", pending.summary()));
         ui.horizontal(|ui| {
-            if ui.button("Confirm").clicked() {
+            // The confirmation's recommended path forward -- Filled;
+            // Cancel is the lowest emphasis available (X.39).
+            if md3::filled_button(ui, "Confirm").clicked() {
                 actions.extend(pending.to_actions());
                 resolved = true;
             }
-            if ui.button("Cancel").clicked() {
+            if md3::text_button(ui, "Cancel").clicked() {
                 resolved = true;
             }
         });
@@ -597,8 +616,15 @@ fn show_row(ui: &mut egui::Ui, row: &mut ScanRow) {
 fn show_assign_controls(ui: &mut egui::Ui, panel: &mut ScanPanel) {
     ui.horizontal(|ui| {
         ui.label("Assign channels:");
-        for mode in AssignMode::ALL {
-            ui.radio_value(&mut panel.assign_mode, mode, mode.label());
+        // A row of mutually-exclusive choices -- md3::tabs, same as
+        // `settings.rs`'s zoom/photo-style pickers (X.39).
+        let labels: Vec<&str> = AssignMode::ALL.iter().map(|m| m.label()).collect();
+        let selected = AssignMode::ALL
+            .iter()
+            .position(|&m| m == panel.assign_mode)
+            .unwrap_or(0);
+        if let Some(i) = md3::tabs(ui, selected, &labels) {
+            panel.assign_mode = AssignMode::ALL[i];
         }
         if panel.assign_mode == AssignMode::Sequential {
             ui.add(egui::DragValue::new(&mut panel.sequential_start).range(1..=128));

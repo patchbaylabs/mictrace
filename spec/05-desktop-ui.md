@@ -13,8 +13,10 @@ keyboard.
 ```
 Main Window
  ├─ Channel Grid (primary view)
- ├─ Sidebar: Groups / Alerts / Notebook (tabbed)
+ ├─ Sidebar: Alerts (badge count)
  └─ Transport strip: listen mode, replay scrubber, output device, LTC mini-display
+Groups Window          (own window, not docked — create/rename/color/reorder, per-group snapshots)
+Notebook Window        (own window, not docked — reverse-chronological entries, filters, composer)
 Timeline Window        (per channel, at most one open at a time)
 Big LTC Window         (borderless, resizable to projector-size)
 Mic Check Overlay      (modal mode over the grid)
@@ -23,6 +25,20 @@ Settings               (device, patch editor, network, alerts, telemetry sources
 Diagnostics            (xruns, tick load, client list, log ring, mDNS announce status)
 Connect                (mDNS browse + manual host:port, client-mode connect — 03 §3.1, M4.4)
 ```
+
+Reached from the menu bar's **Show** menu (Patch Editor, Actors, Groups, then Notebook
+below a separator — the show's own content; the first three are server-mode only,
+disabled rather than hidden in client mode) and **Window** menu (Connect, Diagnostics —
+session/system surfaces, never mode-gated): macOS gets a native (`muda`) menu bar,
+other platforms an in-window egui fallback carrying the same items. Groups and Notebook
+each open as their own OS window (a deferred viewport, same shape as Actor Library)
+rather than a docked sidebar tab — only Alerts stays docked in the sidebar. Settings is
+the one exception — it stays a toolbar control (the ⚙ cog, beside Alerts) rather than a menu
+item, since device swaps and alert-threshold tweaks happen mid-show as often as the
+transport controls next to it, unlike the other six. macOS additionally carries
+**Settings… (⌘,)** in the app menu, the platform-conventional home for it — an *open*,
+not a toggle, unlike the Show/Window items; the cog and the window's close button are
+what close it. Other platforms have no app menu to put it in and get the cog only.
 
 ## 5.2 Channel Grid
 
@@ -39,10 +55,41 @@ Full card contents:
 │                           ▌│
 │ ▐▐▐▐▐▐▐▍  -18.2   ▲ -6.1   │ ← live RMS bar, value, peak-hold
 │ ▁▂▄▆▄▂▁▁▁▃▅▂▁▁▁▂▄▂▁▁▄▆▄▂▁  │ ← half-waveform: last ~60 s, flat when silent
-│ RF A ▂▄▆  B ▂▃▁   Q ●●●●○  │ ← live receiver telemetry: antennas + quality
+│ RF A ▂▄▆  B ▂▃▁   A◯ B⬤   │ ← RF level per antenna + which one is active
 │ 🔋 74%   FD ▁▁▂▁▆▁        │ ← battery, FD sparkline
 └────────────────────────────┘
 ```
+
+**Card telemetry strip: one layout per receiver family.** The strip is one row and
+~100 px wide at Normal zoom, so it can't carry every field every family might report —
+and it must not draw a field a family doesn't really have. Contents are therefore
+chosen by a per-family *profile*, not by which fields happen to be populated:
+
+| Profile | Families | Strip contents |
+|---|---|---|
+| `UlxdQlxd` | Shure ULX-D, QLX-D | RF · diversity antenna `A◯ B⬤` · battery |
+| `Axient` | Shure Axient Digital | RF A/B · quality `●●●●○` · diversity antenna · battery |
+| `RfAndBattery` | Shure SLX-D, Sennheiser EW-DX / D6000, anything uncaptured | RF · battery |
+| `Mock` | scripted demo source | RF · quality · battery |
+
+Quality is the field this exists for. ULX-D/QLX-D and SLX-D report no quality property
+at all, so the value mictrace holds for them is derived from the same dBm the RF bar
+already shows, using the reference implementation's own 5-bar RF thresholds — drawing
+it would be the same number twice. Axient Digital *does* measure quality (0–5, in a
+`SAMPLE` frame, so only when some other control system has push metering enabled), so
+its profile keeps the dots. ULX-D spends that space on the diversity antenna instead:
+`A◯ B⬤`, filled = the antenna currently carrying the transmitter, which ULX-D reports
+directly (`RF_ANTENNA`, §4.5) and which Axient reports too.
+
+`quality` remains part of the data model on every family and still feeds §8.3's
+RF-correlation fusion — what a profile draws never changes what alerts see.
+
+A new receiver family gets a profile once there is a capture proving what it reports;
+until then it takes `RfAndBattery`, which draws only what every receiver has.
+
+Sampled at the RF poll cadence (1 Hz), far slower than a receiver actually switches
+antennas, so the indicator answers "which antenna is carrying this pack" rather than
+tracing every flip.
 
 - **Header**: the assigned actor's **name** leads, joined to the channel's own name
   — "Anna Reyes — Lav 12". A grid-wide toggle in the Actor Library (§5.11) switches
@@ -109,6 +156,15 @@ Full card contents:
     glance. Clicking several cards builds a multi-listen sum (02 §monitor mix);
     clicking a solo'd card drops it back out. First click after arming replaces
     the selection (exclusive); subsequent clicks are additive toggles.
+  - **The ring colour is a function of what the operator hears, never of how
+    they got there**: amber (the armed/listening accent) means this channel is
+    the *whole* selection, the second listen colour means it is one member of a
+    sum. A selection that is down to one channel at unity gain is a solo and
+    must paint amber — whether the operator arrived there by a first armed
+    click, by the keyboard, from an alert jump, or by whittling a multi-listen
+    mix back down one card at a time. Identical audio may not paint two
+    different rings; a lone member at a *non-unity* trim is not unity-gain
+    listen and keeps the sum colour.
   - **Solo mode off**: a single click on a card opens that channel's **Timeline
     Window** (5.3) — the replay buffer; rewind, playback, scrub, export live
     there. Clicks are "inspect", not "listen". Only one Timeline Window may be
@@ -144,6 +200,9 @@ Body: stacked, time-aligned lanes over the last **5 minutes**, right edge = now:
 1. **Audio level** — min/max waveform from decimated series, alert markers pinned.
 2. **FD score** — 0–100 area chart with the threshold line.
 3. **RF A / RF B** — two overlaid lines (dBm) + quality as a background heat strip.
+   (The *card* strip drops the quality dots — see the note below — but the timeline
+   lane keeps quality, where a background heat strip against two dBm lines reads as
+   correlation rather than as the same number twice.)
 
 Interactions: hover = crosshair with values at that instant; click = set replay cursor
 and start replaying that channel from that moment (transport strip shows replay state);
@@ -193,7 +252,7 @@ stage and check in parallel.
 
 ## 5.7 Notebook
 
-Sidebar tab + full pane. Reverse-chronological entries, each tagged to Show, Channel,
+Own window (§5.1), not a docked sidebar tab. Reverse-chronological entries, each tagged to Show, Channel,
 or Actor; filter chips by tag. Entry composer: target picker + text, ⌘↵ saves.
 Auto-entries (mic-check sessions, snapshot recalls, alert acks) render in a muted
 style, distinguishable from human notes. Search box filters live.
@@ -319,8 +378,7 @@ listen-through + rights affirmation to include audio) — see
 
 The show's cast, in one place — **server mode only** (like Groups and the patch
 editor: the library is project state a client holds no copy of). Reachable from the
-toolbar's **Actors** button, the native Window menu (⌘⇧A), and a card's context menu
-→ "Edit actor…".
+**Show** menu (⌘⇧A) and a card's context menu → "Edit actor…".
 
 - A **"+ Add new actor"** button at the top of the window; each row carries a
   headshot thumbnail (initials placeholder until one is uploaded) beside **Name**,

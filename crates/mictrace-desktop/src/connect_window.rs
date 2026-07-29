@@ -25,6 +25,9 @@ use mdns_sd::{ServiceDaemon, ServiceEvent};
 use mictrace_server::net::client_session::ClientSessionState;
 use mictrace_server::net::mdns;
 
+use crate::md3;
+use crate::theme;
+
 /// One operator action from this screen — applied by `app.rs` against
 /// `MictraceApp::client_session` (and, for `Connect*`, the client identity/
 /// TOFU store needed to build a new one) after this frame's rendering
@@ -141,7 +144,7 @@ pub fn show(
     ui.separator();
 
     if let Some(err) = connect_error {
-        ui.colored_label(egui::Color32::RED, err);
+        ui.colored_label(theme::DANGER, err);
         ui.separator();
     }
 
@@ -177,7 +180,7 @@ pub fn show(
                     );
                     if row_has_version_mismatch(row) {
                         ui.colored_label(
-                            egui::Color32::from_rgb(255, 179, 0),
+                            theme::WARN,
                             format!(
                                 "⚠ server is v{} (this client is v{})",
                                 row.proto_ver.map(|v| v.to_string()).unwrap_or_default(),
@@ -188,10 +191,15 @@ pub fn show(
                         ui.label("");
                     }
                     let can_connect = row.addr.is_some();
-                    if ui
-                        .add_enabled(can_connect, egui::Button::new("Connect"))
-                        .clicked()
-                    {
+                    // Outlined, not filled: every row offers the same
+                    // action, so none of them is "the one recommended
+                    // action" a Filled button marks (X.39's per-view
+                    // convention).
+                    let mut clicked = false;
+                    ui.add_enabled_ui(can_connect, |ui| {
+                        clicked = md3::outlined_button(ui, "Connect").clicked();
+                    });
+                    if clicked {
                         if let Some(addr) = row.addr {
                             actions.push(ConnectAction::Connect {
                                 addr,
@@ -209,7 +217,10 @@ pub fn show(
     ui.label("Manual entry (host:port) — for networks that block mDNS (spec/03 §3.1)");
     ui.horizontal(|ui| {
         ui.text_edit_singleline(manual_text);
-        if ui.button("Connect").clicked() {
+        // Same reasoning as the per-row Connect buttons above -- outlined,
+        // not the one filled action, since this is just another way to
+        // reach the same "connect" outcome (X.39).
+        if md3::outlined_button(ui, "Connect").clicked() {
             actions.push(ConnectAction::ConnectManualText(manual_text.clone()));
         }
     });
@@ -222,13 +233,15 @@ pub fn show(
             ui.label("Enter the 6-digit code shown on the server's screen:");
             ui.horizontal(|ui| {
                 ui.text_edit_singleline(pairing_code_input);
-                if ui.button("Submit").clicked() {
+                // The one recommended action while this state is showing --
+                // nothing else on screen competes with it, so Filled (X.39).
+                if md3::filled_button(ui, "Submit").clicked() {
                     actions.push(ConnectAction::SubmitPairingCode(pairing_code_input.clone()));
                 }
             });
         }
         Some(ClientSessionState::Connected { .. }) => {
-            if ui.button("Disconnect").clicked() {
+            if md3::outlined_button(ui, "Disconnect").clicked() {
                 actions.push(ConnectAction::Disconnect);
             }
         }
@@ -239,11 +252,13 @@ pub fn show(
         // comment), so this stops the retry loop immediately rather than
         // waiting out the current backoff.
         Some(ClientSessionState::Reconnecting { .. }) => {
-            if ui.button("Cancel").clicked() {
+            if md3::outlined_button(ui, "Cancel").clicked() {
                 actions.push(ConnectAction::Disconnect);
             }
         }
-        Some(ClientSessionState::Failed { .. }) if ui.button("Dismiss").clicked() => {
+        Some(ClientSessionState::Failed { .. })
+            if md3::outlined_button(ui, "Dismiss").clicked() =>
+        {
             actions.push(ConnectAction::Disconnect);
         }
         _ => {}

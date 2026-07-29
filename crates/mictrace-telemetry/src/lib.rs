@@ -77,6 +77,39 @@ pub struct ReceiverRef {
     pub rx_channel: u16,
 }
 
+/// Which diversity antennas a receiver currently has selected for one
+/// channel — the A/B pair a ULX-D bounces a transmitter between.
+///
+/// Distinct from [`TelemetrySample::rf_a_dbm`]/`rf_b_dbm`, which are signal
+/// *strengths*: a receiver reports a level for an antenna whether or not it
+/// is the one currently being listened to.
+///
+/// Only A and B are carried. Axient Digital's quadversity mode reports four
+/// antennas, and C/D are dropped here rather than half-represented — no
+/// quadversity rig has been captured, and the card has two indicators. This
+/// does not affect carrier detection, which reads the receiver's raw status
+/// string and so still sees a C/D-only lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Antennas {
+    pub a: bool,
+    pub b: bool,
+}
+
+impl Antennas {
+    /// Neither antenna selected — what a receiver reports for a channel with
+    /// no transmitter on it (`XX`).
+    pub const NONE: Self = Self { a: false, b: false };
+
+    pub fn new(a: bool, b: bool) -> Self {
+        Self { a, b }
+    }
+
+    /// Whether either antenna is selected.
+    pub fn any(self) -> bool {
+        self.a || self.b
+    }
+}
+
 /// One telemetry reading for a single receiver channel, as produced by
 /// [`ReceiverSource::poll`]. Fields are `Option` because not every
 /// protocol/receiver reports every field (spec/04 §4.5).
@@ -91,6 +124,11 @@ pub struct TelemetrySample {
     pub rf_b_dbm: Option<i16>,
     /// Audio/RF quality, normalized to 0-5 across protocols.
     pub quality: Option<u8>,
+    /// Which diversity antennas are currently selected, for receivers that
+    /// report it (Shure ULX-D/QLX-D and Axient Digital do; SLX-D and
+    /// Sennheiser SSC do not). `None` means "not reported", which is not the
+    /// same as [`Antennas::NONE`] ("reported, and neither is active").
+    pub antennas: Option<Antennas>,
     /// Whether the receiver currently has carrier lock on a transmitter.
     pub carrier: bool,
 }

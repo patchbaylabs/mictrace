@@ -30,6 +30,8 @@ use mictrace_core::telemetry_cfg::{
 };
 use mictrace_proto::{ChannelId, TelemetrySourceEntry, TelemetrySourceKind, TelemetryUpdate};
 
+use crate::md3;
+
 /// One operator action from this screen — translated 1:1 into a
 /// `Command::{SetReceiverBinding,UpsertTelemetrySource,RemoveTelemetrySource}`
 /// by `app.rs`'s `apply_pending_telemetry_actions` (this module's own doc
@@ -302,13 +304,59 @@ fn kind_channel_count(kind: &CoreKind) -> u16 {
     }
 }
 
+/// The first `rx_channel` value a source of this kind actually produces.
+///
+/// `ReceiverRef::rx_channel` numbering is **source-defined** —
+/// `mictrace_telemetry::SourceInfo`'s own doc comment calls it opaque and
+/// tells consumers not to assume a base. Both wire protocols keep their
+/// native 1-based numbering (`shure_slp`/`sennheiser_ssc` emit
+/// `1..=channels`, matching the receiver's front panel); only the mock
+/// source counts from 0.
+///
+/// The binding grid is a consumer that genuinely has to enumerate candidate
+/// values, so it needs the base rather than a guess. Offering `0..count` for
+/// every kind — which this did — meant a manual binding against real
+/// hardware stored `rx_channel` one below what the poller resolves against:
+/// "rx 1" never matched a sample at all, "rx 2" quietly fed channel 1's
+/// telemetry, and the receiver's last channel was unreachable. The scan
+/// path never had the bug (`telemetry_scan::plan_additions` binds
+/// `1..=channels`), which is why bindings made by a scan worked and
+/// hand-made ones didn't.
+fn kind_channel_base(kind: &CoreKind) -> u16 {
+    match kind {
+        CoreKind::MockDemo { .. } => 0,
+        CoreKind::ShureSlp { .. } | CoreKind::SennheiserSsc { .. } => 1,
+    }
+}
+
+/// The 1-based front-panel number an `rx_channel` value corresponds to, for
+/// display. Inverse of [`kind_channel_base`]'s offset.
+fn rx_display_number(rx_channel: u16, base: u16) -> u16 {
+    rx_channel.saturating_sub(base).saturating_add(1)
+}
+
+/// The binding dropdown's candidate receiver channels for a source, as
+/// `(rx_channel, front-panel number)` pairs — the value a binding stores
+/// paired with the number an operator sees.
+///
+/// Extracted from the grid closure so the numbering rule is testable
+/// without a UI. It's the one thing standing between a hand-made binding
+/// and telemetry that silently never resolves, so it's worth asserting
+/// mechanically rather than trusting the grid to keep getting it right.
+fn binding_candidates(kind: &CoreKind) -> Vec<(u16, u16)> {
+    let base = kind_channel_base(kind);
+    (0..kind_channel_count(kind))
+        .map(|index| (base.saturating_add(index), index + 1))
+        .collect()
+}
+
 fn show_sources_section(
     ui: &mut egui::Ui,
     sources: &[TelemetrySourceConfig],
     form: &mut TelemetrySourceForm,
     actions: &mut Vec<TelemetryAction>,
 ) {
-    ui.label("Telemetry sources");
+    md3::section_heading(ui, "Telemetry sources");
     if sources.is_empty() {
         ui.small("No receiver sources configured yet.");
     } else {
@@ -325,10 +373,12 @@ fn show_sources_section(
                 for source in sources {
                     ui.label(&source.label);
                     ui.label(kind_summary(&source.kind));
-                    if ui.button("Edit").clicked() {
+                    if md3::outlined_button(ui, "Edit").clicked() {
                         *form = TelemetrySourceForm::edit(source);
                     }
-                    if ui.button("Remove").clicked() {
+                    // Destructive -- danger, not outlined (X.39), same role
+                    // as `network_settings.rs`'s Revoke.
+                    if md3::danger_button(ui, "Remove").clicked() {
                         actions.push(TelemetryAction::RemoveSource(source.source_id.clone()));
                     }
                     ui.end_row();
@@ -346,23 +396,21 @@ fn show_sources_section(
         .num_columns(2)
         .show(ui, |ui| {
             ui.label("Kind");
-            egui::ComboBox::from_id_salt("telemetry-source-kind")
-                .selected_text(form.kind.label())
-                .show_ui(ui, |ui| {
-                    for choice in SourceKindChoice::ALL {
-                        if ui
-                            .selectable_value(&mut form.kind, choice, choice.label())
-                            .changed()
-                        {
-                            // A fresh kind pick resets the port to that
-                            // protocol's conventional default (spec/05
-                            // §5.9's "port (defaulted per kind: 2202/45)")
-                            // rather than leaving the previous kind's port
-                            // sitting there looking chosen.
-                            form.port = choice.default_port();
-                        }
+            md3::select("telemetry-source-kind", form.kind.label()).show_ui(ui, |ui| {
+                for choice in SourceKindChoice::ALL {
+                    if ui
+                        .selectable_value(&mut form.kind, choice, choice.label())
+                        .changed()
+                    {
+                        // A fresh kind pick resets the port to that
+                        // protocol's conventional default (spec/05
+                        // §5.9's "port (defaulted per kind: 2202/45)")
+                        // rather than leaving the previous kind's port
+                        // sitting there looking chosen.
+                        form.port = choice.default_port();
                     }
-                });
+                }
+            });
             ui.end_row();
 
             ui.label("Label");
@@ -381,39 +429,43 @@ fn show_sources_section(
 
             if form.kind == SourceKindChoice::ShureSlp {
                 ui.label("Family");
-                egui::ComboBox::from_id_salt("telemetry-shure-family")
-                    .selected_text(match form.shure_family {
+                md3::select(
+                    "telemetry-shure-family",
+                    match form.shure_family {
                         ShureSlpFamily::UlxQlx => "ULX-D / QLX-D",
                         ShureSlpFamily::Ad => "Axient Digital",
                         ShureSlpFamily::Slx => "SLX-D",
-                    })
-                    .show_ui(ui, |ui| {
-                        for (family, label) in [
-                            (ShureSlpFamily::UlxQlx, "ULX-D / QLX-D"),
-                            (ShureSlpFamily::Ad, "Axient Digital"),
-                            (ShureSlpFamily::Slx, "SLX-D"),
-                        ] {
-                            ui.selectable_value(&mut form.shure_family, family, label);
-                        }
-                    });
+                    },
+                )
+                .show_ui(ui, |ui| {
+                    for (family, label) in [
+                        (ShureSlpFamily::UlxQlx, "ULX-D / QLX-D"),
+                        (ShureSlpFamily::Ad, "Axient Digital"),
+                        (ShureSlpFamily::Slx, "SLX-D"),
+                    ] {
+                        ui.selectable_value(&mut form.shure_family, family, label);
+                    }
+                });
                 ui.end_row();
             }
 
             if form.kind == SourceKindChoice::SennheiserSsc {
                 ui.label("Family");
-                egui::ComboBox::from_id_salt("telemetry-sennheiser-family")
-                    .selected_text(match form.sennheiser_family {
+                md3::select(
+                    "telemetry-sennheiser-family",
+                    match form.sennheiser_family {
                         SennheiserSscFamily::EwDx => "EW-DX",
                         SennheiserSscFamily::Digital6000 => "Digital 6000",
-                    })
-                    .show_ui(ui, |ui| {
-                        for (family, label) in [
-                            (SennheiserSscFamily::EwDx, "EW-DX"),
-                            (SennheiserSscFamily::Digital6000, "Digital 6000"),
-                        ] {
-                            ui.selectable_value(&mut form.sennheiser_family, family, label);
-                        }
-                    });
+                    },
+                )
+                .show_ui(ui, |ui| {
+                    for (family, label) in [
+                        (SennheiserSscFamily::EwDx, "EW-DX"),
+                        (SennheiserSscFamily::Digital6000, "Digital 6000"),
+                    ] {
+                        ui.selectable_value(&mut form.sennheiser_family, family, label);
+                    }
+                });
                 ui.end_row();
             }
 
@@ -423,14 +475,16 @@ fn show_sources_section(
         });
 
     ui.horizontal(|ui| {
-        if ui
-            .add_enabled(form.is_valid(), egui::Button::new("Save"))
-            .clicked()
-        {
+        // The one recommended action in this form -- Filled (X.39).
+        let mut save_clicked = false;
+        ui.add_enabled_ui(form.is_valid(), |ui| {
+            save_clicked = md3::filled_button(ui, "Save").clicked();
+        });
+        if save_clicked {
             actions.extend(form.save_actions());
             *form = TelemetrySourceForm::default();
         }
-        if form.editing_source_id.is_some() && ui.button("Cancel edit").clicked() {
+        if form.editing_source_id.is_some() && md3::text_button(ui, "Cancel edit").clicked() {
             *form = TelemetrySourceForm::default();
         }
     });
@@ -446,7 +500,7 @@ fn show_bindings_section(
     bindings: &BindingTable,
     actions: &mut Vec<TelemetryAction>,
 ) {
-    ui.label("Binding table");
+    md3::section_heading(ui, "Binding table");
     if channels.is_empty() {
         ui.small("No channels configured yet.");
         return;
@@ -464,40 +518,40 @@ fn show_bindings_section(
                 let current = bindings.binding_for_channel(channel.id);
                 let selected_text = match current {
                     Some(entry) => {
-                        let label = sources
-                            .iter()
-                            .find(|s| s.source_id == entry.source_id)
+                        let source = sources.iter().find(|s| s.source_id == entry.source_id);
+                        let label = source
                             .map(|s| s.label.as_str())
                             .unwrap_or(entry.source_id.as_str());
-                        format!("{label} rx {}", entry.rx_channel + 1)
+                        let base = source.map_or(0, |s| kind_channel_base(&s.kind));
+                        format!("{label} rx {}", rx_display_number(entry.rx_channel, base))
                     }
                     None => "Unbound".to_string(),
                 };
-                egui::ComboBox::from_id_salt(("telemetry-binding", channel.id))
-                    .selected_text(selected_text)
-                    .show_ui(ui, |ui| {
-                        if ui.selectable_label(current.is_none(), "Unbound").clicked() {
-                            actions.push(TelemetryAction::SetBinding {
-                                channel: channel.id,
-                                binding: None,
+                md3::select(("telemetry-binding", channel.id), selected_text).show_ui(ui, |ui| {
+                    if ui.selectable_label(current.is_none(), "Unbound").clicked() {
+                        actions.push(TelemetryAction::SetBinding {
+                            channel: channel.id,
+                            binding: None,
+                        });
+                    }
+                    for source in sources {
+                        // `rx` is the value the poller resolves against;
+                        // `shown` is the front-panel number. They differ for
+                        // every real receiver — see `kind_channel_base`.
+                        for (rx, shown) in binding_candidates(&source.kind) {
+                            let selected = current.is_some_and(|entry| {
+                                entry.source_id == source.source_id && entry.rx_channel == rx
                             });
-                        }
-                        for source in sources {
-                            let count = kind_channel_count(&source.kind);
-                            for rx in 0..count {
-                                let selected = current.is_some_and(|entry| {
-                                    entry.source_id == source.source_id && entry.rx_channel == rx
+                            let label = format!("{} rx {}", source.label, shown);
+                            if ui.selectable_label(selected, label).clicked() {
+                                actions.push(TelemetryAction::SetBinding {
+                                    channel: channel.id,
+                                    binding: Some((source.source_id.clone(), rx)),
                                 });
-                                let label = format!("{} rx {}", source.label, rx + 1);
-                                if ui.selectable_label(selected, label).clicked() {
-                                    actions.push(TelemetryAction::SetBinding {
-                                        channel: channel.id,
-                                        binding: Some((source.source_id.clone(), rx)),
-                                    });
-                                }
                             }
                         }
-                    });
+                    }
+                });
                 ui.end_row();
             }
         });
@@ -506,9 +560,10 @@ fn show_bindings_section(
 fn show_live_probe_section(
     ui: &mut egui::Ui,
     channels: &[ChannelEntry],
+    sources: &[TelemetrySourceConfig],
     telemetry: &[TelemetryUpdate],
 ) {
-    ui.label("Live probe");
+    md3::section_heading(ui, "Live probe");
     if telemetry.is_empty() {
         ui.small("No telemetry received yet (start audio, or check your source's host/port).");
         return;
@@ -527,7 +582,14 @@ fn show_live_probe_section(
 
             for update in telemetry {
                 ui.label(&update.source_id);
-                ui.label(format!("{}", update.rx_channel + 1));
+                // `rx_channel` carries the source's own numbering, so the
+                // front-panel number needs that source's base — the wire
+                // protocols are already 1-based (see `kind_channel_base`).
+                let base = sources
+                    .iter()
+                    .find(|s| s.source_id == update.source_id)
+                    .map_or(0, |s| kind_channel_base(&s.kind));
+                ui.label(format!("{}", rx_display_number(update.rx_channel, base)));
                 let resolved = update
                     .channel
                     .and_then(|id| channels.iter().find(|c| c.id == id))
@@ -578,13 +640,11 @@ pub fn show(
     form: &mut TelemetrySourceForm,
 ) -> Vec<TelemetryAction> {
     let mut actions = Vec::new();
-    ui.heading("Settings — Telemetry");
-    ui.separator();
     show_sources_section(ui, sources, form, &mut actions);
     ui.separator();
     show_bindings_section(ui, channels, sources, bindings, &mut actions);
     ui.separator();
-    show_live_probe_section(ui, channels, telemetry);
+    show_live_probe_section(ui, channels, sources, telemetry);
     actions
 }
 
@@ -759,5 +819,84 @@ mod tests {
             }),
             8
         );
+    }
+
+    fn ulxd4q() -> CoreKind {
+        CoreKind::ShureSlp {
+            host: "10.249.2.39".into(),
+            port: 2202,
+            family: ShureSlpFamily::UlxQlx,
+            channels: 4,
+        }
+    }
+
+    /// The regression this exists for. `shure_slp::to_samples` emits
+    /// `rx_channel` in `1..=channels`, so a dropdown offering `0..channels`
+    /// stored a value the poller could never resolve — and left the
+    /// receiver's last channel unreachable. Hard-codes the wire's numbering
+    /// rather than deriving it, so a change on either side fails here.
+    #[test]
+    fn binding_candidates_match_the_wire_numbering_for_a_real_receiver() {
+        assert_eq!(
+            binding_candidates(&ulxd4q()),
+            vec![(1, 1), (2, 2), (3, 3), (4, 4)],
+            "Shure SLP is 1-based; stored value and shown number agree"
+        );
+    }
+
+    /// Sennheiser SSC is 1-based too — both wire protocols are.
+    #[test]
+    fn a_sennheiser_source_is_also_one_based() {
+        let kind = CoreKind::SennheiserSsc {
+            host: "10.0.0.9".into(),
+            port: 45,
+            family: SennheiserSscFamily::EwDx,
+            channels: 2,
+        };
+        assert_eq!(binding_candidates(&kind), vec![(1, 1), (2, 2)]);
+    }
+
+    /// The mock source really does count from 0, so the base is per-kind
+    /// rather than a blanket "+1" — and the operator still sees 1..=n.
+    #[test]
+    fn the_mock_source_keeps_its_zero_based_numbering() {
+        assert_eq!(
+            binding_candidates(&CoreKind::MockDemo { channels: 3 }),
+            vec![(0, 1), (1, 2), (2, 3)],
+        );
+    }
+
+    /// Every candidate must survive the round trip through the display
+    /// helper, or the grid would show a different channel than the one a
+    /// binding actually feeds.
+    #[test]
+    fn display_number_round_trips_every_candidate() {
+        for kind in [ulxd4q(), CoreKind::MockDemo { channels: 4 }] {
+            let base = kind_channel_base(&kind);
+            for (rx, shown) in binding_candidates(&kind) {
+                assert_eq!(rx_display_number(rx, base), shown, "rx {rx}");
+            }
+        }
+    }
+
+    /// A binding made in the grid must resolve against the sample the
+    /// source actually produces. This is the end-to-end property the bug
+    /// broke: `channel_for` returned `None` for every hand-made binding.
+    #[test]
+    fn a_hand_made_binding_resolves_the_sample_it_names() {
+        let source_id = "shure-slp:DDA1C0DD";
+        let mut bindings = BindingTable::new();
+        for (rx, shown) in binding_candidates(&ulxd4q()) {
+            // Front-panel channel N feeds logical channel N.
+            bindings.set(ChannelId::from(shown), source_id, rx);
+        }
+        // `to_samples` emits 1..=4 for a ULXD4Q; each must find its channel.
+        for wire_rx in 1..=4u16 {
+            assert_eq!(
+                bindings.channel_for(source_id, wire_rx),
+                Some(ChannelId::from(wire_rx)),
+                "wire rx {wire_rx} must resolve"
+            );
+        }
     }
 }
