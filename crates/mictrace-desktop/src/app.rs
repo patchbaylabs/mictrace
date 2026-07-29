@@ -56,6 +56,7 @@ use crate::network_settings::{self, ListenSettings};
 use crate::notebook_panel::{self, NotebookAction, NotebookPanelState};
 use crate::patch_editor;
 use crate::settings::{self, AudioSettings};
+use crate::setup_wizard::{self, WizardMode, WizardScreen};
 use crate::show_file::{self, ShowFile};
 use crate::telemetry_history::{self, TelemetryHistory, TelemetrySample};
 use crate::telemetry_scan;
@@ -799,6 +800,49 @@ fn apply_edit_channel(
 /// resolve the local offset), and the note is a tracing hook until M5.11's
 /// Notebook lands a real destination — revisit the formatting there if
 /// local time matters then.
+/// Current wall-clock time as Unix seconds, `0` if the clock is somehow
+/// before the epoch — same `unwrap_or(0)`-never-panics convention as
+/// [`wall_clock_hms`]. Used wherever a "how long ago" label
+/// (`network_settings::relative_time_label`) needs a "now" to compare
+/// against: the Settings→Network paired-clients list, and the first-run
+/// setup wizard's Load screen (spec/05 §5.13, TODO X.48).
+fn unix_now_s() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// What a frame of the first-run setup wizard (spec/05 §5.13, TODO X.48)
+/// wants `render_setup_wizard` to do with `MictraceApp::setup_wizard` once
+/// rendering finishes — `Continue` (put the possibly-edited state back),
+/// `Close` (leave it `None` — Launch, or "just close" when audio/a client
+/// session is already running), or `Restart` (replace it with a fresh
+/// `SetupWizardState` — "Run setup again").
+enum WizardExit {
+    Continue,
+    Close,
+    Restart,
+}
+
+/// Every screen transition in the wizard goes through this — even the ones
+/// that don't need it (most just do `wiz.screen = target`) — because
+/// navigating *to* the Load screen has a side effect (building the recents
+/// cache, `setup_wizard::build_recent_show_rows`'s own doc comment on why
+/// that must happen once per visit, never per frame) that every call site
+/// would otherwise have to remember to special-case. A free function, not a
+/// method: it needs nothing from `MictraceApp`, and every wizard click
+/// handler already holds a `&mut SetupWizardState` (taken out of `self.
+/// setup_wizard` — see `render_setup_wizard`'s doc comment on why) that
+/// this can just take directly instead of routing through `&mut self`.
+fn wizard_go(wiz: &mut setup_wizard::SetupWizardState, target: WizardScreen) {
+    if target == WizardScreen::Load {
+        wiz.recents = setup_wizard::build_recent_show_rows(unix_now_s());
+        wiz.load_pick = 0;
+    }
+    wiz.screen = target;
+}
+
 fn wall_clock_hms() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2532,6 +2576,13 @@ pub struct MictraceApp {
     /// connected session is silent, rather than a generic "no sound."
     /// Cleared on every successful open and whenever the session ends.
     client_output_error: Option<String>,
+    /// First-run setup wizard (spec/05 §5.13, TODO X.48): `Some` while
+    /// active, in which case `render_root` renders it and returns before
+    /// the menu bar/grid/deferred viewports. `None` on every existing test
+    /// path (`MictraceApp::new` never sets this — see
+    /// `activate_first_run_wizard_if_needed`'s doc comment) and whenever
+    /// the wizard's own Launch/"Run setup again" close it.
+    setup_wizard: Option<setup_wizard::SetupWizardState>,
 }
 
 /// Ids are 0-indexed to match `Patch`/`EngineTick`/`MeterFrame`, which all
@@ -3063,7 +3114,1412 @@ impl MictraceApp {
             show_big_ltc: false,
             big_ltc_always_on_top: Arc::new(AtomicBool::new(false)),
             ltc_frame: None,
+            setup_wizard: None,
         }
+    }
+
+    /// Activates the first-run setup wizard (spec/05 §5.13, TODO X.48) if
+    /// this looks like a genuinely fresh install: `show_file::
+    /// last_show_path()` returns `None` (no last-opened-show pointer at
+    /// all — a missing/unloadable *file* it points at still counts as "had
+    /// one", same as `new()`'s own reopen-attempt treats it), and the
+    /// operator hasn't already chosen client mode via `--connect` (`cli.rs`'s
+    /// `CliOptions::connect`, stashed in `pending_cli_connect` by `new()` —
+    /// checking that field here instead of re-parsing CLI options keeps this
+    /// method needing nothing `new()` didn't already compute).
+    ///
+    /// **Deliberately not called from `MictraceApp::new` itself.** Every
+    /// existing unit test constructs an app via `MictraceApp::new(vec![],
+    /// LogRing::default(), CliOptions::default())` directly, and
+    /// `show_file::last_show_path()`'s `cfg(test)` redirection to a
+    /// per-process temp file (that method's own doc comment) means it
+    /// returns `None` in literally every test process — so a naive
+    /// activation check inside `new()` would have put every existing
+    /// `render_root` test into the wizard and broken the suite. Splitting
+    /// activation into its own method, called exactly once from `main.rs`
+    /// right after construction, keeps the wizard inert for every test
+    /// without either editing those tests or teaching `show_file` about a
+    /// wizard it has no other reason to know exists.
+    pub fn activate_first_run_wizard_if_needed(&mut self) {
+        if self.pending_cli_connect.is_some() {
+            return;
+        }
+        if show_file::last_show_path().is_some() {
+            return;
+        }
+        self.setup_wizard = Some(setup_wizard::SetupWizardState::new());
+    }
+
+    /// Reopens the setup wizard at Welcome (its menu-bar "Setup wizard…"
+    /// entry, Window section — spec/05 §5.1/§5.13, TODO X.48). Always
+    /// starts fresh, regardless of whether the wizard was ever run before
+    /// or how far an earlier run got.
+    fn open_setup_wizard(&mut self) {
+        self.setup_wizard = Some(setup_wizard::SetupWizardState::new());
+    }
+
+    /// The wizard's whole per-frame UI (spec/05 §5.13, TODO X.48) — shell
+    /// (rail + footer, `setup_wizard`'s pure layout helpers) around
+    /// whichever screen is active.
+    ///
+    /// **The take-then-put-back pattern.** `self.setup_wizard` is `take()`n
+    /// into a local `wiz` for the whole call, rather than matched with
+    /// `if let Some(wiz) = self.setup_wizard.as_mut() { .. }` — the latter
+    /// would hold a mutable borrow of `self.setup_wizard` for the entire
+    /// function, and every screen below needs `&mut self` at the same time
+    /// (to lock `self.channels`/`self.patch`/etc. and call
+    /// `self.start_audio()`/`self.write_show_to()`/etc. — this module's own
+    /// doc comment on why the wizard can do that directly, unlike a
+    /// deferred viewport). Taking the state out first turns `wiz` into an
+    /// ordinary local variable with no borrow relationship to `self` at
+    /// all, so the rest of this function (and everything it calls) can use
+    /// `self` and `wiz` freely, in any order, without the borrow checker
+    /// treating them as aliased. [`WizardExit`] is what tells this function
+    /// what to put back when it's done.
+    fn render_setup_wizard(&mut self, ui: &mut egui::Ui) {
+        let Some(mut wiz) = self.setup_wizard.take() else {
+            return;
+        };
+        let screen = wiz.screen;
+
+        if setup_wizard::shows_rail(screen) {
+            egui::Panel::left("wizard-rail")
+                .exact_size(246.0)
+                .resizable(false)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(theme::BG_CHROME)
+                        .inner_margin(egui::Margin::symmetric(10, 20)),
+                )
+                .show(ui, |ui| {
+                    self.wizard_paint_rail(ui, &mut wiz);
+                });
+        }
+        if setup_wizard::shows_footer(screen) {
+            egui::Panel::bottom("wizard-footer")
+                .exact_size(64.0)
+                .resizable(false)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(theme::BG_CHROME)
+                        .stroke(egui::Stroke::new(1.0, theme::STROKE_SUBTLE))
+                        .inner_margin(egui::Margin::symmetric(20, 0)),
+                )
+                .show(ui, |ui| {
+                    self.wizard_paint_footer(ui, &mut wiz);
+                });
+        }
+
+        let mut exit = WizardExit::Continue;
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme::BG_APP)
+                    .inner_margin(egui::Margin::symmetric(32, 28)),
+            )
+            .show(ui, |ui| {
+                // The I/O screen alone gets a horizontal scrollbar: its
+                // embedded Settings panels (Audio, Telemetry Scan, the
+                // patch editor) have minimum widths sized for the Settings
+                // window, wider than this pane at the app's 640px initial
+                // window size — horizontal scroll keeps them reachable
+                // instead of clipped at the window edge. Every other
+                // screen fits and stays vertical-only. The screen is part
+                // of the salt so each screen keeps its own scroll state —
+                // one shared offset would carry the I/O screen's
+                // horizontal scroll position into screens that can't
+                // scroll back.
+                let scroll = if screen == WizardScreen::ServerIo {
+                    egui::ScrollArea::both()
+                } else {
+                    egui::ScrollArea::vertical()
+                };
+                scroll
+                    .id_salt(("wizard-content-scroll", screen))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| match screen {
+                        WizardScreen::Welcome => self.wizard_show_welcome(ui, &mut wiz),
+                        WizardScreen::Load => self.wizard_show_load(ui, &mut wiz),
+                        WizardScreen::Mode => self.wizard_show_mode(ui, &mut wiz),
+                        WizardScreen::ServerConnection => {
+                            self.wizard_show_server_connection(ui, &mut wiz)
+                        }
+                        WizardScreen::ServerIo => self.wizard_show_server_io(ui, &mut wiz),
+                        WizardScreen::Actors => self.wizard_show_actors(ui, &mut wiz),
+                        WizardScreen::Save => self.wizard_show_save(ui, &mut wiz),
+                        WizardScreen::ClientConnection => {
+                            self.wizard_show_client_connection(ui, &mut wiz)
+                        }
+                        WizardScreen::ClientOutput => self.wizard_show_client_output(ui, &mut wiz),
+                        WizardScreen::Ready => exit = self.wizard_show_ready(ui, &mut wiz),
+                    });
+            });
+
+        match exit {
+            WizardExit::Continue => self.setup_wizard = Some(wiz),
+            WizardExit::Close => self.setup_wizard = None,
+            WizardExit::Restart => {
+                self.setup_wizard = Some(setup_wizard::SetupWizardState::new());
+            }
+        }
+    }
+
+    /// The left rail's numbered/check step dots (spec/05 §5.13) — only
+    /// painted for flow screens (`render_setup_wizard`'s `shows_rail`
+    /// guard). Clicking a visited or current step jumps to it; future
+    /// steps are inert (`setup_wizard::RailStepState`'s doc comment).
+    fn wizard_paint_rail(&mut self, ui: &mut egui::Ui, wiz: &mut setup_wizard::SetupWizardState) {
+        let steps = setup_wizard::rail_steps(wiz.screen, wiz.mode);
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.add_space(10.0);
+            ui.label(
+                egui::RichText::new(match wiz.mode {
+                    Some(WizardMode::Client) => "CLIENT SETUP",
+                    _ => "SERVER SETUP",
+                })
+                .color(theme::TEXT_FAINT)
+                .small(),
+            );
+        });
+        ui.add_space(10.0);
+
+        let mut clicked_target = None;
+        for (i, step) in steps.iter().enumerate() {
+            let is_current = step.state == setup_wizard::RailStepState::Current;
+            let (mark, dot_color) = match step.state {
+                setup_wizard::RailStepState::Done => ("✓".to_string(), theme::OK),
+                setup_wizard::RailStepState::Current => ((i + 1).to_string(), theme::ACCENT),
+                setup_wizard::RailStepState::Future => ((i + 1).to_string(), theme::TEXT_FAINT),
+            };
+            let text_color = if is_current {
+                theme::TEXT
+            } else if step.state == setup_wizard::RailStepState::Done {
+                theme::TEXT_DIM
+            } else {
+                theme::TEXT_FAINT
+            };
+            let clickable = step.state != setup_wizard::RailStepState::Future;
+            let mut clicked = false;
+            ui.horizontal(|ui| {
+                ui.add_space(6.0);
+                ui.colored_label(dot_color, mark);
+                ui.add_enabled_ui(clickable, |ui| {
+                    if ui
+                        .selectable_label(
+                            is_current,
+                            egui::RichText::new(step.label).color(text_color),
+                        )
+                        .clicked()
+                    {
+                        clicked = true;
+                    }
+                });
+            });
+            if clicked {
+                clicked_target = Some(step.screen);
+            }
+        }
+        if let Some(target) = clicked_target {
+            wizard_go(wiz, target);
+        }
+
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+            ui.add_space(14.0);
+            ui.separator();
+            let show_file_label = wiz
+                .loaded_show_name
+                .clone()
+                .unwrap_or_else(|| format!("{}.mictrace (new)", wiz.file_name));
+            ui.label(
+                egui::RichText::new(show_file_label)
+                    .color(theme::TEXT_DIM)
+                    .small(),
+            );
+            ui.label(
+                egui::RichText::new("SHOW FILE")
+                    .color(theme::TEXT_FAINT)
+                    .small(),
+            );
+        });
+    }
+
+    /// The bottom footer bar: "← Back", the step counter, an optional
+    /// "Skip" (Actors step only), and the primary Next button (spec/05
+    /// §5.13). One handler for Skip and Next — the mock's own script wires
+    /// both to `next()`, since Skip is just a lower-emphasis way to trigger
+    /// the identical transition.
+    fn wizard_paint_footer(&mut self, ui: &mut egui::Ui, wiz: &mut setup_wizard::SetupWizardState) {
+        let screen = wiz.screen;
+        let mode = wiz.mode;
+        ui.horizontal(|ui| {
+            let back_enabled = screen != WizardScreen::Welcome;
+            ui.add_enabled_ui(back_enabled, |ui| {
+                if md3::outlined_button(ui, "← Back").clicked() {
+                    self.wizard_handle_back(wiz);
+                }
+            });
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let has_recents = !wiz.recents.is_empty();
+                let disabled = setup_wizard::next_disabled(screen, mode, has_recents);
+                ui.add_enabled_ui(!disabled, |ui| {
+                    if md3::filled_button(ui, setup_wizard::next_label(screen, mode)).clicked() {
+                        self.wizard_handle_next(wiz);
+                    }
+                });
+                if setup_wizard::can_skip(screen) && md3::text_button(ui, "Skip").clicked() {
+                    self.wizard_handle_next(wiz);
+                }
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(setup_wizard::counter_text(screen, mode))
+                        .color(theme::TEXT_FAINT)
+                        .small(),
+                );
+            });
+        });
+    }
+
+    fn wizard_handle_back(&mut self, wiz: &mut setup_wizard::SetupWizardState) {
+        let loaded = wiz.loaded_show_name.is_some();
+        let target = setup_wizard::back_screen(wiz.screen, wiz.mode, loaded);
+        wizard_go(wiz, target);
+    }
+
+    /// The one Next/Skip/Continue/"Open show"/"Finish" handler — most
+    /// screens have no side effect beyond `setup_wizard::next_screen`, but
+    /// Load (open the picked show) and Save (write the show file, then
+    /// commit any pending actor-library edits) do, and only advance on
+    /// success.
+    fn wizard_handle_next(&mut self, wiz: &mut setup_wizard::SetupWizardState) {
+        match wiz.screen {
+            WizardScreen::Load => {
+                if let Some(row) = wiz.recents.get(wiz.load_pick).cloned() {
+                    if self.load_show_from_path(row.path) {
+                        wiz.loaded_show_name = Some(row.name);
+                        wizard_go(wiz, setup_wizard::next_screen(WizardScreen::Load, wiz.mode));
+                    }
+                }
+            }
+            WizardScreen::Save => self.wizard_commit_save(wiz),
+            screen => wizard_go(wiz, setup_wizard::next_screen(screen, wiz.mode)),
+        }
+    }
+
+    /// The Save screen's Next/"Finish" — turns the file-name/folder fields
+    /// into a real bundle path (same `bundle_show_path`/`create_bundle_dirs`
+    /// call pair `save_show_as` uses for its `rfd` save panel result, just
+    /// fed from the wizard's own two text fields instead) and writes it via
+    /// [`write_show_to`](Self::write_show_to) — the exact save path every
+    /// other Save/Save As in the app uses, so a wizard-created show is in
+    /// every way an ordinarily-saved one.
+    ///
+    /// The actor library draft is committed **here**, not on the Actors
+    /// step, deliberately: a picked headshot can only be copied into a
+    /// project directory once one exists (`actor_library_view`'s own doc
+    /// comment on why headshots copy only on Save), and in this flow that
+    /// directory is created by *this* method — committing any earlier would
+    /// silently drop the very first headshot an operator ever picks in this
+    /// app (spec/05 §5.13's own note on this ordering).
+    fn wizard_commit_save(&mut self, wiz: &mut setup_wizard::SetupWizardState) {
+        let file_name = wiz.file_name.trim().to_string();
+        let folder = wiz.folder.trim().to_string();
+        if file_name.is_empty() {
+            wiz.save_error = Some("Enter a file name.".to_string());
+            return;
+        }
+        if folder.is_empty() {
+            wiz.save_error = Some("Choose a folder (Browse…).".to_string());
+            return;
+        }
+        let picked = PathBuf::from(&folder).join(&file_name);
+        let Some(path) = show_file::bundle_show_path(&picked) else {
+            wiz.save_error = Some(format!(
+                "Couldn't use that name for a show folder: {}",
+                picked.display()
+            ));
+            return;
+        };
+        if let Err(e) = show_file::create_bundle_dirs(&path) {
+            wiz.save_error = Some(format!("Failed to create the show folder: {e}"));
+            return;
+        }
+        self.write_show_to(&path);
+        if let Some(err) = self.show_file_error.clone() {
+            wiz.save_error = Some(err);
+            return;
+        }
+        let draft_dirty = self
+            .actor_library_draft
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_dirty();
+        if draft_dirty {
+            // `save_actor_library` commits the draft into the *live*
+            // library (and copies headshots — possible now that the write
+            // above set `current_show_path`) but never writes the show
+            // file itself, so without the second write the file saved a
+            // moment ago would be missing the entire cast until some later
+            // manual Save — and autosave isn't wired up to paper over that.
+            self.save_actor_library();
+            self.write_show_to(&path);
+            if let Some(err) = self.show_file_error.clone() {
+                wiz.save_error = Some(err);
+                return;
+            }
+        }
+        wiz.save_error = None;
+        let target = setup_wizard::next_screen(WizardScreen::Save, wiz.mode);
+        wizard_go(wiz, target);
+    }
+
+    // --- Welcome / Load / Mode -----------------------------------------
+
+    fn wizard_show_welcome(&mut self, ui: &mut egui::Ui, wiz: &mut setup_wizard::SetupWizardState) {
+        ui.vertical_centered(|ui| {
+            ui.add_space((ui.available_height() * 0.5 - 190.0).max(20.0));
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(76.0, 76.0), egui::Sense::hover());
+            ui.painter().rect_stroke(
+                rect,
+                theme::RADIUS_CARD,
+                egui::Stroke::new(2.0, theme::ACCENT),
+                egui::StrokeKind::Inside,
+            );
+            ui.painter()
+                .circle_filled(rect.center(), 13.0, theme::ACCENT);
+            ui.add_space(26.0);
+            ui.label(
+                egui::RichText::new("MICTRACE")
+                    .font(theme::mono(36.0))
+                    .color(theme::TEXT),
+            );
+            ui.add_space(12.0);
+            ui.label(
+                egui::RichText::new(
+                    "Wireless microphone monitoring for live theatre.\nNo show is loaded. \
+                     Start a new one, or resume.",
+                )
+                .color(theme::TEXT_DIM),
+            );
+            ui.add_space(34.0);
+            ui.horizontal(|ui| {
+                // `vertical_centered` centers single widgets but starts a
+                // `horizontal` row at the left edge; egui has no
+                // centered-row primitive, so nudge by half the leftover
+                // width (the pair measures ~230px at the default text
+                // size — an estimate is fine, a few px off is invisible).
+                ui.add_space(((ui.available_width() - 230.0) / 2.0).max(0.0));
+                if md3::filled_button(ui, "New show").clicked() {
+                    wiz.mode = None;
+                    wiz.loaded_show_name = None;
+                    wizard_go(wiz, WizardScreen::Mode);
+                }
+                if md3::outlined_button(ui, "Load show…").clicked() {
+                    wizard_go(wiz, WizardScreen::Load);
+                }
+            });
+            ui.add_space(44.0);
+            ui.label(
+                egui::RichText::new(
+                    "Booth machine → run as Server. Wings / FOH / A2 tablet → run as Client.",
+                )
+                .color(theme::TEXT_FAINT)
+                .small(),
+            );
+        });
+    }
+
+    fn wizard_show_load(&mut self, ui: &mut egui::Ui, wiz: &mut setup_wizard::SetupWizardState) {
+        ui.label(
+            egui::RichText::new("Load show")
+                .font(theme::title_large())
+                .color(theme::TEXT),
+        );
+        ui.label(
+            egui::RichText::new(
+                "Recent show files on this machine. Loading restores channels, patch, \
+                 telemetry map and actor library.",
+            )
+            .color(theme::TEXT_FAINT),
+        );
+        ui.add_space(22.0);
+
+        if wiz.recents.is_empty() {
+            ui.label(
+                egui::RichText::new("No recent shows on this machine yet.").color(theme::TEXT_DIM),
+            );
+        } else {
+            egui::Frame::new()
+                .stroke(egui::Stroke::new(1.0, theme::STROKE_CARD))
+                .corner_radius(theme::RADIUS_CARD)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    for (i, row) in wiz.recents.iter().enumerate() {
+                        let selected = wiz.load_pick == i;
+                        let resp = md3::list_item(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.vertical(|ui| {
+                                ui.label(egui::RichText::new(&row.name).color(theme::TEXT));
+                                ui.label(
+                                    egui::RichText::new(row.path.display().to_string())
+                                        .color(theme::TEXT_FAINT)
+                                        .small(),
+                                );
+                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{} ch · {}",
+                                            row.channel_count, row.when
+                                        ))
+                                        .color(theme::TEXT_DIM)
+                                        .small(),
+                                    );
+                                },
+                            );
+                        });
+                        let region = ui.interact(
+                            resp.response.rect,
+                            ui.id().with(("wizard-load-row", i)),
+                            egui::Sense::click(),
+                        );
+                        if selected {
+                            ui.painter().rect_stroke(
+                                region.rect,
+                                theme::RADIUS_CARD,
+                                egui::Stroke::new(1.0, theme::ACCENT),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        if region.clicked() {
+                            wiz.load_pick = i;
+                        }
+                    }
+                });
+        }
+
+        ui.add_space(18.0);
+        ui.horizontal(|ui| {
+            if md3::outlined_button(ui, "Browse…").clicked() {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("Open Show")
+                    .add_filter("mictrace show", &["mictrace"])
+                    .pick_file()
+                {
+                    let name = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("show")
+                        .to_string();
+                    if self.load_show_from_path(path) {
+                        wiz.loaded_show_name = Some(name);
+                        wizard_go(wiz, WizardScreen::Mode);
+                    }
+                }
+            }
+            ui.label(
+                egui::RichText::new(
+                    "A loaded show still asks for mode and connection — hardware differs per \
+                     machine.",
+                )
+                .color(theme::TEXT_FAINT)
+                .small(),
+            );
+        });
+        if let Some(err) = &self.show_file_error {
+            ui.colored_label(theme::DANGER, err);
+        }
+    }
+
+    fn wizard_show_mode(&mut self, ui: &mut egui::Ui, wiz: &mut setup_wizard::SetupWizardState) {
+        ui.label(
+            egui::RichText::new("Run this machine as")
+                .font(theme::title_large())
+                .color(theme::TEXT),
+        );
+        ui.label(
+            egui::RichText::new("One Server per show. Any number of Clients.")
+                .color(theme::TEXT_FAINT),
+        );
+        ui.add_space(24.0);
+        // `columns`, not a `horizontal` of `set_width` scopes: columns cap
+        // each child's *max* width too, which is what makes the body text
+        // wrap instead of one long line dragging its card past the
+        // window's right edge (set_width alone only raises the minimum).
+        ui.columns(2, |cols| {
+            self.wizard_mode_card(
+                &mut cols[0],
+                wiz,
+                WizardMode::Server,
+                "Server",
+                "Owns the audio hardware and receiver telemetry. Runs the channel grid, \
+                 replay ring and fault detection. Booth machine, alongside the A1.",
+                &[
+                    "Input + output devices, patch editor",
+                    "Receiver scan & channel mapping",
+                    "Actor library, show file",
+                ],
+            );
+            self.wizard_mode_card(
+                &mut cols[1],
+                wiz,
+                WizardMode::Client,
+                "Client",
+                "Mirrors the server's grid over the network and monitors solo audio \
+                 locally. For an A2 supervising and triaging mics during the run.",
+                &[
+                    "Discover or pair with a server",
+                    "Local output device",
+                    "No hardware ownership",
+                ],
+            );
+        });
+    }
+
+    fn wizard_mode_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        wiz: &mut setup_wizard::SetupWizardState,
+        mode: WizardMode,
+        title: &str,
+        body: &str,
+        bullets: &[&str],
+    ) {
+        let selected = wiz.mode == Some(mode);
+        let frame = egui::Frame::new()
+            .fill(if selected {
+                theme::BG_CARD_HOVER
+            } else {
+                theme::BG_CARD
+            })
+            .stroke(egui::Stroke::new(
+                1.0,
+                if selected {
+                    theme::ACCENT
+                } else {
+                    theme::STROKE_CARD
+                },
+            ))
+            .corner_radius(theme::RADIUS_CARD)
+            .inner_margin(egui::Margin::same(20));
+        let resp = frame.show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let dot_color = if selected {
+                    theme::ACCENT
+                } else {
+                    theme::STROKE_CARD
+                };
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+                ui.painter().circle_filled(rect.center(), 6.0, dot_color);
+                ui.label(
+                    egui::RichText::new(title)
+                        .font(theme::title_medium())
+                        .color(theme::TEXT),
+                );
+            });
+            ui.add_space(12.0);
+            ui.label(egui::RichText::new(body).color(theme::TEXT_DIM).small());
+            ui.add_space(14.0);
+            for bullet in bullets {
+                ui.label(
+                    egui::RichText::new(format!("· {bullet}"))
+                        .color(theme::TEXT_FAINT)
+                        .small(),
+                );
+            }
+        });
+        let region = ui.interact(
+            resp.response.rect,
+            ui.id().with(("wizard-mode-card", title)),
+            egui::Sense::click(),
+        );
+        if region.clicked() {
+            wiz.mode = Some(mode);
+        }
+    }
+
+    // --- Server flow -----------------------------------------------------
+
+    /// Server Connection step: bind interfaces (the real `ListenSettings`
+    /// editor, `network_settings::show_listen_settings`) and port, plus a
+    /// short informational Pairing card — the mock's static/regeneratable
+    /// pairing code and "require approval" toggle don't exist in the real
+    /// protocol (spec/03 §3.1 generates a fresh six-digit code per unknown
+    /// client, surfaced via Settings→Network's pending list), so this just
+    /// says so rather than pretending to configure it.
+    fn wizard_show_server_connection(
+        &mut self,
+        ui: &mut egui::Ui,
+        _wiz: &mut setup_wizard::SetupWizardState,
+    ) {
+        ui.label(
+            egui::RichText::new("Connection — Server")
+                .font(theme::title_large())
+                .color(theme::TEXT),
+        );
+        ui.label(egui::RichText::new("Where clients reach this machine.").color(theme::TEXT_FAINT));
+        ui.add_space(16.0);
+
+        md3::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            md3::section_heading(ui, "Bind interfaces");
+            ui.add_space(6.0);
+            let interfaces = mictrace_server::net::interfaces::enumerate_interfaces();
+            let audio_running = self.audio.is_some();
+            let mut listen = self
+                .network_listen
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            network_settings::show_listen_settings(ui, &mut listen, &interfaces, audio_running);
+            drop(listen);
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label("Port");
+                ui.add(egui::DragValue::new(&mut self.network_port).range(1..=65535));
+            });
+            ui.small("`--port` at launch still overrides this.");
+        });
+
+        ui.add_space(16.0);
+        md3::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            md3::section_heading(ui, "Pairing");
+            ui.add_space(4.0);
+            ui.small(
+                "First-time clients trigger a six-digit code prompt on this machine. Approve \
+                 or cancel it any time from Settings → Network.",
+            );
+        });
+    }
+
+    /// The Server I/O step's Devices card — the real Settings→Audio panel
+    /// (`settings::show`), whose Apply resizes the grid the same way it
+    /// does there.
+    fn wizard_io_devices_card(&mut self, ui: &mut egui::Ui) {
+        md3::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            // No card heading of our own — `settings::show` paints its own
+            // "Devices" section heading on its first row.
+            let audio_running = self.audio.is_some();
+            let devices = self.devices.clone();
+            let mut audio_settings = self
+                .audio_settings
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let apply = settings::show(ui, &devices, &mut audio_settings, audio_running);
+            drop(audio_settings);
+            if let Some(count) = apply {
+                self.apply_channel_resize(count);
+            }
+        });
+    }
+
+    /// The Server I/O step's Receiver-telemetry card — the real
+    /// Settings→Telemetry Scan sub-panel (`telemetry_scan::show`), with the
+    /// same per-frame `ScanPanel::poll` the Settings viewport gives it (a
+    /// started scan's results land via `poll`, never via `show`) and a
+    /// periodic repaint while a scan runs so those results appear without
+    /// waiting for the next input event.
+    fn wizard_io_telemetry_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        wiz: &mut setup_wizard::SetupWizardState,
+    ) {
+        md3::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            md3::section_heading(ui, "Receiver telemetry");
+            let configured = self
+                .telemetry_sources
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            let bindings = self
+                .bindings
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            let channel_ids: Vec<u16> = self
+                .channels
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .map(|c| c.id)
+                .collect();
+            wiz.scan_panel.poll(&configured);
+            if wiz.scan_panel.is_scanning() {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(200));
+            }
+            let actions = telemetry_scan::show(
+                ui,
+                &mut wiz.scan_panel,
+                &configured,
+                &channel_ids,
+                &bindings,
+            );
+            for action in actions {
+                self.apply_telemetry_action(action);
+            }
+        });
+    }
+
+    /// Server I/O & telemetry step: devices (`settings::show`'s Apply
+    /// resizes the grid the same way Settings→Audio does), receiver scan
+    /// (`telemetry_scan::show`), and the patch editor (`patch_editor::show`,
+    /// paints its own Input/Output tabs).
+    fn wizard_show_server_io(
+        &mut self,
+        ui: &mut egui::Ui,
+        wiz: &mut setup_wizard::SetupWizardState,
+    ) {
+        ui.label(
+            egui::RichText::new("I/O & telemetry")
+                .font(theme::title_large())
+                .color(theme::TEXT),
+        );
+        ui.label(
+            egui::RichText::new("Audio devices, patch, and receiver mapping.")
+                .color(theme::TEXT_FAINT),
+        );
+        ui.add_space(16.0);
+
+        // Side by side only when there's genuinely room for two of the
+        // embedded Settings panels (the design mock's 1100px layout);
+        // stacked below that — the app's initial window is 640px wide, and
+        // a half-column of that is unusable for either panel. `columns`
+        // rather than `set_width` scopes for the same wrap-vs-overflow
+        // reason as `wizard_show_mode`.
+        if ui.available_width() >= 900.0 {
+            ui.columns(2, |cols| {
+                self.wizard_io_devices_card(&mut cols[0]);
+                self.wizard_io_telemetry_card(&mut cols[1], wiz);
+            });
+        } else {
+            self.wizard_io_devices_card(ui);
+            ui.add_space(16.0);
+            self.wizard_io_telemetry_card(ui, wiz);
+        }
+
+        ui.add_space(16.0);
+        md3::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let device_input_count = self.audio.as_ref().map_or_else(
+                || {
+                    self.channels
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .len() as u16
+                },
+                |a| a.capture.input_rings().len() as u16,
+            );
+            let device_output_count = self
+                .audio
+                .as_ref()
+                .map(|a| a.capture.routing().len() as u16)
+                .unwrap_or(0);
+            let mut patch = self.patch.lock().unwrap_or_else(|p| p.into_inner());
+            let mut output_patch = self.output_patch.lock().unwrap_or_else(|p| p.into_inner());
+            let mut channels = self.channels.lock().unwrap_or_else(|p| p.into_inner());
+            let patch_before = patch.clone();
+            let output_before = output_patch.clone();
+            let renames = patch_editor::show(
+                ui,
+                &mut wiz.patch_tab,
+                &mut patch,
+                &mut output_patch,
+                &mut channels,
+                device_input_count,
+                device_output_count,
+            );
+            let patch_changed = *patch != patch_before;
+            // On the first-run path audio isn't running yet and nothing
+            // here matters beyond the mutated `Patch`/`OutputPatch` state
+            // itself — but the wizard can be reopened mid-show (Window →
+            // Setup wizard…), and then an edit in this embed must reach
+            // the live callback's routing table and connected clients the
+            // same way the Patch Editor window's identical edit would.
+            if *output_patch != output_before {
+                if let Some(audio) = &self.audio {
+                    audio.capture.routing().apply(&output_patch);
+                }
+            }
+            drop(patch);
+            drop(output_patch);
+            drop(channels);
+            if patch_changed {
+                // Flag set and drained in the same frame: the pump run
+                // that normally drains it doesn't happen while the wizard
+                // has taken over the frame (`render_root`'s early return),
+                // so waiting on it would postpone the broadcast until the
+                // wizard closed.
+                *self
+                    .pending_patch_broadcast
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = true;
+                self.apply_pending_patch_broadcast();
+            }
+            for (channel, name) in renames {
+                self.dispatch_command(
+                    CommandOrigin::Server,
+                    mictrace_proto::Command::EditChannel {
+                        channel,
+                        patch: mictrace_proto::ChannelPatch::new(Some(name)),
+                    },
+                );
+            }
+        });
+    }
+
+    /// Actor library step: the real Actor Library panel
+    /// (`actor_library_view::show`), sharing `self.actor_library_draft`
+    /// with the real Actor Library window (so leaving the wizard open and
+    /// editing via the menu, or vice versa, never diverges). Deliberately
+    /// does **not** commit the draft — see
+    /// [`wizard_commit_save`](Self::wizard_commit_save)'s doc comment on
+    /// why headshot copies have to wait for the Save step.
+    fn wizard_show_actors(&mut self, ui: &mut egui::Ui, _wiz: &mut setup_wizard::SetupWizardState) {
+        ui.label(
+            egui::RichText::new("Actor library")
+                .font(theme::title_large())
+                .color(theme::TEXT),
+        );
+        ui.label(
+            egui::RichText::new(
+                "Optional now. Cast can be added or edited any time from the grid — this step \
+                 just gets a list in place before the first cue-to-cue.",
+            )
+            .color(theme::TEXT_FAINT),
+        );
+        ui.add_space(16.0);
+
+        let dirty = self
+            .actor_library_draft
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_dirty();
+        if !dirty {
+            self.rebuild_actor_library_draft();
+        }
+
+        let choices = {
+            let channels = self.channels.lock().unwrap_or_else(|p| p.into_inner());
+            actor_library_view::channel_choices(&channels)
+        };
+        let project_dir = self
+            .current_show_path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(|p| p.to_path_buf());
+        let mut draft = self
+            .actor_library_draft
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut appearance = self
+            .appearance_settings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut photos = self
+            .actor_library_photos
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let actions = actor_library_view::show(
+            ui,
+            &mut draft,
+            &choices,
+            &mut appearance.card_label,
+            |ui, actor| {
+                paint_actor_thumbnail(ui, &mut photos, project_dir.as_deref(), actor);
+            },
+        );
+        drop(draft);
+        drop(appearance);
+        drop(photos);
+        for action in actions {
+            match action {
+                actor_library_view::ActorAction::PickPhoto(index) => self.pick_actor_photo(index),
+                actor_library_view::ActorAction::Revert => self.rebuild_actor_library_draft(),
+                // Deliberately inert here — see this method's doc comment.
+                // The panel's own "● unsaved" marker stays accurate either
+                // way, since nothing here clears `dirty`.
+                actor_library_view::ActorAction::Save => {}
+            }
+        }
+    }
+
+    fn wizard_show_save(&mut self, ui: &mut egui::Ui, wiz: &mut setup_wizard::SetupWizardState) {
+        ui.label(
+            egui::RichText::new("Save show")
+                .font(theme::title_large())
+                .color(theme::TEXT),
+        );
+        ui.label(
+            egui::RichText::new(
+                "Everything above — patch, telemetry map, cast — is written to one file.",
+            )
+            .color(theme::TEXT_FAINT),
+        );
+        ui.add_space(16.0);
+
+        md3::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::Grid::new("wizard-save-fields")
+                .num_columns(2)
+                .show(ui, |ui| {
+                    ui.label("File name");
+                    ui.horizontal(|ui| {
+                        ui.text_edit_singleline(&mut wiz.file_name);
+                        ui.label(egui::RichText::new(".mictrace").color(theme::TEXT_FAINT));
+                    });
+                    ui.end_row();
+
+                    ui.label("Folder");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut wiz.folder).desired_width(280.0));
+                        if md3::outlined_button(ui, "Browse…").clicked() {
+                            if let Some(folder) = rfd::FileDialog::new()
+                                .set_title("Choose a folder")
+                                .pick_folder()
+                            {
+                                wiz.folder = folder.display().to_string();
+                            }
+                        }
+                    });
+                    ui.end_row();
+                });
+        });
+
+        ui.add_space(12.0);
+        md3::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                egui::RichText::new("WRITTEN TO FILE")
+                    .color(theme::TEXT_FAINT)
+                    .small(),
+            );
+            ui.add_space(6.0);
+            for line in [
+                "Input / output patch",
+                "Receiver → channel map",
+                "Actor library + headshots",
+                "Alert thresholds & sounds",
+                "Audio device selection & buffer",
+                "Network listen interfaces & appearance",
+            ] {
+                ui.label(
+                    egui::RichText::new(format!("· {line}"))
+                        .color(theme::TEXT_DIM)
+                        .small(),
+                );
+            }
+        });
+
+        if let Some(err) = &wiz.save_error {
+            ui.add_space(8.0);
+            ui.colored_label(theme::DANGER, err);
+        }
+    }
+
+    // --- Client flow -------------------------------------------------------
+
+    /// Client Connection step: live mDNS browse (owned directly on `wiz`,
+    /// polled from this ordinary `&mut self` context — never from inside a
+    /// deferred-viewport closure, `connect_window::MdnsBrowser`'s own doc
+    /// comment) plus manual `host:port` entry. Does **not** connect yet —
+    /// only stores the target text; the actual connect attempt is the
+    /// Ready screen's Launch action.
+    fn wizard_show_client_connection(
+        &mut self,
+        ui: &mut egui::Ui,
+        wiz: &mut setup_wizard::SetupWizardState,
+    ) {
+        ui.label(
+            egui::RichText::new("Connection — Client")
+                .font(theme::title_large())
+                .color(theme::TEXT),
+        );
+        ui.label(
+            egui::RichText::new("Find the booth server, or type its address.")
+                .color(theme::TEXT_FAINT),
+        );
+        ui.add_space(16.0);
+
+        if wiz.mdns_browser.is_none() {
+            match connect_window::MdnsBrowser::start() {
+                Ok(browser) => wiz.mdns_browser = Some(browser),
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "wizard: failed to start mDNS browser; manual host:port entry still works"
+                    );
+                }
+            }
+        }
+        if let Some(browser) = wiz.mdns_browser.as_mut() {
+            browser.poll();
+        }
+        // A browse row can arrive on its own timer, independent of any
+        // input in this step — same "keep a passive-monitoring screen
+        // live" rationale as the real Connect window's identical call.
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(500));
+
+        md3::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            md3::section_heading(ui, "Servers on this network");
+            let rows = wiz
+                .mdns_browser
+                .as_ref()
+                .map(|b| b.rows())
+                .unwrap_or_default();
+            if rows.is_empty() {
+                ui.small("No servers found yet — enter a host below if this network blocks mDNS.");
+            } else {
+                for row in &rows {
+                    let label = match row.addr {
+                        Some(addr) => format!("{} — {addr}", row.name),
+                        None => format!("{} (no address)", row.name),
+                    };
+                    let text = if connect_window::row_has_version_mismatch(row) {
+                        egui::RichText::new(format!("{label}  ⚠ version mismatch"))
+                            .color(theme::WARN)
+                    } else {
+                        egui::RichText::new(label).color(theme::TEXT)
+                    };
+                    if ui.selectable_label(false, text).clicked() {
+                        if let Some(addr) = row.addr {
+                            wiz.manual_host = addr.to_string();
+                        }
+                    }
+                }
+            }
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.label("Manual host:port");
+                ui.add(egui::TextEdit::singleline(&mut wiz.manual_host).desired_width(220.0));
+            });
+            ui.small(
+                "First-time connections show a six-digit code prompt to confirm on the booth.",
+            );
+            if let Some(err) = &wiz.connect_error {
+                ui.colored_label(theme::DANGER, err);
+            }
+        });
+    }
+
+    /// Client Output step: an output-device picker only — codec/buffer/
+    /// monitor-level/solo-routing aren't configurable (client output is a
+    /// fixed pipeline, `mictrace-server/src/client_output.rs`).
+    fn wizard_show_client_output(
+        &mut self,
+        ui: &mut egui::Ui,
+        _wiz: &mut setup_wizard::SetupWizardState,
+    ) {
+        ui.label(
+            egui::RichText::new("Output")
+                .font(theme::title_large())
+                .color(theme::TEXT),
+        );
+        ui.label(
+            egui::RichText::new("Local monitoring only. Nothing here changes the booth's output.")
+                .color(theme::TEXT_FAINT),
+        );
+        ui.add_space(16.0);
+
+        md3::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            md3::section_heading(ui, "Device");
+            ui.add_space(6.0);
+            let outputs: Vec<&DeviceInfo> = self
+                .devices
+                .iter()
+                .filter(|d| d.kind == DeviceKind::Output)
+                .collect();
+            let mut audio_settings = self
+                .audio_settings
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            md3::select(
+                "wizard-client-output-device",
+                settings::device_label(audio_settings.output_device.as_deref()),
+            )
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(audio_settings.output_device.is_none(), "System default")
+                    .clicked()
+                {
+                    audio_settings.output_device = None;
+                }
+                for d in &outputs {
+                    let selected = audio_settings.output_device.as_deref() == Some(d.name.as_str());
+                    if ui
+                        .selectable_label(selected, settings::device_option_label(d))
+                        .clicked()
+                    {
+                        audio_settings.output_device = Some(d.name.clone());
+                    }
+                }
+            });
+            drop(audio_settings);
+            ui.add_space(6.0);
+            ui.small("Solo audio streams as Opus, encoded at the server's sample rate.");
+        });
+    }
+
+    // --- Finish ------------------------------------------------------------
+
+    fn wizard_show_ready(
+        &mut self,
+        ui: &mut egui::Ui,
+        wiz: &mut setup_wizard::SetupWizardState,
+    ) -> WizardExit {
+        let mut exit = WizardExit::Continue;
+        let is_client = wiz.mode == Some(WizardMode::Client);
+
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::hover());
+            ui.painter()
+                .circle_stroke(rect.center(), 15.0, egui::Stroke::new(2.0, theme::OK));
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "✓",
+                theme::mono(16.0),
+                theme::OK,
+            );
+            ui.vertical(|ui| {
+                ui.label(
+                    egui::RichText::new(if is_client {
+                        "Client ready"
+                    } else {
+                        "Server ready"
+                    })
+                    .font(theme::title_large())
+                    .color(theme::TEXT),
+                );
+                ui.label(
+                    egui::RichText::new(if is_client {
+                        "Connecting opens the mirrored grid. Solo audio streams to your local \
+                         output."
+                    } else {
+                        "Opening the grid starts the audio engine and the replay ring."
+                    })
+                    .color(theme::TEXT_FAINT)
+                    .small(),
+                );
+            });
+        });
+        ui.add_space(16.0);
+
+        let rows = if is_client {
+            self.wizard_client_summary(wiz).rows()
+        } else {
+            self.wizard_server_summary(wiz).rows()
+        };
+        let mut edit_target = None;
+        md3::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            for row in &rows {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(row.key)
+                            .color(theme::TEXT_FAINT)
+                            .small(),
+                    );
+                    // Right-to-left first so the edit link claims its spot
+                    // at the row's right edge before the value — which
+                    // then truncates into whatever is left, instead of a
+                    // long value ("not scanned — …") shoving the link off
+                    // the edge at narrow window widths.
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.link("edit").clicked() {
+                            edit_target = Some(row.edit_target);
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&row.value).color(theme::TEXT),
+                                )
+                                .truncate(),
+                            );
+                        });
+                    });
+                });
+                ui.separator();
+            }
+        });
+        if let Some(target) = edit_target {
+            wizard_go(wiz, target);
+        }
+
+        ui.add_space(16.0);
+        ui.horizontal(|ui| {
+            let launch_label = if is_client {
+                "Connect & open grid"
+            } else {
+                "Open channel grid"
+            };
+            if md3::filled_button(ui, launch_label).clicked() {
+                exit = self.wizard_launch(wiz);
+            }
+            if md3::outlined_button(ui, "Run setup again").clicked() {
+                exit = WizardExit::Restart;
+            }
+            ui.label(
+                egui::RichText::new("Setup can be reopened from the Window menu at any time.")
+                    .color(theme::TEXT_FAINT)
+                    .small(),
+            );
+        });
+
+        exit
+    }
+
+    fn wizard_server_summary(
+        &mut self,
+        wiz: &setup_wizard::SetupWizardState,
+    ) -> setup_wizard::ServerSummary {
+        let listen = self
+            .network_listen
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let bind = if listen.all_interfaces {
+            format!("All interfaces · :{}", self.network_port)
+        } else if listen.selected.is_empty() {
+            format!("No interfaces selected · :{}", self.network_port)
+        } else {
+            format!(
+                "{} · :{}",
+                listen
+                    .selected
+                    .iter()
+                    .map(|a| a.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                self.network_port
+            )
+        };
+        drop(listen);
+
+        let audio_settings = self
+            .audio_settings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let devices = format!(
+            "{} · {}",
+            settings::device_label(audio_settings.input_device.as_deref()),
+            audio_settings
+                .buffer_frames
+                .map(|f| format!("{f} buffer"))
+                .unwrap_or_else(|| "auto buffer".to_string()),
+        );
+        drop(audio_settings);
+
+        let receiver_count = self
+            .telemetry_sources
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len();
+        let telemetry = if receiver_count > 0 {
+            format!("{receiver_count} receiver(s) mapped")
+        } else {
+            "not scanned — grid will show no RF".to_string()
+        };
+
+        let cast_count = self
+            .actor_library_draft
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .actors
+            .iter()
+            .filter(|a| !a.is_blank())
+            .count();
+        let cast = if cast_count > 0 {
+            format!("{cast_count} actor(s)")
+        } else {
+            "skipped — add from the grid".to_string()
+        };
+
+        let show_file = self
+            .current_show_path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .or_else(|| {
+                wiz.loaded_show_name
+                    .clone()
+                    .map(|name| format!("{name}.mictrace"))
+            })
+            .unwrap_or_else(|| format!("{}.mictrace", wiz.file_name));
+
+        setup_wizard::ServerSummary {
+            bind,
+            devices,
+            telemetry,
+            cast,
+            show_file,
+        }
+    }
+
+    fn wizard_client_summary(
+        &mut self,
+        wiz: &setup_wizard::SetupWizardState,
+    ) -> setup_wizard::ClientSummary {
+        let server = if wiz.manual_host.trim().is_empty() {
+            "not selected".to_string()
+        } else {
+            wiz.manual_host.clone()
+        };
+        let audio_settings = self
+            .audio_settings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let output = settings::device_label(audio_settings.output_device.as_deref());
+        drop(audio_settings);
+        setup_wizard::ClientSummary { server, output }
+    }
+
+    /// The Finish screen's Launch button. Server: saves first if somehow
+    /// still unsaved, then starts audio the same way the toolbar's "Start
+    /// audio" does (`start_audio`/`poll_audio_start` — the latter already
+    /// runs every frame from the normal `update()` pump once the wizard
+    /// closes, so this doesn't need to poll it itself, per this module's
+    /// own doc comment on "just close the wizard and let the normal UI
+    /// show status"). Client: resolves/connects via the same path manual
+    /// Connect-window entry uses, and opens the Connect window so
+    /// pairing/status stays visible. Either way, if a session/connection is
+    /// already live (the wizard was reopened mid-show), Launch just closes.
+    fn wizard_launch(&mut self, wiz: &mut setup_wizard::SetupWizardState) -> WizardExit {
+        match wiz.mode {
+            Some(WizardMode::Client) => {
+                if self.client_mode_active() {
+                    return WizardExit::Close;
+                }
+                self.start_client_connect_from_manual_text(&wiz.manual_host);
+                self.show_connect_window = true;
+            }
+            _ => {
+                if self.audio.is_some() {
+                    return WizardExit::Close;
+                }
+                if self.current_show_path.is_none() {
+                    self.wizard_commit_save(wiz);
+                    if self.current_show_path.is_none() {
+                        // The save failed — `wiz.save_error`/
+                        // `self.show_file_error` already carry why; stay on
+                        // the Ready screen rather than starting audio with
+                        // nowhere to persist to.
+                        return WizardExit::Continue;
+                    }
+                }
+                self.start_audio();
+            }
+        }
+        WizardExit::Close
     }
 
     /// Snapshots current channel names/patch (spec/04 §4.1) plus the
@@ -3330,6 +4786,7 @@ impl MictraceApp {
         match show.save(path) {
             Ok(()) => {
                 show_file::remember_last_show_path(path);
+                show_file::remember_recent_show_path(path);
                 self.current_show_path = Some(path.to_path_buf());
                 self.show_file_error = None;
             }
@@ -3428,14 +4885,33 @@ impl MictraceApp {
             .add_filter("mictrace show", &["mictrace"])
             .pick_file()
         {
-            match ShowFile::load(&path) {
-                Ok(show) => {
-                    self.apply_show_file(show);
-                    show_file::remember_last_show_path(&path);
-                    self.current_show_path = Some(path);
-                    self.show_file_error = None;
-                }
-                Err(e) => self.show_file_error = Some(format!("Failed to open show: {e}")),
+            self.load_show_from_path(path);
+        }
+    }
+
+    /// Loads a show file at `path` into live app state — the reusable half
+    /// of [`open_show`](Self::open_show)'s post-pick logic, factored out so
+    /// the first-run setup wizard's Load screen (spec/05 §5.13, TODO
+    /// X.48) can share it exactly rather than re-deriving the same
+    /// `ShowFile::load`/`apply_show_file`/`remember_*_show_path` sequence
+    /// for its Browse… button and its recents list. Returns whether the
+    /// load succeeded, which the wizard needs (to decide whether to
+    /// advance past the Load screen) and `open_show` doesn't (it always
+    /// just falls through either way, `self.show_file_error` carrying the
+    /// failure same as before this was split out).
+    fn load_show_from_path(&mut self, path: PathBuf) -> bool {
+        match ShowFile::load(&path) {
+            Ok(show) => {
+                self.apply_show_file(show);
+                show_file::remember_last_show_path(&path);
+                show_file::remember_recent_show_path(&path);
+                self.current_show_path = Some(path);
+                self.show_file_error = None;
+                true
+            }
+            Err(e) => {
+                self.show_file_error = Some(format!("Failed to open show: {e}"));
+                false
             }
         }
     }
@@ -7726,6 +9202,15 @@ impl MictraceApp {
         else {
             return;
         };
+        self.apply_channel_resize(count);
+    }
+
+    /// The actual resize (the queue-drain half above, and the first-run
+    /// setup wizard's Server I/O step — spec/05 §5.13, TODO X.48 — both
+    /// call this; the wizard runs in ordinary `&mut self` context and has
+    /// no reason to round-trip through `pending_channel_resize` the way a
+    /// deferred viewport's closure must).
+    fn apply_channel_resize(&mut self, count: u16) {
         let count = count.clamp(1, MAX_CHANNEL_COUNT);
         {
             let mut channels = self.channels.lock().unwrap_or_else(|p| p.into_inner());
@@ -7746,19 +9231,30 @@ impl MictraceApp {
                 .unwrap_or_else(|p| p.into_inner()),
         );
         for action in actions {
-            let command = match action {
-                TelemetryAction::UpsertSource(entry) => {
-                    mictrace_proto::Command::UpsertTelemetrySource(entry)
-                }
-                TelemetryAction::RemoveSource(source_id) => {
-                    mictrace_proto::Command::RemoveTelemetrySource { source_id }
-                }
-                TelemetryAction::SetBinding { channel, binding } => {
-                    mictrace_proto::Command::SetReceiverBinding { channel, binding }
-                }
-            };
-            self.dispatch_command(CommandOrigin::Server, command);
+            self.apply_telemetry_action(action);
         }
+    }
+
+    /// One `TelemetryAction` turned into its `Command` and dispatched — the
+    /// queue-drain half above, and the first-run setup wizard's Server I/O
+    /// step (spec/05 §5.13, TODO X.48), both call this directly: the
+    /// wizard runs in ordinary `&mut self` context (not a deferred-viewport
+    /// closure), so it applies each `telemetry_scan::show` result the
+    /// instant it's returned rather than queueing through
+    /// `pending_telemetry_actions` and waiting a frame.
+    fn apply_telemetry_action(&mut self, action: TelemetryAction) {
+        let command = match action {
+            TelemetryAction::UpsertSource(entry) => {
+                mictrace_proto::Command::UpsertTelemetrySource(entry)
+            }
+            TelemetryAction::RemoveSource(source_id) => {
+                mictrace_proto::Command::RemoveTelemetrySource { source_id }
+            }
+            TelemetryAction::SetBinding { channel, binding } => {
+                mictrace_proto::Command::SetReceiverBinding { channel, binding }
+            }
+        };
+        self.dispatch_command(CommandOrigin::Server, command);
     }
 
     /// Drains the Connect window's queued Connect/SubmitPairingCode/
@@ -10320,6 +11816,45 @@ impl MictraceApp {
     /// be constructed outside `eframe`.
     fn render_root(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+
+        // First-run setup wizard (spec/05 §5.13, TODO X.48): a full-window
+        // takeover, so when it's active this is the *entire* frame — no
+        // menu bar, toolbar, grid, or any of the deferred-viewport blocks
+        // below get a chance to run. Kept to a single, obvious early
+        // return right at the top of this function rather than threading
+        // an `if !wizard_active` guard through everything below it.
+        //
+        // That also means the per-frame pump run below (inbound client
+        // commands, alert evaluation, network state publishing, …) pauses
+        // for as long as the wizard is up. On the first-run path there is
+        // nothing live to pump; on the reopened-mid-show path (Window →
+        // Setup wizard…) the session's own threads (capture, engine, QUIC)
+        // keep running and everything UI-applied simply resumes on the
+        // first frame after the wizard closes — a documented spec/05 §5.13
+        // trade-off, chosen over teaching the wizard which subset of the
+        // pumps is safe to run without the grid's own frame machinery.
+        // The two edits the wizard *can* make that a live session must see
+        // immediately (patch and output-routing changes in its embedded
+        // patch editor) apply/broadcast themselves inline instead of
+        // waiting on the paused pump — see `wizard_show_server_io`.
+        //
+        // macOS still drains (and discards) native-menu events while the
+        // wizard is up, rather than skipping `poll()` entirely: `muda`
+        // queues clicks on its own dispatch thread regardless of whether
+        // this function is reading them (`native_menu.rs`'s own doc
+        // comment), so a stray click on a now-invisible native menu item
+        // must not sit in that queue and fire the moment the wizard
+        // closes. There is nothing to *act on* here either way — the app
+        // menu's Quit never reaches `MenuAction` at all (`MenuAction`'s own
+        // doc comment), and every other item just opens a window the
+        // wizard is already covering.
+        if self.setup_wizard.is_some() {
+            #[cfg(target_os = "macos")]
+            while self.native_menu.as_ref().and_then(|m| m.poll()).is_some() {}
+            self.render_setup_wizard(ui);
+            return;
+        }
+
         // Show file (channel names/patch/settings, spec/04 §4.6) — pulled
         // forward from its later-milestone home for testing convenience
         // (TODO.md's cross-cutting entry). macOS gets a real native menu
@@ -10430,6 +11965,17 @@ impl MictraceApp {
                     {
                         ui.close();
                     }
+                    ui.separator();
+                    // Setup wizard… (spec/05 §5.13, TODO X.48): a plain
+                    // button, not a checkbox like Connect/Diagnostics above
+                    // — see `native_menu::MenuAction::SetupWizard`'s doc
+                    // comment for why "checked" has no clean meaning for a
+                    // full-window takeover with its own internal flow
+                    // state. Always (re)starts at Welcome.
+                    if ui.button("Setup wizard…").clicked() {
+                        self.open_setup_wizard();
+                        ui.close();
+                    }
                 });
                 ui.menu_button("Help", |ui| {
                     if ui.button("About mictrace").clicked() {
@@ -10507,6 +12053,9 @@ impl MictraceApp {
                 }
                 crate::native_menu::MenuAction::Diagnostics => {
                     self.show_diagnostics = !self.show_diagnostics;
+                }
+                crate::native_menu::MenuAction::SetupWizard => {
+                    self.open_setup_wizard();
                 }
             }
         }

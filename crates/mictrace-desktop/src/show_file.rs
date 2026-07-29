@@ -122,6 +122,99 @@ pub fn last_show_path() -> Option<PathBuf> {
     (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
 }
 
+/// Where the "recent shows" list lives — a sibling of
+/// [`last_show_pointer_path`], one path per line, most-recently-used first.
+/// Unlike the single last-show pointer (silently reopened at launch), this
+/// backs the first-run setup wizard's Load screen (spec/05 §5.13, TODO
+/// X.48): a technician setting up a *second* machine for the same show, or
+/// resuming after starting a fresh one by mistake, needs to pick from more
+/// than just "the one show that happened to be open last".
+///
+/// Same `cfg(test)` redirection convention as [`last_show_pointer_path`],
+/// for the identical reason: a test constructing an app must never read
+/// (or, worse, silently share and mutate) whatever real recents list
+/// happens to exist in the developer's or CI runner's home directory.
+#[cfg(test)]
+fn recent_shows_pointer_path() -> PathBuf {
+    std::env::temp_dir().join(format!(
+        "mictrace-test-{}-recent-show-paths",
+        std::process::id()
+    ))
+}
+
+#[cfg(not(test))]
+fn recent_shows_pointer_path() -> PathBuf {
+    std::env::home_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join(".mictrace")
+        .join("recent_show_paths")
+}
+
+/// How many recent shows the Load screen offers — enough to cover "the last
+/// few productions on this machine" without the list scrolling off a
+/// 760px-tall wizard screen.
+const MAX_RECENT_SHOWS: usize = 8;
+
+/// The pure MRU-insert-dedupe-cap logic, split from [`remember_recent_show_path`]
+/// so it's testable against an explicit `existing` list rather than the real
+/// (or even the `cfg(test)`-redirected) pointer file — `cargo test` runs
+/// tests in the same binary concurrently by default, and every test in this
+/// module would otherwise be reading/writing the identical fixed per-process
+/// path, exactly the flake `last_show_pointer_path`'s doc comment already
+/// warns a shared fixed path invites (this one just has more than one caller
+/// per process, unlike the last-show pointer, which no existing test
+/// round-trips).
+fn insert_recent(existing: &[PathBuf], path: &Path) -> Vec<PathBuf> {
+    let mut recents: Vec<PathBuf> = existing.iter().filter(|p| *p != path).cloned().collect();
+    recents.insert(0, path.to_path_buf());
+    recents.truncate(MAX_RECENT_SHOWS);
+    recents
+}
+
+fn recent_show_paths_at(pointer: &Path) -> Vec<PathBuf> {
+    let Ok(text) = fs::read_to_string(pointer) else {
+        return Vec::new();
+    };
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(PathBuf::from)
+        .take(MAX_RECENT_SHOWS)
+        .collect()
+}
+
+fn remember_recent_show_path_at(pointer: &Path, path: &Path) {
+    let recents = insert_recent(&recent_show_paths_at(pointer), path);
+    if let Some(dir) = pointer.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    let text = recents
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let _ = fs::write(pointer, text);
+}
+
+/// Records `path` as the most-recently-used show on this machine, called
+/// everywhere [`remember_last_show_path`] is (`app.rs`'s `write_show_to`/
+/// `load_show_from_path`) — best-effort, same "a failure here just means a
+/// worse Load-screen list, never a user-facing error" contract as the
+/// last-show pointer.
+pub fn remember_recent_show_path(path: &Path) {
+    remember_recent_show_path_at(&recent_shows_pointer_path(), path);
+}
+
+/// The recent-shows list, most-recently-used first, capped at
+/// [`MAX_RECENT_SHOWS`]. Does **not** filter out paths whose file no longer
+/// exists — the first-run wizard's Load screen does that itself once it has
+/// tried (and possibly failed) to read each one, since "gone" and "corrupt"
+/// want the same treatment there (skip the row) but this function has no
+/// business deciding that on the caller's behalf.
+pub fn recent_show_paths() -> Vec<PathBuf> {
+    recent_show_paths_at(&recent_shows_pointer_path())
+}
+
 // --- Show bundles ----------------------------------------------------------
 
 /// A saved show is a **folder**, not a loose file: saving as "Tuesday
@@ -340,6 +433,102 @@ mod tests {
     #[test]
     fn the_last_show_pointer_is_isolated_from_the_real_one_in_tests() {
         let pointer = last_show_pointer_path();
+        assert!(
+            pointer.starts_with(std::env::temp_dir()),
+            "test pointer escaped the temp dir: {}",
+            pointer.display()
+        );
+        if let Some(home) = std::env::home_dir() {
+            assert!(
+                !pointer.starts_with(home.join(".mictrace")),
+                "test pointer must never be the real one"
+            );
+        }
+    }
+
+    /// [`insert_recent`]'s core rule: a fresh path lands first.
+    #[test]
+    fn inserting_a_new_path_puts_it_first() {
+        let existing = vec![PathBuf::from("/shows/a.mictrace")];
+        let result = insert_recent(&existing, Path::new("/shows/b.mictrace"));
+        assert_eq!(
+            result,
+            vec![
+                PathBuf::from("/shows/b.mictrace"),
+                PathBuf::from("/shows/a.mictrace"),
+            ]
+        );
+    }
+
+    /// Re-opening a show already in the list moves it to the front instead
+    /// of appearing twice.
+    #[test]
+    fn inserting_an_existing_path_moves_it_to_front_without_duplicating() {
+        let existing = vec![
+            PathBuf::from("/shows/a.mictrace"),
+            PathBuf::from("/shows/b.mictrace"),
+        ];
+        let result = insert_recent(&existing, Path::new("/shows/b.mictrace"));
+        assert_eq!(
+            result,
+            vec![
+                PathBuf::from("/shows/b.mictrace"),
+                PathBuf::from("/shows/a.mictrace"),
+            ]
+        );
+    }
+
+    /// The list never grows past [`MAX_RECENT_SHOWS`] — the oldest entry
+    /// falls off the end.
+    #[test]
+    fn the_recent_list_caps_at_the_maximum() {
+        let existing: Vec<PathBuf> = (0..MAX_RECENT_SHOWS)
+            .map(|i| PathBuf::from(format!("/shows/{i}.mictrace")))
+            .collect();
+        let result = insert_recent(&existing, Path::new("/shows/new.mictrace"));
+        assert_eq!(result.len(), MAX_RECENT_SHOWS);
+        assert_eq!(result[0], PathBuf::from("/shows/new.mictrace"));
+        assert!(
+            !result.contains(&PathBuf::from(format!(
+                "/shows/{}.mictrace",
+                MAX_RECENT_SHOWS - 1
+            ))),
+            "the oldest entry must have fallen off the cap"
+        );
+    }
+
+    #[test]
+    fn recent_show_paths_is_empty_when_no_pointer_file_exists() {
+        let pointer = temp_path("recents-missing");
+        assert_eq!(recent_show_paths_at(&pointer), Vec::<PathBuf>::new());
+    }
+
+    /// Full round trip through the pointer file itself (not just the pure
+    /// `insert_recent` logic above), isolated to a per-test path so this
+    /// can safely run concurrently with every other test in this binary.
+    #[test]
+    fn remembering_paths_round_trips_through_the_pointer_file_mru_first() {
+        let pointer = temp_path("recents-round-trip");
+        remember_recent_show_path_at(&pointer, Path::new("/shows/one.mictrace"));
+        remember_recent_show_path_at(&pointer, Path::new("/shows/two.mictrace"));
+        remember_recent_show_path_at(&pointer, Path::new("/shows/one.mictrace"));
+
+        assert_eq!(
+            recent_show_paths_at(&pointer),
+            vec![
+                PathBuf::from("/shows/one.mictrace"),
+                PathBuf::from("/shows/two.mictrace"),
+            ]
+        );
+        let _ = fs::remove_file(&pointer);
+    }
+
+    /// The `cfg(test)` pointer must live in the temp dir, never the
+    /// developer's real `~/.mictrace/`, same reasoning as
+    /// [`the_last_show_pointer_is_isolated_from_the_real_one_in_tests`].
+    #[test]
+    fn the_recent_shows_pointer_is_isolated_from_the_real_one_in_tests() {
+        let pointer = recent_shows_pointer_path();
         assert!(
             pointer.starts_with(std::env::temp_dir()),
             "test pointer escaped the temp dir: {}",
