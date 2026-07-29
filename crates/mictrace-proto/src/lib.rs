@@ -55,7 +55,13 @@ pub use types::*;
 /// Current wire protocol version (spec/03 §3.3). Carried in
 /// [`Command::Hello`]; bump it whenever a wire-incompatible change lands,
 /// updating spec/03 in the same PR (TODO.md's Cross-cutting X.5).
-pub const PROTO_VER: u16 = 1;
+/// ## Version history
+/// - **1** — initial landing (M4).
+/// - **2** — [`TelemetryUpdate::antennas`] (TODO X.47). Postcard is not
+///   self-describing, so the added field shifts every subsequent element of
+///   [`Event::Telemetry`]'s `Vec`: a v1 peer decodes element 0 and then
+///   misparses the rest. Not forward-compatible, hence the bump.
+pub const PROTO_VER: u16 = 2;
 
 pub fn crate_name() -> &'static str {
     env!("CARGO_PKG_NAME")
@@ -70,8 +76,11 @@ mod tests {
         assert_eq!(crate_name(), "mictrace-proto");
     }
 
+    /// Pins the current version so a wire-shape change can't land without
+    /// someone deliberately editing this number — and reading the bump
+    /// checklist in `PROTO_VER`'s own doc comment on the way past.
     #[test]
-    fn proto_ver_is_one_at_initial_landing() {
-        assert_eq!(PROTO_VER, 1);
+    fn proto_ver_is_pinned() {
+        assert_eq!(PROTO_VER, 2, "bumped for TelemetryUpdate::antennas (X.47)");
     }
 }

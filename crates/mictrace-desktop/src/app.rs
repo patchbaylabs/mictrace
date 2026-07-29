@@ -11,7 +11,7 @@ use mictrace_core::alerts::{
     TelemetryReading,
 };
 use mictrace_core::diagnostics::LogRing;
-use mictrace_core::groups::{self, Group, GroupColor, GroupId, Snapshot, SnapshotId};
+use mictrace_core::groups::{self, Group, GroupId, Snapshot, SnapshotId};
 use mictrace_core::marked_events::{FeatureSlice, MarkedEvent};
 use mictrace_core::mic_inventory::{
     evaluate_maintenance_advisories, finalize_show_fingerprints, mic_swap_note_text, Date,
@@ -41,6 +41,7 @@ use crate::actor_library_view;
 use crate::actor_photo;
 use crate::alerts_panel::{self, AlertSoundSettings};
 use crate::card_photo::{self, AppearanceSettings, PhotoTextureCache};
+use crate::channel_card::{self, CardZoom};
 use crate::cli::CliOptions;
 use crate::connect_window;
 use crate::contribute_dialog;
@@ -48,6 +49,7 @@ use crate::deny_toast::DenyToast;
 use crate::groups_panel::{self, GroupAction, GroupsPanelState};
 use crate::keymap::{command_for_key, UiCommand};
 use crate::ltc_window::{build_ltc_readout, digit_segments, LtcReadoutState, SEGMENT_ENDPOINTS};
+use crate::md3;
 use crate::mic_asset_view::{self, MicLinkAction};
 use crate::mic_check_view::{self, MicCheckAction};
 use crate::network_settings::{self, ListenSettings};
@@ -58,15 +60,16 @@ use crate::show_file::{self, ShowFile};
 use crate::telemetry_history::{self, TelemetryHistory, TelemetrySample};
 use crate::telemetry_scan;
 use crate::telemetry_settings::{self, TelemetryAction, TelemetrySourceForm};
+use crate::theme;
 use crate::timeline_window::{
     fault_class_label, fault_class_options, feature_samples_from_pcm, TimelineDragState,
 };
 use crate::viewmodel::{
     apply_card_click, apply_solo_mode_click, build_channel_cards, build_network_channel_cards,
-    build_transport_strip, card_title, card_waveform_amplitudes, card_window, crosshair_at,
-    drag_select_range, export_range, fd_amplitudes, fd_score_fraction, marker_fraction,
-    resolve_double_click_revert, scrub_seek_sample, scrub_window_amplitudes,
-    timeline_points_from_network_windowed, ChannelCardVm, ListenState,
+    build_transport_strip, card_waveform_amplitudes, card_window, crosshair_at, drag_select_range,
+    export_range, fd_amplitudes, fd_score_fraction, marker_fraction, resolve_double_click_revert,
+    scrub_seek_sample, scrub_window_amplitudes, timeline_points_from_network_windowed,
+    ChannelCardVm,
 };
 
 /// A Timeline window's drag-select "Export selection" Save-As dialog result
@@ -83,65 +86,22 @@ const FALLBACK_CHANNEL_COUNT: u16 = 16;
 /// Spec ceiling (00-overview.md: "up to 128 channels").
 const MAX_CHANNEL_COUNT: u16 = 128;
 const TICK_BLOCK_MS: usize = 5;
-/// Fixed square footprint for each channel card in the grid (`show_card`) —
-/// a flex-wrap-style layout (`horizontal_wrapped`) rather than a fixed
-/// column count, so cards flow to as many per row as fit the panel width
-/// and overflow wraps to the next row instead of running off-screen.
-const CARD_SIZE: f32 = 160.0;
-const CARD_MARGIN: f32 = 8.0;
-const CARD_SPACING: f32 = 6.0;
 
-/// Content width/height for a card whose *outer* edge — border stroke
-/// included — has to land exactly on the [`CARD_SIZE`] square `show_card`/
-/// `show_network_card` pre-reserve with `allocate_ui`.
-///
-/// `egui::Frame` draws its stroke with [`egui::StrokeKind::Outside`], so the
-/// rect it occupies on screen is `content + 2 * (inner_margin + stroke
-/// width)`, not `content + 2 * inner_margin`. Budgeting only the margin left
-/// the frame 1 px per side larger than the square, so the card photo/initials
-/// overlay (painted into that square, `Self::paint_card_photo`) stopped just
-/// short of the border it's supposed to fill out to. Reads the width off the
-/// frame rather than assuming 1.0 because the alert-tint branch swaps in a
-/// 2 px stroke (spec/05 §5.2's "alert states tint the whole card") — a tinted
-/// card keeps the same footprint as an untinted one, it just gets 1 px less
-/// content on each side.
-fn card_content_size(frame: &egui::Frame) -> f32 {
-    CARD_SIZE - 2.0 * (CARD_MARGIN + frame.stroke.width)
+/// Which rings a channel card's history lanes read from — the entire
+/// remaining difference between the server-mode and client-mode grids
+/// (spec/05 §5.2's "client-mode card parity").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CardFeed {
+    /// The local engine's `LatestWaveforms`/`LatestTimeline`.
+    Local,
+    /// `ClientSession`'s network rings, fed by 03 §3.2's `WAVEFORM`
+    /// datagrams and `TimelineBatch`.
+    Network,
 }
 
-/// Painted height of the card's three bottom strips — the FD sparkline, the
-/// RF bars and the battery bar (spec/05 §5.2's "FD ▁▁▂▁▆▁", "RF A ▂▄▆...",
-/// "🔋 74%").
-const CARD_ROW_HEIGHT: f32 = 12.0;
+/// Space between cards in the grid's flex-wrap layout.
+const CARD_GAP: f32 = 8.0;
 
-/// Height each of those rows actually takes, which is what has to come out of
-/// the half-waveform's budget for the card to stay inside its [`CARD_SIZE`]
-/// square.
-///
-/// A row is an `ui.horizontal` holding a small-text label plus either a
-/// painted bar of [`CARD_ROW_HEIGHT`] or a text placeholder ("—", "74%"), and
-/// a horizontal row is never shorter than the tallest thing in it. The rows
-/// only ever *paint* — nothing on the card has been clickable since M3.16
-/// removed the per-card 🎧/Scrub buttons — so `show_card`/`show_network_card`
-/// drop egui's default 18 px `interact_size.y` floor to [`CARD_ROW_HEIGHT`]
-/// for the card's content (and keep every label in the rows at small text
-/// size) rather than letting a floor meant for hit targets set the height of
-/// three painted strips.
-///
-/// Budgeting the bar height alone, as this used to, under-counted every row by
-/// the 6 px that floor added, so the card's content overflowed the square by
-/// ~20 px: the grid still spaced cards by the square, but each card's border,
-/// group edge and solo ring were drawn around the taller content while the
-/// photo overlay only covered the square — the visible symptom being a card
-/// background that stopped above the bottom border, with the battery row
-/// hanging outside it.
-fn card_row_height(ui: &egui::Ui) -> f32 {
-    ui.spacing()
-        .interact_size
-        .y
-        .max(ui.text_style_height(&egui::TextStyle::Small))
-        .max(CARD_ROW_HEIGHT)
-}
 /// Diagnostics counters/tick-load refresh on their own fixed cadence,
 /// decoupled from how often the Diagnostics *window* actually repaints.
 /// egui repaints reactively on every input event a viewport receives (hover,
@@ -761,7 +721,7 @@ fn paint_actor_thumbnail(
             );
         }
         None => {
-            painter.rect_filled(rect, 4.0, egui::Color32::from_gray(48));
+            painter.rect_filled(rect, 4.0, theme::ACTOR_THUMB_PLACEHOLDER_BG);
             painter.text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
@@ -769,8 +729,8 @@ fn paint_actor_thumbnail(
                 // an actor, not a channel — so an unnamed row shows "?"
                 // rather than borrowing some other identity.
                 card_photo::initials_for(Some(actor.name.as_str()), "?"),
-                egui::FontId::proportional(24.0),
-                egui::Color32::from_gray(190),
+                theme::text(24.0),
+                theme::ACTOR_THUMB_PLACEHOLDER_TEXT,
             );
         }
     }
@@ -1152,6 +1112,184 @@ fn buffer_frames_label(frames: Option<u32>) -> String {
     }
 }
 
+/// The three-colour `[inactive, hovered, active]` array every solid
+/// semantic-fill toolbar toggle below wants: `base` at rest, lifted toward
+/// `label` on hover/press — the same technique `md3::filled_button` uses
+/// for [`theme::PRIMARY`]/[`theme::ON_PRIMARY`], generalised to whatever
+/// state colour a toolbar toggle is keyed on (`theme::DANGER`/`theme::OK`/
+/// `theme::ACCENT`). Kept local to `app.rs` since these toggles (X.39 stage
+/// 4) aren't one of `md3.rs`'s five button-emphasis variants — see
+/// `md3::variant_button`'s doc comment.
+fn filled_toggle_colors(base: egui::Color32, label: egui::Color32) -> [egui::Color32; 3] {
+    [
+        base,
+        theme::mix(base, label, theme::STATE_HOVER),
+        theme::mix(base, label, theme::STATE_PRESSED),
+    ]
+}
+
+/// Start/Stop audio (spec/05 §5.1's transport strip). Always shown in its
+/// "on" colour when it's shown at all — Stop is danger-red the moment
+/// audio is running, Start is OK-green the moment it isn't — so there is
+/// no separate active/inactive rendering to model, unlike `solo_button`/
+/// `mic_check_button` below. Goes through `md3::variant_button` (never
+/// `Button::fill()`) purely so the fill lifts toward the label on hover
+/// instead of staying one flat colour across every state — see
+/// `md3.rs`'s header comment on why a plain `.fill()` is a hover-feedback
+/// regression, separate from the footprint bug `.stroke()` causes.
+fn start_stop_button(ui: &mut egui::Ui, label: &str, base: egui::Color32) -> egui::Response {
+    md3::variant_button(
+        ui,
+        label,
+        filled_toggle_colors(base, theme::BG_APP),
+        None,
+        theme::BG_APP,
+    )
+}
+
+/// The toolbar's Solo-mode arm button (spec/05 §5.2). Three visual states:
+/// armed (solid `ACCENT` fill), selection-lives-on-but-unarmed (an
+/// `ACCENT` outline with no fill), and plain. The middle state used to be
+/// built with `Button::stroke()`, which is the exact bug X.38 and
+/// `md3.rs`'s module doc are about — an outline applied after egui has
+/// already computed the frame's margin from the *previous* state's stroke
+/// width, so the footprint became state-dependent. `md3::variant_button`'s
+/// scoped `Style` mutation keeps the outline's width constant across every
+/// state instead.
+///
+/// Extracted so `solo_button_footprint_does_not_move_on_hover` can measure
+/// the real widget — the same reason the toolbar's old Connect button (now
+/// a menu item, TODO X.46) used to be extracted too.
+fn solo_button(ui: &mut egui::Ui, armed: bool, solo_count: usize) -> egui::Response {
+    let label = if solo_count > 0 {
+        format!("Solo  {solo_count}")
+    } else {
+        "Solo".to_string()
+    };
+    if armed {
+        md3::variant_button(
+            ui,
+            label,
+            filled_toggle_colors(theme::ACCENT, theme::BG_APP),
+            None,
+            theme::BG_APP,
+        )
+    } else if solo_count > 0 {
+        // Not armed, but something *is* audible — the selection outlives
+        // the mode (spec/05 §5.2), so the button keeps saying so via an
+        // outline rather than competing with the armed state's solid fill.
+        md3::variant_button(
+            ui,
+            label,
+            [
+                egui::Color32::TRANSPARENT,
+                theme::mix(theme::SURFACE_CONTAINER, theme::ACCENT, theme::STATE_HOVER),
+                theme::mix(
+                    theme::SURFACE_CONTAINER,
+                    theme::ACCENT,
+                    theme::STATE_PRESSED,
+                ),
+            ],
+            Some((1.0, theme::ACCENT)),
+            theme::TEXT,
+        )
+    } else {
+        ui.button(label)
+    }
+}
+
+/// The toolbar's Mic Check mode toggle (spec/05 §5.6): solid OK-green while
+/// active, a plain button otherwise. Same `md3::variant_button` reasoning
+/// as `start_stop_button` — the active fill needs to lift on hover instead
+/// of staying flat, which `Button::fill()` can't do.
+fn mic_check_button(ui: &mut egui::Ui, active: bool) -> egui::Response {
+    if active {
+        md3::variant_button(
+            ui,
+            "Mic check",
+            filled_toggle_colors(theme::OK, theme::BG_APP),
+            None,
+            theme::BG_APP,
+        )
+    } else {
+        ui.button("Mic check")
+    }
+}
+
+/// The toolbar's Alerts button, carrying its badge count as fill (spec/05
+/// §5.8): solid danger-red once anything is unacknowledged, a dimmed label
+/// on the plain button otherwise. The inactive label stays an explicit
+/// `RichText` colour (`TEXT_DIM`, not the theme's overridden default
+/// `TEXT`) so a quiet Alerts button still reads as less urgent than an
+/// active one — that's a label-colour choice, not a `Button::fill()`/
+/// `::stroke()` override, so it carries none of the footprint/hover-feedback
+/// risk those do.
+fn alerts_button(ui: &mut egui::Ui, badge: usize) -> egui::Response {
+    let label = if badge > 0 {
+        format!("Alerts  {badge}")
+    } else {
+        "Alerts".to_string()
+    };
+    if badge > 0 {
+        md3::variant_button(
+            ui,
+            label,
+            filled_toggle_colors(theme::DANGER, theme::BG_APP),
+            None,
+            theme::BG_APP,
+        )
+    } else {
+        ui.add(egui::Button::new(
+            egui::RichText::new(label).color(theme::TEXT_DIM),
+        ))
+    }
+}
+
+/// The toolbar's ⚙ Settings button (TODO X.46) — replaces the old text
+/// "Settings" button now that Groups/Notebook/Actors/Patch/Connect/
+/// Diagnostics moved to the menu bar (Show/Window, `native_menu.rs`) and
+/// Settings is the one window-opener still worth a hand landing on mid-show
+/// (audio device swaps, alert threshold tweaks). U+2699 ⚙ is present in the
+/// vendored DejaVu Sans Mono (`theme::install_fonts` prepends it to both
+/// egui families, X.44) — no tofu, no font work.
+///
+/// Same active/inactive shape as `mic_check_button`: lifts to a lit fill
+/// while the Settings window is open, plain at rest — through
+/// `md3::variant_button_sized`, never `Button::stroke()` (`connect_button`'s
+/// old doc comment, now only living in git history, has the footprint-
+/// jitter mechanism this still avoids). Square 28px-tall footprint
+/// (`min_size(vec2(28.0, 0.0))`), matching the density −/+ steppers this
+/// button shares its toolbar row with, rather than MD3's 48×32 floor sized
+/// for a text label.
+///
+/// The lit fill is a neutral raised surface (`SURFACE_CONTAINER_HIGHEST`/
+/// `ON_SURFACE`), not one of the toolbar's semantic colours (`ACCENT`/`OK`/
+/// `DANGER`) — "Settings is open" carries no urgency of its own, and
+/// `ACCENT` specifically is reserved for "this channel is in my ears"
+/// (`theme::PRIMARY`'s doc comment on the X.45 split); reusing it here would
+/// blur that signal.
+fn settings_button(ui: &mut egui::Ui, open: bool) -> egui::Response {
+    let resp = if open {
+        md3::variant_button_sized(
+            ui,
+            "⚙",
+            filled_toggle_colors(theme::SURFACE_CONTAINER_HIGHEST, theme::ON_SURFACE),
+            None,
+            theme::ON_SURFACE,
+            egui::vec2(28.0, 0.0),
+        )
+    } else {
+        ui.add(egui::Button::new("⚙").min_size(egui::vec2(28.0, 0.0)))
+    };
+    // An icon-only button's AccessKit name would otherwise be the glyph
+    // itself — spec/05 §5.10 wants labels added as widgets land, not
+    // retrofitted.
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "Settings")
+    });
+    resp
+}
+
 /// Renders `history` (oldest → newest, values in `0.0..=1.0`) as a small
 /// filled sparkline — a coarse but immediate "is a backlog building and
 /// staying elevated" view that a bare cumulative xrun counter can't give
@@ -1178,7 +1316,7 @@ fn draw_occupancy_sparkline(ui: &mut egui::Ui, history: &[f32]) {
         .collect();
     painter.add(egui::Shape::line(
         points,
-        egui::Stroke::new(1.5, egui::Color32::from_rgb(90, 170, 250)),
+        egui::Stroke::new(1.5, theme::OCCUPANCY_SPARKLINE),
     ));
 }
 
@@ -1650,6 +1788,12 @@ struct WindowSizes {
     /// carries a headshot thumbnail beside a four-field form plus a channel
     /// picker.
     actor_library: egui::Vec2,
+    /// Groups window (spec/05 §5.1, TODO M5.9) — moved from a docked sidebar
+    /// panel to its own deferred viewport.
+    groups: egui::Vec2,
+    /// Notebook window (spec/05 §5.1/§5.7, TODO M5.11) — same move as
+    /// `groups`.
+    notebook: egui::Vec2,
 }
 
 impl Default for WindowSizes {
@@ -1661,12 +1805,18 @@ impl Default for WindowSizes {
             // starting point — the operator's own resize wins from then on.
             waveform: egui::vec2(680.0, 420.0),
             patch_editor: egui::vec2(420.0, 480.0),
-            settings: egui::vec2(460.0, 420.0),
+            // Section rail + one section body at its fixed width, plus the
+            // margins between them — i.e. the window's own `min_inner_size`
+            // (see the Settings viewport's builder). Opening at exactly the
+            // floor means nothing is ever scrolled sideways at rest.
+            settings: egui::vec2(settings::NAV_WIDTH + settings::CONTENT_WIDTH + 40.0, 560.0),
             diagnostics: egui::vec2(520.0, 460.0),
             big_ltc: egui::vec2(560.0, 220.0),
             connect: egui::vec2(520.0, 480.0),
             mic_history: egui::vec2(480.0, 460.0),
             actor_library: egui::vec2(620.0, 560.0),
+            groups: egui::vec2(360.0, 520.0),
+            notebook: egui::vec2(380.0, 520.0),
         }
     }
 }
@@ -1719,9 +1869,9 @@ pub struct MictraceApp {
     show_diagnostics: bool,
     show_about: bool,
     show_patch_editor: bool,
-    /// Actor Library window toggle (spec/05 §5.11, TODO X.31) — a deferred
-    /// viewport like the Patch Editor, opened from the toolbar's "Actors"
-    /// button, the native Window menu, or a card's "Edit actor…".
+    /// Actor Library window toggle (spec/05 §5.11, TODO X.31/X.46) — a
+    /// deferred viewport like the Patch Editor, opened from the menu bar's
+    /// Show menu, or a card's "Edit actor…".
     show_actor_library: bool,
     /// The Actor Library's edit buffer (`actor_library_view`'s doc comment
     /// on why casting gets an explicit Save rather than write-through).
@@ -1734,6 +1884,11 @@ pub struct MictraceApp {
     /// same reason every other window here gets `Arc<Mutex<..>>` handles.
     actor_library_photos: Arc<Mutex<card_photo::PhotoTextureCache>>,
     show_settings: bool,
+    /// Which section the Settings window's left rail has selected
+    /// (`settings::SettingsSection`). `Arc<Mutex<>>` for the same reason
+    /// `audio_settings` below is — the deferred viewport's closure owns the
+    /// click that changes it and can't call `&mut self`.
+    settings_section: Arc<Mutex<settings::SettingsSection>>,
     /// Settings→Audio's device pickers/buffer-size choice (spec/05 §5.9,
     /// TODO X.6). `Arc<Mutex<>>` for the same reason `patch` is: the
     /// Settings deferred viewport's closure can't call `&mut self` methods,
@@ -1877,23 +2032,33 @@ pub struct MictraceApp {
     /// snapshots`'s own doc comment), so this stays local state exactly like
     /// `mic_inventory` before M5.8's chip UI existed.
     snapshots: Arc<Mutex<Vec<Snapshot>>>,
-    /// Groups sidebar panel toggle (spec/05 §5.1) — same "docked panel,
-    /// toggled from the toolbar" shape as `show_alerts_panel`.
+    /// Groups window toggle (spec/05 §5.1) — a deferred viewport like the
+    /// Actor Library/Diagnostics windows, toggled from the menu bar's Show
+    /// menu.
     show_groups_panel: bool,
-    /// The Groups panel's own text-field drafts (new group name, rename,
-    /// snapshot name) — a plain field, not `Arc<Mutex<>>`, since this panel
-    /// renders inline in `ui()` (never a deferred viewport), same reasoning
-    /// as `alert_ack_all_confirm`.
-    groups_panel_state: GroupsPanelState,
-    /// Notebook sidebar panel toggle (spec/05 §5.1/§5.7, TODO M5.11) — same
-    /// "docked panel, toggled from the toolbar" shape as `show_groups_panel`.
-    /// Available in both modes (spec/07's M6 note that iOS notebook rides
-    /// the same command path — client mode isn't a special case here).
+    /// The Groups window's own text-field drafts (new group name, rename,
+    /// snapshot name) — `Arc<Mutex<>>` since this now renders in its own
+    /// deferred viewport, whose `'static` closure can't borrow `self`
+    /// directly, same reasoning as `actor_library_draft`.
+    groups_panel_state: Arc<Mutex<GroupsPanelState>>,
+    /// [`GroupAction`]s the Groups window's deferred-viewport closure
+    /// produced this frame, queued for `apply_pending_group_actions` to
+    /// apply through `dispatch_command` next — same "closure can't call
+    /// `&mut self`" reasoning as `pending_ui_commands`.
+    pending_group_actions: Arc<Mutex<Vec<GroupAction>>>,
+    /// Notebook window toggle (spec/05 §5.1/§5.7, TODO M5.11) — a deferred
+    /// viewport like `show_groups_panel`. Available in both modes (spec/07's
+    /// M6 note that iOS notebook rides the same command path — client mode
+    /// isn't a special case here).
     show_notebook_panel: bool,
-    /// The Notebook panel's own filter/search/composer draft state — same
-    /// "plain field, not `Arc<Mutex<>>`, since this panel renders inline"
-    /// reasoning as `groups_panel_state`.
-    notebook_panel_state: NotebookPanelState,
+    /// The Notebook window's own filter/search/composer draft state —
+    /// `Arc<Mutex<>>`, same deferred-viewport reasoning as
+    /// `groups_panel_state`.
+    notebook_panel_state: Arc<Mutex<NotebookPanelState>>,
+    /// [`NotebookAction`]s the Notebook window's deferred-viewport closure
+    /// produced this frame, queued for `apply_pending_notebook_actions` —
+    /// same reasoning as `pending_group_actions`.
+    pending_notebook_actions: Arc<Mutex<Vec<NotebookAction>>>,
     /// spec/05 §5.2's card context menu "Edit actor…" (TODO M5.11): `Some`
     /// while the modal is open, carrying which channel it's editing. A
     /// plain field, not `Arc<Mutex<>>`, same reasoning as
@@ -1954,12 +2119,13 @@ pub struct MictraceApp {
     /// this path instead of prompting again.
     current_show_path: Option<PathBuf>,
     show_file_error: Option<String>,
-    /// macOS-native File menu (see `native_menu.rs`) — other platforms use
-    /// the in-window egui menu instead (`ui()`'s menu bar code). `None` in
-    /// unit test builds: `muda` can only create menu items on the real
-    /// process main thread, which `cargo test`'s harness threads aren't —
-    /// tests never drive `ui()` anyway, so `install_native_menu` skips the
-    /// real `muda` calls entirely under `cfg(test)` rather than panicking.
+    /// macOS-native menu bar — App/File/Show/Window (see `native_menu.rs`)
+    /// — other platforms use the in-window egui menu instead (`ui()`'s menu
+    /// bar code). `None` in unit test builds: `muda` can only create menu
+    /// items on the real process main thread, which `cargo test`'s harness
+    /// threads aren't — tests never drive `ui()` anyway, so
+    /// `install_native_menu` skips the real `muda` calls entirely under
+    /// `cfg(test)` rather than panicking.
     #[cfg(target_os = "macos")]
     native_menu: Option<crate::native_menu::NativeMenu>,
     selection: ListenSelection,
@@ -2487,156 +2653,6 @@ fn default_channels_and_patch(devices: &[DeviceInfo]) -> (Vec<ChannelEntry>, Pat
 /// Absent telemetry (every field `None` — an unbound channel or no
 /// telemetry source configured, spec/05 §5.2 "unbound... reads as silence")
 /// paints a single dim placeholder rather than fake zero bars.
-/// spec/04 §4.1's "color-inherit-from-group", spec/05 §5.2's "group color on
-/// the edge + name chip" (TODO M5.9): a thin colored stripe along the card's
-/// left edge — `None` (an ungrouped channel) paints nothing at all, never a
-/// fake default color. Shared by `show_card`/`show_network_card` so both
-/// paths render it identically (same "one painting fn, two callers" shape
-/// `paint_card_rf_row`/`paint_card_battery_row` already use).
-fn paint_card_group_edge(ui: &mut egui::Ui, rect: egui::Rect, color: Option<GroupColor>) {
-    let Some(color) = color else {
-        return;
-    };
-    const EDGE_WIDTH: f32 = 4.0;
-    let stripe =
-        egui::Rect::from_min_max(rect.min, egui::pos2(rect.min.x + EDGE_WIDTH, rect.max.y));
-    ui.painter().rect_filled(
-        stripe,
-        0.0,
-        egui::Color32::from_rgba_unmultiplied(color.r, color.g, color.b, color.a),
-    );
-}
-
-/// spec/04 §4.2's tri-state mic-check mark as a small top-right corner
-/// badge on the channel card (TODO M5.10), painted identically in both
-/// modes (spec/05 §5.2's client-mode card parity): green square = checked,
-/// amber square = attention, nothing when unchecked — never a fake
-/// "unchecked" chip crowding every card that hasn't been part of a check
-/// session at all. Colors match `mic_check_view::state_visual`'s overlay
-/// buttons so the vocabulary is one system.
-fn paint_card_mic_check_badge(
-    ui: &mut egui::Ui,
-    rect: egui::Rect,
-    state: crate::viewmodel::CardMicCheck,
-) {
-    let color = match state {
-        crate::viewmodel::CardMicCheck::Unchecked => return,
-        crate::viewmodel::CardMicCheck::Checked => egui::Color32::from_rgb(46, 139, 60),
-        crate::viewmodel::CardMicCheck::Attention => egui::Color32::from_rgb(255, 179, 0),
-    };
-    const BADGE: f32 = 8.0;
-    const INSET: f32 = 3.0;
-    let badge = egui::Rect::from_min_size(
-        egui::pos2(rect.max.x - BADGE - INSET, rect.min.y + INSET),
-        egui::vec2(BADGE, BADGE),
-    );
-    ui.painter().rect_filled(badge, 2.0, color);
-}
-
-fn paint_card_rf_row(ui: &mut egui::Ui, card: &ChannelCardVm, row_height: f32) {
-    ui.horizontal(|ui| {
-        ui.small("RF");
-        if card.rf_a_dbm.is_none() && card.rf_b_dbm.is_none() && card.quality.is_none() {
-            // Small (not body) text, like every other label in the card's
-            // bottom rows — a body-size placeholder would set the row's
-            // height above what `card_row_height` budgets for it.
-            ui.add(egui::Label::new(egui::RichText::new("—").small().weak()));
-            return;
-        }
-        // Carrier absent (the bound receiver channel currently reports no
-        // RF carrier — e.g. transmitter powered off) dims the bars rather
-        // than hiding them: the last-known reading is still informative,
-        // just stale in a specific, nameable way.
-        let bar_color = if card.carrier == Some(false) {
-            egui::Color32::from_rgb(80, 110, 130)
-        } else {
-            egui::Color32::from_rgb(120, 200, 255)
-        };
-        let paint_bar = |ui: &mut egui::Ui, dbm: Option<i16>| {
-            let (rect, _resp) =
-                ui.allocate_exact_size(egui::vec2(18.0, row_height), egui::Sense::hover());
-            ui.painter()
-                .rect_filled(rect, 1.0, egui::Color32::from_gray(28));
-            if let Some(dbm) = dbm {
-                let frac = ((f32::from(dbm) + 120.0) / 100.0).clamp(0.0, 1.0);
-                let filled_height = rect.height() * frac;
-                let filled = egui::Rect::from_min_max(
-                    egui::pos2(rect.left(), rect.bottom() - filled_height),
-                    rect.right_bottom(),
-                );
-                ui.painter().rect_filled(filled, 1.0, bar_color);
-            }
-        };
-        paint_bar(ui, card.rf_a_dbm);
-        // B omitted when None (a single-antenna/non-diversity receiver
-        // channel, spec's own design note) rather than an empty bar.
-        if card.rf_b_dbm.is_some() {
-            ui.add_space(2.0);
-            paint_bar(ui, card.rf_b_dbm);
-        }
-        if let Some(quality) = card.quality {
-            ui.add_space(6.0);
-            let dot_r = 2.5_f32;
-            let step = dot_r * 2.0 + 2.0;
-            let (rect, _resp) =
-                ui.allocate_exact_size(egui::vec2(step * 5.0, row_height), egui::Sense::hover());
-            let filled_dots = quality.min(5);
-            for i in 0..5u8 {
-                let center = egui::pos2(rect.left() + dot_r + step * f32::from(i), rect.center().y);
-                if i < filled_dots {
-                    ui.painter().circle_filled(
-                        center,
-                        dot_r,
-                        egui::Color32::from_rgb(120, 220, 140),
-                    );
-                } else {
-                    ui.painter().circle_stroke(
-                        center,
-                        dot_r,
-                        egui::Stroke::new(1.0, egui::Color32::from_gray(90)),
-                    );
-                }
-            }
-        }
-    });
-}
-
-/// spec/05 §5.2's card mock "🔋 74%" (TODO M5.4) — percent text + a small
-/// color-stepped gauge (>=50 normal, 20-49 amber, <20 red). Same "shared
-/// between server/client card paths" and "`None` reads as an absent
-/// placeholder, never a fake `0%`" rules as [`paint_card_rf_row`].
-fn paint_card_battery_row(ui: &mut egui::Ui, card: &ChannelCardVm, row_height: f32) {
-    ui.horizontal(|ui| {
-        ui.small("BATT");
-        match card.battery {
-            Some(pct) => {
-                let color = if pct >= 50 {
-                    egui::Color32::from_rgb(120, 220, 140)
-                } else if pct >= 20 {
-                    egui::Color32::from_rgb(255, 179, 0)
-                } else {
-                    egui::Color32::from_rgb(220, 80, 80)
-                };
-                let (rect, _resp) =
-                    ui.allocate_exact_size(egui::vec2(40.0, row_height), egui::Sense::hover());
-                ui.painter()
-                    .rect_filled(rect, 1.0, egui::Color32::from_gray(28));
-                let mut filled = rect;
-                filled.set_width(rect.width() * (f32::from(pct.min(100)) / 100.0));
-                ui.painter().rect_filled(filled, 1.0, color);
-                // Small text for the same row-height reason `paint_card_rf_row`'s
-                // own placeholder documents.
-                ui.add(egui::Label::new(
-                    egui::RichText::new(format!("{pct}%")).small().color(color),
-                ));
-            }
-            None => {
-                ui.add(egui::Label::new(egui::RichText::new("—").small().weak()));
-            }
-        }
-    });
-}
-
 /// The subslice of `rf_history` still inside `window` behind `now` — the
 /// pure "which samples are still on-screen" half of [`paint_rf_lane`], split
 /// out so it's unit-testable without an `egui::Painter`/`Context`.
@@ -2785,7 +2801,7 @@ fn paint_rf_lane(
     rf_history: &[TelemetrySample],
     window_secs: u64,
 ) {
-    painter.rect_filled(rect, 2.0, egui::Color32::from_gray(18));
+    painter.rect_filled(rect, 2.0, theme::TIMELINE_SUBLANE_BG);
     let now = Instant::now();
     let window = Duration::from_secs(window_secs.max(1));
     let visible = rf_samples_in_window(rf_history, now, window);
@@ -2800,13 +2816,7 @@ fn paint_rf_lane(
         for sample in visible {
             if let Some(quality) = sample.quality {
                 let x = x_for(sample.at);
-                let t = (f32::from(quality) / 5.0).clamp(0.0, 1.0);
-                let color = egui::Color32::from_rgba_unmultiplied(
-                    (30.0 + t * 40.0) as u8,
-                    (30.0 + t * 150.0) as u8,
-                    (30.0 + t * 40.0) as u8,
-                    150,
-                );
+                let color = theme::rf_quality_color(quality);
                 painter.line_segment(
                     [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
                     egui::Stroke::new(2.0, color),
@@ -2821,14 +2831,14 @@ fn paint_rf_lane(
         for segment in rf_line_segments(visible, |s| s.rf_a_dbm, x_for, dbm_to_y) {
             painter.add(egui::Shape::line(
                 segment,
-                egui::Stroke::new(1.5, egui::Color32::from_rgb(120, 200, 255)),
+                egui::Stroke::new(1.5, theme::RF_TRACE_A),
             ));
         }
         // B drawn dimmer, same hue as A (design note: "B same hue dimmer").
         for segment in rf_line_segments(visible, |s| s.rf_b_dbm, x_for, dbm_to_y) {
             painter.add(egui::Shape::line(
                 segment,
-                egui::Stroke::new(1.5, egui::Color32::from_rgb(70, 110, 150)),
+                egui::Stroke::new(1.5, theme::RF_TRACE_B),
             ));
         }
     }
@@ -2836,8 +2846,8 @@ fn paint_rf_lane(
         egui::pos2(rect.left() + 3.0, rect.top() + 2.0),
         egui::Align2::LEFT_TOP,
         "RF A/B (dBm) -120..-20",
-        egui::FontId::monospace(9.0),
-        egui::Color32::from_gray(150),
+        theme::mono(9.0),
+        theme::TIMELINE_LANE_LABEL,
     );
 }
 
@@ -2972,6 +2982,7 @@ impl MictraceApp {
             actor_library_draft: Arc::new(Mutex::new(Default::default())),
             actor_library_photos: Arc::new(Mutex::new(Default::default())),
             show_settings: false,
+            settings_section: Arc::new(Mutex::new(settings::SettingsSection::default())),
             audio_settings: Arc::new(Mutex::new(audio_settings)),
             network_listen: Arc::new(Mutex::new(network_listen)),
             appearance_settings: Arc::new(Mutex::new(appearance_settings)),
@@ -2995,9 +3006,11 @@ impl MictraceApp {
             groups: Arc::new(Mutex::new(groups)),
             snapshots: Arc::new(Mutex::new(snapshots)),
             show_groups_panel: false,
-            groups_panel_state: GroupsPanelState::default(),
+            groups_panel_state: Arc::new(Mutex::new(GroupsPanelState::default())),
+            pending_group_actions: Arc::new(Mutex::new(Vec::new())),
             show_notebook_panel: false,
-            notebook_panel_state: NotebookPanelState::default(),
+            notebook_panel_state: Arc::new(Mutex::new(NotebookPanelState::default())),
+            pending_notebook_actions: Arc::new(Mutex::new(Vec::new())),
             actor_edit_target: None,
             actor_edit_form: ActorEditForm::default(),
             telemetry_source_form: Arc::new(Mutex::new(TelemetrySourceForm::default())),
@@ -5874,11 +5887,17 @@ impl MictraceApp {
         }
     }
 
-    /// Renders the Groups sidebar (spec/05 §5.1's "Sidebar: Groups / Alerts /
-    /// Notebook", spec/04 §4.1/§4.4, TODO M5.9) when open — group create/
-    /// rename/color/membership/reorder and per-group snapshot save/recall,
-    /// server-mode-only (this call site's own doc comment covers why).
-    fn render_groups_panel(&mut self, ui: &mut egui::Ui) {
+    /// Renders the Groups window (spec/05 §5.1, spec/04 §4.1/§4.4, TODO
+    /// M5.9) when open — group create/rename/color/membership/reorder and
+    /// per-group snapshot save/recall, server-mode-only (this call site's
+    /// own doc comment covers why). A deferred viewport like the Actor
+    /// Library/Diagnostics windows rather than a docked sidebar panel
+    /// (TODO.md's "pop up as separate windows, not a sidebar" note): the
+    /// `'static` closure can't call `&mut self` methods, so the view-model
+    /// is snapshotted fresh into it every frame and whatever [`GroupAction`]s
+    /// it produces are queued into `pending_group_actions` for
+    /// `apply_pending_group_actions` to apply next.
+    fn render_groups_panel(&mut self, ctx: &egui::Context) {
         if !self.show_groups_panel {
             return;
         }
@@ -5888,13 +5907,61 @@ impl MictraceApp {
             let snapshots_guard = self.snapshots.lock().unwrap_or_else(|p| p.into_inner());
             groups_panel::build_groups_panel_vm(&groups_guard, &channels_guard, &snapshots_guard)
         };
-        let mut actions = Vec::new();
-        egui::Panel::right("groups-panel")
-            .resizable(true)
-            .default_size(340.0)
-            .show(ui, |ui| {
-                actions = groups_panel::show(ui, &vm, &mut self.groups_panel_state);
-            });
+        let state = self.groups_panel_state.clone();
+        let pending_actions = self.pending_group_actions.clone();
+        let pending_commands = self.pending_ui_commands.clone();
+        let window_sizes = self.window_sizes.clone();
+        let initial_size = window_sizes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .groups;
+        ctx.show_viewport_deferred(
+            egui::ViewportId::from_hash_of("groups-panel"),
+            egui::ViewportBuilder::default()
+                .with_title("Groups")
+                .with_inner_size(initial_size),
+            move |ui, _class| {
+                let ctx = ui.ctx().clone();
+                if let Some(rect) = ctx.input(|i| i.viewport().inner_rect) {
+                    window_sizes
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .groups = rect.size();
+                }
+                if ctx.input(|i| i.viewport().close_requested()) {
+                    pending_commands
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .push(UiCommand::CloseGroupsPanel);
+                    ctx.request_repaint_of(egui::ViewportId::ROOT);
+                }
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let mut state_guard = state.lock().unwrap_or_else(|p| p.into_inner());
+                    let actions = groups_panel::show(ui, &vm, &mut state_guard);
+                    drop(state_guard);
+                    if !actions.is_empty() {
+                        pending_actions
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .extend(actions);
+                        ctx.request_repaint_of(egui::ViewportId::ROOT);
+                    }
+                });
+            },
+        );
+    }
+
+    /// Drains [`pending_group_actions`](Self::pending_group_actions) and
+    /// applies each through `apply_group_action` — same "closure can't call
+    /// `&mut self`, so it queues instead" drain as
+    /// `apply_pending_network_actions`.
+    fn apply_pending_group_actions(&mut self) {
+        let actions: Vec<GroupAction> = std::mem::take(
+            &mut *self
+                .pending_group_actions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()),
+        );
         for action in actions {
             self.apply_group_action(action);
         }
@@ -6002,23 +6069,71 @@ impl MictraceApp {
         }
     }
 
-    /// Renders the Notebook sidebar (spec/05 §5.1's "Sidebar: Groups /
-    /// Alerts / Notebook", §5.7, TODO M5.11) when open — reverse-
-    /// chronological entries, tag/auto/manual filters, live search, and the
-    /// `[Add note]` composer. Available in both modes (this fn's own
-    /// `notebook_entries_for_panel` call resolves either).
-    fn render_notebook_panel(&mut self, ui: &mut egui::Ui) {
+    /// Renders the Notebook window (spec/05 §5.1/§5.7, TODO M5.11) when
+    /// open — reverse-chronological entries, tag/auto/manual filters, live
+    /// search, and the `[Add note]` composer. Available in both modes (this
+    /// fn's own `notebook_entries_for_panel` call resolves either). A
+    /// deferred viewport rather than a docked sidebar panel, same
+    /// "TODO.md's separate-window note" reasoning as `render_groups_panel`.
+    fn render_notebook_panel(&mut self, ctx: &egui::Context) {
         if !self.show_notebook_panel {
             return;
         }
         let entries = self.notebook_entries_for_panel();
-        let mut actions = Vec::new();
-        egui::Panel::right("notebook-panel")
-            .resizable(true)
-            .default_size(340.0)
-            .show(ui, |ui| {
-                actions = notebook_panel::show(ui, &entries, &mut self.notebook_panel_state);
-            });
+        let state = self.notebook_panel_state.clone();
+        let pending_actions = self.pending_notebook_actions.clone();
+        let pending_commands = self.pending_ui_commands.clone();
+        let window_sizes = self.window_sizes.clone();
+        let initial_size = window_sizes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .notebook;
+        ctx.show_viewport_deferred(
+            egui::ViewportId::from_hash_of("notebook-panel"),
+            egui::ViewportBuilder::default()
+                .with_title("Notebook")
+                .with_inner_size(initial_size),
+            move |ui, _class| {
+                let ctx = ui.ctx().clone();
+                if let Some(rect) = ctx.input(|i| i.viewport().inner_rect) {
+                    window_sizes
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .notebook = rect.size();
+                }
+                if ctx.input(|i| i.viewport().close_requested()) {
+                    pending_commands
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .push(UiCommand::CloseNotebookPanel);
+                    ctx.request_repaint_of(egui::ViewportId::ROOT);
+                }
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let mut state_guard = state.lock().unwrap_or_else(|p| p.into_inner());
+                    let actions = notebook_panel::show(ui, &entries, &mut state_guard);
+                    drop(state_guard);
+                    if !actions.is_empty() {
+                        pending_actions
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .extend(actions);
+                        ctx.request_repaint_of(egui::ViewportId::ROOT);
+                    }
+                });
+            },
+        );
+    }
+
+    /// Drains [`pending_notebook_actions`](Self::pending_notebook_actions)
+    /// and applies each through `apply_notebook_action` — same drain shape
+    /// as `apply_pending_group_actions`.
+    fn apply_pending_notebook_actions(&mut self) {
+        let actions: Vec<NotebookAction> = std::mem::take(
+            &mut *self
+                .pending_notebook_actions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()),
+        );
         for action in actions {
             self.apply_notebook_action(action);
         }
@@ -6038,9 +6153,13 @@ impl MictraceApp {
                 });
             }
             NotebookAction::ClearFilters => {
-                self.notebook_panel_state.filter_tag = None;
-                self.notebook_panel_state.filter_auto = None;
-                self.notebook_panel_state.search_text.clear();
+                let mut state = self
+                    .notebook_panel_state
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                state.filter_tag = None;
+                state.filter_auto = None;
+                state.search_text.clear();
             }
         }
     }
@@ -7283,6 +7402,14 @@ impl MictraceApp {
                 self.show_actor_library = false;
                 return;
             }
+            UiCommand::CloseGroupsPanel => {
+                self.show_groups_panel = false;
+                return;
+            }
+            UiCommand::CloseNotebookPanel => {
+                self.show_notebook_panel = false;
+                return;
+            }
             UiCommand::SaveActorLibrary => {
                 self.save_actor_library();
                 return;
@@ -7424,6 +7551,8 @@ impl MictraceApp {
             | UiCommand::TransportSeek(_)
             | UiCommand::ClosePatchEditor
             | UiCommand::CloseActorLibrary
+            | UiCommand::CloseGroupsPanel
+            | UiCommand::CloseNotebookPanel
             | UiCommand::SaveActorLibrary
             | UiCommand::RevertActorLibrary
             | UiCommand::PickActorPhoto(_)
@@ -7960,231 +8089,97 @@ impl MictraceApp {
     }
 
     fn show_card(&mut self, ui: &mut egui::Ui, card: &ChannelCardVm) {
-        let audio_running = self.audio.is_some();
-        let card_label = self
-            .appearance_settings
+        // Server mode gates interaction on a running session — there is no
+        // engine to listen to or replay buffer to inspect before Start
+        // audio, so a click has nowhere to go (client mode has no such gate;
+        // its cards are live the moment they exist).
+        let interactive = self.audio.is_some();
+        let response = self.draw_channel_card(ui, card, CardFeed::Local, interactive);
+        if !interactive {
+            response.on_hover_text("Start audio to listen or inspect this channel");
+        }
+    }
+
+    /// Client mode's channel card (TODO M4.8/M4.12/M4.13, spec/05 §5.2's
+    /// "client-mode card parity") — the network-fed analog of
+    /// [`show_card`](Self::show_card).
+    ///
+    /// The two used to be ~300 lines each, painting the same rows from
+    /// different sources, kept in step by hand and by a doc comment on each
+    /// asserting they matched. They didn't, twice: the client card shipped
+    /// with a 5× time-zoomed waveform and, separately, with unmoded clicks.
+    /// Both now call [`draw_channel_card`](Self::draw_channel_card), so the
+    /// parity rule is a property of the code rather than a promise about it,
+    /// and [`CardFeed`] is the entire remaining difference.
+    fn show_network_card(&mut self, ui: &mut egui::Ui, card: &ChannelCardVm) {
+        self.draw_channel_card(ui, card, CardFeed::Network, true);
+    }
+
+    /// The grid's current zoom (spec/05 §5.2's "4 zoom levels"), from
+    /// Settings→Appearance.
+    fn card_zoom(&self) -> CardZoom {
+        self.appearance_settings
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .card_label;
-        // `egui::Frame::show` positions itself via `available_rect_before_wrap`
-        // and allocates its own already-fixed rect afterward — it never goes
-        // through the wrap-checking codepath `horizontal_wrapped` relies on,
-        // so on its own a row of cards just runs off the right edge instead
-        // of wrapping. Pre-reserving a fixed CARD_SIZE square via
-        // `allocate_ui` first routes through `Placer::next_space`, which
-        // *does* check "does this fit in what's left of the row" — that's
-        // what makes wrapping actually happen.
-        let outer = ui.allocate_ui(egui::vec2(CARD_SIZE, CARD_SIZE), |ui| {
-            // Card photo overlay (spec/05 §5.2, TODO M5.12) — painted
-            // directly onto this `Ui`'s `Painter` *before* the `Frame`
-            // below is built, so it lands behind the frame's own alert-
-            // tint fill/stroke and the metric content painted inside it
-            // (`Self::paint_card_photo`'s own doc comment covers why that
-            // ordering is what the spec calls for).
-            self.paint_card_photo(ui, ui.max_rect(), card);
-            let mut frame = egui::Frame::group(ui.style()).inner_margin(CARD_MARGIN);
-            // Card alert tinting (spec/05 §5.2: "alert states tint the
-            // whole card — peak = red flash, FD = amber, silence =
-            // blue-grey"). Peak additionally pulses (the spec's "flash") via
-            // a sine of wall-clock time; the 30 Hz repaint already running
-            // whenever audio is live (§5.10) is what actually animates it —
-            // no extra repaint request needed here.
-            if let Some(tint) = card.alert_tint {
-                let (r, g, b) = tint.rgb();
-                let pulse = if tint == alerts_panel::AlertTint::Peak {
-                    let t = ui.input(|i| i.time) as f32;
-                    0.35 + 0.55 * (0.5 + 0.5 * (t * 5.0).sin())
-                } else {
-                    0.30
-                };
-                let fill_alpha = (pulse.clamp(0.0, 1.0) * 90.0) as u8;
-                frame = frame
-                    .fill(egui::Color32::from_rgba_unmultiplied(r, g, b, fill_alpha))
-                    .stroke(egui::Stroke::new(2.0, egui::Color32::from_rgb(r, g, b)));
-            }
-            let content_size = card_content_size(&frame);
-            frame.show(ui, |ui| {
-                ui.set_width(content_size);
-                ui.set_height(content_size);
-                ui.spacing_mut().item_spacing.y = CARD_SPACING;
-                // Nothing inside the card is a hit target (`card_row_height`),
-                // so egui's default interact-size floor would only inflate the
-                // painted FD/RF/battery strips past the height budgeted for
-                // them below.
-                ui.spacing_mut().interact_size.y = CARD_ROW_HEIGHT;
-                ui.vertical(|ui| {
-                    // spec/05 §5.2's actor-first header: the actor's name
-                    // (or role — Settings live in the Actor Library window,
-                    // §5.11) ahead of the channel's own name, falling back
-                    // to the channel index for an uncast channel
-                    // (`viewmodel::card_lead_label`). The index moves to the
-                    // tooltip rather than vanishing — it's still how a tech
-                    // finds the strip on the console.
-                    ui.add(egui::Label::new(card_title(card, card_label)).truncate())
-                        .on_hover_text(format!("Ch {} — {}", card.channel + 1, card.name));
+            .card_zoom
+    }
 
-                    let level = ((card.rms_db + 60.0) / 60.0).clamp(0.0, 1.0);
-                    let (rect, _resp) = ui
-                        .allocate_exact_size(egui::vec2(content_size, 14.0), egui::Sense::hover());
-                    ui.painter()
-                        .rect_filled(rect, 2.0, egui::Color32::DARK_GRAY);
-                    let mut filled = rect;
-                    filled.set_width(rect.width() * level);
-                    ui.painter().rect_filled(filled, 2.0, egui::Color32::GREEN);
+    /// Sets the grid's zoom. Per-machine like the rest of
+    /// [`AppearanceSettings`](crate::card_photo::AppearanceSettings) — a
+    /// client can run its own grid at its own density, since nothing about
+    /// card size rides the wire.
+    fn set_card_zoom(&mut self, zoom: CardZoom) {
+        self.appearance_settings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .card_zoom = zoom;
+    }
 
-                    // "pk" rather than a Unicode triangle glyph: egui's bundled
-                    // font subset doesn't include every dingbat (▲, ● and
-                    // similar geometric-shape glyphs render as a tofu box on it,
-                    // even though common emoji like 🎧 are covered) — plain
-                    // ASCII renders correctly on every platform regardless of
-                    // font coverage.
-                    ui.label(format!("{:.1} dB  pk {:.1}", card.rms_db, card.peak_db));
-                    if card.clip {
-                        ui.colored_label(egui::Color32::RED, "CLIP");
-                    }
+    /// One channel card: allocate its square, paint it, wire up its clicks.
+    ///
+    /// The click behaviour is the moded solo/Timeline split
+    /// ([`handle_moded_card_click`](Self::handle_moded_card_click)) in both
+    /// modes; `interactive` only controls whether clicks are accepted at
+    /// all, not what they mean.
+    fn draw_channel_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        card: &ChannelCardVm,
+        feed: CardFeed,
+        interactive: bool,
+    ) -> egui::Response {
+        let zoom = self.card_zoom();
+        let (rect, _) = ui.allocate_exact_size(zoom.size(), egui::Sense::hover());
 
-                    // `CARD_ROW_HEIGHT` is what the FD sparkline (spec/05
-                    // §5.2's "FD ▁▁▂▁▆▁", TODO M3.15) and the RF/battery bars
-                    // below it (§5.2's "RF A ▂▄▆..." / "🔋 74%", TODO M5.4)
-                    // *paint*; `card_row_height` is what their rows take, and
-                    // reserving the latter up front is what keeps all three
-                    // inside the card's fixed square footprint regardless of
-                    // whether this channel has any telemetry at all.
-                    let row_height = card_row_height(ui);
+        // A stable id keyed on the channel rather than on widget call order,
+        // so it survives the grid reordering that spec/05 §5.2's "drag to
+        // reorder" will eventually do. The two modes salt differently
+        // because both grids can exist in one session's egui id space.
+        let id_key = match feed {
+            CardFeed::Local => "channel-card",
+            CardFeed::Network => "network-channel-card",
+        };
+        let sense = if interactive {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        };
+        let response = ui.interact(rect, ui.id().with((id_key, card.channel)), sense);
 
-                    // Half-waveform (spec/05 §5.2): the last ~60 s as a unipolar
-                    // envelope — baseline at the bottom, flat when silent,
-                    // spikes on program — re-decimated UI-side to this strip's
-                    // pixel width from the latest-wins window snapshot. Painted
-                    // directly with `Painter`, O(pixel columns) per §5.10; both
-                    // scratch buffers live on `self`, so steady-state frames
-                    // allocate nothing here. Fills the remaining space in the
-                    // card down to the FD sparkline row, rather than a fixed
-                    // height, so the square footprint above holds regardless
-                    // of how much text the label/meter/CLIP rows above end up
-                    // using. No more reserved button-row height (M3.16
-                    // removed the card's 🎧/Scrub buttons) — the waveform
-                    // just grows to fill what that row used to take.
-                    let waveform_height =
-                        (ui.available_height() - 3.0 * (row_height + CARD_SPACING)).max(16.0);
-                    let (rect, _resp) = ui.allocate_exact_size(
-                        egui::vec2(content_size, waveform_height),
-                        egui::Sense::hover(),
-                    );
-                    ui.painter()
-                        .rect_filled(rect, 2.0, egui::Color32::from_gray(28));
-                    if let Some(session) = &self.audio {
-                        session
-                            .waveforms
-                            .snapshot_channel(card.channel, &mut self.waveform_columns);
-                        let width_px = rect.width().round().max(1.0) as usize;
-                        // Slice to the card's ~60 s view through the shared
-                        // `card_window` helper (see its doc comment: both
-                        // modes' rings hold the full replay window, and the
-                        // two card paths slicing independently is how the
-                        // time-zoom parity bug shipped twice).
-                        card_waveform_amplitudes(
-                            card_window(&self.waveform_columns),
-                            width_px,
-                            &mut self.waveform_amps,
-                        );
-                        let count = self.waveform_amps.len().max(1) as f32;
-                        let stroke =
-                            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(120, 200, 140));
-                        for (i, &amp) in self.waveform_amps.iter().enumerate() {
-                            let height = amp.clamp(0.0, 1.0) * (rect.height() - 1.0);
-                            if height <= 0.0 {
-                                continue;
-                            }
-                            let x = rect.left() + (i as f32 + 0.5) * rect.width() / count;
-                            ui.painter().line_segment(
-                                [
-                                    egui::pos2(x, rect.bottom()),
-                                    egui::pos2(x, rect.bottom() - height),
-                                ],
-                                stroke,
-                            );
-                        }
-                    }
+        // Culling. At 128 channels the grid is several screens tall, and
+        // painting a card costs a headshot texture lookup plus a few hundred
+        // shapes — none of which is worth spending on a card scrolled out of
+        // view. The rect is still *allocated* above, so scroll extent and
+        // widget ids are unaffected.
+        if ui.is_rect_visible(rect) {
+            self.paint_channel_card(ui, rect, card, zoom, feed, response.hovered());
+        }
 
-                    // FD sparkline (spec/05 §5.2: "🔋 74%   FD ▁▁▂▁▆▁",
-                    // TODO M3.15): a compact bar history of this channel's
-                    // fused FD score, same re-decimation-to-pixel-width and
-                    // reused-scratch-buffer discipline as the half-waveform
-                    // above — just unipolar over the fixed 0-100 FD scale
-                    // (`fd_amplitudes`) instead of dBFS, and amber to match
-                    // the FD alert tint elsewhere on the card (spec/05
-                    // §5.2's "FD = amber").
-                    ui.horizontal(|ui| {
-                        ui.small("FD");
-                        let (rect, _resp) = ui.allocate_exact_size(
-                            egui::vec2(ui.available_width(), CARD_ROW_HEIGHT),
-                            egui::Sense::hover(),
-                        );
-                        ui.painter()
-                            .rect_filled(rect, 2.0, egui::Color32::from_gray(28));
-                        if let Some(session) = &self.audio {
-                            session
-                                .timeline
-                                .snapshot_channel(card.channel, &mut self.timeline_points);
-                            let width_px = rect.width().round().max(1.0) as usize;
-                            fd_amplitudes(&self.timeline_points, width_px, &mut self.fd_amps);
-                            let count = self.fd_amps.len().max(1) as f32;
-                            let stroke =
-                                egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(255, 179, 0));
-                            for (i, &amp) in self.fd_amps.iter().enumerate() {
-                                let height = (amp / 100.0).clamp(0.0, 1.0) * (rect.height() - 1.0);
-                                if height <= 0.0 {
-                                    continue;
-                                }
-                                let x = rect.left() + (i as f32 + 0.5) * rect.width() / count;
-                                ui.painter().line_segment(
-                                    [
-                                        egui::pos2(x, rect.bottom()),
-                                        egui::pos2(x, rect.bottom() - height),
-                                    ],
-                                    stroke,
-                                );
-                            }
-                        }
-                    });
-
-                    // RF + battery rows (spec/05 §5.2's "RF A ▂▄▆  B ▂▃▁
-                    // Q ●●●●○" / "🔋 74%", TODO M5.4) — reserved space held
-                    // regardless of whether this channel has any telemetry
-                    // (`waveform_height`'s own comment), so the grid stays
-                    // uniformly scannable; the row itself paints an absent
-                    // placeholder when it doesn't (`paint_card_rf_row`/
-                    // `paint_card_battery_row`'s own doc comments).
-                    paint_card_rf_row(ui, card, CARD_ROW_HEIGHT);
-                    paint_card_battery_row(ui, card, CARD_ROW_HEIGHT);
-                });
-            });
-        });
-
-        // Group color edge (spec/04 §4.1's "color-inherit-from-group",
-        // spec/05 §5.2's "group color on the edge + name chip", TODO M5.9).
-        paint_card_group_edge(ui, outer.response.rect, card.group_color);
-        paint_card_mic_check_badge(ui, outer.response.rect, card.mic_check);
-
-        // Card clicks are moded by the global Solo toggle (spec/05 §5.2 rev.
-        // 2026-07-17, M3.16) — this one click target spanning the whole card
-        // replaces the removed per-card 🎧/Scrub buttons. Every element
-        // painted inside the frame above only senses hover
-        // (`Sense::hover()`), and `Frame::show` itself defaults to hover
-        // too, so this is the one thing on the card that actually claims
-        // clicks; a stable id keyed on the channel (rather than relying on
-        // widget call order) survives the grid reordering drag-to-reorder
-        // will eventually do (spec/05 §5.2's "drag to reorder").
-        let card_id = ui.id().with(("channel-card", card.channel));
-        let response = ui.interact(outer.response.rect, card_id, egui::Sense::click());
-        // Card context menu (spec/05 §5.2: "a card context menu → 'Edit
-        // actor…' sets name/role and uploads the headshot", TODO M5.11).
-        // `context_menu`'s closure only captures a plain local (never
-        // `self`), same "closure can't hold `&mut self`" constraint every
-        // deferred-viewport closure in this file already works around —
-        // the actual `&mut self` call happens just below, once the menu
-        // closure (and its borrow of `response`) has already returned.
+        // Card context menu → "Edit actor…" (spec/05 §5.2). The closure only
+        // captures a plain local, never `self` — the same "a menu closure
+        // can't hold `&mut self`" workaround every deferred-viewport closure
+        // in this file uses; the real call happens once the closure (and its
+        // borrow of `response`) has returned.
         let mut open_actor_edit = None;
         response.context_menu(|ui| {
             if ui.button("Edit actor…").clicked() {
@@ -8193,16 +8188,22 @@ impl MictraceApp {
             }
         });
         if let Some(channel) = open_actor_edit {
-            // X.31: this card grid is the server-mode one, so "Edit actor…"
-            // now jumps to the Actor Library window focused on this channel
-            // rather than opening M5.11's per-channel modal — one place
-            // actors are created, edited and cast. (`show_network_card`,
-            // the client-mode grid, still opens the modal — a client has no
-            // library window to jump to.)
-            self.open_actor_library(Some(channel));
+            match feed {
+                // X.31: the server-mode grid jumps to the Actor Library
+                // focused on this channel — one place actors are created,
+                // edited and cast.
+                CardFeed::Local => self.open_actor_library(Some(channel)),
+                // A client holds no library to open (spec/05 §5.11 is
+                // server-mode-only), so it edits the one channel in front of
+                // it and lets the server fold that into its library.
+                CardFeed::Network => self.open_actor_edit(channel),
+            }
         }
-        if audio_running {
-            let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+
+        if interactive {
+            let response = response
+                .clone()
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
             let now = ui.input(|i| i.time);
             let max_double_click_delay =
                 ui.ctx().options(|o| o.input_options.max_double_click_delay);
@@ -8213,319 +8214,189 @@ impl MictraceApp {
                 now,
                 max_double_click_delay,
             );
-        } else {
-            response.on_hover_text("Start audio to listen or inspect this channel");
         }
 
-        // Solo highlight ring (spec/05 §5.2: "drawn as a bright accent
-        // highlight ring around every solo'd card so the current listen set
-        // is legible across the whole grid at a glance") — the replacement
-        // for the removed 🎧 button's fill-color indicator as the one place
-        // listen state shows on the card now. Unlike that button, this stays
-        // lit even after Solo mode is disarmed: the mode only changes what a
-        // click does, never what's audible, so the operator must still be
-        // able to see what they're hearing (spec/05 §5.2). Colors match the
-        // old button's fill exactly, so the visual vocabulary is unchanged.
-        if card.listen != ListenState::None {
-            let ring_color = match card.listen {
-                ListenState::Soloed => egui::Color32::from_rgb(255, 179, 0),
-                ListenState::Multi => egui::Color32::from_rgb(46, 139, 87),
-                ListenState::None => unreachable!("guarded by the enclosing if"),
-            };
-            ui.painter().rect_stroke(
-                outer.response.rect.shrink(1.0),
-                4.0,
-                egui::Stroke::new(3.0, ring_color),
-                egui::StrokeKind::Inside,
-            );
-        }
+        response
     }
 
-    /// Client mode's channel card (TODO M4.8/M4.12, spec/05 §5.2's
-    /// client-mode design decisions) — the network-fed analog of
-    /// [`show_card`]:
-    /// - Meters (RMS bar/peak/clip) come from `card`
-    ///   (`viewmodel::build_network_channel_cards`, joined against the
-    ///   latest `MeterBatch`), dimmed when `card.stale`.
-    /// - **Half-waveform row** (TODO M4.12): painted *identically* to
-    ///   [`show_card`]'s own — snapshot into the same reused
-    ///   `self.waveform_columns` scratch, `card_waveform_amplitudes`,
-    ///   same green line-segment painting — just fed from
-    ///   `client_session.network_waveforms()` instead of the local session's
-    ///   `LatestWaveforms`. Dims the same way the meter bar does when
-    ///   `card.stale` (spec/05 §5.2's client-mode design decision).
-    /// - The FD sparkline reuses `fd_amplitudes` fed from
-    ///   `client_session.network_timeline()`, same painting code
-    ///   [`show_card`] uses for the server-mode series.
-    /// - **Clicks are moded identically to [`show_card`]'s** (TODO M4.13,
-    ///   spec/05 §5.2's "client-mode interaction parity" — this replaces an
-    ///   earlier, now-incorrect design that made every click an
-    ///   unconditional listen toggle with no armed/disarmed distinction and
-    ///   no double-click escape hatch; the client-mode Timeline Window it
-    ///   opens into renders once M4.14 lands network replay data, but the
-    ///   click state must be moded correctly starting now, same PR):
-    ///   [`handle_moded_card_click`](Self::handle_moded_card_click) drives
-    ///   both cards with the same armed/disarmed, first-click-exclusive-
-    ///   then-additive, and double-click-revert machinery. The only
-    ///   difference from server mode is where the resulting selection
-    ///   lands — [`apply_selection`](Self::apply_selection) sends
-    ///   `Command::Listen` over the wire here instead of writing
-    ///   `SharedSelection`.
-    fn show_network_card(&mut self, ui: &mut egui::Ui, card: &ChannelCardVm) {
-        // Same global toggle as server mode (spec/05 §5.11): a role rides
-        // the wire on `ChannelSnapshot::actor`, so a client's grid can
-        // label itself either way too.
+    /// Paints one card, in the order spec/05 §5.2's layering rules require:
+    /// surface, then headshot, then alert tint (so "alert tints composite
+    /// _above_ the photo" is a consequence of call order, per
+    /// `card_photo`'s "Paint order" doc comment), then content, then the
+    /// listen ring on top of everything.
+    fn paint_channel_card(
+        &mut self,
+        ui: &egui::Ui,
+        rect: egui::Rect,
+        card: &ChannelCardVm,
+        zoom: CardZoom,
+        feed: CardFeed,
+        hovered: bool,
+    ) {
         let card_label = self
             .appearance_settings
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .card_label;
-        let outer = ui.allocate_ui(egui::vec2(CARD_SIZE, CARD_SIZE), |ui| {
-            // Card photo overlay (spec/05 §5.2, TODO M5.12) — same
-            // painted-before-the-`Frame` ordering as `show_card`'s own
-            // (`Self::paint_card_photo`'s doc comment). `card.
-            // photo_relative` is always `None` here (client mode never
-            // resolves a headshot path — `ChannelCardVm::photo_relative`'s
-            // doc comment), so this always falls through to the initials
-            // placeholder, which is exactly spec/05 §5.2's client-mode
-            // card parity rule for the photo overlay.
-            self.paint_card_photo(ui, ui.max_rect(), card);
-            let mut frame = egui::Frame::group(ui.style()).inner_margin(CARD_MARGIN);
-            if let Some(tint) = card.alert_tint {
-                let (r, g, b) = tint.rgb();
-                let pulse = if tint == alerts_panel::AlertTint::Peak {
-                    let t = ui.input(|i| i.time) as f32;
-                    0.35 + 0.55 * (0.5 + 0.5 * (t * 5.0).sin())
-                } else {
-                    0.30
-                };
-                let fill_alpha = (pulse.clamp(0.0, 1.0) * 90.0) as u8;
-                frame = frame
-                    .fill(egui::Color32::from_rgba_unmultiplied(r, g, b, fill_alpha))
-                    .stroke(egui::Stroke::new(2.0, egui::Color32::from_rgb(r, g, b)));
-            }
-            let content_size = card_content_size(&frame);
-            frame.show(ui, |ui| {
-                ui.set_width(content_size);
-                ui.set_height(content_size);
-                ui.spacing_mut().item_spacing.y = CARD_SPACING;
-                // Same painted-strips-not-hit-targets row metrics `show_card`
-                // sets (`card_row_height`).
-                ui.spacing_mut().interact_size.y = CARD_ROW_HEIGHT;
-                ui.vertical(|ui| {
-                    // spec/05 §5.2's actor-first header: the actor's name
-                    // (or role — Settings live in the Actor Library window,
-                    // §5.11) ahead of the channel's own name, falling back
-                    // to the channel index for an uncast channel
-                    // (`viewmodel::card_lead_label`). The index moves to the
-                    // tooltip rather than vanishing — it's still how a tech
-                    // finds the strip on the console.
-                    ui.add(egui::Label::new(card_title(card, card_label)).truncate())
-                        .on_hover_text(format!("Ch {} — {}", card.channel + 1, card.name));
+        let layout = channel_card::CardLayout::new(rect, zoom);
+        // Owned clone so painting can interleave with `&mut self` calls
+        // (the photo cache) without fighting the borrow checker.
+        let painter = ui.painter().clone();
 
-                    // Meter bar dims when the batch is stale (spec/05
-                    // §5.2's client-mode design decision) rather than
-                    // freezing at a last-known level indistinguishable
-                    // from a live quiet channel.
-                    let level = ((card.rms_db + 60.0) / 60.0).clamp(0.0, 1.0);
-                    let (rect, _resp) = ui
-                        .allocate_exact_size(egui::vec2(content_size, 14.0), egui::Sense::hover());
-                    ui.painter()
-                        .rect_filled(rect, 2.0, egui::Color32::DARK_GRAY);
-                    let mut filled = rect;
-                    filled.set_width(rect.width() * level);
-                    let bar_color = if card.stale {
-                        egui::Color32::from_rgb(70, 110, 70)
-                    } else {
-                        egui::Color32::GREEN
-                    };
-                    ui.painter().rect_filled(filled, 2.0, bar_color);
-
-                    let db_text = format!("{:.1} dB  pk {:.1}", card.rms_db, card.peak_db);
-                    if card.stale {
-                        ui.weak(db_text);
-                    } else {
-                        ui.label(db_text);
-                    }
-                    if card.clip {
-                        ui.colored_label(egui::Color32::RED, "CLIP");
-                    }
-                    if card.stale {
-                        ui.small("⚠ stale (network)");
-                    }
-
-                    // Half-waveform (TODO M4.12, spec/05 §5.2's "client-mode
-                    // card parity"): painted identically to `show_card`'s
-                    // own half-waveform row — same reused scratch buffers,
-                    // same re-decimation, same green line-segments — just
-                    // fed from `client_session.network_waveforms()` instead
-                    // of the local session's `LatestWaveforms`, and dimmed
-                    // like the meter bar above when `card.stale`.
-                    // Same reserved-regardless-of-telemetry rows as
-                    // `show_card`'s own (that block's comment) — kept
-                    // identical between both card paths so the grid's card
-                    // height never differs by mode, `card_row_height`'s
-                    // row-vs-painted-bar distinction included.
-                    let row_height = card_row_height(ui);
-                    let waveform_height =
-                        (ui.available_height() - 3.0 * (row_height + CARD_SPACING)).max(16.0);
-                    let (rect, _resp) = ui.allocate_exact_size(
-                        egui::vec2(content_size, waveform_height),
-                        egui::Sense::hover(),
-                    );
-                    ui.painter()
-                        .rect_filled(rect, 2.0, egui::Color32::from_gray(28));
-                    if let Some(session) = &self.client_session {
-                        session
-                            .network_waveforms()
-                            .snapshot_channel(card.channel as u16, &mut self.waveform_columns);
-                        let width_px = rect.width().round().max(1.0) as usize;
-                        // Same shared ~60 s `card_window` slice as the
-                        // server-mode card above: since M4.14's
-                        // `ReplayConfig` resize this ring holds the full
-                        // replay window too, so an unsliced snapshot would
-                        // time-zoom this card out 5x relative to the
-                        // server's (spec/05 §5.2 client-mode card parity).
-                        card_waveform_amplitudes(
-                            card_window(&self.waveform_columns),
-                            width_px,
-                            &mut self.waveform_amps,
-                        );
-                        let count = self.waveform_amps.len().max(1) as f32;
-                        let stroke_color = if card.stale {
-                            egui::Color32::from_rgb(60, 100, 70)
-                        } else {
-                            egui::Color32::from_rgb(120, 200, 140)
-                        };
-                        let stroke = egui::Stroke::new(1.0_f32, stroke_color);
-                        for (i, &amp) in self.waveform_amps.iter().enumerate() {
-                            let height = amp.clamp(0.0, 1.0) * (rect.height() - 1.0);
-                            if height <= 0.0 {
-                                continue;
-                            }
-                            let x = rect.left() + (i as f32 + 0.5) * rect.width() / count;
-                            ui.painter().line_segment(
-                                [
-                                    egui::pos2(x, rect.bottom()),
-                                    egui::pos2(x, rect.bottom() - height),
-                                ],
-                                stroke,
-                            );
-                        }
-                    }
-
-                    // FD sparkline: same painting code as `show_card`'s,
-                    // fed from the client-mode timeline store instead of
-                    // the server-mode session's (viewmodel::
-                    // timeline_points_from_network + the identical
-                    // fd_amplitudes re-decimation, spec/05 §5.2's "reuse"
-                    // design decision).
-                    ui.horizontal(|ui| {
-                        ui.small("FD");
-                        let (rect, _resp) = ui.allocate_exact_size(
-                            egui::vec2(ui.available_width(), CARD_ROW_HEIGHT),
-                            egui::Sense::hover(),
-                        );
-                        ui.painter()
-                            .rect_filled(rect, 2.0, egui::Color32::from_gray(28));
-                        if let Some(session) = &self.client_session {
-                            let mut rows = Vec::new();
-                            session
-                                .network_timeline()
-                                .snapshot_channel(card.channel as u16, &mut rows);
-                            crate::viewmodel::timeline_points_from_network(
-                                &rows,
-                                &mut self.timeline_points,
-                            );
-                            let width_px = rect.width().round().max(1.0) as usize;
-                            fd_amplitudes(&self.timeline_points, width_px, &mut self.fd_amps);
-                            let count = self.fd_amps.len().max(1) as f32;
-                            let stroke =
-                                egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(255, 179, 0));
-                            for (i, &amp) in self.fd_amps.iter().enumerate() {
-                                let height = (amp / 100.0).clamp(0.0, 1.0) * (rect.height() - 1.0);
-                                if height <= 0.0 {
-                                    continue;
-                                }
-                                let x = rect.left() + (i as f32 + 0.5) * rect.width() / count;
-                                ui.painter().line_segment(
-                                    [
-                                        egui::pos2(x, rect.bottom()),
-                                        egui::pos2(x, rect.bottom() - height),
-                                    ],
-                                    stroke,
-                                );
-                            }
-                        }
-                    });
-
-                    // RF + battery rows (TODO M5.4) — identical painting to
-                    // `show_card`'s own, fed from `card`'s telemetry fields
-                    // (already joined against `ClientSession::
-                    // network_telemetry` by `viewmodel::
-                    // build_network_channel_cards` before this closure ever
-                    // runs, spec/05 §5.2's client-mode card parity).
-                    paint_card_rf_row(ui, card, CARD_ROW_HEIGHT);
-                    paint_card_battery_row(ui, card, CARD_ROW_HEIGHT);
-                });
-            });
-        });
-
-        // Group color edge (spec/04 §4.1/spec/05 §5.2, TODO M5.9) — same
-        // painting as `show_card`'s own; groups are wire-synced (unlike
-        // Snapshots), so a client mode card renders this identically.
-        paint_card_group_edge(ui, outer.response.rect, card.group_color);
-        paint_card_mic_check_badge(ui, outer.response.rect, card.mic_check);
-
-        let card_id = ui.id().with(("network-channel-card", card.channel));
-        let response = ui
-            .interact(outer.response.rect, card_id, egui::Sense::click())
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
-        // Card context menu → "Edit actor…" (spec/05 §5.2, M5.11). This is
-        // the *client-mode* home of M5.11's per-channel modal as of X.31:
-        // the server-mode grid now jumps to the Actor Library window
-        // instead, but a client holds no library to open (spec/05 §5.11 is
-        // server-mode-only), so it edits the one channel in front of it and
-        // lets the server fold that into its library
-        // (`apply_edit_channel`'s own doc comment). Same "the menu closure
-        // can't hold `&mut self`" workaround `show_card` uses.
-        let mut open_actor_edit = None;
-        response.context_menu(|ui| {
-            if ui.button("Edit actor…").clicked() {
-                open_actor_edit = Some(card.channel as u16);
-                ui.close();
-            }
-        });
-        if let Some(channel) = open_actor_edit {
-            self.open_actor_edit(channel);
+        channel_card::paint_base(&painter, rect, hovered);
+        if zoom.shows_photo() {
+            self.paint_card_photo(ui, rect, card);
         }
-        // Moded identically to `show_card`'s click handling (TODO M4.13,
-        // spec/05 §5.2's "client-mode interaction parity") — no
-        // `audio_running`-style gate here, a client-mode card is always
-        // interactive once it exists.
-        let now = ui.input(|i| i.time);
-        let max_double_click_delay = ui.ctx().options(|o| o.input_options.max_double_click_delay);
-        self.handle_moded_card_click(
-            card.channel,
-            response.double_clicked(),
-            response.clicked(),
-            now,
-            max_double_click_delay,
-        );
-
-        if card.listen != ListenState::None {
-            let ring_color = match card.listen {
-                ListenState::Soloed => egui::Color32::from_rgb(255, 179, 0),
-                ListenState::Multi => egui::Color32::from_rgb(46, 139, 87),
-                ListenState::None => unreachable!("guarded by the enclosing if"),
+        if let Some(tint) = card.alert_tint {
+            // The peak alert's "flash" (spec/05 §5.2) rides the 30 Hz
+            // repaint that's already running whenever audio is live
+            // (§5.10) — no extra repaint request needed.
+            let pulse = if tint == alerts_panel::AlertTint::Peak {
+                let t = ui.input(|i| i.time) as f32;
+                0.35 + 0.55 * (0.5 + 0.5 * (t * 5.0).sin())
+            } else {
+                0.55
             };
-            ui.painter().rect_stroke(
-                outer.response.rect.shrink(1.0),
-                4.0,
-                egui::Stroke::new(3.0, ring_color),
-                egui::StrokeKind::Inside,
+            channel_card::paint_alert_tint(&painter, rect, tint.rgb(), pulse);
+        }
+        channel_card::paint_group_edge(&painter, &layout, card.group_color);
+
+        // `stale` is client-mode's "this batch is more than a second behind
+        // the server clock" (always false in server mode). It dims the whole
+        // card rather than adding a "⚠ stale (network)" row: a row that
+        // appears and disappears reflows everything under it, and the point
+        // of the flag is that the numbers you're looking at are old — which
+        // dimming says without moving anything.
+        let dimmed = card.stale;
+
+        channel_card::paint_header(
+            ui,
+            &layout,
+            zoom,
+            &crate::viewmodel::card_lead_label(card, card_label),
+            &card.name,
+            card.channel + 1,
+            dimmed,
+        );
+        channel_card::paint_mic_check_pip(&painter, &layout, card.mic_check);
+        channel_card::paint_meter(&painter, layout.meter, card.rms_db, card.peak_db, card.clip);
+        if let Some(rect) = layout.readout {
+            channel_card::paint_readout(ui, rect, zoom, card.rms_db, dimmed);
+        }
+
+        if let Some(lane) = layout.waveform {
+            let columns = lane.width().round().max(1.0) as usize;
+            self.fill_card_waveform(card.channel, feed, columns);
+            channel_card::paint_history_lane(
+                &painter,
+                lane,
+                &self.waveform_amps,
+                1.0,
+                theme::WAVEFORM,
+                channel_card::LaneStyle::Well,
+                dimmed,
             );
         }
+        if let Some(lane) = layout.fd {
+            let columns = lane.width().round().max(1.0) as usize;
+            self.fill_card_fd(card.channel, feed, columns);
+            channel_card::paint_history_lane(
+                &painter,
+                lane,
+                &self.fd_amps,
+                100.0,
+                theme::FD,
+                channel_card::LaneStyle::Open,
+                dimmed,
+            );
+        }
+        if let Some(strip) = layout.telemetry {
+            channel_card::paint_telemetry(&painter, ui, strip, card, dimmed);
+        }
+
+        channel_card::paint_border(&painter, &layout);
+        channel_card::paint_listen_ring(&painter, &layout, card.listen);
+
+        // The header's tooltip carries the card's full identity — actor and
+        // channel name joined, plus the index — which is what the Micro and
+        // Small zooms drop from the card face itself.
+        ui.interact(
+            layout.name,
+            ui.id().with(("card-title", card.channel)),
+            egui::Sense::hover(),
+        )
+        .on_hover_text(format!(
+            "{}  ·  Ch {}",
+            crate::viewmodel::card_title(card, card_label),
+            card.channel + 1
+        ));
+    }
+
+    /// Fills `self.waveform_amps` with `columns` columns of this channel's
+    /// last ~60 s of audio, from whichever ring this mode feeds off.
+    ///
+    /// Both feeds slice through the shared `card_window` helper: both modes'
+    /// rings hold the *full* replay window, not the card's 60 s view, and
+    /// the two card paths slicing that independently is how the time-zoom
+    /// parity bug shipped twice (see `card_window`'s own doc comment).
+    /// Clears rather than leaving the previous card's data behind when there
+    /// is no session — a stale buffer would paint one channel's audio onto
+    /// every card.
+    fn fill_card_waveform(&mut self, channel: u32, feed: CardFeed, columns: usize) {
+        match feed {
+            CardFeed::Local => {
+                let Some(session) = &self.audio else {
+                    self.waveform_amps.clear();
+                    return;
+                };
+                session
+                    .waveforms
+                    .snapshot_channel(channel, &mut self.waveform_columns);
+            }
+            CardFeed::Network => {
+                let Some(session) = &self.client_session else {
+                    self.waveform_amps.clear();
+                    return;
+                };
+                session
+                    .network_waveforms()
+                    .snapshot_channel(channel as u16, &mut self.waveform_columns);
+            }
+        }
+        card_waveform_amplitudes(
+            card_window(&self.waveform_columns),
+            columns,
+            &mut self.waveform_amps,
+        );
+    }
+
+    /// Fills `self.fd_amps` with `columns` columns of this channel's fused
+    /// FD score history (spec/05 §5.2's "FD ▁▁▂▁▆▁"), same shape as
+    /// [`fill_card_waveform`](Self::fill_card_waveform).
+    fn fill_card_fd(&mut self, channel: u32, feed: CardFeed, columns: usize) {
+        match feed {
+            CardFeed::Local => {
+                let Some(session) = &self.audio else {
+                    self.fd_amps.clear();
+                    return;
+                };
+                session
+                    .timeline
+                    .snapshot_channel(channel, &mut self.timeline_points);
+            }
+            CardFeed::Network => {
+                let Some(session) = &self.client_session else {
+                    self.fd_amps.clear();
+                    return;
+                };
+                let mut rows = Vec::new();
+                session
+                    .network_timeline()
+                    .snapshot_channel(channel as u16, &mut rows);
+                crate::viewmodel::timeline_points_from_network(&rows, &mut self.timeline_points);
+            }
+        }
+        fd_amplitudes(&self.timeline_points, columns, &mut self.fd_amps);
     }
 
     /// Per-channel Timeline window (spec/05 §5.3): at most one deferred
@@ -8628,8 +8499,8 @@ impl MictraceApp {
         // both drive the same `TogglePlay` command and only one direction
         // does anything from the current state.
         let advancing = !transport_vm.in_replay || transport_vm.playing;
-        let amber = egui::Color32::from_rgb(255, 179, 0);
-        let live_green = egui::Color32::from_rgb(46, 200, 87);
+        let amber = theme::AMBER_ADVISORY;
+        let live_green = theme::LIVE_GREEN;
         let readout_color = if transport_vm.in_replay {
             amber
         } else {
@@ -9097,7 +8968,7 @@ impl MictraceApp {
                                             );
                                             if !replayable {
                                                 ui.colored_label(
-                                                    egui::Color32::from_rgb(220, 80, 80),
+                                                    theme::TIMELINE_STALE_SELECTION_WARNING,
                                                     "Selection has aged out of the replay \
                                                      window — creating a mark now would embed \
                                                      no audio.",
@@ -9186,14 +9057,14 @@ impl MictraceApp {
                             egui::Sense::click_and_drag(),
                         );
                         let painter = ui.painter();
-                        painter.rect_filled(rect, 2.0, egui::Color32::from_gray(20));
+                        painter.rect_filled(rect, 2.0, theme::TIMELINE_LEVEL_LANE_BG);
                         let width_px = rect.width().round().max(1.0) as usize;
                         let mut amps = Vec::new();
                         scrub_window_amplitudes(&columns, width_px, &mut amps);
                         let mid_y = rect.center().y;
                         let half_h = rect.height() / 2.0 - 1.0;
                         let stroke =
-                            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(120, 200, 140));
+                            egui::Stroke::new(1.0_f32, theme::TIMELINE_WAVEFORM_TRACE);
                         for (i, &(lo, hi)) in amps.iter().enumerate() {
                             let x = rect.left() + i as f32 + 0.5;
                             let y_lo = mid_y - lo.clamp(-1.0, 1.0) * half_h;
@@ -9206,7 +9077,7 @@ impl MictraceApp {
                                 egui::pos2(rect.left(), mid_y),
                                 egui::pos2(rect.right(), mid_y),
                             ],
-                            egui::Stroke::new(1.0_f32, egui::Color32::from_gray(60)),
+                            egui::Stroke::new(1.0_f32, theme::TIMELINE_MIDLINE),
                         );
 
                         // Playhead: where the shared replay cursor (or LIVE,
@@ -9220,7 +9091,7 @@ impl MictraceApp {
                                 egui::pos2(cursor_x, rect.top()),
                                 egui::pos2(cursor_x, rect.bottom()),
                             ],
-                            egui::Stroke::new(2.0_f32, egui::Color32::WHITE),
+                            egui::Stroke::new(2.0_f32, theme::TIMELINE_ON_DARK),
                         );
 
                         // Alert/marked-event marker pins (spec/05 §5.3:
@@ -9248,7 +9119,7 @@ impl MictraceApp {
                             "alert-marker-server",
                         );
                         let fault_marker_stroke =
-                            egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(90, 180, 255));
+                            egui::Stroke::new(2.0_f32, theme::TIMELINE_FAULT_MARKER);
                         for &at in &fault_marks {
                             let x = rect.left()
                                 + marker_fraction(at, live_edge, sample_rate, window_secs)
@@ -9335,7 +9206,10 @@ impl MictraceApp {
                                     egui::pos2(x1, rect.bottom()),
                                 ),
                                 0.0,
-                                egui::Color32::from_rgba_unmultiplied(120, 170, 255, 60),
+                                theme::with_alpha(
+                                    theme::TIMELINE_SELECTION_RGB,
+                                    theme::TIMELINE_SELECTION_DRAG_ALPHA,
+                                ),
                             );
                         }
                         if let Some(selection) = &state.selection {
@@ -9353,7 +9227,10 @@ impl MictraceApp {
                                     egui::pos2(rect.left() + f1 * rect.width(), rect.bottom()),
                                 ),
                                 0.0,
-                                egui::Color32::from_rgba_unmultiplied(120, 170, 255, 35),
+                                theme::with_alpha(
+                                    theme::TIMELINE_SELECTION_RGB,
+                                    theme::TIMELINE_SELECTION_COMMITTED_ALPHA,
+                                ),
                             );
                         }
 
@@ -9375,7 +9252,7 @@ impl MictraceApp {
                                         egui::pos2(cross_x, rect.top()),
                                         egui::pos2(cross_x, rect.bottom()),
                                     ],
-                                    egui::Stroke::new(1.0_f32, egui::Color32::from_gray(160)),
+                                    egui::Stroke::new(1.0_f32, theme::TIMELINE_CROSSHAIR_LINE),
                                 );
                                 let readout = crosshair_at(
                                     fraction,
@@ -9405,14 +9282,14 @@ impl MictraceApp {
                                         egui::vec2(label_width, 14.0),
                                     ),
                                     2.0,
-                                    egui::Color32::from_black_alpha(200),
+                                    theme::TIMELINE_CROSSHAIR_LABEL_BG,
                                 );
                                 painter.text(
                                     label_pos + egui::vec2(3.0, 1.0),
                                     egui::Align2::LEFT_TOP,
                                     label,
-                                    egui::FontId::monospace(10.0),
-                                    egui::Color32::WHITE,
+                                    theme::mono(10.0),
+                                    theme::TIMELINE_ON_DARK,
                                 );
                             }
                         }
@@ -9436,14 +9313,14 @@ impl MictraceApp {
                             egui::Sense::hover(),
                         );
                         let painter = ui.painter();
-                        painter.rect_filled(fd_rect, 2.0, egui::Color32::from_gray(18));
+                        painter.rect_filled(fd_rect, 2.0, theme::TIMELINE_SUBLANE_BG);
                         // `fd_points` was already snapshotted above (before
                         // the level lane's crosshair, which reads it too).
                         let fd_width_px = fd_rect.width().round().max(1.0) as usize;
                         fd_amplitudes(&fd_points, fd_width_px, &mut fd_amps);
                         let fd_count = fd_amps.len().max(1) as f32;
                         let fd_stroke =
-                            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(255, 179, 0));
+                            egui::Stroke::new(1.0_f32, theme::AMBER_ADVISORY);
                         for (i, &amp) in fd_amps.iter().enumerate() {
                             let height = (amp / 100.0).clamp(0.0, 1.0) * fd_rect.height();
                             if height <= 0.0 {
@@ -9466,28 +9343,28 @@ impl MictraceApp {
                                 egui::pos2(fd_rect.left(), threshold_y),
                                 egui::pos2(fd_rect.right(), threshold_y),
                             ],
-                            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(255, 179, 0)),
+                            egui::Stroke::new(1.0_f32, theme::AMBER_ADVISORY),
                         );
                         painter.text(
                             egui::pos2(fd_rect.left() + 3.0, fd_rect.top() + 2.0),
                             egui::Align2::LEFT_TOP,
                             "100",
-                            egui::FontId::monospace(9.0),
-                            egui::Color32::from_gray(150),
+                            theme::mono(9.0),
+                            theme::TIMELINE_LANE_LABEL,
                         );
                         painter.text(
                             egui::pos2(fd_rect.left() + 3.0, fd_rect.bottom() - 2.0),
                             egui::Align2::LEFT_BOTTOM,
                             "0",
-                            egui::FontId::monospace(9.0),
-                            egui::Color32::from_gray(150),
+                            theme::mono(9.0),
+                            theme::TIMELINE_LANE_LABEL,
                         );
                         painter.text(
                             egui::pos2(fd_rect.right() - 3.0, threshold_y),
                             egui::Align2::RIGHT_BOTTOM,
                             format!("FD threshold {fd_threshold}"),
-                            egui::FontId::monospace(9.0),
-                            egui::Color32::from_rgb(255, 179, 0),
+                            theme::mono(9.0),
+                            theme::AMBER_ADVISORY,
                         );
                         if let (Some(start), Some(current)) =
                             (state.drag_start_frac, state.drag_current_frac)
@@ -9500,7 +9377,10 @@ impl MictraceApp {
                                     egui::pos2(x1, fd_rect.bottom()),
                                 ),
                                 0.0,
-                                egui::Color32::from_rgba_unmultiplied(120, 170, 255, 60),
+                                theme::with_alpha(
+                                    theme::TIMELINE_SELECTION_RGB,
+                                    theme::TIMELINE_SELECTION_DRAG_ALPHA,
+                                ),
                             );
                         }
                         if let Some(selection) = &state.selection {
@@ -9524,7 +9404,10 @@ impl MictraceApp {
                                     ),
                                 ),
                                 0.0,
-                                egui::Color32::from_rgba_unmultiplied(120, 170, 255, 35),
+                                theme::with_alpha(
+                                    theme::TIMELINE_SELECTION_RGB,
+                                    theme::TIMELINE_SELECTION_COMMITTED_ALPHA,
+                                ),
                             );
                         }
 
@@ -9713,8 +9596,8 @@ impl MictraceApp {
         );
         let cursor_fraction = transport_vm.cursor_fraction;
         let advancing = !transport_vm.in_replay || transport_vm.playing;
-        let amber = egui::Color32::from_rgb(255, 179, 0);
-        let live_green = egui::Color32::from_rgb(46, 200, 87);
+        let amber = theme::AMBER_ADVISORY;
+        let live_green = theme::LIVE_GREEN;
         let readout_color = if transport_vm.in_replay {
             amber
         } else {
@@ -9982,13 +9865,13 @@ impl MictraceApp {
                         egui::Sense::click_and_drag(),
                     );
                     let painter = ui.painter();
-                    painter.rect_filled(rect, 2.0, egui::Color32::from_gray(20));
+                    painter.rect_filled(rect, 2.0, theme::TIMELINE_LEVEL_LANE_BG);
                     let width_px = rect.width().round().max(1.0) as usize;
                     let mut amps = Vec::new();
                     scrub_window_amplitudes(&columns, width_px, &mut amps);
                     let mid_y = rect.center().y;
                     let half_h = rect.height() / 2.0 - 1.0;
-                    let stroke = egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(120, 200, 140));
+                    let stroke = egui::Stroke::new(1.0_f32, theme::TIMELINE_WAVEFORM_TRACE);
                     for (i, &(lo, hi)) in amps.iter().enumerate() {
                         let x = rect.left() + i as f32 + 0.5;
                         let y_lo = mid_y - lo.clamp(-1.0, 1.0) * half_h;
@@ -10000,7 +9883,7 @@ impl MictraceApp {
                             egui::pos2(rect.left(), mid_y),
                             egui::pos2(rect.right(), mid_y),
                         ],
-                        egui::Stroke::new(1.0_f32, egui::Color32::from_gray(60)),
+                        egui::Stroke::new(1.0_f32, theme::TIMELINE_MIDLINE),
                     );
 
                     let cursor_x = rect.left() + cursor_fraction.clamp(0.0, 1.0) * rect.width();
@@ -10009,7 +9892,7 @@ impl MictraceApp {
                             egui::pos2(cursor_x, rect.top()),
                             egui::pos2(cursor_x, rect.bottom()),
                         ],
-                        egui::Stroke::new(2.0_f32, egui::Color32::WHITE),
+                        egui::Stroke::new(2.0_f32, theme::TIMELINE_ON_DARK),
                     );
 
                     let marker_len = 8.0_f32;
@@ -10025,7 +9908,7 @@ impl MictraceApp {
                         "alert-marker-client",
                     );
                     let fault_marker_stroke =
-                        egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(90, 180, 255));
+                        egui::Stroke::new(2.0_f32, theme::TIMELINE_FAULT_MARKER);
                     for &at in &fault_marks {
                         let x = rect.left()
                             + marker_fraction(at, live_edge, sample_rate, window_secs)
@@ -10090,7 +9973,10 @@ impl MictraceApp {
                                 egui::pos2(x1, rect.bottom()),
                             ),
                             0.0,
-                            egui::Color32::from_rgba_unmultiplied(120, 170, 255, 60),
+                            theme::with_alpha(
+                                theme::TIMELINE_SELECTION_RGB,
+                                theme::TIMELINE_SELECTION_DRAG_ALPHA,
+                            ),
                         );
                     }
                     if let Some(selection) = &state.selection {
@@ -10104,7 +9990,10 @@ impl MictraceApp {
                                 egui::pos2(rect.left() + f1 * rect.width(), rect.bottom()),
                             ),
                             0.0,
-                            egui::Color32::from_rgba_unmultiplied(120, 170, 255, 35),
+                            theme::with_alpha(
+                                theme::TIMELINE_SELECTION_RGB,
+                                theme::TIMELINE_SELECTION_COMMITTED_ALPHA,
+                            ),
                         );
                     }
 
@@ -10117,7 +10006,7 @@ impl MictraceApp {
                                     egui::pos2(cross_x, rect.top()),
                                     egui::pos2(cross_x, rect.bottom()),
                                 ],
-                                egui::Stroke::new(1.0_f32, egui::Color32::from_gray(160)),
+                                egui::Stroke::new(1.0_f32, theme::TIMELINE_CROSSHAIR_LINE),
                             );
                             let crosshair = crosshair_at(
                                 fraction,
@@ -10142,14 +10031,14 @@ impl MictraceApp {
                             painter.rect_filled(
                                 egui::Rect::from_min_size(label_pos, egui::vec2(label_width, 14.0)),
                                 2.0,
-                                egui::Color32::from_black_alpha(200),
+                                theme::TIMELINE_CROSSHAIR_LABEL_BG,
                             );
                             painter.text(
                                 label_pos + egui::vec2(3.0, 1.0),
                                 egui::Align2::LEFT_TOP,
                                 label,
-                                egui::FontId::monospace(10.0),
-                                egui::Color32::WHITE,
+                                theme::mono(10.0),
+                                theme::TIMELINE_ON_DARK,
                             );
                         }
                     }
@@ -10165,12 +10054,11 @@ impl MictraceApp {
                         egui::Sense::hover(),
                     );
                     let painter = ui.painter();
-                    painter.rect_filled(fd_rect, 2.0, egui::Color32::from_gray(18));
+                    painter.rect_filled(fd_rect, 2.0, theme::TIMELINE_SUBLANE_BG);
                     let fd_width_px = fd_rect.width().round().max(1.0) as usize;
                     fd_amplitudes(&fd_points, fd_width_px, &mut fd_amps);
                     let fd_count = fd_amps.len().max(1) as f32;
-                    let fd_stroke =
-                        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(255, 179, 0));
+                    let fd_stroke = egui::Stroke::new(1.0_f32, theme::AMBER_ADVISORY);
                     for (i, &amp) in fd_amps.iter().enumerate() {
                         let height = (amp / 100.0).clamp(0.0, 1.0) * fd_rect.height();
                         if height <= 0.0 {
@@ -10189,15 +10077,15 @@ impl MictraceApp {
                         egui::pos2(fd_rect.left() + 3.0, fd_rect.top() + 2.0),
                         egui::Align2::LEFT_TOP,
                         "100",
-                        egui::FontId::monospace(9.0),
-                        egui::Color32::from_gray(150),
+                        theme::mono(9.0),
+                        theme::TIMELINE_LANE_LABEL,
                     );
                     painter.text(
                         egui::pos2(fd_rect.left() + 3.0, fd_rect.bottom() - 2.0),
                         egui::Align2::LEFT_BOTTOM,
                         "0",
-                        egui::FontId::monospace(9.0),
-                        egui::Color32::from_gray(150),
+                        theme::mono(9.0),
+                        theme::TIMELINE_LANE_LABEL,
                     );
                     if let (Some(start), Some(current)) =
                         (state.drag_start_frac, state.drag_current_frac)
@@ -10210,7 +10098,10 @@ impl MictraceApp {
                                 egui::pos2(x1, fd_rect.bottom()),
                             ),
                             0.0,
-                            egui::Color32::from_rgba_unmultiplied(120, 170, 255, 60),
+                            theme::with_alpha(
+                                theme::TIMELINE_SELECTION_RGB,
+                                theme::TIMELINE_SELECTION_DRAG_ALPHA,
+                            ),
                         );
                     }
                     if let Some(selection) = &state.selection {
@@ -10224,7 +10115,10 @@ impl MictraceApp {
                                 egui::pos2(fd_rect.left() + f1 * fd_rect.width(), fd_rect.bottom()),
                             ),
                             0.0,
-                            egui::Color32::from_rgba_unmultiplied(120, 170, 255, 35),
+                            theme::with_alpha(
+                                theme::TIMELINE_SELECTION_RGB,
+                                theme::TIMELINE_SELECTION_COMMITTED_ALPHA,
+                            ),
                         );
                     }
 
@@ -10298,7 +10192,7 @@ fn paint_big_ltc(
         }
         ui.add_space(12.0);
         ui.colored_label(
-            egui::Color32::GRAY,
+            theme::LTC_FPS_LABEL,
             format!(
                 "{} fps{}",
                 vm.fps_label,
@@ -10307,16 +10201,13 @@ fn paint_big_ltc(
         );
         match &vm.state {
             LtcReadoutState::NoSignal => {
-                ui.colored_label(egui::Color32::from_rgb(120, 120, 120), "NO LTC SIGNAL");
+                ui.colored_label(theme::LTC_NO_SIGNAL_LABEL, "NO LTC SIGNAL");
             }
             LtcReadoutState::Locked => {
-                ui.colored_label(egui::Color32::from_rgb(46, 200, 87), "LOCK");
+                ui.colored_label(theme::LIVE_GREEN, "LOCK");
             }
             LtcReadoutState::Freewheel { age_label } => {
-                ui.colored_label(
-                    egui::Color32::from_rgb(255, 179, 0),
-                    format!("FREE {age_label}"),
-                );
+                ui.colored_label(theme::AMBER_ADVISORY, format!("FREE {age_label}"));
             }
         }
     });
@@ -10325,18 +10216,11 @@ fn paint_big_ltc(
     // just a dimmer on-color (and a dimmer off-color, so unlit segments
     // don't suddenly read brighter than the lit ones).
     let (on_color, off_color) = match &vm.state {
-        LtcReadoutState::NoSignal => (
-            egui::Color32::from_rgb(60, 60, 60),
-            egui::Color32::from_rgb(18, 18, 18),
-        ),
-        LtcReadoutState::Locked => (
-            egui::Color32::from_rgb(255, 140, 0),
-            egui::Color32::from_rgb(40, 26, 10),
-        ),
-        LtcReadoutState::Freewheel { .. } => (
-            egui::Color32::from_rgb(140, 90, 20),
-            egui::Color32::from_rgb(30, 22, 10),
-        ),
+        LtcReadoutState::NoSignal => (theme::LTC_SEG_NO_SIGNAL_ON, theme::LTC_SEG_NO_SIGNAL_OFF),
+        LtcReadoutState::Locked => (theme::LTC_SEG_LOCKED_ON, theme::LTC_SEG_LOCKED_OFF),
+        LtcReadoutState::Freewheel { .. } => {
+            (theme::LTC_SEG_FREEWHEEL_ON, theme::LTC_SEG_FREEWHEEL_OFF)
+        }
     };
 
     let rect = ui.available_rect_before_wrap();
@@ -10418,6 +10302,18 @@ impl eframe::App for MictraceApp {
 }
 
 impl MictraceApp {
+    /// Hands the native menu the `egui::Context` it needs to wake a sleeping
+    /// egui when an item is clicked — see `NativeMenu::attach_repaint`.
+    /// Called from `main.rs` right after construction, because `new()` has
+    /// no `Context` of its own and every test call site would otherwise have
+    /// to invent one.
+    #[cfg(target_os = "macos")]
+    pub fn attach_menu_repaint(&self, ctx: &egui::Context) {
+        if let Some(menu) = self.native_menu.as_ref() {
+            menu.attach_repaint(ctx);
+        }
+    }
+
     /// The whole per-frame UI, split off [`eframe::App::ui`] so tests can
     /// drive it against a bare `egui::Context` (`Context::run_ui`) — the
     /// `eframe::Frame` that trait method also takes is unused here and can't
@@ -10431,6 +10327,20 @@ impl MictraceApp {
         // to this in-window egui one — a genuine native menu there needs
         // per-window-handle wiring this codebase can't verify
         // cross-platform in this environment yet.
+        //
+        // Show/Window hold the six controls that used to live at the
+        // toolbar's right edge (Patch/Actors/Groups/Notebook/Connect/
+        // Diagnostics, TODO X.46) — see `native_menu.rs`'s module doc for
+        // the Show/Window split rationale. `client_mode` is read here
+        // (rather than at its historical spot just above the toolbar,
+        // `render_root`'s later `let client_mode = …`) only for the
+        // non-macOS `add_enabled` calls below; the macOS arm re-reads
+        // `client_mode_active()` itself right before `sync_state` so its
+        // check marks reflect this frame's connect/disconnect, not a stale
+        // value from before `apply_pending_connect_actions` runs later in
+        // this function.
+        #[cfg(not(target_os = "macos"))]
+        let client_mode = self.client_mode_active();
         #[cfg(not(target_os = "macos"))]
         egui::Panel::top("menu_bar").show(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
@@ -10458,6 +10368,69 @@ impl MictraceApp {
                         ui.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                 });
+                // Show = the show's own content (spec/05 §5.1) — Patch
+                // Editor, Actors and Groups are all project state a client
+                // holds no copy of, so they're disabled (not hidden) in
+                // client mode, the same "Server-mode only." convention the
+                // toolbar buttons used. Notebook works in both modes, so it
+                // sits below a separator instead of being grouped with the
+                // other three. `ui.checkbox` (not `ui.button`) so open
+                // state reads the same as the native menu's check marks —
+                // no accelerators here, `muda` supplies those on macOS only
+                // and the File menu above doesn't wire any either.
+                ui.menu_button("Show", |ui| {
+                    ui.add_enabled_ui(!client_mode, |ui| {
+                        if ui
+                            .checkbox(&mut self.show_patch_editor, "Patch Editor…")
+                            .clicked()
+                        {
+                            ui.close();
+                        }
+                        // Not a plain checkbox toggle: opening needs
+                        // `open_actor_library` to actually populate the
+                        // window's draft state, the same asymmetry the old
+                        // toolbar button had (see the macOS arm's
+                        // `ActorLibrary` match below for why closing is the
+                        // one case a plain assignment is enough).
+                        let mut actor_library_open = self.show_actor_library;
+                        if ui.checkbox(&mut actor_library_open, "Actors…").clicked() {
+                            if self.show_actor_library {
+                                self.show_actor_library = false;
+                            } else {
+                                self.open_actor_library(None);
+                            }
+                            ui.close();
+                        }
+                        if ui.checkbox(&mut self.show_groups_panel, "Groups").clicked() {
+                            ui.close();
+                        }
+                    });
+                    ui.separator();
+                    if ui
+                        .checkbox(&mut self.show_notebook_panel, "Notebook")
+                        .clicked()
+                    {
+                        ui.close();
+                    }
+                });
+                // Window = session/system surfaces, never mode-gated — the
+                // conventional home for "show me this window" (spec/05
+                // §5.1). Connect and Diagnostics are what's left here once
+                // Actor Library (show content) moved to Show above.
+                ui.menu_button("Window", |ui| {
+                    if ui
+                        .checkbox(&mut self.show_connect_window, "Connect…")
+                        .clicked()
+                    {
+                        ui.close();
+                    }
+                    if ui
+                        .checkbox(&mut self.show_diagnostics, "Diagnostics")
+                        .clicked()
+                    {
+                        ui.close();
+                    }
+                });
                 ui.menu_button("Help", |ui| {
                     if ui.button("About mictrace").clicked() {
                         self.show_about = true;
@@ -10466,31 +10439,95 @@ impl MictraceApp {
                 });
             });
         });
-        // Same actions, dispatched from the native File menu's click events
+        // Same actions, dispatched from the native menu bar's click events
         // instead of egui buttons — see `native_menu.rs`'s doc comment for
-        // why this is macOS-only. At most one per frame, same "poll a queue"
-        // shape as `pending_ui_commands` below. No `Quit` arm: the app
-        // menu's native Quit item terminates the process directly, without
-        // ever reaching this event loop.
+        // why this is macOS-only. Same "drain a queue" shape as
+        // `pending_ui_commands` below. No `Quit` arm: the app menu's native
+        // Quit item terminates the process directly, without ever reaching
+        // this event loop.
+        //
+        // Drained to empty rather than one-per-frame: the queue is fed by
+        // `muda`'s dispatch, which can land several clicks between two
+        // frames (the frame that services them is one this same handler
+        // requested), and leaving the rest for later frames would reinstate
+        // a smaller version of the lag this queue exists to remove.
+        // The `self.native_menu` borrow ends with the scrutinee here —
+        // `poll()` returns a plain `Copy` `MenuAction`, holding nothing — so
+        // the match body is free to mutate `self`.
         #[cfg(target_os = "macos")]
-        if let Some(action) = self.native_menu.as_ref().and_then(|m| m.poll()) {
+        while let Some(action) = self.native_menu.as_ref().and_then(|m| m.poll()) {
             match action {
-                crate::native_menu::FileMenuAction::New => self.new_show(),
-                crate::native_menu::FileMenuAction::Open => self.open_show(),
-                crate::native_menu::FileMenuAction::Save => self.save_show(),
-                crate::native_menu::FileMenuAction::SaveAs => self.save_show_as(),
-                crate::native_menu::FileMenuAction::About => self.show_about = true,
-                // Server-mode-only, same as the toolbar's "Actors" button
-                // (spec/05 §5.11) — a native menu item can't be greyed out
-                // conditionally here without rebuilding the menu, so the
-                // click is simply ignored in client mode rather than
-                // opening a window with nothing behind it.
-                crate::native_menu::FileMenuAction::ActorLibrary => {
+                crate::native_menu::MenuAction::New => self.new_show(),
+                crate::native_menu::MenuAction::Open => self.open_show(),
+                crate::native_menu::MenuAction::Save => self.save_show(),
+                crate::native_menu::MenuAction::SaveAs => self.save_show_as(),
+                crate::native_menu::MenuAction::About => self.show_about = true,
+                // Opens, never toggles — see the item's own comment in
+                // `native_menu.rs`. Assigning `true` when it's already open
+                // is a deliberate no-op rather than a close: the toolbar's
+                // ⚙ cog and the window's own close button are what close it.
+                crate::native_menu::MenuAction::Settings => self.show_settings = true,
+                // Server-mode-only, same as the old toolbar's "Patch"
+                // button — `sync_state` (below) greys this item in client
+                // mode, so this arm is a cheap belt-and-braces check rather
+                // than the only thing standing between a client and a
+                // window with nothing behind it.
+                crate::native_menu::MenuAction::PatchEditor => {
                     if !self.client_mode_active() {
-                        self.open_actor_library(None);
+                        self.show_patch_editor = !self.show_patch_editor;
                     }
                 }
+                // Not a plain toggle: today's `open_actor_library` also
+                // populates the window's draft state from the actor
+                // library, so opening and closing aren't symmetric the way
+                // every other item here is — preserved exactly from the old
+                // toolbar button. Server-mode-only, same belt-and-braces
+                // reasoning as `PatchEditor` above; `sync_state` is what
+                // actually keeps a client from reaching this in the first
+                // place.
+                crate::native_menu::MenuAction::ActorLibrary => {
+                    if !self.client_mode_active() {
+                        if self.show_actor_library {
+                            self.show_actor_library = false;
+                        } else {
+                            self.open_actor_library(None);
+                        }
+                    }
+                }
+                crate::native_menu::MenuAction::Groups => {
+                    if !self.client_mode_active() {
+                        self.show_groups_panel = !self.show_groups_panel;
+                    }
+                }
+                crate::native_menu::MenuAction::Notebook => {
+                    self.show_notebook_panel = !self.show_notebook_panel;
+                }
+                crate::native_menu::MenuAction::Connect => {
+                    self.show_connect_window = !self.show_connect_window;
+                }
+                crate::native_menu::MenuAction::Diagnostics => {
+                    self.show_diagnostics = !self.show_diagnostics;
+                }
             }
+        }
+        // Reflects this frame's `show_*` state onto the native menu's check
+        // marks and Patch Editor/Actors/Groups' enabled state — see
+        // `NativeMenu::sync_state`'s doc comment. Called every frame,
+        // unconditionally, right after the poll above: cheap (six
+        // `set_checked` calls plus three `set_enabled`s on plain `Rc`-backed
+        // wrappers), and simpler than trying to call it only on the frames
+        // something actually changed.
+        #[cfg(target_os = "macos")]
+        if let Some(native_menu) = self.native_menu.as_ref() {
+            native_menu.sync_state(crate::native_menu::MenuState {
+                patch_editor_open: self.show_patch_editor,
+                actor_library_open: self.show_actor_library,
+                groups_open: self.show_groups_panel,
+                notebook_open: self.show_notebook_panel,
+                connect_open: self.show_connect_window,
+                diagnostics_open: self.show_diagnostics,
+                client_mode: self.client_mode_active(),
+            });
         }
         // `mic_check_mode` remaps Space/`a`/Escape while the Mic Check
         // overlay is up (spec/05 §5.6's keyboard, TODO M5.10) — read before
@@ -10584,6 +10621,11 @@ impl MictraceApp {
         // The Connect window's Connect/SubmitPairingCode/Disconnect clicks
         // (see `pending_connect_actions`'s doc comment).
         self.apply_pending_connect_actions();
+        // The Groups/Notebook windows' create/rename/recolor/… and
+        // add-note/clear-filters clicks (see `pending_group_actions`/
+        // `pending_notebook_actions`'s doc comments).
+        self.apply_pending_group_actions();
+        self.apply_pending_notebook_actions();
         // `--connect=<host[:port]>` (TODO M4.8) -- a no-op after the first
         // frame it ever runs on (`pending_cli_connect` is `take()`n).
         self.apply_cli_connect();
@@ -10641,6 +10683,17 @@ impl MictraceApp {
         // contribute_allowed`'s doc comment).
         let contribute_dialog_ctx = ui.ctx().clone();
         self.render_contribute_dialog(&contribute_dialog_ctx);
+        // Groups/Notebook windows (spec/05 §5.1, TODO M5.9/M5.11) — deferred
+        // viewports like the Actor Library/Diagnostics windows, so (unlike
+        // the alerts sidebar below) they don't need to be docked into `ui`
+        // before the central panel; ordering here is irrelevant. Notebook
+        // works in both modes (`render_notebook_panel`'s own doc comment);
+        // Groups is server-mode-only (`render_groups_panel`'s own doc
+        // comment).
+        self.render_notebook_panel(&ctx);
+        if !client_mode {
+            self.render_groups_panel(&ctx);
+        }
         // Docked before the central panel so it claims its slice of `ui`
         // first (spec/05 §5.1's sidebar is part of the Main Window, not a
         // separate viewport — see `render_alerts_panel`'s doc comment).
@@ -10692,6 +10745,14 @@ impl MictraceApp {
                 .as_ref()
                 .map(|m| m.snapshot.groups.clone())
                 .unwrap_or_default();
+            // Which telemetry layout each card uses (spec/05 §5.2) comes off
+            // the mirror's own source list, the same wire-synced state group
+            // colours above come from — so a card's strip is identical in
+            // both modes without the client needing its own config.
+            let telemetry_profiles = mirror
+                .as_ref()
+                .map(|m| crate::viewmodel::profiles_from_entries(&m.snapshot.telemetry_sources))
+                .unwrap_or_default();
             let cards = build_network_channel_cards(
                 &channels,
                 meters.as_ref(),
@@ -10700,6 +10761,7 @@ impl MictraceApp {
                 &self.selection,
                 &alert_tints,
                 &self.telemetry_now,
+                &telemetry_profiles,
                 &network_groups,
             );
             (alert_badge, cards)
@@ -10709,22 +10771,6 @@ impl MictraceApp {
                 .as_ref()
                 .map(|a| a.meters.snapshot())
                 .unwrap_or_default();
-            // Groups panel (spec/05 §5.1, TODO M5.9) — server-mode-only,
-            // same "management surface, not just display" scope cut
-            // `mic_asset_view`'s M5.8 doc comment already established
-            // (create/rename/color/membership/reorder/snapshot save-recall
-            // all mutate through `dispatch_command`, which only a server-
-            // mode instance's own UI reaches directly here — a client would
-            // need its own `Command` round trip, not built yet). Docked
-            // before the alerts panel so both claim their slice of `ui`
-            // before the central grid panel, same ordering rationale
-            // `render_alerts_panel`'s own doc comment gives.
-            self.render_groups_panel(ui);
-            // Notebook panel (spec/05 §5.1/§5.7, TODO M5.11) — unlike Groups,
-            // available in both modes (`render_notebook_panel`'s own doc
-            // comment), docked the same "before the central grid panel"
-            // ordering as Groups/Alerts.
-            self.render_notebook_panel(ui);
             // Actor-edit modal (spec/05 §5.2's card context menu "Edit
             // actor…", TODO M5.11) — renders as an ordinary `egui::Window`
             // over the main viewport, not a deferred viewport, so it can
@@ -10737,12 +10783,19 @@ impl MictraceApp {
                 let channels_guard = self.channels.lock().unwrap_or_else(|p| p.into_inner());
                 let groups_guard = self.groups.lock().unwrap_or_else(|p| p.into_inner());
                 let library_guard = self.actor_library.lock().unwrap_or_else(|p| p.into_inner());
+                let telemetry_profiles = crate::viewmodel::profiles_from_configs(
+                    &self
+                        .telemetry_sources
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner()),
+                );
                 build_channel_cards(
                     &channels_guard,
                     &meters,
                     &self.selection,
                     &alert_tints,
                     &self.telemetry_now,
+                    &telemetry_profiles,
                     &groups_guard,
                     &library_guard,
                 )
@@ -10776,21 +10829,58 @@ impl MictraceApp {
         let mut central =
             ui.new_child(egui::UiBuilder::new().id(egui::Id::new("mictrace-main-central")));
         egui::CentralPanel::default().show(&mut central, |ui| {
-            ui.heading("mictrace");
+            // ---- Toolbar (spec/05 §5.1's transport strip, in the row that
+            // survived M2.7's "the always-visible strip crowded the channel
+            // grid" revision).
+            //
+            // This used to be a single flat run of eleven identically-styled
+            // buttons — Start audio beside Notebook beside Big LTC — plus an
+            // `ui.heading("mictrace")` above it and an `ui.label("Channel
+            // grid")` below it. Three rows of window chrome, none of which
+            // told an operator anything: the window is already titled
+            // "mictrace", and the grid filling the screen is self-evidently
+            // the channel grid.
+            //
+            // The row is now ordered by *how often a hand lands on it*, in
+            // three groups separated by rules:
+            //   1. transport — the session itself, and Solo, which changes
+            //      what every click in the grid does
+            //   2. view      — mic check, grid density
+            //   3. status    — Alerts, the ⚙ Settings cog, and the LTC
+            //      readout, pushed to the right edge
+            // Only stateful controls carry colour (armed Solo, active Mic
+            // check, non-zero Alerts), so the one lit thing in the row is
+            // always the thing that is currently true.
+            //
+            // Group 3 used to be six buttons wider — Groups, Notebook,
+            // Actors, Patch, Connect and Diagnostics all lived here, on the
+            // reasoning that they're "opened once at setup and then left
+            // alone" (still true) and so belong furthest from the hand.
+            // TODO X.46 moved all six into the menu bar instead (Show/Window
+            // — `native_menu.rs` on macOS, the matching in-window egui
+            // fallback below on other platforms): the menu bar *is* "furthest
+            // from the hand", more so than a toolbar corner, and unlike a row
+            // of text buttons it can show which of the six are currently open
+            // with a check mark instead of relying on the operator's memory.
+            // Settings alone stays in the toolbar, because "furthest from the
+            // hand" was never really true of it — device swaps and alert
+            // threshold tweaks happen mid-show too — but a text button next
+            // to Alerts read as one more thing crowding the strip, so it
+            // shrank to the ⚙ cog (`settings_button`) instead of moving.
             ui.horizontal(|ui| {
+                // -- Group 1: transport ------------------------------------
                 if client_mode {
-                    // TODO M4.8's "one mode at a time" design decision:
-                    // Start/Stop audio is a server-mode-only affordance
-                    // while a client connection is live/in-progress —
-                    // disabled (not hidden) with a reason, same convention
-                    // `start_audio`'s own refusal-with-`audio_error` uses.
+                    // TODO M4.8's "one mode at a time": Start/Stop is
+                    // server-mode-only while a client connection is live —
+                    // disabled (not hidden) with a reason, the convention
+                    // `start_audio`'s own refusal uses.
                     ui.add_enabled(false, egui::Button::new("Start audio"))
                         .on_disabled_hover_text(
                             "Disconnect the client session first (Connect window) — one mode at \
                              a time.",
                         );
                 } else if self.audio.is_some() {
-                    if ui.button("Stop audio").clicked() {
+                    if start_stop_button(ui, "Stop audio", theme::DANGER).clicked() {
                         self.stop_audio();
                     }
                 } else if self.pending_audio_start.is_some() {
@@ -10798,139 +10888,56 @@ impl MictraceApp {
                     // disabled label rather than a live button, so a
                     // double-click can't race `start_audio`'s own guard.
                     ui.add_enabled(false, egui::Button::new("Starting…"));
-                } else if ui.button("Start audio").clicked() {
+                } else if start_stop_button(ui, "Start audio", theme::OK).clicked() {
                     self.start_audio();
                 }
-                ui.separator();
-                // Grid Solo mode toggle (spec/05 §5.2 rev. 2026-07-17, §5.4,
-                // M3.16's "global Solo toggle in the transport strip"): arms
-                // or disarms whether a plain card click toggles that
-                // channel's listen state or opens its Timeline Window — see
-                // `handle_moded_card_click`. Renders in both modes as of
-                // TODO M4.13 (spec/05 §5.2 "Client-mode interaction
-                // parity"): the earlier `if !client_mode` gate's rationale
-                // ("meaningless in client mode ... there's no Timeline
-                // Window to disarm into") stopped being true the moment
-                // `show_network_card` adopted the same moded click handling
-                // `show_card` has always had — a client-mode card now has
-                // exactly the same armed/disarmed distinction to arm/disarm,
-                // so hiding the toggle would leave no way to reach "disarmed
-                // click opens the Timeline Window" there. Fill color
-                // carries armed state (amber, matching the removed 🎧
-                // button's old Soloed-state fill) rather than an appended
-                // glyph, the same font-coverage-safe convention every other
-                // stateful button in this row already uses; the active-solo
-                // count badges the label the same way `Alerts`'s open-alert
-                // count does.
+
+                // Grid Solo mode toggle (spec/05 §5.2 rev. 2026-07-17, §5.4):
+                // arms whether a plain card click toggles listen or opens the
+                // Timeline Window. Renders in both modes as of TODO M4.13 —
+                // `show_network_card` has the same armed/disarmed
+                // distinction to arm, so hiding it on a client would leave no
+                // way to reach "disarmed click opens the Timeline Window".
+                //
+                // Armed state must be unmistakable (spec/05 §5.2: "in a
+                // live-show context, an armed mode changes what a stray click
+                // does to the operator's ears") — `solo_button` fills with
+                // the same amber the solo rings use, and takes a dark label,
+                // since amber-on-white is unreadable.
                 {
                     let solo_count = match &self.selection {
                         ListenSelection::Solo(_) => 1,
                         ListenSelection::Multi(trims) => trims.len(),
                         ListenSelection::None => 0,
                     };
-                    let solo_label = if solo_count > 0 {
-                        format!("Solo ({solo_count})")
-                    } else {
-                        "Solo".to_string()
-                    };
-                    let solo_button = egui::Button::new(solo_label).fill(if self.solo_mode_armed {
-                        egui::Color32::from_rgb(255, 179, 0)
-                    } else {
-                        ui.visuals().widgets.inactive.bg_fill
-                    });
-                    let solo_response = ui.add(solo_button).on_hover_text(
-                        "Arm grid Solo mode (S) — card clicks toggle listen instead of opening \
-                         Timeline. ⌥-click or ⇧S clears all solos.",
-                    );
+                    let solo_response = solo_button(ui, self.solo_mode_armed, solo_count)
+                        .on_hover_text(
+                            "Arm grid Solo mode (S) — card clicks toggle listen instead of \
+                             opening Timeline. ⌥-click or ⇧S clears all solos.",
+                        );
                     if solo_response.clicked() {
-                        // ⌥-click clears the listen selection only, without
-                        // touching whether Solo mode is armed (spec/05
-                        // §5.2's "⌥-click the toggle (or ⇧S) clears all
-                        // solos" — a distinct action from arming/
-                        // disarming). Routes through the mode-aware
-                        // chokepoint (TODO M4.13) so this reaches the
-                        // server as `Command::Listen` in client mode.
+                        // ⌥-click clears the listen selection without
+                        // touching whether Solo mode is armed (spec/05 §5.2:
+                        // a distinct action from arming). Routes through the
+                        // mode-aware chokepoint (TODO M4.13) so it reaches
+                        // the server as `Command::Listen` in client mode.
                         if ui.input(|i| i.modifiers.alt) {
                             self.apply_selection(ListenSelection::None);
                         } else {
                             self.set_solo_mode_armed(!self.solo_mode_armed);
                         }
                     }
-                    ui.separator();
                 }
-                // Patch Editor and Big LTC both need a live local session
-                // (device inputs, an LTC-decoding channel) — server-mode-
-                // only, TODO M4.8's design decision. Disabled rather than
-                // hidden, same convention as the Start-audio button above.
-                if ui
-                    .add_enabled(!client_mode, egui::Button::new("Patch editor"))
-                    .on_disabled_hover_text("Server-mode only.")
-                    .clicked()
+
+                ui.separator();
+
+                // -- Group 2: view -----------------------------------------
+                // Mic Check mode (spec/05 §5.6) — available in **both** modes
+                // (spec/04 §4.2: "Any client with `mark` permission can
+                // check"; §5.6's "two people can split the stage" is exactly
+                // a client doing this).
                 {
-                    self.show_patch_editor = !self.show_patch_editor;
-                }
-                if ui.button("Diagnostics").clicked() {
-                    self.show_diagnostics = !self.show_diagnostics;
-                }
-                if ui.button("Settings").clicked() {
-                    self.show_settings = !self.show_settings;
-                }
-                // Connect window (spec/03 §3.1, TODO M4.4): mDNS browse +
-                // manual host:port entry to reach *another* server as a
-                // client — orthogonal to whether this instance's own
-                // server-mode session is running.
-                let connect_label = match self.client_session.as_ref().map(|s| s.state()) {
-                    Some(mictrace_server::net::client_session::ClientSessionState::Connected {
-                        ..
-                    }) => "Connect (connected)".to_string(),
-                    _ => "Connect".to_string(),
-                };
-                if ui.button(connect_label).clicked() {
-                    self.show_connect_window = !self.show_connect_window;
-                }
-                // Groups sidebar toggle (spec/05 §5.1, TODO M5.9) —
-                // server-mode-only, same disabled-not-hidden convention as
-                // the Patch Editor button above.
-                if ui
-                    .add_enabled(!client_mode, egui::Button::new("Groups"))
-                    .on_disabled_hover_text("Server-mode only.")
-                    .clicked()
-                {
-                    self.show_groups_panel = !self.show_groups_panel;
-                }
-                // Actor Library (spec/05 §5.11, TODO X.31) — server-mode-
-                // only, same disabled-not-hidden convention as the Patch
-                // Editor/Groups buttons above: the library is project state
-                // a client holds no copy of, so there'd be nothing for the
-                // window to edit there (a client edits actors from the card
-                // context menu instead, `open_actor_edit`).
-                if ui
-                    .add_enabled(!client_mode, egui::Button::new("Actors"))
-                    .on_disabled_hover_text("Server-mode only.")
-                    .on_hover_text("Actor Library — the show's cast, and which channel each is on.")
-                    .clicked()
-                {
-                    if self.show_actor_library {
-                        self.show_actor_library = false;
-                    } else {
-                        self.open_actor_library(None);
-                    }
-                }
-                // Mic Check mode toggle (spec/05 §5.6, TODO M5.10) —
-                // available in **both** modes (spec/04 §4.2: "Any client
-                // with `mark` permission can check"; spec/05 §5.6's "two
-                // people can split the stage" is exactly a client doing
-                // this). Fill color carries the active-mode state, same
-                // font-coverage-safe convention as the Solo toggle.
-                {
-                    let mic_check_button =
-                        egui::Button::new("Mic check").fill(if self.mic_check_mode {
-                            egui::Color32::from_rgb(46, 139, 60)
-                        } else {
-                            ui.visuals().widgets.inactive.bg_fill
-                        });
-                    if ui
-                        .add(mic_check_button)
+                    if mic_check_button(ui, self.mic_check_mode)
                         .on_hover_text(
                             "Mic check mode (spec 5.6): cards become tri-state check buttons. \
                              Arrows move focus, Space = check, A = attention, Esc = done.",
@@ -10940,67 +10947,112 @@ impl MictraceApp {
                         self.mic_check_mode = !self.mic_check_mode;
                     }
                 }
-                // Sidebar tab toggle + badge count (spec/05 §5.8). Fill
-                // color carries the "has active alerts" state rather than an
-                // appended glyph — same font-coverage-safe convention the
-                // Solo toggle's armed-state fill already uses.
-                let alerts_label = if alert_badge > 0 {
-                    format!("Alerts ({alert_badge})")
-                } else {
-                    "Alerts".to_string()
-                };
-                let alerts_button = egui::Button::new(alerts_label).fill(if alert_badge > 0 {
-                    egui::Color32::from_rgb(178, 58, 58)
-                } else {
-                    ui.visuals().widgets.inactive.bg_fill
-                });
-                if ui.add(alerts_button).clicked() {
-                    self.show_alerts_panel = !self.show_alerts_panel;
-                }
-                // Notebook sidebar toggle (spec/05 §5.1/§5.7, TODO M5.11) —
-                // available in both modes, unlike Groups above (`render_
-                // notebook_panel`'s own doc comment).
-                if ui.button("Notebook").clicked() {
-                    self.show_notebook_panel = !self.show_notebook_panel;
-                }
-                // Transport-strip mini LTC (spec/05 §5.5) — the always-
-                // visible strip itself was moved off the main screen by
-                // M2.7's own follow-up revision (see that TODO entry's
-                // note: "the always-visible strip ... crowded the channel
-                // grid"), replaced by this same toolbar row's plain button
-                // group. That row is what survives as this codebase's
-                // "transport strip" in practice, so the mini LTC readout +
-                // its Big LTC toggle live here rather than inventing a new
-                // always-visible bar the M2.7 revision deliberately removed.
-                ui.separator();
-                let ltc_vm = build_ltc_readout(self.ltc_frame);
-                let (ltc_color, ltc_text) = match &ltc_vm.state {
-                    LtcReadoutState::NoSignal => (
-                        ui.visuals().weak_text_color(),
-                        format!("LTC {}", ltc_vm.digits),
-                    ),
-                    LtcReadoutState::Locked => {
-                        let df = if ltc_vm.drop_frame { " DF" } else { "" };
-                        (
-                            egui::Color32::from_rgb(255, 140, 0),
-                            format!("LTC {} {}fps{df}", ltc_vm.digits, ltc_vm.fps_label),
+
+                // Grid density (spec/05 §5.2's four zoom levels). A stepper
+                // rather than a dropdown: changing density is a "try it and
+                // look" action, and a menu that has to be reopened between
+                // each try makes comparing two densities cost four clicks.
+                {
+                    let zoom = self.card_zoom();
+                    ui.add_space(4.0);
+                    if ui
+                        .add_enabled(
+                            zoom.next_smaller().is_some(),
+                            egui::Button::new("−").min_size(egui::vec2(28.0, 0.0)),
                         )
+                        .on_hover_text("Smaller cards — more channels per screen")
+                        .clicked()
+                    {
+                        if let Some(next) = zoom.next_smaller() {
+                            self.set_card_zoom(next);
+                        }
                     }
-                    LtcReadoutState::Freewheel { age_label } => (
-                        egui::Color32::from_rgb(255, 179, 0),
-                        format!("LTC {} FREE {age_label}", ltc_vm.digits),
-                    ),
-                };
-                ui.colored_label(ltc_color, egui::RichText::new(ltc_text).monospace());
-                if ui.button("Big LTC").clicked() {
-                    self.show_big_ltc = !self.show_big_ltc;
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(zoom.label())
+                                .color(theme::TEXT_DIM)
+                                .size(11.0),
+                        )
+                        .selectable(false),
+                    );
+                    if ui
+                        .add_enabled(
+                            zoom.next_larger().is_some(),
+                            egui::Button::new("+").min_size(egui::vec2(28.0, 0.0)),
+                        )
+                        .on_hover_text("Larger cards")
+                        .clicked()
+                    {
+                        if let Some(next) = zoom.next_larger() {
+                            self.set_card_zoom(next);
+                        }
+                    }
                 }
+
+                // -- Group 3: status, right-aligned -------------------------
+                // Right-to-left so this group hugs the window's right edge
+                // regardless of how wide the transport group ends up. Note
+                // that this reverses paint order, so the items below read
+                // right-to-left on screen: Big LTC → LTC readout → ⚙
+                // Settings → Alerts painted, reading as Alerts · ⚙ │ LTC
+                // readout · Big LTC on screen. The LTC readout keeps the
+                // far-right position it's had since M2.7 (spec §5.5: read at
+                // a glance across a booth) — the six buttons that used to
+                // sit between it and Alerts (Groups/Notebook/Actors/Patch/
+                // Connect/Diagnostics) moved to the menu bar (TODO X.46, see
+                // this function's toolbar comment above), and ⚙ Settings
+                // lands exactly where the old text "Settings" button was.
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Big LTC").clicked() {
+                        self.show_big_ltc = !self.show_big_ltc;
+                    }
+                    // Transport-strip mini LTC (spec/05 §5.5). Monospace and
+                    // sized up: it is read at a glance from across a booth,
+                    // and was previously body-sized dim grey.
+                    let ltc_vm = build_ltc_readout(self.ltc_frame);
+                    let (ltc_color, ltc_text) = match &ltc_vm.state {
+                        LtcReadoutState::NoSignal => (theme::TEXT_FAINT, ltc_vm.digits.clone()),
+                        LtcReadoutState::Locked => {
+                            let df = if ltc_vm.drop_frame { " DF" } else { "" };
+                            (
+                                theme::OK,
+                                format!("{} {}{df}", ltc_vm.digits, ltc_vm.fps_label),
+                            )
+                        }
+                        LtcReadoutState::Freewheel { age_label } => {
+                            (theme::WARN, format!("{} FREE {age_label}", ltc_vm.digits))
+                        }
+                    };
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(ltc_text)
+                                .monospace()
+                                .size(13.0)
+                                .color(ltc_color),
+                        )
+                        .selectable(false),
+                    )
+                    .on_hover_text("LTC timecode (spec 5.5)");
+
+                    ui.separator();
+
+                    if settings_button(ui, self.show_settings)
+                        .on_hover_text("Settings")
+                        .clicked()
+                    {
+                        self.show_settings = !self.show_settings;
+                    }
+                    // Alerts carries its badge count as fill (spec/05 §5.8).
+                    if alerts_button(ui, alert_badge).clicked() {
+                        self.show_alerts_panel = !self.show_alerts_panel;
+                    }
+                });
             });
             if let Some(err) = &self.audio_error {
-                ui.colored_label(egui::Color32::RED, err);
+                ui.colored_label(theme::FATAL_ERROR, err);
             }
             if let Some(err) = &self.show_file_error {
-                ui.colored_label(egui::Color32::RED, err);
+                ui.colored_label(theme::FATAL_ERROR, err);
             }
             // M2.8's low-memory guard: advisory, so it's a warning banner
             // here (not routed through `audio_error`, which is red/fatal)
@@ -11008,7 +11060,7 @@ impl MictraceApp {
             // breakdown lives in Diagnostics.
             if self.audio.as_ref().is_some_and(|a| a.replay_low_memory) {
                 ui.colored_label(
-                    egui::Color32::from_rgb(255, 179, 0),
+                    theme::AMBER_ADVISORY,
                     "⚠ Replay RAM need exceeds available system RAM — some channels may lose \
                      replay (see Diagnostics)",
                 );
@@ -11030,16 +11082,13 @@ impl MictraceApp {
                             mictrace_server::net::client_session::ClientSessionState::Reconnecting {
                                 ..
                             },
-                        ) => egui::Color32::from_rgb(255, 179, 0),
-                        _ => egui::Color32::RED,
+                        ) => theme::AMBER_ADVISORY,
+                        _ => theme::FATAL_ERROR,
                     },
                     crate::connect_window::status_line(state.as_ref()),
                 );
                 if let Some(err) = &self.client_output_error {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(255, 179, 0),
-                        format!("⚠ no audio output: {err}"),
-                    );
+                    ui.colored_label(theme::AMBER_ADVISORY, format!("⚠ no audio output: {err}"));
                 }
                 // "You were denied" toast (spec/03 §3.6, TODO M4.9's design
                 // decision: non-modal, auto-expiring, ~5 s) — observed every
@@ -11056,10 +11105,12 @@ impl MictraceApp {
                     self.client_deny_toast.observe(denial.denial_count, now);
                     if self.client_deny_toast.is_visible(now) {
                         if let Some(message) = &denial.last_message {
-                            ui.colored_label(
-                                egui::Color32::from_rgb(255, 179, 0),
-                                format!("⚠ {message}"),
-                            );
+                            // Non-modal, auto-expiring (spec/03 §3.6) — a
+                            // bottom-anchored `md3::snackbar`, not an inline
+                            // `colored_label` reflowing the toolbar column
+                            // beneath it every time a denial arrives/expires
+                            // (X.39).
+                            md3::snackbar(&ctx, "client-deny-toast", &format!("⚠ {message}"));
                         }
                     }
                 }
@@ -11092,7 +11143,9 @@ impl MictraceApp {
                     self.apply_mic_check_action(action);
                 }
             } else {
-                ui.label("Channel grid");
+                // No "Channel grid" heading: the grid fills the window and
+                // is the app's launch view (spec/05 §5.2, "the heart of the
+                // app"), so a label naming it only cost a row of chrome.
                 egui::ScrollArea::vertical()
                     .id_salt("channel-grid")
                     .auto_shrink([false, false])
@@ -11110,6 +11163,7 @@ impl MictraceApp {
                         // width to the panel's available width here is what
                         // actually makes wrapping kick in.
                         ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing = egui::Vec2::splat(CARD_GAP);
                         ui.horizontal_wrapped(|ui| {
                             for card in cards.iter() {
                                 if client_mode {
@@ -11406,6 +11460,7 @@ impl MictraceApp {
             // §4.5.1) — hidden in client mode, per the M5.8 precedent.
             let telemetry_scan_visible = !self.client_mode_active();
             let pending_telemetry_actions = self.pending_telemetry_actions.clone();
+            let settings_section = self.settings_section.clone();
             let window_sizes = self.window_sizes.clone();
             let initial_size = window_sizes
                 .lock()
@@ -11415,7 +11470,20 @@ impl MictraceApp {
                 egui::ViewportId::from_hash_of("settings"),
                 egui::ViewportBuilder::default()
                     .with_title("Settings")
-                    .with_inner_size(initial_size),
+                    .with_inner_size(initial_size)
+                    // The rail plus one section body at its fixed width
+                    // (`settings::CONTENT_WIDTH`) plus the panel margins
+                    // between them: the floor below which a section body
+                    // would start being clipped rather than merely
+                    // scrolled. Enforced by the OS on the drag, so the
+                    // horizontal scrollbar the content pane carries as a
+                    // backstop only ever appears for a genuinely wide
+                    // *row* (a paired-client/live-probe grid), never
+                    // because the window itself was dragged too narrow.
+                    .with_min_inner_size(egui::vec2(
+                        settings::NAV_WIDTH + settings::CONTENT_WIDTH + 40.0,
+                        320.0,
+                    )),
                 move |ui, _class| {
                     let ctx = ui.ctx().clone();
                     // Remember this window type's size (see `WindowSizes`)
@@ -11440,110 +11508,173 @@ impl MictraceApp {
                             .push(UiCommand::CloseSettings);
                         ctx.request_repaint_of(egui::ViewportId::ROOT);
                     }
+                    // Section rail on the left, the selected section's body
+                    // on the right — one section at a time, rather than the
+                    // single scroll of all five stacked this window used to
+                    // be (`settings.rs`'s module doc comment). Fixed width,
+                    // not resizable: it's a fixed list of five names, so
+                    // there's nothing for a drag handle to reveal.
+                    egui::Panel::left("settings-nav")
+                        .exact_size(settings::NAV_WIDTH)
+                        .resizable(false)
+                        .frame(
+                            egui::Frame::NONE
+                                .fill(theme::SURFACE_CONTAINER)
+                                .inner_margin(egui::Margin::same(8)),
+                        )
+                        .show(ui, |ui| {
+                            // Per-`Ui`, not per-`Context` — see
+                            // `theme::settings_type_scale`'s doc comment for
+                            // why a deferred viewport can't set this globally.
+                            theme::settings_type_scale(ui.style_mut());
+                            let mut section_guard =
+                                settings_section.lock().unwrap_or_else(|p| p.into_inner());
+                            settings::show_nav(ui, &mut section_guard);
+                        });
+                    let section = *settings_section.lock().unwrap_or_else(|p| p.into_inner());
                     egui::CentralPanel::default().show(ui, |ui| {
-                        egui::ScrollArea::vertical()
-                            .id_salt("settings-scroll")
+                        // Per-section id_salt: each section keeps its own
+                        // scroll offset, so switching away from a
+                        // scrolled-down Telemetry and back doesn't land the
+                        // operator at the top of a section they were part
+                        // way through.
+                        //
+                        // `both`, not `vertical`: the fixed content width
+                        // below is what the *prose* wraps to, but a paired
+                        // client's or live probe's grid row is as wide as
+                        // its widest cell (a name, an address, a
+                        // fingerprint) and can exceed it. Horizontal scroll
+                        // means such a row is reachable rather than clipped.
+                        // A solid, always-there bar rather than egui's
+                        // default floating one that only materialises under
+                        // the pointer: several of these sections are taller
+                        // than the window, and "is there more below this?"
+                        // should be answerable without hunting for the
+                        // answer with the mouse.
+                        ui.style_mut().spacing.scroll.floating = false;
+                        // Heading / body / comment, and nothing else —
+                        // same per-`Ui` application as the rail's.
+                        theme::settings_type_scale(ui.style_mut());
+                        egui::ScrollArea::both()
+                            .id_salt(("settings-scroll", section.label()))
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                let mut appearance_guard = appearance_settings
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner());
-                                settings::show_appearance(ui, &mut appearance_guard);
-                                drop(appearance_guard);
-                                ui.separator();
-                                let mut guard =
-                                    audio_settings.lock().unwrap_or_else(|p| p.into_inner());
-                                if let Some(count) =
-                                    settings::show(ui, &devices, &mut guard, audio_running)
-                                {
-                                    *pending_channel_resize
-                                        .lock()
-                                        .unwrap_or_else(|p| p.into_inner()) = Some(count);
-                                    // Applied next `ui()` pass
-                                    // (`apply_pending_channel_resize`), same
-                                    // convention as the other deferred-viewport
-                                    // clicks queued here.
-                                    ctx.request_repaint_of(egui::ViewportId::ROOT);
-                                }
-                                ui.separator();
-                                let mut sound_guard = alert_sound_settings
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner());
-                                let mut thresholds_guard =
-                                    alert_thresholds.lock().unwrap_or_else(|p| p.into_inner());
-                                settings::show_alerts(ui, &mut sound_guard, &mut thresholds_guard);
-                                ui.separator();
-                                let now_unix_s = std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .map(|d| d.as_secs())
-                                    .unwrap_or(0);
-                                let mut listen_guard =
-                                    network_listen.lock().unwrap_or_else(|p| p.into_inner());
-                                let actions = network_settings::show(
-                                    ui,
-                                    &network_pending,
-                                    &network_paired,
-                                    network_server_fingerprint.as_deref(),
-                                    now_unix_s,
-                                    &mut listen_guard,
-                                    &interfaces,
-                                    audio_running,
-                                );
-                                drop(listen_guard);
-                                if !actions.is_empty() {
-                                    pending_network_actions
-                                        .lock()
-                                        .unwrap_or_else(|p| p.into_inner())
-                                        .extend(actions);
-                                    // Applied next `ui()` pass
-                                    // (`apply_pending_network_actions`) — a
-                                    // root repaint gets that pass running
-                                    // promptly instead of waiting on
-                                    // whatever unrelated input next wakes
-                                    // the main window, same convention as
-                                    // every other deferred-viewport click
-                                    // queued here.
-                                    ctx.request_repaint_of(egui::ViewportId::ROOT);
-                                }
-                                ui.separator();
-                                let mut form_guard = telemetry_source_form
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner());
-                                let telemetry_actions = telemetry_settings::show(
-                                    ui,
-                                    &telemetry_sources,
-                                    &telemetry_bindings,
-                                    &telemetry_channels,
-                                    &telemetry_probe,
-                                    &mut form_guard,
-                                );
-                                drop(form_guard);
-                                let mut telemetry_actions = telemetry_actions;
-                                if telemetry_scan_visible {
-                                    ui.separator();
-                                    let mut scan_guard = telemetry_scan_panel
-                                        .lock()
-                                        .unwrap_or_else(|p| p.into_inner());
-                                    let channel_ids: Vec<u16> =
-                                        telemetry_channels.iter().map(|c| c.id).collect();
-                                    telemetry_actions.extend(telemetry_scan::show(
-                                        ui,
-                                        &mut scan_guard,
-                                        &telemetry_sources,
-                                        &channel_ids,
-                                        &telemetry_bindings,
-                                    ));
-                                }
-                                if !telemetry_actions.is_empty() {
-                                    pending_telemetry_actions
-                                        .lock()
-                                        .unwrap_or_else(|p| p.into_inner())
-                                        .extend(telemetry_actions);
-                                    // Applied next `ui()` pass
-                                    // (`apply_pending_telemetry_actions`),
-                                    // same convention as the network
-                                    // actions above.
-                                    ctx.request_repaint_of(egui::ViewportId::ROOT);
+                                ui.set_min_width(settings::CONTENT_WIDTH);
+                                ui.set_max_width(settings::CONTENT_WIDTH);
+                                match section {
+                                    settings::SettingsSection::Appearance => {
+                                        let mut appearance_guard = appearance_settings
+                                            .lock()
+                                            .unwrap_or_else(|p| p.into_inner());
+                                        settings::show_appearance(ui, &mut appearance_guard);
+                                    }
+                                    settings::SettingsSection::Audio => {
+                                        let mut guard = audio_settings
+                                            .lock()
+                                            .unwrap_or_else(|p| p.into_inner());
+                                        if let Some(count) =
+                                            settings::show(ui, &devices, &mut guard, audio_running)
+                                        {
+                                            *pending_channel_resize
+                                                .lock()
+                                                .unwrap_or_else(|p| p.into_inner()) = Some(count);
+                                            // Applied next `ui()` pass
+                                            // (`apply_pending_channel_resize`),
+                                            // same convention as the other
+                                            // deferred-viewport clicks queued
+                                            // here.
+                                            ctx.request_repaint_of(egui::ViewportId::ROOT);
+                                        }
+                                    }
+                                    settings::SettingsSection::Alerts => {
+                                        let mut sound_guard = alert_sound_settings
+                                            .lock()
+                                            .unwrap_or_else(|p| p.into_inner());
+                                        let mut thresholds_guard = alert_thresholds
+                                            .lock()
+                                            .unwrap_or_else(|p| p.into_inner());
+                                        settings::show_alerts(
+                                            ui,
+                                            &mut sound_guard,
+                                            &mut thresholds_guard,
+                                        );
+                                    }
+                                    settings::SettingsSection::Network => {
+                                        let now_unix_s = std::time::SystemTime::now()
+                                            .duration_since(std::time::UNIX_EPOCH)
+                                            .map(|d| d.as_secs())
+                                            .unwrap_or(0);
+                                        let mut listen_guard = network_listen
+                                            .lock()
+                                            .unwrap_or_else(|p| p.into_inner());
+                                        let actions = network_settings::show(
+                                            ui,
+                                            &network_pending,
+                                            &network_paired,
+                                            network_server_fingerprint.as_deref(),
+                                            now_unix_s,
+                                            &mut listen_guard,
+                                            &interfaces,
+                                            audio_running,
+                                        );
+                                        drop(listen_guard);
+                                        if !actions.is_empty() {
+                                            pending_network_actions
+                                                .lock()
+                                                .unwrap_or_else(|p| p.into_inner())
+                                                .extend(actions);
+                                            // Applied next `ui()` pass
+                                            // (`apply_pending_network_actions`)
+                                            // — a root repaint gets that pass
+                                            // running promptly instead of
+                                            // waiting on whatever unrelated
+                                            // input next wakes the main
+                                            // window, same convention as
+                                            // every other deferred-viewport
+                                            // click queued here.
+                                            ctx.request_repaint_of(egui::ViewportId::ROOT);
+                                        }
+                                    }
+                                    settings::SettingsSection::Telemetry => {
+                                        let mut form_guard = telemetry_source_form
+                                            .lock()
+                                            .unwrap_or_else(|p| p.into_inner());
+                                        let mut telemetry_actions = telemetry_settings::show(
+                                            ui,
+                                            &telemetry_sources,
+                                            &telemetry_bindings,
+                                            &telemetry_channels,
+                                            &telemetry_probe,
+                                            &mut form_guard,
+                                        );
+                                        drop(form_guard);
+                                        if telemetry_scan_visible {
+                                            ui.separator();
+                                            let mut scan_guard = telemetry_scan_panel
+                                                .lock()
+                                                .unwrap_or_else(|p| p.into_inner());
+                                            let channel_ids: Vec<u16> =
+                                                telemetry_channels.iter().map(|c| c.id).collect();
+                                            telemetry_actions.extend(telemetry_scan::show(
+                                                ui,
+                                                &mut scan_guard,
+                                                &telemetry_sources,
+                                                &channel_ids,
+                                                &telemetry_bindings,
+                                            ));
+                                        }
+                                        if !telemetry_actions.is_empty() {
+                                            pending_telemetry_actions
+                                                .lock()
+                                                .unwrap_or_else(|p| p.into_inner())
+                                                .extend(telemetry_actions);
+                                            // Applied next `ui()` pass
+                                            // (`apply_pending_telemetry_actions`),
+                                            // same convention as the network
+                                            // actions above.
+                                            ctx.request_repaint_of(egui::ViewportId::ROOT);
+                                        }
+                                    }
                                 }
                             });
                     });
@@ -11717,7 +11848,7 @@ impl MictraceApp {
                     ctx.request_repaint_after(Duration::from_millis(66));
 
                     egui::CentralPanel::default()
-                        .frame(egui::Frame::NONE.fill(egui::Color32::BLACK))
+                        .frame(egui::Frame::NONE.fill(theme::LTC_WINDOW_BG))
                         .show(ui, |ui| {
                             paint_big_ltc(
                                 ui,
@@ -12028,7 +12159,7 @@ impl MictraceApp {
                                 );
                                 if vm.desynced {
                                     ui.colored_label(
-                                        egui::Color32::from_rgb(255, 179, 0),
+                                        theme::AMBER_ADVISORY,
                                         "⚠ state desynced from the server — reconnecting for a \
                                          fresh snapshot",
                                     );
@@ -12039,7 +12170,7 @@ impl MictraceApp {
                                     }
                                     (false, Some(err)) => {
                                         ui.colored_label(
-                                            egui::Color32::from_rgb(255, 179, 0),
+                                            theme::AMBER_ADVISORY,
                                             format!("Audio output: failed — {err}"),
                                         );
                                     }
@@ -12181,7 +12312,7 @@ impl MictraceApp {
                                 }
                                 if stats.drift_correcting {
                                     ui.colored_label(
-                                        egui::Color32::from_rgb(255, 179, 0),
+                                        theme::AMBER_ADVISORY,
                                         "⟳ correcting now — input backlog is being \
                                          walked back down to nominal",
                                     );
@@ -12192,7 +12323,7 @@ impl MictraceApp {
                                 ));
                                 if stats.replay_low_memory {
                                     ui.colored_label(
-                                        egui::Color32::from_rgb(255, 179, 0),
+                                        theme::AMBER_ADVISORY,
                                         "⚠ Replay RAM need exceeded available system RAM at \
                                          startup — some channels may have lost replay",
                                     );
@@ -12228,7 +12359,7 @@ impl MictraceApp {
                             }
                             Some(mictrace_server::net::mdns::MdnsStatus::Failed(err)) => {
                                 ui.colored_label(
-                                    egui::Color32::from_rgb(255, 179, 0),
+                                    theme::AMBER_ADVISORY,
                                     format!(
                                         "mDNS announce failed: {err} (manual host:port entry still \
                                          works)"
@@ -12290,7 +12421,7 @@ impl MictraceApp {
                             ));
                         }
                         if let Some(err) = &latency_error {
-                            ui.colored_label(egui::Color32::RED, err);
+                            ui.colored_label(theme::FATAL_ERROR, err);
                         }
                         ui.separator();
 
@@ -12426,11 +12557,50 @@ mod tests {
         }
         let opened = match label {
             "Alerts" => app.show_alerts_panel,
-            "Notebook" => app.show_notebook_panel,
-            "Groups" => app.show_groups_panel,
             other => panic!("unhandled toolbar button {other}"),
         };
         (opened, flagged)
+    }
+
+    /// Sibling to `click_toolbar_button` for panels that no longer have a
+    /// painted toolbar label to click — Notebook and Groups moved to the
+    /// menu bar (Show, TODO X.46). Flips `set_open` directly between render
+    /// passes instead of driving a synthetic click, then scrapes the same
+    /// `Color32::RED` "id changed while staying put" rects
+    /// `click_toolbar_button` does. The regression under test is the
+    /// sidebar docking (`render_root`'s explicit central-panel id), not the
+    /// toolbar click that used to trigger it, so setting the field directly
+    /// is equivalent coverage — the docking code has no idea whether a
+    /// button click or a menu checkbox is what flipped the bool.
+    #[cfg(debug_assertions)]
+    fn toggle_sidebar_field(set_open: fn(&mut MictraceApp)) -> Vec<egui::Rect> {
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let ctx = egui::Context::default();
+        ctx.set_visuals(egui::Visuals::dark());
+        ctx.all_styles_mut(|style| style.debug.warn_if_rect_changes_id = true);
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let mut flagged = Vec::new();
+        for pass in 0..3 {
+            if pass == 1 {
+                set_open(&mut app);
+            }
+            let out = ctx.run_ui(input(), |ui| app.render_root(ui));
+            if pass >= 1 {
+                flagged.extend(out.shapes.iter().filter_map(|shape| match &shape.shape {
+                    egui::epaint::Shape::Rect(r) if r.stroke.color == egui::Color32::RED => {
+                        Some(r.rect)
+                    }
+                    _ => None,
+                }));
+            }
+        }
+        flagged
     }
 
     /// Opening a sidebar must not renumber the ids of the widgets that stayed
@@ -12445,12 +12615,34 @@ mod tests {
     /// explicit id to keep that from happening; without it, opening Alerts or
     /// Notebook renumbered the whole toolbar and channel grid, and debug
     /// builds flashed a red rect over every widget that hadn't moved.
+    ///
+    /// Alerts still has a painted toolbar label to drive through a real
+    /// click (`click_toolbar_button`); Notebook and Groups don't any more
+    /// (TODO X.46 moved them into the Show menu), so they go through
+    /// `toggle_sidebar_field` instead — same assertion, different trigger.
     #[cfg(debug_assertions)]
     #[test]
     fn opening_a_sidebar_does_not_renumber_widget_ids() {
-        for label in ["Alerts", "Notebook", "Groups"] {
-            let (opened, flagged) = click_toolbar_button(label);
-            assert!(opened, "clicking `{label}` did not open its sidebar");
+        let (opened, flagged) = click_toolbar_button("Alerts");
+        assert!(opened, "clicking `Alerts` did not open its sidebar");
+        assert!(
+            flagged.is_empty(),
+            "opening `Alerts` changed the id of {} widget(s) that stayed put, e.g. {:?}",
+            flagged.len(),
+            &flagged[..flagged.len().min(3)]
+        );
+
+        fn set_notebook_open(app: &mut MictraceApp) {
+            app.show_notebook_panel = true;
+        }
+        fn set_groups_open(app: &mut MictraceApp) {
+            app.show_groups_panel = true;
+        }
+        for (label, set_open) in [
+            ("Notebook", set_notebook_open as fn(&mut MictraceApp)),
+            ("Groups", set_groups_open),
+        ] {
+            let flagged = toggle_sidebar_field(set_open);
             assert!(
                 flagged.is_empty(),
                 "opening `{label}` changed the id of {} widget(s) that stayed put, e.g. {:?}",
@@ -12460,16 +12652,19 @@ mod tests {
         }
     }
 
-    // --- the card's fixed square footprint (`card_row_height`) --------------
+    // --- the card's fixed square footprint -----------------------------
 
-    /// Both card paths must land *exactly* on the `CARD_SIZE` square they
-    /// reserve with `allocate_ui` — that square is what the grid spaces cards
-    /// by and what the photo/initials overlay is painted into, so content that
-    /// overflows it shows up as a card whose background stops short of its own
-    /// border (with the battery row hanging outside it), and content that
-    /// undershoots it leaves the border floating inside an oversized gap.
+    /// Both card paths must land *exactly* on the square the grid reserved
+    /// for them, at every zoom — that square is what the flex-wrap layout
+    /// spaces cards by and what the photo/initials overlay paints into, so a
+    /// card that overshoots it draws over its neighbour and one that
+    /// undershoots leaves a ragged gap in the row.
+    ///
+    /// `channel_card`'s own tests check that nothing *inside* the card
+    /// escapes the square; this checks that the square the card claims from
+    /// egui is the one `CardZoom::size` promised.
     #[test]
-    fn cards_land_exactly_on_their_fixed_square_footprint() {
+    fn cards_land_exactly_on_their_zoom_footprint_in_both_modes() {
         let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
         let channels = app
             .channels
@@ -12482,14 +12677,15 @@ mod tests {
             &ListenSelection::None,
             &HashMap::new(),
             &[],
+            &HashMap::new(),
             &[],
             &mictrace_core::actor::ActorLibrary::default(),
         );
         let mut card = cards.remove(0);
-        // A telemetry-less card paints "—" placeholders in the RF/battery
-        // rows; a telemetry-bearing one paints bars, a quality dot row and a
-        // "74%" readout. Both have to fit, and an alert tint additionally
-        // swaps the frame's 1 px border for a 2 px one (`card_content_size`).
+        // A telemetry-less card paints a placeholder baseline; a
+        // telemetry-bearing one paints RF bars, quality dots and a battery
+        // pill. An alert tint additionally swaps the card's 1 px hairline
+        // for a 1.5 px coloured border. None of it may move the footprint.
         for (rf, battery, tint) in [
             (None, None, None),
             (Some(-70_i16), Some(74_u8), None),
@@ -12500,30 +12696,100 @@ mod tests {
             card.quality = rf.map(|_| 4);
             card.battery = battery;
             card.alert_tint = tint;
-            for network in [false, true] {
-                let ctx = egui::Context::default();
-                ctx.set_visuals(egui::Visuals::dark());
-                let mut rect = egui::Rect::NOTHING;
-                let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for zoom in CardZoom::ALL {
+                app.set_card_zoom(zoom);
+                for network in [false, true] {
+                    let ctx = egui::Context::default();
+                    crate::theme::apply(&ctx);
+                    let mut rect = egui::Rect::NOTHING;
+                    let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                        egui::CentralPanel::default().show(ui, |ui| {
+                            rect = ui
+                                .scope(|ui| {
+                                    if network {
+                                        app.show_network_card(ui, &card);
+                                    } else {
+                                        app.show_card(ui, &card);
+                                    }
+                                })
+                                .response
+                                .rect;
+                        });
+                    });
+                    assert_eq!(
+                        rect.size(),
+                        zoom.size(),
+                        "zoom={zoom:?} network={network} rf={rf:?} battery={battery:?} \
+                         tint={tint:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// `solo_button`'s middle state (selection lives on, mode isn't armed)
+    /// used to be built with `Button::stroke()` — the literal X.38 bug,
+    /// not just an analogous one: an outline applied after egui had already
+    /// computed the frame's margin from the *previous* state's stroke
+    /// width. `solo_button` now goes through `md3::variant_button`'s scoped
+    /// `Style` mutation instead (see that function's doc comment), so this
+    /// pins down that all three of its states — plain, outlined, and
+    /// solid-armed — hold their footprint under the pointer.
+    ///
+    /// This toolbar used to carry an identical guard for the Connect
+    /// button, `connect_button_footprint_does_not_move_on_hover` — deleted
+    /// along with `connect_button` itself (TODO X.46: Connect moved from a
+    /// toolbar button to a Window-menu item, so there is no toolbar
+    /// footprint left to pin). Solo is the button that actually had the
+    /// bug in the first place, and it goes through the identical
+    /// `md3::variant_button` path, so this test alone still covers the
+    /// mechanism the deleted one existed for.
+    #[test]
+    fn solo_button_footprint_does_not_move_on_hover() {
+        fn measure(armed: bool, solo_count: usize, hover: bool) -> (f32, bool) {
+            let ctx = egui::Context::default();
+            crate::theme::apply(&ctx);
+            let mut rect = egui::Rect::NOTHING;
+            let mut hovered = false;
+            for _ in 0..3 {
+                let mut input = egui::RawInput::default();
+                if hover && rect.is_finite() {
+                    input.events.push(egui::Event::PointerMoved(rect.center()));
+                }
+                let _ = ctx.run_ui(input, |ui| {
                     egui::CentralPanel::default().show(ui, |ui| {
-                        rect = ui
-                            .scope(|ui| {
-                                if network {
-                                    app.show_network_card(ui, &card);
-                                } else {
-                                    app.show_card(ui, &card);
-                                }
-                            })
-                            .response
-                            .rect;
+                        let response = solo_button(ui, armed, solo_count);
+                        rect = response.rect;
+                        hovered = response.hovered();
                     });
                 });
-                assert_eq!(
-                    (rect.width(), rect.height()),
-                    (CARD_SIZE, CARD_SIZE),
-                    "network={network} rf={rf:?} battery={battery:?} tint={tint:?}"
-                );
             }
+            (rect.width(), hovered)
+        }
+
+        for (armed, solo_count) in [(false, 0), (false, 2), (true, 1)] {
+            let (at_rest, _) = measure(armed, solo_count, false);
+            let (under_pointer, hovered) = measure(armed, solo_count, true);
+            assert!(
+                hovered,
+                "armed={armed} solo_count={solo_count}: pointer never hovered"
+            );
+            assert_eq!(
+                at_rest, under_pointer,
+                "armed={armed} solo_count={solo_count}: Solo resized on hover"
+            );
+        }
+    }
+
+    /// The zoom stepper has to actually change what the grid draws — a
+    /// control that silently no-ops is worse than no control.
+    #[test]
+    fn the_zoom_setting_round_trips_through_the_grid() {
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        assert_eq!(app.card_zoom(), CardZoom::default());
+        for zoom in CardZoom::ALL {
+            app.set_card_zoom(zoom);
+            assert_eq!(app.card_zoom(), zoom);
         }
     }
 

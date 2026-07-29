@@ -1708,7 +1708,8 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       interpretation: spec's "thumbnail (as drawn above)" annotation reads
       as full-card overlay, so both styles paint full-card at global
       opacity and FullBleed alone adds the scrim — revisit visually if that
-      reads wrong. "Grid zoom default" omitted (no zoom levels exist yet).
+      reads wrong. "Grid zoom default" omitted (no zoom levels existed
+      yet — they landed in X.32, which added the Settings→Appearance knob).
       `image` crate gained jpeg/gif/bmp features matching the upload
       dialog's filter. Client cards inherit styles over the initials
       placeholder (headshot bytes still don't ride the wire).)_
@@ -1753,6 +1754,14 @@ consistent; snapshot round-trip; fusion + drift tests).
 Grouped by theme below; the `X.N` numbers are stable identifiers referenced from
 code comments and other entries, so they stay put when an item is regrouped and
 are never renumbered. Within a subsection, entries are in numeric order.
+
+One exception, recorded so the history reads straight: **X.33–X.36 are retired
+numbers — do not reuse them.** The sidestage block briefly held X.32–X.36 on
+`main` while the channel-grid branch, already committed against X.32, was open;
+the block moved to X.39–X.43 on merge because those entries were unstarted and
+referenced only from each other, while X.32 was landed code. The vacated numbers
+stay vacant so a stale reference resolves to nothing rather than to the wrong
+task.
 
 ### Engine: input/output clocks, drift, and tick scheduling
 
@@ -3550,7 +3559,17 @@ ever mutating gear the operator may not own.
       `shure-slp:{host}:{port}` form, so a DHCP lease change can't orphan every
       binding in the show file (04 §4.5.1). Existing manually-added sources keep
       their ids untouched — no migration, no rewrite in place. Unit-tested only; it
-      composes the two paths X.14/X.15 validated rather than adding I/O of its own.)_
+      composes the two paths X.14/X.15 validated rather than adding I/O of its own.
+      **Corrected 2026-07-27:** minting the id here was only half the job —
+      `telemetry_poller::build_source` threw `config.source_id` away and let each
+      source derive `shure-slp:{host}:{port}` for itself, so every scan-created
+      source stamped samples with an id no binding matched and `resolve_sample`
+      published `channel: None` from a healthy receiver. Manually-added sources
+      hid it: the desktop form derives its id the same way, so those two agreed by
+      coincidence. `SlpConfig`/`SscConfig` now carry an optional `source_id` the
+      poller always sets, for the mock arm too. Verified against the ULX-D rack —
+      battery/RF/quality on the card for a source configured under
+      `shure-slp:DDA1C0DD`.)_
 
 - [x] (2026-07-24) **X.17** Settings→Telemetry **Scan** sub-panel + bulk assign (05 §5.9),
       consuming X.16
@@ -3626,8 +3645,9 @@ running `make dev` against real hardware.
 
 - [ ] **X.1** AccessKit labeling as widgets are added — never retrofitted (05 §5.10)
 
-- [ ] **X.2** `theme.rs`: booth styling — dark default, ≥ 32 px hit targets,
-      high-contrast meters (05 §5.10)
+- [x] (2026-07-26) **X.2** `theme.rs`: booth styling — dark default, ≥ 32 px hit
+      targets, high-contrast meters (05 §5.10) _(landed with X.32, which is what
+      needed it — see there.)_
 
 - [ ] **X.3** Every UI action routed through `UiCommand` (keyboard/click/future-OSC
       unification, 05 §5.10)
@@ -3838,7 +3858,420 @@ running `make dev` against real hardware.
       wired into the client grid before this task; `apply_edit_channel`'s
       upsert path was previously only reachable from tests.)_
 
-### Embedded chat: sidestage (no spec section yet — X.32)
+- [x] (2026-07-26) **X.32** Channel-grid visual pass: `theme.rs` design tokens,
+      `channel_card.rs` card layout/painting, four zoom levels, grouped
+      toolbar (05 §5.2, §5.9, §5.10)
+      _(Three things, all of which had grown out of the same root cause —
+      the card's appearance living inline in `app.rs` with every colour a
+      `Color32::from_rgb` literal at its point of use.
+
+     **`theme.rs`** (X.2) is now the single palette: neutrals carry
+      structure, colour is reserved for state, and each semantic colour has
+      exactly one meaning. Two unit tests enforce what review keeps missing
+      — WCAG contrast against the card background, and that the "armed"
+      amber and the "warning" amber stay far enough apart to never be
+      confused. The second one failed on the first palette I wrote and the
+      palette changed, not the test.
+
+     **`channel_card.rs`** replaces the `Frame`-plus-`vertical()` card,
+      whose fixed square footprint was an emergent property of nine widgets
+      defended by a 30-line comment. `CardLayout::new` divides the square
+      top-down and hands back a rect per element, so nothing can overflow
+      and a zoom level is a table entry. Inside the card: the meter gained
+      positional green/amber/red zones and a peak-hold tick (replacing the
+      text "pk -120.0", a whole row to say what a 2 px line says better);
+      the readout is tabular monospace so 128 of them don't jitter at 30 Hz;
+      the three labelled `FD`/`RF`/`BATT` rows — which on most channels of
+      most shows rendered as three dashes — collapsed into one FD lane plus
+      one telemetry strip, buying the waveform the height back. Alert tints
+      became a top bar plus a border with a light wash, because the old
+      flat 35 %-alpha fill made a card in alert a card you could no longer
+      read the level off.
+
+     `show_card` and `show_network_card` were ~300 near-duplicate lines
+      each, kept in step by hand and by a doc comment on each asserting they
+      matched. They didn't, twice — the client card shipped a 5×
+      time-zoomed waveform, and separately shipped unmoded clicks. Both now
+      call one `draw_channel_card`; spec/05 §5.2's "client-mode card parity"
+      is a property of the code rather than a promise about it, and the
+      `CardFeed` enum is the whole remaining difference. Offscreen cards are
+      now culled.
+
+     **Zoom levels** (05 §5.2's "4 zoom levels", never built) with the
+      Settings→Appearance default 05 §5.9 asks for, plus a toolbar stepper.
+      Micro is deliberately a wide strip rather than a square: it carries a
+      name and a meter, and a square spent half its height on nothing while
+      truncating the only text on it.
+
+     **Toolbar**: was `ui.heading("mictrace")`, eleven identically-styled
+      buttons in one flat run, and `ui.label("Channel grid")` — three rows
+      of chrome saying nothing (the window is already titled, and the grid
+      filling the screen is self-evidently the grid). Now one row grouped by
+      how often a hand lands on it, with colour only on stateful controls,
+      so the one lit thing in the row is always the thing that is currently
+      true.
+
+     Not done here, and worth its own pass: the `AlertTint` colours still
+      come from `alerts_panel` as raw RGB rather than through `theme`, and
+      the Timeline/Diagnostics/Settings windows still carry their own
+      inline colours — this task covered the grid, which is the launch view
+      and where an operator's eyes actually live.)_
+
+- [x] (2026-07-26) **X.44** Vendor DejaVu Sans Mono and install it as the app
+      font; fix the toolbar shifting under the pointer (05 §5.10)
+      _(Numbered X.38 in its commit (`d7b110f`) and PR, which collided
+      with the X.38 that landed on `main` first; renumbered here, and this
+      is the entry that counts.
+
+     Two unrelated things that both landed in `theme.rs`/the toolbar.
+
+     **Font.** The app had no font of its own — it ran on egui's built-in
+      Ubuntu-Light/Hack. DejaVu Sans Mono is now installed as the face for
+      *both* egui families, so the UI is monospaced throughout: the same
+      argument that puts the dB readouts in monospace (digits that don't
+      change width as the value changes) applies to names and labels
+      lining up column-to-column across 128 cards. It is vendored into
+      `crates/mictrace-desktop/assets/fonts/` and `include_bytes!`d rather
+      than looked up by name, because `channel_card.rs`'s geometry is
+      measured in pixels against real font metrics and a host-substituted
+      face would silently reflow it. DejaVu is *prepended* to each family
+      rather than replacing it: it covers every symbol this UI draws, but
+      keeping egui's built-ins behind it means an actor name in a script
+      DejaVu lacks renders as glyphs rather than tofu. Bitstream Vera /
+      DejaVu licence, notice kept beside the `.ttf`. Cost: ~340 KB of
+      binary, and a wider face truncates more long actor names at Small
+      zoom (4 of 20 in the demo show, vs 0 before) — graceful, the layout
+      already ellipsises.
+
+     **Toolbar jitter.** Hovering Connect moved every button to its left
+      by 2 px. `Style::button_style` keeps a button's footprint constant
+      across widget states by subtracting that state's `bg_stroke.width`
+      back out of the frame's inner margin; `Button::stroke` replaces the
+      stroke *after* that compensation is computed, so the two stop
+      cancelling and the footprint becomes state-dependent. This theme has
+      `inactive.bg_stroke = NONE` and `hovered = 1.0`, so the swing was the
+      full 2 px, and the window group is laid out `right_to_left`. Connected
+      state moved to the label colour;
+      `connect_button_footprint_does_not_move_on_hover` pins it.)_
+
+- [x] (2026-07-27) **X.45** Material Design 3 conventions for the desktop
+      chrome (05 §5.10)
+      _(Numbered X.39 in its commits and PR, which collided with the X.39
+      reserved below for the sidestage chat block (added to `ui-testing`
+      while this branch was open); renumbered here to X.45, following
+      X.44's precedent — this is the entry that counts, and the several
+      dozen `X.39` references left in `mictrace-desktop`'s source comments
+      are left as committed rather than rewritten.
+
+      X.32 landed the grid; this is the rest of the app — toolbar, sidebars,
+      windows, and every settings-shaped form — brought onto one hand-rolled
+      MD3 token layer instead of ~170 call sites each choosing its own
+      button/checkbox/dropdown style. `nikescar/egui-material3` was evaluated
+      and rejected: 20,700 LOC targeting an egui version a minor behind this
+      workspace's, one author, yanked latest release, an `Arc<Mutex<..>>`
+      locked per colour lookup, ~20 components for the ~8 this app needs. The
+      expensive part — migrating every call site — is identical either way,
+      so the crate would only have saved writing 8 thin wrappers. Grid,
+      meters, waveforms and LTC keep X.32's booth palette untouched; MD3 has
+      no equivalent for a peripherally-read 128-card grid, and this satisfies
+      05 §5.10's "booth styling is a custom `Style`/theme in one module" as
+      written, so no spec edit was needed.
+
+      **Token layer (`theme.rs`).** MD3 role names layered over the existing
+      palette as aliases/derivations, never a second palette — `surface*` →
+      the neutral ladder, `on_*` → text tokens, plus a type scale (rendered in
+      DejaVu, not Roboto — MD3 explicitly permits a brand face), a shape scale,
+      elevation levels, and MD3's state-layer opacities (reconciled with, not
+      duplicated against, the hand-tuned `widgets.{inactive,hovered,active}`
+      block already doing that job for neutral controls). `theme::apply` now
+      wires egui's five built-in `TextStyle`s to their MD3 sizes, migrating
+      the app's typography in one edit with almost no call-site changes.
+
+      **`md3.rs`.** Thin constructors around stock egui widgets — no custom
+      painting, no new widget types — for five button emphasis levels plus
+      checkbox/switch/select/slider/card/list_item/dialog/tabs/snackbar/
+      section_heading. The one real hazard: an MD3 outlined button can't be
+      built with `Button::stroke()` without reintroducing X.38's jitter bug
+      (the state's stroke width has already been subtracted out of the
+      frame's margin before `.stroke()` overrides it), and a coloured filled
+      button built with `Button::fill()` renders one flat colour in every
+      state, killing the hover feedback every other control in this theme
+      gives. Every variant instead applies its fill/stroke through a scoped
+      `Style` mutation (`variant_button`), so the frame's own per-state
+      resolution sees the real colours and both bugs are structurally
+      unreachable rather than avoided by discipline.
+
+      **Three decisions changed under visual review** (settings.rs, the
+      stage 3 proof-of-pattern screen, then held for the rest of the
+      rollout):
+      - **Buttons are not pills.** MD3's stadium default was tried and
+        rejected — a pill in a toolbar above near-square grid cards read as
+        borrowed from another app, and the extra horizontal padding it needs
+        fought X.32's tightened toolbar. `SHAPE_BUTTON` is `SHAPE_EXTRA_SMALL`
+        (4), matching `RADIUS_CONTROL`.
+      - **`PRIMARY` split from `ACCENT`.** The first cut aliased them, which
+        put "this channel is in my ears" — the one colour the whole grid
+        palette is built around protecting — on a Settings Apply button.
+        Chrome's primary is now `#502E0E`, a dark recessive brown-amber,
+        related to `ACCENT` by hue but nowhere near it in luminance;
+        `chrome_primary_is_not_the_grids_armed_amber` pins the split.
+      - **MD3's 48dp touch target dropped for spec/05's 32px.** A square-48
+        MD3 button stood visibly taller than the stock egui control beside it
+        in the same settings row — the opposite of consolidation. MD3
+        buttons now float at 48 wide × `HIT_TARGET` (32) tall, matching
+        `style.spacing.interact_size` exactly, pinned by
+        `md3_and_stock_buttons_are_the_same_height`.
+
+      **The bug the `PRIMARY` split exposed.** With `PRIMARY` now a *dark*
+      fill, `outlined_button`/`text_button`/`elevated_button` were still
+      labelling themselves with `PRIMARY` — correct under MD3, whose dark
+      colour schemes make `primary` a *light* tone, and unreadable at
+      1.3–1.5:1 under this theme's deliberately dark one. `outlined_button`
+      was already live in `settings.rs`'s Sound row, so this shipped broken
+      for exactly as long as nothing checked it; there was no test for "is a
+      button's label readable on the fill it actually renders on." There is
+      now (`every_variant_label_is_readable_on_its_own_fill`), and all three
+      moved to `ON_SURFACE`.
+
+      **Rollout.** `app.rs`'s toolbar first, as the highest-risk item — Start/
+      Stop audio, Solo, Mic check and the Alerts badge all built their state
+      colour with `Button::fill()`/`Button::stroke()` directly; Solo's
+      "selection lives on but isn't armed" outline was the *literal* X.38 bug,
+      not an analogous one, just never caught because nothing hovers it in
+      CI. `md3::variant_button` is now `pub(crate)` so these toolbar toggles
+      — colour-keyed on `theme::DANGER`/`OK`/`ACCENT`, not one of MD3's five
+      emphasis levels — can reuse its scoped-`Style` machinery without a
+      sixth single-caller named variant. `connect_button` itself never used
+      fill/stroke and needed no change; a new `solo_button_footprint_does_not
+      _move_on_hover` sits beside the existing Connect one, since Solo was
+      the button that actually had the bug. Then, in visibility order:
+      `contribute_dialog.rs` (a real inline `egui::Window`, so `md3::dialog`
+      applies) and `connect_window.rs`/`about_window.rs` (deferred OS
+      viewports with no `egui::Window` for `md3::dialog` to wrap — only their
+      content widgets moved); `deny_toast.rs`'s toast now renders through
+      `md3::snackbar` as a real bottom-anchored strip instead of an inline
+      label reflowing the toolbar column under it; the settings-shaped forms
+      (`network_settings.rs`, `telemetry_settings.rs`, `telemetry_scan.rs`,
+      `patch_editor.rs`) following `settings.rs`'s established pattern, plus
+      a new `md3::danger_button` (MD3's `error` role, no sixth emphasis
+      level of its own) for `network_settings.rs`'s Revoke and
+      `telemetry_settings.rs`'s Remove; `actor_library_view.rs` (cast rows
+      now sit in `md3::card`) and `mic_asset_view.rs` (advisories in
+      `md3::list_item`); `groups_panel.rs`/`notebook_panel.rs`/
+      `alerts_panel.rs` last.
+
+      **`alerts_panel.rs`'s raw RGB**, flagged unfinished by X.32, is now
+      routed through `theme` — with one boundary respected throughout:
+      `AlertTint::rgb()` (Peak/Fd/Silence) is shared verbatim with
+      `channel_card::paint_alert_tint` for the *grid's* card tint, so those
+      three tuples are untouched — changing them would restyle the grid,
+      which stays out of scope everywhere in this task. What's genuinely
+      chrome-only moved: `likely_cause_color(RfLink)` now aliases
+      `theme::INFO` ("RF, and only RF" already covers "the likely cause is
+      RF" — the same concept wearing a badge instead of a bar chart, not a
+      different one borrowing a hue, which is the distinction the
+      `PRIMARY`/`ACCENT` split exists to protect); `Hardware` gets a new
+      `theme::CAUSE_HARDWARE` token rather than reusing `FD` (an FD
+      sparkline's hue has to mean only "FD score" to stay findable across a
+      full grid), pinned distinct from it by a new test. Both `Unknown`/`None`
+      fallbacks moved off bare `Color32::GRAY` onto `theme::TEXT_DIM`.
+
+      **Deliberately left alone.** `channel_card.rs`, `card_photo.rs`,
+      `actor_photo.rs`, `ltc_window.rs`'s big display, `timeline_window.rs`'s
+      lanes, and `mic_check_view.rs` (spec/05 §5.6's overlay literally turns
+      every card into a big custom-painted button — grid-equivalent, not
+      chrome). `native_menu.rs` has no egui widgets at all (macOS-native
+      `muda` menu bar) — nothing to migrate. `groups_panel.rs`'s
+      `small_button()` calls (Rename/Remove/Save/Cancel/Recall/the
+      member-row "×") stayed put: MD3's 48px-wide minimum would visibly
+      overflow this panel's narrow (340px default) docked width, and
+      `small_button` is itself a distinct, intentionally compact egui
+      affordance with no MD3 equivalent here — same reasoning kept the
+      "+ Add channel…" `ComboBox` (`md3::select`'s fixed 280px width was
+      sized for long device names) and `notebook_panel.rs`'s tag-chip row
+      (click-to-deselect toggle semantics `md3::tabs`'s simpler
+      always-selects model doesn't cover without bolted-on state tracking).
+      None of these call `Button::fill()`/`::stroke()`, so none carry the
+      footprint/hover-feedback risk this task chiefly guards against.
+
+      **Known incomplete, on purpose.** `md3::switch` is visually identical
+      to `md3::checkbox` — egui ships no track-and-thumb widget, and painting
+      one by hand is exactly the custom painting this module's doc rules out
+      for this pass; the two exist as separate call-site *names* today (a
+      real semantic distinction — selection vs. immediate state — for
+      whoever eventually paints a real one), not yet a visual distinction.
+      `md3::elevated_button` has no shadow: stock `egui::Button` has no
+      shadow parameter to hang one on, so it's `filled_button` on a neutral
+      surface instead of `PRIMARY`; `theme::ELEVATION_1..5` sit ready for
+      whichever future stage paints a custom MD3 surface that can actually
+      use them. `md3::filled_tonal_button`/`::elevated_button` still carry
+      `#[allow(dead_code)]` — no migrated screen so far wanted a second
+      colour-committed emphasis level between outlined and filled.
+
+      Two stragglers turned up in review and were fixed here:
+      `settings.rs`'s "audio is running" caveat was still
+      `Color32::from_rgb(255, 179, 0)` — the literal value `theme.rs`'s
+      module doc opens by naming as the problem it exists to solve, and a
+      *different* amber from `ACCENT`, so the app was carrying two — now
+      `theme::WARN`; and `mic_asset_view.rs`'s trend sparkline used
+      `(90, 170, 250)`, a near-duplicate of `theme::INFO`, now `INFO`.
+      **Still outstanding, worth its own pass:** 42 raw `from_rgb` literals
+      remain in `app.rs`, all inside custom-painted visualisations
+      (`draw_occupancy_sparkline`, `paint_rf_lane`, `show_waveform_windows`,
+      `show_network_waveform_window`) — the same carve-out as
+      `channel_card.rs` and out of this task's chrome scope, but
+      `(255, 179, 0)` appears there too, so the second amber is not fully
+      gone from the tree.)_
+
+- [x] (2026-07-27) **X.46** Move Groups/Notebook/Actors/Patch/Connect/Diagnostics from
+      the toolbar to the menu bar; toolbar Settings becomes an icon-only ⚙ cog (05 §5.1,
+      §5.11)
+      _(The toolbar's right-hand run held eleven controls; six of them — Groups,
+      Notebook, Actors, Patch, Connect, Diagnostics — are opened once at setup and left
+      alone for the rest of a show. They moved to two new menus: **Show** (Patch
+      Editor, Actors, Groups, then Notebook below a separator — the show's own content,
+      the first three server-mode only, same "Server-mode only." disabled convention
+      the toolbar buttons used) and **Window** (Connect, Diagnostics — session/system
+      surfaces, never mode-gated; Actor Library moved out of Window into Show, since it
+      is show content, not a system surface). Accelerators are all `⌘⇧`, so nothing
+      collides with `keymap.rs`'s bare-key bindings.
+
+      **`native_menu.rs` (macOS, `muda`).** `FileMenuAction` renamed `MenuAction` — it
+      outgrew "File" the moment Show/Window items joined it. The six moved/added items
+      are `muda::CheckMenuItem`s, not `MenuItem`s, so the menu can show which
+      panels/windows are open with a check mark instead of the operator having to
+      remember; `NativeMenu::sync_state` reflects `MictraceApp`'s `show_*` booleans onto
+      them once per frame and calls `set_enabled(!client_mode)` on Patch
+      Editor/Actors/Groups, which retires the old note here about a native menu item
+      not being greyable without rebuilding the menu — it can, once the items are
+      `CheckMenuItem`s. Every new item is held as a struct field, same "must survive for
+      the app's lifetime" reasoning `NativeMenu`'s own doc comment already gives for the
+      File-menu items (a real macOS crash, not a hunch).
+
+      **`app.rs`'s non-macOS fallback.** The in-window egui menu bar gained matching
+      Show/Window `menu_button`s, `ui.checkbox` instead of `ui.button` so open state
+      reads the same as the native check marks, no accelerators (consistent with the
+      existing File/Help menus there, not a gap — `muda` supplies those on macOS only).
+
+      **Toolbar.** Settings, Diagnostics, Connect, Patch, Actors, Notebook and Groups
+      came out of the right-to-left window group; what's left is Alerts, a new ⚙
+      Settings icon button (`settings_button`, U+2699, present in the vendored DejaVu
+      Sans Mono — X.44 — so no font work), and the LTC readout, which keeps the
+      far-right position it's had since M2.7 (spec §5.5: read across a booth). The cog
+      lands exactly where the old text "Settings" button was. `md3::variant_button`
+      gained a sibling, `variant_button_sized`, so the cog can use the density
+      steppers' 28px-square footprint instead of MD3's 48×32 floor sized for a text
+      label, without a second copy of the scoped-`Style` mutation.
+
+      **Settings… (⌘,) in the macOS app menu**, between About and Quit, each behind its
+      own separator — Apple's layout. ⌘, is reflexive enough on macOS that leaving it
+      unbound reads as a missing feature even with the cog right there; the cog stays
+      the primary entry point on every platform. A plain `MenuItem` that *opens*, not
+      one of the `CheckMenuItem` toggles: an item labelled with the ellipsis convention
+      that silently closed the window on a second pick would be a small trap, and
+      Apple's own Settings items don't toggle. macOS-only — other platforms have no app
+      menu to put it in, and Settings is not show content, so it does not belong in
+      Show/Window either.
+
+      **Menu clicks wake egui.** Found by using it: every menu item took ~18 s to do
+      anything, sometimes nothing at all, while the in-window ⚙ cog was always instant.
+      `muda` delivers clicks on a crossbeam channel that `poll()` only drains inside a
+      frame — and a native menu click happens with the pointer up in the *system* menu
+      bar, so it generates no egui input and eframe, an on-demand repainter, has no
+      reason to schedule a frame. The click sat queued until something unrelated woke
+      the app (the pointer crossing the window, a live session's 30 Hz repaints), which
+      is also why the cog felt different: clicking it *is* the input that schedules the
+      frame. `install` now registers a `MenuEvent::set_event_handler` that queues the id
+      and calls `request_repaint` off `muda`'s own dispatch, no frame needed;
+      `attach_repaint` (from `main.rs`, where `CreationContext` has the `Context`
+      `MictraceApp::new` lacks) supplies it. Ordering is load-bearing — `MenuEvent::send`
+      resolves the handler via `get_or_init(|| None)`, so the first event sent latches
+      "no handler" permanently if none is registered yet, and `set_event_handler` then
+      fails silently. `render_root` drains the queue to empty per frame rather than one
+      item per frame. Measured after the fix by driving `Window → Diagnostics` through
+      the accessibility API with the mouse untouched: window on screen in 0.48 s,
+      against >10 s (never) on the unfixed build.
+
+      **Deleted:** `connect_button` (its only non-test caller was the toolbar; a
+      `#[cfg(test)]`-only fn trips `dead_code` under `-D warnings`) and its regression
+      test `connect_button_footprint_does_not_move_on_hover` — `solo_button
+      _footprint_does_not_move_on_hover` already covers the identical
+      `md3::variant_button` footprint-jitter mechanism (X.38) and was never the button
+      with the actual bug, so it alone keeps that guarantee.
+
+      **Tests.** `opening_a_sidebar_does_not_renumber_widget_ids` drove Alerts/Notebook/
+      Groups by locating each one's painted toolbar label and clicking it; Notebook and
+      Groups no longer have one. Alerts still goes through the click path
+      (`click_toolbar_button`); Notebook and Groups go through a new sibling,
+      `toggle_sidebar_field`, which flips `show_notebook_panel`/`show_groups_panel`
+      directly between render passes instead of clicking, then scrapes the same
+      `Color32::RED` "id changed while staying put" rects — the regression under test is
+      the sidebar docking (`render_root`'s explicit central-panel id), not the click
+      that used to trigger it, so setting the field directly is equivalent coverage.
+
+      **Docs.** spec/05 §5.1's window map now says which menu (Show/Window) reaches
+      each of the six, and that Settings is the toolbar cog, not a menu item; §5.11
+      Actor Library's "reachable from" line drops the toolbar Actors button and the old
+      "native Window menu" wording in favour of "the Show menu (⌘⇧A)".)_
+
+- [x] (2026-07-27) **X.47** Card telemetry strip: drop the derived quality dots, show
+      ULX-D diversity antenna instead (04 §4.5, 05 §5.2) — **`PROTO_VER` 1 → 2**
+      _(The five quality dots were the RF bar beside them drawn twice. ULX-D/QLX-D and
+      SLX-D report no quality property at all, so `shure_slp::derive_quality` mapped
+      dBm into five buckets using — per its own comment — "the same thresholds the
+      reference implementation uses for its 5-bar RF display". Only Axient Digital
+      reports a real value, and only over `SAMPLE`, which needs the push metering X.18
+      stopped enabling. So the dots were a second RF readout labelled "audio quality"
+      in the card's own tooltip.
+
+      The slot now carries `RF_ANTENNA`, which ULX-D reports directly and which was
+      already being polled and parsed — `antennas_from_status` splits the
+      position-encoded status (`AX`/`XB`/`AB`/`XX`, slot 0 = A, slot 1 = B, `X` =
+      inactive) into an A/B pair. It was previously read only to derive the `carrier`
+      bool and then discarded. Quadversity's C/D are deliberately not surfaced: no such
+      rig has been captured and the card has two indicators. Carrier is unaffected — it
+      still reads the raw status string, so a C/D-only lock is still a lock.
+
+      Labels sit *beside* their circles, not above as first sketched: the strip is
+      13 px tall (16 at Large) and a stacked label leaves both rows under 7 px. Growing
+      the strip was the alternative and was rejected — it is reserved before the
+      waveform absorbs the slack, so every card at every zoom would have lost ~9 px of
+      waveform for an indicator most channels don't populate.
+
+      `quality` is **not** removed from the data model or from the card generally — it
+      is drawn for the families that actually measure it. `viewmodel::TelemetryProfile`
+      picks the strip's contents per receiver family (`UlxdQlxd` = RF + antenna +
+      battery, `Axient` = RF A/B + quality + antenna + battery, `RfAndBattery` for
+      SLX-D/Sennheiser/anything uncaptured, `Mock` for the scripted source whose
+      quality is a real scripted value). Resolved from the bound source's configured
+      family — server mode from `TelemetrySourceConfig`, client mode from the state
+      mirror's `TelemetrySourceEntry` list, so 05 §5.2's card parity holds without a
+      wire field for it. `alerts.rs` still reads `quality` for 08 §8.3's fusion on
+      every family, so what a profile draws never changes what alerts see;
+      `ChannelCardVm::has_telemetry` asks what will actually be *drawn* rather than
+      what is populated, so neither a derived-quality-only ULX-D channel reserves an
+      empty strip nor a quality-only Axient channel falls through to the unbound
+      baseline. Adding a family means adding a profile arm once there is a capture
+      proving what it reports — `from_wire_kind` needs a wildcard arm because
+      `mictrace-proto`'s enums are `#[non_exhaustive]`, so only the core mapping will
+      fail to compile when a family is added; both must be updated together.
+
+      **Wire break.** `TelemetryUpdate` gains `antennas: Option<Antennas>`. Postcard is
+      not self-describing and `Event::Telemetry` carries a `Vec` of these, so the extra
+      field shifts every element after the first — a v1 peer decodes element 0 and then
+      misparses the rest rather than failing cleanly. Not amendable in place like the
+      §3.3 additions before it; `PROTO_VER` 1 → 2, spec/03 updated in the same commit
+      per Cross-cutting X.5. Added via a `with_antennas` builder rather than a ninth
+      parameter on `TelemetryUpdate::new`, which already carries
+      `#[allow(clippy::too_many_arguments)]` at eight.
+
+      Antenna availability confirmed against the lab ULX-D rack before building:
+      the one channel with a pack on it reported `AX`, all 31 empty channels across
+      eight receivers reported `XX`. **Not yet verified: an actual A→B switch** —
+      2590 samples at ~6 Hz over 30 s held `AX` with a stationary pack. Needs someone
+      walking a transmitter around.)_
+
+### Embedded chat: sidestage (no spec section yet — X.39)
 
 In-app booth comms: A2 ↔ deck ↔ FOH text without alt-tabbing out of mictrace mid-show.
 [sidestage](https://github.com/patchbaylabs/sidestage) is a TheatreChat-compatible LAN
@@ -3846,10 +4279,10 @@ chat that ships an embeddable client plus egui widgets — see its
 [EMBEDDING.md](https://github.com/patchbaylabs/sidestage/blob/main/EMBEDDING.md), whose
 "depth 2" path (`sidestage-client` + `sidestage-egui`, `ChatPanel::{new,pump,show}`)
 is exactly what mictrace wants, and whose sidestage-side TODO 7.1/7.2 name mictrace as
-the dry-run embedder. **None of this is in `spec/` yet**, so X.32 lands first: per
+the dry-run embedder. **None of this is in `spec/` yet**, so X.39 lands first: per
 AGENTS.md the spec is normative and this file is derived from it.
 
-- [ ] **X.32** spec/05 §5.12 "Comms panel" (+ §5.1 window map row): where chat docks
+- [ ] **X.39** spec/05 §5.12 "Comms panel" (+ §5.1 window map row): where chat docks
       (right `SidePanel` in the main window vs. its own deferred viewport, 05 §5.10),
       whether it is server-mode-only or also present in client mode, what a remote
       `/flash` is allowed to cover, and the standing rule that **chat never occludes,
@@ -3858,16 +4291,16 @@ AGENTS.md the spec is normative and this file is derived from it.
       mictrace protocol (spec/03): it is a separate TheatreChat service on the same
       LAN, with its own peers, so `proto_ver` and the QUIC session are untouched.
 
-- [ ] **X.33** ⛔ HUMAN `patchbaylabs/sidestage` is currently a **private** repo — a git
+- [ ] **X.40** ⛔ HUMAN `patchbaylabs/sidestage` is currently a **private** repo — a git
       dependency on it would break `cargo build` for every outside contributor and for
       CI on all three OSes, which mictrace (GPL-3.0-or-later, public) can't ship.
-      Decide the distribution story before X.34: publish the repo / publish
+      Decide the distribution story before X.41: publish the repo / publish
       `sidestage-client` + `sidestage-egui` to crates.io, or vendor them. License side
       is already clear — sidestage is Apache-2.0, one-way compatible into GPL-3.0
       apps — and so is the toolchain side: sidestage pins egui/eframe 0.35, matching
       this workspace, and its edition-2024 crates build fine on the pinned 1.97.0.
 
-- [ ] **X.34** Depth-2 embed in `mictrace-desktop` only (never `-engine`/`-proto`/`-core`
+- [ ] **X.41** Depth-2 embed in `mictrace-desktop` only (never `-engine`/`-proto`/`-core`
       — dependency direction, AGENTS.md), behind a default-on `chat` cargo feature so
       the dep footprint stays opt-out. `Client::new` with `app_id = "mictrace"` (lands
       in the mDNS TXT `app=` record); `ChatPanel::pump` + `show` driven from the normal
@@ -3877,17 +4310,17 @@ AGENTS.md the spec is normative and this file is derived from it.
       `Client` owns its threads and is `Drop`-safe, but nothing chat-related may ever
       be touched from an RT thread.
 
-- [ ] **X.35** `PanelEvent` policy — the part sidestage deliberately doesn't decide for
+- [ ] **X.42** `PanelEvent` policy — the part sidestage deliberately doesn't decide for
       us: unread badge on the toolbar chat toggle, flash routed to the panel rather
-      than full-window while any alert is active (X.32's rule), and whether messages
+      than full-window while any alert is active (X.39's rule), and whether messages
       also land in the Notebook (05 §5.7) or in a chat-local log. Config persistence
       is likewise ours: chat identity/channel belong in desktop app settings, **not**
       in `ShowFile` (X.10) — they're venue/network scoped, not show scoped.
 
-- [ ] **X.36** Report embedding friction back to sidestage (its TODO 7.2): anything that
+- [ ] **X.43** Report embedding friction back to sidestage (its TODO 7.2): anything that
       needed a workaround in `mictrace-desktop` gets fixed in
       `sidestage-client`/`sidestage-egui` upstream instead of being papered over here.
-      Note the outcome in the X.34 PR even when the answer is "none".
+      Note the outcome in the X.41 PR even when the answer is "none".
 
 ### Working agreements
 

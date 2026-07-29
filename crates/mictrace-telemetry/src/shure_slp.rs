@@ -68,7 +68,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::{ReceiverRef, ReceiverSource, SourceId, SourceInfo, SourceProtocol, TelemetrySample};
+use crate::{
+    Antennas, ReceiverRef, ReceiverSource, SourceId, SourceInfo, SourceProtocol, TelemetrySample,
+};
 
 // ---------------------------------------------------------------------------
 // Config
@@ -113,6 +115,21 @@ pub struct SlpConfig {
     /// config of 0 can't spin the socket. See
     /// [`DEFAULT_RF_POLL_INTERVAL_MS`] for why the default is what it is.
     pub rf_poll_interval_ms: u32,
+    /// The [`SourceId`] this source stamps on every sample, when the caller
+    /// has one to impose. `None` falls back to [`source_id_for`]'s
+    /// `shure-slp:<host>:<port>`.
+    ///
+    /// Identity belongs to whoever configured the source, not to this
+    /// struct's connection details: a discovered receiver's id is derived
+    /// from its hardware key so a DHCP lease change can't orphan the
+    /// bindings in a show file (spec/04 §4.5.1). Minting an address-derived
+    /// id here regardless would quietly undo that — the sample would carry
+    /// `shure-slp:10.249.2.39:2202` while the binding table holds
+    /// `shure-slp:DDA1C0DD`, and `channel_for` would match neither, so
+    /// every scan-created source polled a healthy receiver and resolved
+    /// nothing. See `mictrace_server::net::telemetry_poller::build_source`,
+    /// the caller this exists for.
+    pub source_id: Option<SourceId>,
 }
 
 impl SlpConfig {
@@ -125,6 +142,7 @@ impl SlpConfig {
             family,
             channels,
             rf_poll_interval_ms: DEFAULT_RF_POLL_INTERVAL_MS,
+            source_id: None,
         }
     }
 
@@ -137,6 +155,13 @@ impl SlpConfig {
     /// Override the RF `GET` cadence (builder-style).
     pub fn with_rf_poll_interval_ms(mut self, rf_poll_interval_ms: u32) -> Self {
         self.rf_poll_interval_ms = rf_poll_interval_ms;
+        self
+    }
+
+    /// Stamp samples with a caller-supplied [`SourceId`] (builder-style) —
+    /// see [`SlpConfig::source_id`] for why the caller's id has to win.
+    pub fn with_source_id(mut self, source_id: impl Into<SourceId>) -> Self {
+        self.source_id = Some(source_id.into());
         self
     }
 }
@@ -157,6 +182,19 @@ pub const MIN_RF_POLL_INTERVAL_MS: u32 = 250;
 
 fn source_id_for(host: &str, port: u16) -> SourceId {
     SourceId::new(format!("shure-slp:{host}:{port}"))
+}
+
+/// The id a source built from `config` stamps on its samples: the caller's
+/// if it supplied one, else [`source_id_for`]'s host/port derivation.
+///
+/// Split out of [`ShureSlpSource::new`] so the precedence is testable
+/// without opening a socket — `new` spawns a real connection thread, and
+/// this crate's tests stay pure (see this module's test-module comment).
+fn resolve_source_id(config: &SlpConfig) -> SourceId {
+    config
+        .source_id
+        .clone()
+        .unwrap_or_else(|| source_id_for(&config.host, config.port))
 }
 
 // ---------------------------------------------------------------------------
@@ -255,6 +293,9 @@ pub struct ChannelSample {
     pub rf_a_dbm: Option<i16>,
     pub rf_b_dbm: Option<i16>,
     pub quality: Option<u8>,
+    /// The A/B pair from this family's antenna status field, or `None` for a
+    /// family that reports no antenna at all (SLX-D).
+    pub antennas: Option<Antennas>,
     pub carrier: bool,
 }
 
@@ -383,6 +424,27 @@ fn antenna_has_carrier(antenna: &str) -> bool {
     antenna.chars().any(|c| c != 'X' && c != 'x')
 }
 
+/// Split an `RF_ANTENNA` status string into the A/B pair the card shows.
+///
+/// The value is position-encoded, one character per antenna: slot 0 is A,
+/// slot 1 is B, and `X` means that antenna is not the one selected. So `AX`
+/// is "on A", `XB` is "on B", `AB` is both (diversity holding two), and `XX`
+/// is no transmitter at all — which is [`Antennas::NONE`], a real answer
+/// rather than a missing one.
+///
+/// Read positionally rather than by looking for the letters `A`/`B`
+/// anywhere in the string: a quadversity value like `XXCX` must not be
+/// mistaken for antenna A being active just because some slot is occupied.
+/// C/D are deliberately not surfaced — see [`Antennas`].
+fn antennas_from_status(antenna: &str) -> Antennas {
+    let mut chars = antenna.chars();
+    let active = |c: Option<char>| c.is_some_and(|c| c != 'X' && c != 'x');
+    Antennas {
+        a: active(chars.next()),
+        b: active(chars.next()),
+    }
+}
+
 /// ULX-D/QLX-D: `[0]` antenna (2 chars), `[1]` RF level raw (see
 /// [`rf_offset`]), `[2]` audio level raw (unused).
 fn parse_sample_ulx_qlx(channel: u16, fields: &[&str]) -> Option<ChannelSample> {
@@ -398,6 +460,7 @@ fn parse_sample_ulx_qlx(channel: u16, fields: &[&str]) -> Option<ChannelSample> 
         rf_a_dbm: Some(dbm),
         rf_b_dbm: None,
         quality: Some(derive_quality(dbm)),
+        antennas: Some(antennas_from_status(antenna)),
         carrier: antenna_has_carrier(antenna),
     })
 }
@@ -432,6 +495,7 @@ fn parse_sample_ad(channel: u16, fields: &[&str]) -> Option<ChannelSample> {
         rf_a_dbm: Some((level_a + offset) as i16),
         rf_b_dbm: Some((level_b + offset) as i16),
         quality,
+        antennas: Some(antennas_from_status(antenna)),
         carrier: antenna_has_carrier(antenna),
     })
 }
@@ -451,6 +515,7 @@ fn parse_sample_slx(channel: u16, fields: &[&str]) -> Option<ChannelSample> {
         rf_a_dbm: Some(dbm),
         rf_b_dbm: None,
         quality: Some(derive_quality(dbm)),
+        antennas: None,
         carrier: dbm > CARRIER_DBM_THRESHOLD,
     })
 }
@@ -662,6 +727,9 @@ fn polled_reading(family: SlpFamily, channel: u16, state: &ChannelState) -> Opti
         rf_a_dbm: Some(dbm),
         rf_b_dbm: None,
         quality: Some(derive_quality(dbm)),
+        // The same `RF_ANTENNA` reply `carrier` was just derived from. `None`
+        // only for SLX-D, which reports no antenna at all.
+        antennas: state.rf_antenna.as_deref().map(antennas_from_status),
         carrier,
     })
 }
@@ -681,11 +749,9 @@ fn reports_native_quality(family: SlpFamily) -> bool {
 /// - `rf_b`: `SAMPLE` only — nothing else reports it.
 /// - `quality`: the receiver's own value on families that report one, else
 ///   derived from whichever `rf_a` won.
-fn merge_reading(
-    family: SlpFamily,
-    channel: u16,
-    state: &ChannelState,
-) -> (Option<i16>, Option<i16>, Option<u8>, bool) {
+/// - `antennas`: polled if available, else `SAMPLE` — both read the same
+///   receiver field, so either is equally authoritative.
+fn merge_reading(family: SlpFamily, channel: u16, state: &ChannelState) -> MergedReading {
     let polled = polled_reading(family, channel, state);
     let sample = state.sample.as_ref();
 
@@ -699,12 +765,33 @@ fn merge_reading(
             .and_then(|p| p.quality)
             .or_else(|| sample.and_then(|s| s.quality)),
     };
+    let antennas = polled
+        .and_then(|p| p.antennas)
+        .or_else(|| sample.and_then(|s| s.antennas));
     let carrier = match (polled, sample) {
         (Some(polled), _) => polled.carrier,
         (None, Some(sample)) => sample.carrier,
         (None, None) => false,
     };
-    (rf_a_dbm, rf_b_dbm, quality, carrier)
+    MergedReading {
+        rf_a_dbm,
+        rf_b_dbm,
+        quality,
+        antennas,
+        carrier,
+    }
+}
+
+/// What [`merge_reading`] resolved for one channel. A struct rather than the
+/// tuple this used to return: at five fields, three of them `Option`, the
+/// positional form was one reordered binding away from silently swapping
+/// `quality` and `antennas` at the call site.
+struct MergedReading {
+    rf_a_dbm: Option<i16>,
+    rf_b_dbm: Option<i16>,
+    quality: Option<u8>,
+    antennas: Option<Antennas>,
+    carrier: bool,
 }
 
 /// Convert accumulated [`ReceiverState`] into one [`TelemetrySample`] per
@@ -726,18 +813,18 @@ pub fn to_samples(
         .map(|channel| {
             let channel_state = state.channels.get(&channel).unwrap_or(&empty);
             let battery = battery_percent(channel_state);
-            let (rf_a_dbm, rf_b_dbm, quality, carrier) =
-                merge_reading(family, channel, channel_state);
+            let merged = merge_reading(family, channel, channel_state);
             TelemetrySample {
                 receiver: ReceiverRef {
                     source_id: source_id.clone(),
                     rx_channel: channel,
                 },
                 battery,
-                rf_a_dbm,
-                rf_b_dbm,
-                quality,
-                carrier,
+                rf_a_dbm: merged.rf_a_dbm,
+                rf_b_dbm: merged.rf_b_dbm,
+                quality: merged.quality,
+                antennas: merged.antennas,
+                carrier: merged.carrier,
             }
         })
         .collect()
@@ -836,7 +923,7 @@ impl ShureSlpSource {
     /// happens on a background thread; `poll()` returns an empty `Vec`
     /// until it succeeds.
     pub fn new(config: SlpConfig) -> Self {
-        let id = source_id_for(&config.host, config.port);
+        let id = resolve_source_id(&config);
         let label = format!(
             "Shure {} @ {}:{}",
             config.family.label(),
@@ -1140,6 +1227,76 @@ fn write_framed(stream: &mut TcpStream, framed: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- Source identity ----
+
+    /// A caller-supplied id wins over the host/port derivation. This is what
+    /// keeps a *discovered* receiver's hardware-derived id (spec/04 §4.5.1)
+    /// intact all the way to the sample, so a show file's bindings survive a
+    /// DHCP lease change instead of resolving against an address that moved.
+    #[test]
+    fn a_configured_source_id_overrides_the_address_derived_one() {
+        let config = SlpConfig::new("10.249.2.39", SlpFamily::UlxQlx, 4)
+            .with_port(2202)
+            .with_source_id("shure-slp:DDA1C0DD");
+        assert_eq!(resolve_source_id(&config).as_str(), "shure-slp:DDA1C0DD");
+    }
+
+    /// Without one, the derivation stands — standalone use (the examples,
+    /// a manually-added source) has no other id to offer.
+    #[test]
+    fn without_a_configured_id_the_address_derivation_still_applies() {
+        let config = SlpConfig::new("10.249.2.39", SlpFamily::UlxQlx, 4).with_port(2202);
+        assert_eq!(
+            resolve_source_id(&config).as_str(),
+            "shure-slp:10.249.2.39:2202"
+        );
+    }
+
+    // ---- Diversity antenna ----
+
+    /// The position encoding is the whole contract: slot 0 is A, slot 1 is
+    /// B, `X` means "not this one". Values verified against the lab ULX-D
+    /// rack, where the one channel with a pack on it reported `AX` and every
+    /// empty channel reported `XX`.
+    #[test]
+    fn antenna_status_splits_into_the_a_b_pair() {
+        assert_eq!(antennas_from_status("AX"), Antennas::new(true, false));
+        assert_eq!(antennas_from_status("XB"), Antennas::new(false, true));
+        assert_eq!(antennas_from_status("AB"), Antennas::new(true, true));
+        assert_eq!(antennas_from_status("XX"), Antennas::NONE);
+    }
+
+    /// Read by position, never by searching for the letters. A quadversity
+    /// value with only C active must not light up A just because slot 2 is
+    /// occupied — `antenna_has_carrier` still sees the lock, so carrier and
+    /// the A/B display disagree here on purpose.
+    #[test]
+    fn a_quadversity_value_does_not_light_up_a_or_b() {
+        assert_eq!(antennas_from_status("XXCX"), Antennas::NONE);
+        assert!(
+            antenna_has_carrier("XXCX"),
+            "carrier still sees C, even though the card shows neither A nor B"
+        );
+        assert_eq!(antennas_from_status("ABCD"), Antennas::new(true, true));
+    }
+
+    /// `XX` is a real answer ("no transmitter"), not a missing one — the
+    /// card draws two hollow circles rather than falling back to its
+    /// nothing-bound baseline.
+    #[test]
+    fn no_transmitter_is_reported_rather_than_absent() {
+        let none = Antennas::NONE;
+        assert!(!none.any());
+        assert_ne!(Some(none), None::<Antennas>);
+    }
+
+    /// A short or empty status can't panic or read past its end.
+    #[test]
+    fn a_truncated_status_yields_no_active_antenna() {
+        assert_eq!(antennas_from_status(""), Antennas::NONE);
+        assert_eq!(antennas_from_status("A"), Antennas::new(true, false));
+    }
 
     // ---- Framer ----
 

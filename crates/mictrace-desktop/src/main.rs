@@ -10,6 +10,7 @@ mod actor_photo;
 mod alerts_panel;
 mod app;
 mod card_photo;
+mod channel_card;
 mod cli;
 mod connect_window;
 mod contribute_dialog;
@@ -18,6 +19,7 @@ mod fd_capture_store;
 mod groups_panel;
 mod keymap;
 mod ltc_window;
+mod md3;
 mod mic_asset_view;
 mod mic_check_view;
 #[cfg(target_os = "macos")]
@@ -30,6 +32,7 @@ mod show_file;
 mod telemetry_history;
 mod telemetry_scan;
 mod telemetry_settings;
+mod theme;
 mod timeline_window;
 mod version;
 mod viewmodel;
@@ -89,8 +92,16 @@ fn main() -> eframe::Result<()> {
         "mictrace",
         options,
         Box::new(move |cc| {
-            cc.egui_ctx.set_visuals(egui::Visuals::dark());
-            Ok(Box::new(MictraceApp::new(devices, log_ring, cli_options)))
+            theme::apply(&cc.egui_ctx);
+            let app = MictraceApp::new(devices, log_ring, cli_options);
+            // Lets a native menu click schedule its own frame instead of
+            // waiting for one — without this, clicking the macOS menu bar
+            // (pointer outside our window, so no egui input) leaves the
+            // click queued until something else repaints. See
+            // `native_menu::NativeMenu::install`.
+            #[cfg(target_os = "macos")]
+            app.attach_menu_repaint(&cc.egui_ctx);
+            Ok(Box::new(app))
         }),
     )
 }

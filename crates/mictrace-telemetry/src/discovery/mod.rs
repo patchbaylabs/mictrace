@@ -33,7 +33,7 @@ pub mod confirm;
 pub mod listen;
 pub mod sweep;
 
-pub use announce::{classify, parse_announce, Announce, DeviceClass};
+pub use announce::{classify, classify_model, parse_announce, Announce, DeviceClass};
 pub use confirm::{confirm, ConfirmError, ConfirmedDevice};
 pub use listen::{default_listen_window, listen, AnnouncedDevice, ListenOutcome};
 pub use sweep::{sweep, SweepConfig};

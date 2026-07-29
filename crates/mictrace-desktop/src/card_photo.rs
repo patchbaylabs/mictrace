@@ -32,12 +32,10 @@
 //! contrast-guaranteeing scrim gradient ([`PhotoStyle::has_scrim`]);
 //! `Thumbnail` has no scrim and instead relies on a modest default opacity
 //! ([`DEFAULT_PHOTO_OPACITY`]) to stay out of the metrics' way. Grid zoom
-//! levels (spec/05 §5.2's "4 zoom levels: micro ... large", and this
-//! section's own "micro zoom drops the photo either way") don't exist yet
-//! — `app.rs::CARD_SIZE` is still one fixed constant — so there's nothing
-//! here to drop a photo *from* at micro zoom; same cut as §5.9's "grid
-//! zoom default" knob, left out of [`AppearanceSettings`] until zoom
-//! levels land.
+//! levels (spec/05 §5.2's "4 zoom levels: micro ... large") live in
+//! [`crate::channel_card::CardZoom`]; §5.2's "micro zoom drops the photo
+//! either way" is enforced at the call site, which simply doesn't call
+//! [`paint`] at that zoom.
 //!
 //! ## Paint order
 //!
@@ -58,6 +56,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+
+use crate::theme;
 
 /// Settings→Appearance (spec/05 §5.9): "card photo style (thumbnail /
 /// full-bleed) + global photo opacity, grid zoom default" — everything but
@@ -86,6 +86,13 @@ pub struct AppearanceSettings {
     /// this existed still load, leading with the name as they always did.
     #[serde(default)]
     pub card_label: CardLabel,
+    /// spec/05 §5.9's "grid zoom default" — the card size the grid opens at
+    /// and the toolbar's zoom control writes back to. Persisted per-show
+    /// like the rest of this struct, so a 128-channel show reopens at the
+    /// density its operator actually works it at rather than resetting to
+    /// the default every launch.
+    #[serde(default)]
+    pub card_zoom: crate::channel_card::CardZoom,
 }
 
 impl Default for AppearanceSettings {
@@ -94,6 +101,7 @@ impl Default for AppearanceSettings {
             photo_style: PhotoStyle::default(),
             photo_opacity: DEFAULT_PHOTO_OPACITY,
             card_label: CardLabel::default(),
+            card_zoom: crate::channel_card::CardZoom::default(),
         }
     }
 }
@@ -258,8 +266,8 @@ impl PhotoTextureCache {
 /// more than the floor, so this would have crashed on someone else's
 /// machine rather than the author's.
 ///
-/// 1024 is comfortably above what a card ever paints (`CARD_SIZE` is a few
-/// hundred points, the Actor Library thumbnail 72) while staying under the
+/// 1024 is comfortably above what a card ever paints (the largest zoom's
+/// card is 232 points, the Actor Library thumbnail 72) while staying under the
 /// floor with room to spare, and it keeps 128 simultaneous headshots from
 /// costing hundreds of MB of VRAM.
 const MAX_TEXTURE_SIDE: u32 = 1024;
@@ -383,14 +391,17 @@ fn paint_initials_placeholder(
     painter.rect_filled(
         rect,
         4.0,
-        egui::Color32::from_rgba_unmultiplied(60, 64, 70, alpha),
+        theme::with_alpha(theme::PHOTO_PLACEHOLDER_BG, alpha),
     );
     painter.text(
         rect.center(),
         egui::Align2::CENTER_CENTER,
         initials,
-        egui::FontId::proportional((rect.height() * 0.28).max(10.0)),
-        egui::Color32::from_rgba_unmultiplied(220, 222, 226, alpha),
+        // Sized to stay a *watermark*. At 0.28 of a large card this was
+        // set bigger than the actor's own name, so the fallback for "no
+        // headshot yet" outshouted the identity it was standing in for.
+        theme::text((rect.height() * 0.21).max(9.0)),
+        theme::with_alpha(theme::PHOTO_PLACEHOLDER_TEXT, alpha),
     );
 }
 
