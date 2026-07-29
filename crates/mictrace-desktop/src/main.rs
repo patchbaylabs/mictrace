@@ -28,6 +28,7 @@ mod network_settings;
 mod notebook_panel;
 mod patch_editor;
 mod settings;
+mod setup_wizard;
 mod show_file;
 mod telemetry_history;
 mod telemetry_scan;
@@ -93,7 +94,18 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| {
             theme::apply(&cc.egui_ctx);
-            let app = MictraceApp::new(devices, log_ring, cli_options);
+            let mut app = MictraceApp::new(devices, log_ring, cli_options);
+            // First-run setup wizard (spec/05 §5.13, TODO X.48): deliberately
+            // NOT part of `MictraceApp::new` itself — every existing unit
+            // test constructs an app via `MictraceApp::new` directly and
+            // must keep rendering with the wizard inactive regardless of
+            // what `show_file::last_show_path()` returns on the machine
+            // running the test (see that method's own doc comment on why a
+            // naive check inside `new()` would have put every `render_root`
+            // test into the wizard). Calling this only from `main.rs` keeps
+            // that guarantee without the test suite having to know the
+            // wizard exists.
+            app.activate_first_run_wizard_if_needed();
             // Lets a native menu click schedule its own frame instead of
             // waiting for one — without this, clicking the macOS menu bar
             // (pointer outside our window, so no egui input) leaves the

@@ -11,6 +11,7 @@ keyboard.
 ## 5.1 Window map
 
 ```
+Setup Wizard           (full-window takeover shown before Main Window on first run; §5.13)
 Main Window
  ├─ Channel Grid (primary view)
  ├─ Sidebar: Alerts (badge count)
@@ -39,6 +40,12 @@ transport controls next to it, unlike the other six. macOS additionally carries
 **Settings… (⌘,)** in the app menu, the platform-conventional home for it — an *open*,
 not a toggle, unlike the Show/Window items; the cog and the window's close button are
 what close it. Other platforms have no app menu to put it in and get the cog only.
+
+The Setup Wizard is not reached from a menu on first run — it activates itself, in
+place of the Main Window, the moment there is no last-opened show to reopen (§5.13).
+Afterward it is reachable like the app menu's Settings item: a plain, non-toggling
+**Setup wizard…** entry in the Window menu, which always (re)starts the flow at
+Welcome rather than reopening wherever an earlier run left off.
 
 ## 5.2 Channel Grid
 
@@ -403,3 +410,105 @@ editor: the library is project state a client holds no copy of). Reachable from 
   so it applies to the grid immediately and needs no Save. Like the other appearance
   settings it is per-machine, not wire-synced: a client can label its own grid either
   way, since roles ride the wire on the channel snapshot even though headshots don't.
+
+## 5.13 First-run setup
+
+§5.12 is reserved for the Sidestage crew-chat panel (TODO X.39-X.43, not yet built);
+this section takes the next number rather than contesting that reservation.
+
+**Activation.** The wizard replaces the Main Window (§5.1's window map) the moment
+there is no last-opened show to reopen — concretely, `show_file::last_show_path()`
+returns `None`, which on a fresh install is every launch until the first successful
+Save. It does **not** activate when `--connect=<host[:port]>` (04 §4.6, M4.8) was given
+at launch: the operator already chose client mode on the command line, and the wizard
+would only be in the way of the connection it's about to make on its own. Reopening
+later — the Window menu's **Setup wizard…** — always restarts the flow at Welcome,
+regardless of how far an earlier run got or whether a session is currently live. While
+the wizard covers the window, the Main Window's per-frame UI processing (alert
+evaluation, applying commands arriving from clients) is paused — the session's own
+capture/engine/network threads keep running, and everything UI-applied resumes on the
+first frame after the wizard closes. The one exception is patch and output-routing
+edits made in the wizard's own embedded patch editor, which reach the live callback
+and connected clients immediately, exactly as the Patch Editor window's would.
+
+**Two flows**, chosen on the Mode screen (one Server per show; any number of Clients):
+
+```
+Welcome → (Load) → Mode →
+  Server: Connection → I/O & telemetry → Actor library → Save show → Finish
+  Client: Connection → Output → Finish
+```
+
+A left rail (only during the flow steps — Welcome/Load/Mode show none) numbers each
+step, checks off visited ones, and lets an operator click back to anything already
+visited; a bottom footer carries Back, a step counter, an optional Skip (Actor
+library only — every other step either has nothing worth skipping or is already
+optional in effect, e.g. an unscanned rig just shows no RF the same as skipping
+would), and the one primary Next action, labeled "Continue"/"Open show"/"Finish"/
+"Next →" depending on the step (§5.10's "at most one filled button per view").
+
+**What each step edits** — every one is the same live app state the rest of the UI
+edits, not a separate draft copied in at the end, so an operator can freely rail-click
+backward and the grid (once opened) looks exactly like what was on screen:
+
+- **Load** — recent show files on this machine (most-recently-used, capped, gone
+  files silently skipped), or Browse… for any `.mictrace` file; picking one runs the
+  identical open path File→Open does, then still asks for Mode and Connection, since
+  hardware differs per machine even for the same show.
+- **Connection (Server)** — the "Listen on" interface picker and port (§5.9's Network
+  settings, persisted per-machine); a short informational card about pairing (the real
+  protocol issues a fresh six-digit code per unknown client, confirmed from
+  Settings→Network — there is no static/regenerable code to configure here, unlike an
+  earlier design pass).
+- **I/O & telemetry (Server)** — device pickers and I/O buffer (§5.9's Audio
+  settings, applying immediately the way its own Apply button does), a receiver scan
+  (§5.9's Telemetry Scan sub-panel), and the patch editor (§5.9, both Input and Output
+  tabs).
+- **Actor library (Server)** — the real Actor Library panel (§5.11), sharing its
+  draft with the Show menu's own window. A picked headshot cannot be copied into a
+  project directory yet (no show has been saved), so — unlike opening Actor Library
+  directly — this step never commits the draft; it carries forward uncommitted until
+  the Save step below runs.
+- **Save show (Server)** — file name and destination folder (the same bundle-folder
+  convention as Save As…, 04 §4.6), an informational summary of what rides in the show
+  file, and the actual write: this is also where the Actor library step's still-
+  pending draft (headshots included) finally commits, now that a project directory
+  exists.
+- **Connection (Client)** — mDNS browse plus manual `host:port` entry (§5.1's Connect
+  window logic, reused directly); a row's version-mismatch warning shows before
+  connecting. The wizard stores the chosen target but does not connect yet — pairing
+  code entry, if a client is unrecognized, happens after connecting, in the Connect
+  window itself, same as it always has.
+- **Output (Client)** — an output-device picker only. Client output is a fixed
+  pipeline (codec, buffer, monitor level and solo-bus routing are not operator-
+  configurable), so this step is narrower than the mirrored Server I/O step.
+- **Finish** — a summary (mode; for Server: bind+port, devices, telemetry receiver
+  count or "not scanned", cast count or "skipped", show file name; for Client: server
+  target, output device), each row carrying an **edit** link that jumps back to the
+  screen that owns it. The one launch button is mode-specific: **"Open channel grid"**
+  saves first if somehow still unsaved, then starts audio exactly like the toolbar's
+  Start audio does (no separate "starting…" overlay — the wizard just closes and the
+  Main Window's own async-start feedback takes over); **"Connect & open grid"**
+  resolves and connects via the same path manual Connect-window entry uses, and opens
+  the Connect window so pairing/status stays visible. If a session or connection is
+  already live (the wizard was reopened mid-show), the launch button just closes the
+  wizard rather than restarting anything. **"Run setup again"** discards the flow
+  state and restarts at Welcome, touching nothing already saved or running.
+
+**Per-machine vs. in the show file.** Every field this wizard edits lands exactly
+where the equivalent Settings screen already puts it — nothing new. Device selection,
+I/O buffer, the "Listen on" interface picker, and appearance are per-machine but still
+persisted *in* the show file alongside patch/telemetry map/actor library/alert
+settings ([04-data-model.md](04-data-model.md) §4.6's `ShowFile`), so opening the same
+show on a different machine keeps the project data and simply re-validates the
+machine-specific bits (a missing device falls back to default, an unknown interface
+just shows unchecked) rather than erroring.
+
+**Deliberately out of scope**, all present in the original design mock but not in the
+shipped wizard because the underlying feature doesn't exist yet: Sidestage crew-chat
+hosting/joining (TODO X.39-X.43), an mDNS service-name field and advertise toggle
+(announcing is unconditional today), a CSV cast importer (Actor library step keeps
+only "Add actor"), and autosave controls (`mictrace_core::project::Autosave` is not
+wired into the desktop build). Each lands in this wizard, if ever, as part of the task
+that first builds the underlying feature — this wizard only ever surfaces what
+already exists elsewhere in the app.

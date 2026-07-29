@@ -465,12 +465,19 @@ pub fn show_appearance(ui: &mut egui::Ui, settings: &mut AppearanceSettings) {
     );
 }
 
-fn device_label(name: Option<&str>) -> String {
+/// `pub(crate)`, not private: the first-run setup wizard's Client Output
+/// step (spec/05 §5.13, TODO X.48) paints its own output-device-only picker
+/// (deliberately not the full `show` above, which also renders input
+/// device/buffer/active-channel controls that don't apply to a client) and
+/// reuses this instead of re-deriving the same "System default" fallback
+/// text.
+pub(crate) fn device_label(name: Option<&str>) -> String {
     name.map(str::to_string)
         .unwrap_or_else(|| "System default".to_string())
 }
 
-fn device_option_label(device: &DeviceInfo) -> String {
+/// `pub(crate)` for the same reason as [`device_label`].
+pub(crate) fn device_option_label(device: &DeviceInfo) -> String {
     let default_marker = if device.is_default { " (default)" } else { "" };
     format!(
         "{}{default_marker} — {} ch @ {} Hz",

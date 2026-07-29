@@ -4271,6 +4271,84 @@ running `make dev` against real hardware.
       2590 samples at ~6 Hz over 30 s held `AX` with a stationary pack. Needs someone
       walking a transmitter around.)_
 
+- [x] (2026-07-28) **X.48** First-run setup wizard: Welcome → (Load) → Mode, then a
+      Server flow (Connection → I/O & telemetry → Actor library → Save show → Finish)
+      or a Client flow (Connection → Output → Finish), replacing the Main Window
+      whenever there's no last-opened show to reopen (05 §5.13, new section)
+      _(Translated from an approved design mock into egui against what the app
+      actually has today, not what the mock also sketched: dropped the Sidestage
+      crew-chat cards entirely (owned by X.39-X.43, unstarted), the mDNS service-
+      name/advertise toggle (announcing is unconditional, `NetworkServer::spawn`),
+      the static/regeneratable pairing code and "require approval" toggle (the real
+      protocol issues a fresh six-digit code per unknown client, spec/03 §3.1 —
+      replaced with a short informational card pointing at Settings→Network's
+      pending list), the client's pairing-code field (that happens post-connect, in
+      the Connect window), a sample-rate select (device-determined), the client
+      output step's codec/stream-buffer/monitor-level/solo-routing pickers (none
+      configurable — `mictrace-server/src/client_output.rs` is a fixed pipeline,
+      narrowed to an output-device picker only), CSV cast import, and autosave
+      controls (`mictrace_core::project::Autosave` isn't wired into this desktop
+      build). The mock's fake data (interface list, receiver pool, shows list,
+      hosts) is all real enumeration.
+
+      Renders in the **main** viewport (`app.rs::render_root`'s early-return seam,
+      right after `let ctx = …`), not a deferred OS viewport like Settings/Patch
+      Editor/Actor Library — a full-window takeover has nowhere else to be the
+      first frame it shows, and rendering there means every step can lock
+      `MictraceApp`'s existing `Arc<Mutex<..>>` project state and call its existing
+      save/connect/audio-start methods directly instead of needing the
+      queue-and-apply-next-frame machinery a deferred viewport's `'static` closure
+      requires. `setup_wizard.rs` holds the pure flow state (screen/mode enums,
+      next/back/rail/counter/label functions, summary-row construction) unit-tested
+      without an `egui::Context`, plus the wizard-only screens with nothing to
+      embed (Welcome/Load/Mode/Save-fields/Ready); `app.rs` composes the shell
+      around the screens that embed a real panel — `network_settings::
+      show_listen_settings` (made `pub(crate)`) for bind interfaces,
+      `settings::show`/`telemetry_scan::show`/`patch_editor::show` for I/O &
+      telemetry, `actor_library_view::show` sharing the same draft the Show menu's
+      own window uses, `connect_window::MdnsBrowser` (owned directly on the wizard
+      state, polled from ordinary `&mut self` context like the real Connect window
+      does) for client discovery, and `settings::device_label`/`device_option_label`
+      (also made `pub(crate)`) for the client output-only device picker.
+
+      **Actor library step doesn't commit.** A picked headshot can only copy into a
+      project directory once one exists, and this flow visits Actors *before* Save
+      — committing early (like opening Actor Library from the Show menu does) would
+      silently drop the very first headshot anyone picks in this app. The draft
+      carries forward uncommitted; the Save step's write commits it once a
+      directory exists, same "copy on Save only" rule `actor_library_view`'s own
+      doc comment already documents.
+
+      **Activation is not part of `MictraceApp::new`.** Every existing unit test
+      constructs an app via `MictraceApp::new(vec![], LogRing::default(),
+      CliOptions::default())` directly, and `show_file::last_show_path()`'s
+      `cfg(test)` redirection to a per-process temp file means it returns `None` in
+      every test process — a naive check inside `new()` would have put every
+      `render_root` test into the wizard. `activate_first_run_wizard_if_needed`
+      is a separate method, called exactly once from `main.rs` right after
+      construction, so the whole test suite stays wizard-inactive without editing a
+      single existing test. Skipped when `--connect` was given (client mode already
+      chosen on the command line).
+
+      **New: recent-shows list** (`show_file::remember_recent_show_path`/
+      `recent_show_paths`, `~/.mictrace/recent_show_paths`, one path per line,
+      MRU-first, deduped, capped at 8) — the Load screen needs more than the
+      existing single last-show pointer offers (a technician setting up a *second*
+      machine for the same show, or resuming after starting a fresh one by
+      mistake). Called everywhere `remember_last_show_path` already is.
+      `open_show`'s post-pick logic was factored into `load_show_from_path` so the
+      Load screen's recents-row click and Browse… button share it exactly rather
+      than re-deriving `ShowFile::load`/`apply_show_file`/bookkeeping a second time.
+      `apply_pending_channel_resize`/`apply_pending_telemetry_actions` similarly
+      split into a queue-drain half (unchanged) and a direct-apply half the wizard
+      calls without a queue, since it isn't a deferred viewport and has no reason
+      to wait a frame.
+
+      Sidestage (X.39-X.43) and the mDNS service-name/pairing-code UI this wizard
+      omits remain owned by their existing tasks; when either lands, its own PR is
+      the right place to decide whether the wizard should grow a card for it, not
+      this one.)_
+
 ### Embedded chat: sidestage (no spec section yet — X.39)
 
 In-app booth comms: A2 ↔ deck ↔ FOH text without alt-tabbing out of mictrace mid-show.

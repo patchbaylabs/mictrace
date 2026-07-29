@@ -77,6 +77,14 @@ pub enum MenuAction {
     /// Window → Diagnostics (spec/05 §5.9) — the same window the toolbar's
     /// "Diagnostics" button used to open.
     Diagnostics,
+    /// Window → Setup wizard… (spec/05 §5.13, TODO X.48) — reopens the
+    /// first-run setup wizard at Welcome, same as it shows automatically on
+    /// a fresh install. A plain, non-checkable action like `Settings`
+    /// above, not one of the six `CheckMenuItem` toggles: the wizard is a
+    /// full-window takeover with its own internal flow state, not a window
+    /// that's simply open-or-closed, so "is it checked" has no clean
+    /// meaning — picking it always (re)starts the flow at Welcome.
+    SetupWizard,
 }
 
 /// Snapshot of the six toggleable panels/windows the Show and Window menus'
@@ -114,6 +122,7 @@ pub struct NativeMenu {
     _window_menu: Submenu,
     _about_item: MenuItem,
     _settings_item: MenuItem,
+    _setup_wizard_item: MenuItem,
     _new_item: MenuItem,
     _open_item: MenuItem,
     _save_item: MenuItem,
@@ -136,6 +145,7 @@ pub struct NativeMenu {
     diagnostics_item: CheckMenuItem,
     about_id: MenuId,
     settings_id: MenuId,
+    setup_wizard_id: MenuId,
     new_id: MenuId,
     open_id: MenuId,
     save_id: MenuId,
@@ -348,8 +358,27 @@ impl NativeMenu {
         );
         let connect_id = connect_item.id().clone();
         let diagnostics_id = diagnostics_item.id().clone();
-        let window_menu = Submenu::with_items("Window", true, &[&connect_item, &diagnostics_item])
-            .expect("building the Window submenu");
+        // Setup wizard… (spec/05 §5.13, TODO X.48): reopens the first-run
+        // wizard at Welcome. A plain `MenuItem`, not a `CheckMenuItem` like
+        // Connect/Diagnostics above — see `MenuAction::SetupWizard`'s doc
+        // comment for why "checked" has no clean meaning here. Sits below a
+        // separator: it's a Window-menu-shaped surface (never mode-gated)
+        // but conceptually distinct from "show me this live session
+        // window", so it doesn't crowd the same visual group as
+        // Connect/Diagnostics.
+        let setup_wizard_item = MenuItem::new("Setup wizard…", true, None);
+        let setup_wizard_id = setup_wizard_item.id().clone();
+        let window_menu = Submenu::with_items(
+            "Window",
+            true,
+            &[
+                &connect_item,
+                &diagnostics_item,
+                &PredefinedMenuItem::separator(),
+                &setup_wizard_item,
+            ],
+        )
+        .expect("building the Window submenu");
 
         let menu = Menu::new();
         menu.append(&app_menu).expect("attaching the app menu");
@@ -417,6 +446,7 @@ impl NativeMenu {
             _window_menu: window_menu,
             _about_item: about_item,
             _settings_item: settings_item,
+            _setup_wizard_item: setup_wizard_item,
             _new_item: new_item,
             _open_item: open_item,
             _save_item: save_item,
@@ -429,6 +459,7 @@ impl NativeMenu {
             diagnostics_item,
             about_id,
             settings_id,
+            setup_wizard_id,
             new_id,
             open_id,
             save_id,
@@ -492,6 +523,8 @@ impl NativeMenu {
             MenuAction::Connect
         } else if id == self.diagnostics_id {
             MenuAction::Diagnostics
+        } else if id == self.setup_wizard_id {
+            MenuAction::SetupWizard
         } else {
             return None;
         })
