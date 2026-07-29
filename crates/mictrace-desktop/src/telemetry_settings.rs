@@ -356,7 +356,7 @@ fn show_sources_section(
     form: &mut TelemetrySourceForm,
     actions: &mut Vec<TelemetryAction>,
 ) {
-    ui.label("Telemetry sources");
+    md3::section_heading(ui, "Telemetry sources");
     if sources.is_empty() {
         ui.small("No receiver sources configured yet.");
     } else {
@@ -500,7 +500,7 @@ fn show_bindings_section(
     bindings: &BindingTable,
     actions: &mut Vec<TelemetryAction>,
 ) {
-    ui.label("Binding table");
+    md3::section_heading(ui, "Binding table");
     if channels.is_empty() {
         ui.small("No channels configured yet.");
         return;
@@ -563,7 +563,7 @@ fn show_live_probe_section(
     sources: &[TelemetrySourceConfig],
     telemetry: &[TelemetryUpdate],
 ) {
-    ui.label("Live probe");
+    md3::section_heading(ui, "Live probe");
     if telemetry.is_empty() {
         ui.small("No telemetry received yet (start audio, or check your source's host/port).");
         return;
@@ -640,8 +640,6 @@ pub fn show(
     form: &mut TelemetrySourceForm,
 ) -> Vec<TelemetryAction> {
     let mut actions = Vec::new();
-    ui.heading("Settings — Telemetry");
-    ui.separator();
     show_sources_section(ui, sources, form, &mut actions);
     ui.separator();
     show_bindings_section(ui, channels, sources, bindings, &mut actions);

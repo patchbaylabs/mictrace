@@ -1,4 +1,12 @@
-//! Settings→Audio (spec/05-desktop-ui.md §5.9, TODO X.6): independent input/
+//! Settings (spec/05-desktop-ui.md §5.9). The window is a left rail of
+//! section names ([`SettingsSection`]/[`show_nav`]) beside one section's
+//! body at a time, rather than the single scroll of every section stacked
+//! that it used to be — five screens' worth of controls in one column meant
+//! the operator scrolled past four unrelated sections to reach the fifth.
+//! Each `show_*` function below paints one section's body only; the section
+//! *name* lives in the rail, so none of them re-states it as a heading.
+//!
+//! ## Settings→Audio (TODO X.6): independent input/
 //! output device pickers and an adjustable I/O buffer size. The measured
 //! round-trip display and clock-slip counter spec/05 §5.9 also calls for
 //! live in Diagnostics instead (spec/05 §5.1) — this screen only owns the
@@ -21,6 +29,85 @@ use crate::card_photo::{AppearanceSettings, PhotoStyle, PHOTO_OPACITY_RANGE};
 use crate::channel_card::CardZoom;
 use crate::md3;
 use crate::theme;
+
+/// The Settings window's left rail: one entry per section, in the order
+/// they're listed. Purely which body is on screen right now — session UI
+/// state, not project config, so it isn't persisted anywhere (a reopened
+/// Settings window starts on Appearance, same as a fresh launch).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SettingsSection {
+    #[default]
+    Appearance,
+    Audio,
+    Alerts,
+    Network,
+    Telemetry,
+}
+
+impl SettingsSection {
+    pub const ALL: [SettingsSection; 5] = [
+        SettingsSection::Appearance,
+        SettingsSection::Audio,
+        SettingsSection::Alerts,
+        SettingsSection::Network,
+        SettingsSection::Telemetry,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SettingsSection::Appearance => "Appearance",
+            SettingsSection::Audio => "Audio",
+            SettingsSection::Alerts => "Alerts",
+            SettingsSection::Network => "Network",
+            SettingsSection::Telemetry => "Telemetry",
+        }
+    }
+}
+
+/// Width of the section rail. Sized to the longest label ("Appearance") at
+/// [`md3::nav_item`]'s padding with room to spare, so no entry ever
+/// ellipsizes and the rail's width never depends on which section is
+/// selected.
+pub const NAV_WIDTH: f32 = 156.0;
+
+/// The fixed width every section body is laid out against, whatever the
+/// window's own width is. Fixed rather than fluid because these bodies are
+/// mostly prose-under-control explanatory text, and reflowing all of it on
+/// every drag of the window edge is more distracting than useful.
+///
+/// The number is set by the widest thing any section draws, not by the
+/// prose: Settings→Network's paired-clients row (name, kind, fingerprint,
+/// last seen, three permission checkboxes, Revoke) and
+/// Settings→Telemetry's source rows are ~700 px of `egui::Grid` columns,
+/// and a table that needs sideways scrolling to reach its own Revoke
+/// button is a table that has been cut off. The caller pairs this with a
+/// matching `min_inner_size` on the viewport, so the window can't be
+/// dragged narrow enough to clip it either.
+pub const CONTENT_WIDTH: f32 = 700.0;
+
+/// Renders the section rail into `ui`, mutating `section` in place (same
+/// `&mut`-param convention the section bodies use for their own settings
+/// structs). Returns nothing: the click's whole effect is the selection.
+pub fn show_nav(ui: &mut egui::Ui, section: &mut SettingsSection) {
+    // Centred so each entry's label sits in the middle of its full-width
+    // pill rather than hard against the left edge.
+    ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
+        ui.add_space(4.0);
+        for entry in SettingsSection::ALL {
+            if md3::nav_item(ui, *section == entry, entry.label()).clicked() {
+                *section = entry;
+            }
+            ui.add_space(6.0);
+        }
+        // Bottom-anchored, out of the way of the entries above it — the
+        // one thing an operator digging through Settings for a bug report
+        // is most likely to be asked for.
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+            ui.add_space(8.0);
+            ui.small(format!("App version: {}", crate::version::VERSION));
+        });
+    });
+}
 
 /// A manual buffer-size choice starts here when the operator first
 /// unchecks "Auto" — a reasonable mid-range default (5.3 ms at 48 kHz) they
@@ -78,16 +165,16 @@ pub fn show(
     settings: &mut AudioSettings,
     audio_running: bool,
 ) -> Option<u16> {
-    ui.heading("Settings — Audio");
     if audio_running {
         ui.colored_label(
             theme::WARN,
             "Audio is running — device/buffer changes here apply the next time it's started \
              (Stop, then Start again).",
         );
+        ui.add_space(4.0);
     }
-    ui.separator();
 
+    md3::section_heading(ui, "Devices");
     let inputs: Vec<&DeviceInfo> = devices
         .iter()
         .filter(|d| d.kind == DeviceKind::Input)
@@ -277,9 +364,6 @@ pub fn show_alerts(
     sound_settings: &mut AlertSoundSettings,
     thresholds: &mut AlertThresholds,
 ) {
-    ui.heading("Settings — Alerts");
-    ui.separator();
-
     md3::section_heading(ui, "Peak");
     sound_row(ui, sound_settings, AlertKind::Peak);
 
@@ -334,9 +418,6 @@ fn sound_row(ui: &mut egui::Ui, sound_settings: &mut AlertSoundSettings, kind: A
 /// default"). Same `&mut`-param, caller-owns-persistence pattern as
 /// `show`/`show_alerts` above.
 pub fn show_appearance(ui: &mut egui::Ui, settings: &mut AppearanceSettings) {
-    ui.heading("Settings — Appearance");
-    ui.separator();
-
     // spec/05 §5.9's "grid zoom default". The toolbar's -/+ stepper writes
     // the same field, so this is the place to *set the show's* density and
     // that is the place to nudge it mid-session; both persist identically.

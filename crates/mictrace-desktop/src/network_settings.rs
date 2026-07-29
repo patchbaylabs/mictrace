@@ -131,7 +131,7 @@ fn show_listen_settings(
     interfaces: &[InterfaceInfo],
     session_running: bool,
 ) {
-    ui.label("Listen on");
+    md3::section_heading(ui, "Listen on");
     if session_running {
         ui.colored_label(
             theme::WARN,
@@ -201,13 +201,11 @@ pub fn show(
 ) -> Vec<NetworkAction> {
     let mut actions = Vec::new();
 
-    ui.heading("Settings — Network");
-    ui.separator();
-
     show_listen_settings(ui, listen, interfaces, session_running);
     ui.separator();
 
-    ui.label("This server's fingerprint (cross-check it against what a connecting client shows):");
+    md3::section_heading(ui, "Server fingerprint");
+    ui.small("Cross-check this against what a connecting client shows.");
     match server_fingerprint_hex {
         Some(hex) => {
             ui.add(egui::Label::new(egui::RichText::new(hex).monospace().small()).selectable(true));
@@ -218,7 +216,7 @@ pub fn show(
     }
 
     ui.separator();
-    ui.label("Pending pairing requests");
+    md3::section_heading(ui, "Pending pairing requests");
     if pending.is_empty() {
         ui.small("No clients are currently waiting to pair.");
     } else {
@@ -244,7 +242,7 @@ pub fn show(
     }
 
     ui.separator();
-    ui.label("Paired clients");
+    md3::section_heading(ui, "Paired clients");
     if paired.is_empty() {
         ui.small("No clients have paired yet.");
     } else {

@@ -301,6 +301,65 @@ pub fn text_button(ui: &mut egui::Ui, label: impl Into<String>) -> egui::Respons
     )
 }
 
+/// One entry in a vertical navigation rail — MD3's navigation-drawer item.
+/// Full-width (it takes whatever width the rail gives it, so every entry in
+/// a rail is the same size regardless of label length) and taller than the
+/// [`MIN_TOUCH_TARGET`] floor, since a rail is scanned and clicked far more
+/// than it's read.
+///
+/// Built on [`variant_button_sized`] rather than delegating to
+/// [`filled_tonal_button`]/[`outlined_button`] because those two fix the
+/// footprint at `MIN_TOUCH_TARGET`, and a rail entry's whole point is that
+/// it fills its column. The two colour sets are those variants' though:
+/// selected reads as a tonal fill (the muted [`theme::PRIMARY_CONTAINER`]
+/// tint), unselected as an outline with no fill, so "which section am I in"
+/// is answered by fill weight and not by colour alone.
+///
+/// `settings::show_nav` is the only caller — the Settings window's section
+/// rail.
+pub fn nav_item(ui: &mut egui::Ui, selected: bool, label: impl Into<String>) -> egui::Response {
+    let size = Vec2::new(ui.available_width(), 40.0);
+    if selected {
+        variant_button_sized(
+            ui,
+            label,
+            [
+                theme::PRIMARY_CONTAINER,
+                theme::mix(
+                    theme::PRIMARY_CONTAINER,
+                    theme::ON_PRIMARY_CONTAINER,
+                    theme::STATE_HOVER,
+                ),
+                theme::mix(
+                    theme::PRIMARY_CONTAINER,
+                    theme::ON_PRIMARY_CONTAINER,
+                    theme::STATE_PRESSED,
+                ),
+            ],
+            Some((1.0, theme::OUTLINE)),
+            theme::ON_PRIMARY_CONTAINER,
+            size,
+        )
+    } else {
+        variant_button_sized(
+            ui,
+            label,
+            [
+                Color32::TRANSPARENT,
+                theme::mix(theme::SURFACE_CONTAINER, theme::PRIMARY, theme::STATE_HOVER),
+                theme::mix(
+                    theme::SURFACE_CONTAINER,
+                    theme::PRIMARY,
+                    theme::STATE_PRESSED,
+                ),
+            ],
+            Some((1.0, theme::OUTLINE_VARIANT)),
+            theme::ON_SURFACE_VARIANT,
+            size,
+        )
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Selection controls
 // ---------------------------------------------------------------------------
@@ -539,13 +598,18 @@ mod tests {
     #[test]
     fn every_button_variant_footprint_does_not_move_on_hover() {
         type Variant = fn(&mut egui::Ui, &str) -> egui::Response;
-        let variants: [(&str, Variant); 6] = [
+        let variants: [(&str, Variant); 8] = [
             ("filled", |ui, s| filled_button(ui, s)),
             ("filled_tonal", |ui, s| filled_tonal_button(ui, s)),
             ("elevated", |ui, s| elevated_button(ui, s)),
             ("outlined", |ui, s| outlined_button(ui, s)),
             ("danger", |ui, s| danger_button(ui, s)),
             ("text", |ui, s| text_button(ui, s)),
+            // Both states of the rail entry: an entry must not shift the
+            // four below it as the pointer travels down the rail, and the
+            // selected one must not shift them either.
+            ("nav_item selected", |ui, s| nav_item(ui, true, s)),
+            ("nav_item unselected", |ui, s| nav_item(ui, false, s)),
         ];
         for (name, make) in variants {
             fn measure(make: Variant, hover: bool) -> (f32, bool) {
@@ -624,6 +688,16 @@ mod tests {
             ("outlined", theme::ON_SURFACE, theme::SURFACE_CONTAINER),
             ("danger", theme::ERROR, theme::SURFACE_CONTAINER),
             ("text", theme::ON_SURFACE, theme::SURFACE_CONTAINER),
+            // The rail's unselected entries: a dimmer label than every
+            // other variant's, so it's the one most worth pinning — an
+            // unselected section name still has to be *readable*, not just
+            // visibly quieter than the selected one. (Selected reuses
+            // `filled_tonal`'s pairing, already covered above.)
+            (
+                "nav_item unselected",
+                theme::ON_SURFACE_VARIANT,
+                theme::SURFACE_CONTAINER,
+            ),
         ] {
             let ratio = theme::tests::contrast(label, fill);
             assert!(
