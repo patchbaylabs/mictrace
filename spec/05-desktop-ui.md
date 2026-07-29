@@ -424,6 +424,10 @@ at launch: the operator already chose client mode on the command line, and the w
 would only be in the way of the connection it's about to make on its own. Reopening
 later — the Window menu's **Setup wizard…** — always restarts the flow at Welcome,
 regardless of how far an earlier run got or whether a session is currently live. While
+active, the wizard enforces a minimum window size sized to its widest step (growing the
+window once on open if it is currently smaller), so every step is fully visible without
+horizontal scrolling; the floor is released when the wizard closes, and the Main Window
+keeps its usual freedom to shrink. While
 the wizard covers the window, the Main Window's per-frame UI processing (alert
 evaluation, applying commands arriving from clients) is paused — the session's own
 capture/engine/network threads keep running, and everything UI-applied resumes on the

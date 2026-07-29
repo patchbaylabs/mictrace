@@ -55,6 +55,20 @@ use crate::patch_editor::PatchTab;
 use crate::show_file::{self, ShowFile};
 use crate::telemetry_scan::ScanPanel;
 
+/// The smallest window the wizard is laid out for (spec/05 §5.13):
+/// enforced as the OS window's minimum inner size for as long as the wizard
+/// is active (`app.rs`'s `render_setup_wizard` sends it, and releases it
+/// again when the wizard closes — the channel grid keeps its freedom to
+/// shrink, e.g. a client tucked into a corner of a busy FOH display).
+///
+/// Width is the load-bearing number: 246 rail + 2×32 content margins + the
+/// 700px the widest embedded panel (`settings::CONTENT_WIDTH`, which
+/// Settings→Audio's tables are sized against) actually needs, rounded up a
+/// hair. Below that the I/O step's panels clip at the window edge and the
+/// content pane has to fall back to a horizontal scrollbar. Height just
+/// keeps the footer and a useful amount of a step on screen at once.
+pub const MIN_INNER_SIZE: egui::Vec2 = egui::vec2(1010.0, 640.0);
+
 // ---------------------------------------------------------------------------
 // Screens, mode, flow
 // ---------------------------------------------------------------------------
@@ -478,6 +492,13 @@ pub struct SetupWizardState {
     pub file_name: String,
     pub folder: String,
     pub save_error: Option<String>,
+
+    /// Whether this wizard has already pushed [`MIN_INNER_SIZE`] onto the
+    /// OS window (the min-size constraint plus, if the window was smaller
+    /// at the time, a one-shot grow to fit). Once per wizard, not per
+    /// frame: re-sending the grow every frame would fight the operator the
+    /// moment they tried to make the window *larger* than the minimum.
+    pub window_sized: bool,
 }
 
 impl SetupWizardState {
@@ -500,6 +521,7 @@ impl SetupWizardState {
             file_name: "show".to_string(),
             folder: String::new(),
             save_error: None,
+            window_sized: false,
         }
     }
 }
