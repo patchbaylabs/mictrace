@@ -993,6 +993,55 @@ pub fn apply(ctx: &egui::Context) {
     });
 }
 
+// ---------------------------------------------------------------------------
+// The three-role type scale
+// ---------------------------------------------------------------------------
+//
+// The full MD3 scale above gives a screen more sizes than it has jobs.
+// Settings only ever does three things with type: name a section, label or
+// state a value, and explain one underneath. Anything past those three
+// reads as variance rather than hierarchy — the Settings window used to
+// carry four sizes (22/16/14/11), the 22 belonging to exactly one string
+// (Network's pairing code).
+//
+// **Scoped to the Settings window for now**, pending a decision on whether
+// the whole app moves to it — hence a function a call site opts into rather
+// than a change to `apply()`. The channel grid in particular is not
+// obviously a fit: its readouts are sized by how far across a booth they
+// have to be legible, which is a different constraint from hierarchy.
+
+/// Section titles — [`md3::section_heading`](crate::md3::section_heading)'s
+/// size, which is what every Settings section body uses to head a group.
+pub const SETTINGS_HEADING_SIZE: f32 = TITLE_MEDIUM_SIZE;
+/// Everything that is a control, a label on one, or a value in one: the
+/// default for any widget that doesn't ask for something else.
+pub const SETTINGS_BODY_SIZE: f32 = BODY_MEDIUM_SIZE;
+/// The explanatory line under a control — `ui.small()`'s size. Deliberately
+/// a wide step below body: a comment that reads as nearly-body just adds
+/// weight to a screen the operator is scanning, rather than receding.
+pub const SETTINGS_COMMENT_SIZE: f32 = LABEL_SMALL_SIZE;
+
+/// Collapses `style`'s five `TextStyle` roles onto the three sizes above,
+/// so nothing rendered under it can land off-scale — including a call site
+/// that asks for `TextStyle::Heading` directly (Network's pairing code),
+/// which lands on the heading role instead of the app-wide 22.
+///
+/// Applied per-`Ui` by the Settings window's two panels rather than to the
+/// `Context`: a deferred viewport shares one `egui::Context` with the main
+/// window, so a context-level change here would silently resize the channel
+/// grid too.
+pub fn settings_type_scale(style: &mut egui::Style) {
+    for (role, font) in [
+        (egui::TextStyle::Heading, text(SETTINGS_HEADING_SIZE)),
+        (egui::TextStyle::Body, text(SETTINGS_BODY_SIZE)),
+        (egui::TextStyle::Button, text(SETTINGS_BODY_SIZE)),
+        (egui::TextStyle::Monospace, mono(SETTINGS_BODY_SIZE)),
+        (egui::TextStyle::Small, text(SETTINGS_COMMENT_SIZE)),
+    ] {
+        style.text_styles.insert(role, font);
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -1016,6 +1065,31 @@ pub(crate) mod tests {
         let (x, y) = (luminance(a), luminance(b));
         let (hi, lo) = if x > y { (x, y) } else { (y, x) };
         (hi + 0.05) / (lo + 0.05)
+    }
+
+    /// Three jobs, three sizes. The point of [`settings_type_scale`] is the
+    /// *count*, so that's what's asserted: a sixth role, or a fourth size
+    /// slipped into the table, fails here rather than in a screenshot
+    /// nobody takes.
+    #[test]
+    fn the_settings_type_scale_offers_exactly_three_sizes() {
+        let mut style = egui::Style::default();
+        settings_type_scale(&mut style);
+        let sizes: std::collections::BTreeSet<u32> = style
+            .text_styles
+            .values()
+            .map(|font| font.size.to_bits())
+            .collect();
+        assert_eq!(
+            sizes.len(),
+            3,
+            "settings type scale renders {} distinct sizes",
+            sizes.len()
+        );
+        // `md3::section_heading` sets its own `FontId` rather than reading
+        // `TextStyle::Heading`, so it would happily drift off the scale it
+        // is supposed to *be*.
+        assert_eq!(title_medium().size, SETTINGS_HEADING_SIZE);
     }
 
     /// The two text tokens a *value* is ever rendered in have to survive a

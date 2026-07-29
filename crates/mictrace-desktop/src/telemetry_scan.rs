@@ -388,7 +388,7 @@ pub fn show(
     let mut actions = Vec::new();
     panel.poll(configured);
 
-    ui.label("Scan for receivers");
+    md3::section_heading(ui, "Scan for receivers");
 
     // --- interface picker + scan controls -------------------------------
     let interfaces: Vec<_> = enumerate_interfaces()

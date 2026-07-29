@@ -1805,7 +1805,11 @@ impl Default for WindowSizes {
             // starting point — the operator's own resize wins from then on.
             waveform: egui::vec2(680.0, 420.0),
             patch_editor: egui::vec2(420.0, 480.0),
-            settings: egui::vec2(460.0, 420.0),
+            // Section rail + one section body at its fixed width, plus the
+            // margins between them — i.e. the window's own `min_inner_size`
+            // (see the Settings viewport's builder). Opening at exactly the
+            // floor means nothing is ever scrolled sideways at rest.
+            settings: egui::vec2(settings::NAV_WIDTH + settings::CONTENT_WIDTH + 40.0, 560.0),
             diagnostics: egui::vec2(520.0, 460.0),
             big_ltc: egui::vec2(560.0, 220.0),
             connect: egui::vec2(520.0, 480.0),
@@ -1880,6 +1884,11 @@ pub struct MictraceApp {
     /// same reason every other window here gets `Arc<Mutex<..>>` handles.
     actor_library_photos: Arc<Mutex<card_photo::PhotoTextureCache>>,
     show_settings: bool,
+    /// Which section the Settings window's left rail has selected
+    /// (`settings::SettingsSection`). `Arc<Mutex<>>` for the same reason
+    /// `audio_settings` below is — the deferred viewport's closure owns the
+    /// click that changes it and can't call `&mut self`.
+    settings_section: Arc<Mutex<settings::SettingsSection>>,
     /// Settings→Audio's device pickers/buffer-size choice (spec/05 §5.9,
     /// TODO X.6). `Arc<Mutex<>>` for the same reason `patch` is: the
     /// Settings deferred viewport's closure can't call `&mut self` methods,
@@ -2973,6 +2982,7 @@ impl MictraceApp {
             actor_library_draft: Arc::new(Mutex::new(Default::default())),
             actor_library_photos: Arc::new(Mutex::new(Default::default())),
             show_settings: false,
+            settings_section: Arc::new(Mutex::new(settings::SettingsSection::default())),
             audio_settings: Arc::new(Mutex::new(audio_settings)),
             network_listen: Arc::new(Mutex::new(network_listen)),
             appearance_settings: Arc::new(Mutex::new(appearance_settings)),
@@ -11450,6 +11460,7 @@ impl MictraceApp {
             // §4.5.1) — hidden in client mode, per the M5.8 precedent.
             let telemetry_scan_visible = !self.client_mode_active();
             let pending_telemetry_actions = self.pending_telemetry_actions.clone();
+            let settings_section = self.settings_section.clone();
             let window_sizes = self.window_sizes.clone();
             let initial_size = window_sizes
                 .lock()
@@ -11459,7 +11470,20 @@ impl MictraceApp {
                 egui::ViewportId::from_hash_of("settings"),
                 egui::ViewportBuilder::default()
                     .with_title("Settings")
-                    .with_inner_size(initial_size),
+                    .with_inner_size(initial_size)
+                    // The rail plus one section body at its fixed width
+                    // (`settings::CONTENT_WIDTH`) plus the panel margins
+                    // between them: the floor below which a section body
+                    // would start being clipped rather than merely
+                    // scrolled. Enforced by the OS on the drag, so the
+                    // horizontal scrollbar the content pane carries as a
+                    // backstop only ever appears for a genuinely wide
+                    // *row* (a paired-client/live-probe grid), never
+                    // because the window itself was dragged too narrow.
+                    .with_min_inner_size(egui::vec2(
+                        settings::NAV_WIDTH + settings::CONTENT_WIDTH + 40.0,
+                        320.0,
+                    )),
                 move |ui, _class| {
                     let ctx = ui.ctx().clone();
                     // Remember this window type's size (see `WindowSizes`)
@@ -11484,110 +11508,173 @@ impl MictraceApp {
                             .push(UiCommand::CloseSettings);
                         ctx.request_repaint_of(egui::ViewportId::ROOT);
                     }
+                    // Section rail on the left, the selected section's body
+                    // on the right — one section at a time, rather than the
+                    // single scroll of all five stacked this window used to
+                    // be (`settings.rs`'s module doc comment). Fixed width,
+                    // not resizable: it's a fixed list of five names, so
+                    // there's nothing for a drag handle to reveal.
+                    egui::Panel::left("settings-nav")
+                        .exact_size(settings::NAV_WIDTH)
+                        .resizable(false)
+                        .frame(
+                            egui::Frame::NONE
+                                .fill(theme::SURFACE_CONTAINER)
+                                .inner_margin(egui::Margin::same(8)),
+                        )
+                        .show(ui, |ui| {
+                            // Per-`Ui`, not per-`Context` — see
+                            // `theme::settings_type_scale`'s doc comment for
+                            // why a deferred viewport can't set this globally.
+                            theme::settings_type_scale(ui.style_mut());
+                            let mut section_guard =
+                                settings_section.lock().unwrap_or_else(|p| p.into_inner());
+                            settings::show_nav(ui, &mut section_guard);
+                        });
+                    let section = *settings_section.lock().unwrap_or_else(|p| p.into_inner());
                     egui::CentralPanel::default().show(ui, |ui| {
-                        egui::ScrollArea::vertical()
-                            .id_salt("settings-scroll")
+                        // Per-section id_salt: each section keeps its own
+                        // scroll offset, so switching away from a
+                        // scrolled-down Telemetry and back doesn't land the
+                        // operator at the top of a section they were part
+                        // way through.
+                        //
+                        // `both`, not `vertical`: the fixed content width
+                        // below is what the *prose* wraps to, but a paired
+                        // client's or live probe's grid row is as wide as
+                        // its widest cell (a name, an address, a
+                        // fingerprint) and can exceed it. Horizontal scroll
+                        // means such a row is reachable rather than clipped.
+                        // A solid, always-there bar rather than egui's
+                        // default floating one that only materialises under
+                        // the pointer: several of these sections are taller
+                        // than the window, and "is there more below this?"
+                        // should be answerable without hunting for the
+                        // answer with the mouse.
+                        ui.style_mut().spacing.scroll.floating = false;
+                        // Heading / body / comment, and nothing else —
+                        // same per-`Ui` application as the rail's.
+                        theme::settings_type_scale(ui.style_mut());
+                        egui::ScrollArea::both()
+                            .id_salt(("settings-scroll", section.label()))
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                let mut appearance_guard = appearance_settings
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner());
-                                settings::show_appearance(ui, &mut appearance_guard);
-                                drop(appearance_guard);
-                                ui.separator();
-                                let mut guard =
-                                    audio_settings.lock().unwrap_or_else(|p| p.into_inner());
-                                if let Some(count) =
-                                    settings::show(ui, &devices, &mut guard, audio_running)
-                                {
-                                    *pending_channel_resize
-                                        .lock()
-                                        .unwrap_or_else(|p| p.into_inner()) = Some(count);
-                                    // Applied next `ui()` pass
-                                    // (`apply_pending_channel_resize`), same
-                                    // convention as the other deferred-viewport
-                                    // clicks queued here.
-                                    ctx.request_repaint_of(egui::ViewportId::ROOT);
-                                }
-                                ui.separator();
-                                let mut sound_guard = alert_sound_settings
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner());
-                                let mut thresholds_guard =
-                                    alert_thresholds.lock().unwrap_or_else(|p| p.into_inner());
-                                settings::show_alerts(ui, &mut sound_guard, &mut thresholds_guard);
-                                ui.separator();
-                                let now_unix_s = std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .map(|d| d.as_secs())
-                                    .unwrap_or(0);
-                                let mut listen_guard =
-                                    network_listen.lock().unwrap_or_else(|p| p.into_inner());
-                                let actions = network_settings::show(
-                                    ui,
-                                    &network_pending,
-                                    &network_paired,
-                                    network_server_fingerprint.as_deref(),
-                                    now_unix_s,
-                                    &mut listen_guard,
-                                    &interfaces,
-                                    audio_running,
-                                );
-                                drop(listen_guard);
-                                if !actions.is_empty() {
-                                    pending_network_actions
-                                        .lock()
-                                        .unwrap_or_else(|p| p.into_inner())
-                                        .extend(actions);
-                                    // Applied next `ui()` pass
-                                    // (`apply_pending_network_actions`) — a
-                                    // root repaint gets that pass running
-                                    // promptly instead of waiting on
-                                    // whatever unrelated input next wakes
-                                    // the main window, same convention as
-                                    // every other deferred-viewport click
-                                    // queued here.
-                                    ctx.request_repaint_of(egui::ViewportId::ROOT);
-                                }
-                                ui.separator();
-                                let mut form_guard = telemetry_source_form
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner());
-                                let telemetry_actions = telemetry_settings::show(
-                                    ui,
-                                    &telemetry_sources,
-                                    &telemetry_bindings,
-                                    &telemetry_channels,
-                                    &telemetry_probe,
-                                    &mut form_guard,
-                                );
-                                drop(form_guard);
-                                let mut telemetry_actions = telemetry_actions;
-                                if telemetry_scan_visible {
-                                    ui.separator();
-                                    let mut scan_guard = telemetry_scan_panel
-                                        .lock()
-                                        .unwrap_or_else(|p| p.into_inner());
-                                    let channel_ids: Vec<u16> =
-                                        telemetry_channels.iter().map(|c| c.id).collect();
-                                    telemetry_actions.extend(telemetry_scan::show(
-                                        ui,
-                                        &mut scan_guard,
-                                        &telemetry_sources,
-                                        &channel_ids,
-                                        &telemetry_bindings,
-                                    ));
-                                }
-                                if !telemetry_actions.is_empty() {
-                                    pending_telemetry_actions
-                                        .lock()
-                                        .unwrap_or_else(|p| p.into_inner())
-                                        .extend(telemetry_actions);
-                                    // Applied next `ui()` pass
-                                    // (`apply_pending_telemetry_actions`),
-                                    // same convention as the network
-                                    // actions above.
-                                    ctx.request_repaint_of(egui::ViewportId::ROOT);
+                                ui.set_min_width(settings::CONTENT_WIDTH);
+                                ui.set_max_width(settings::CONTENT_WIDTH);
+                                match section {
+                                    settings::SettingsSection::Appearance => {
+                                        let mut appearance_guard = appearance_settings
+                                            .lock()
+                                            .unwrap_or_else(|p| p.into_inner());
+                                        settings::show_appearance(ui, &mut appearance_guard);
+                                    }
+                                    settings::SettingsSection::Audio => {
+                                        let mut guard = audio_settings
+                                            .lock()
+                                            .unwrap_or_else(|p| p.into_inner());
+                                        if let Some(count) =
+                                            settings::show(ui, &devices, &mut guard, audio_running)
+                                        {
+                                            *pending_channel_resize
+                                                .lock()
+                                                .unwrap_or_else(|p| p.into_inner()) = Some(count);
+                                            // Applied next `ui()` pass
+                                            // (`apply_pending_channel_resize`),
+                                            // same convention as the other
+                                            // deferred-viewport clicks queued
+                                            // here.
+                                            ctx.request_repaint_of(egui::ViewportId::ROOT);
+                                        }
+                                    }
+                                    settings::SettingsSection::Alerts => {
+                                        let mut sound_guard = alert_sound_settings
+                                            .lock()
+                                            .unwrap_or_else(|p| p.into_inner());
+                                        let mut thresholds_guard = alert_thresholds
+                                            .lock()
+                                            .unwrap_or_else(|p| p.into_inner());
+                                        settings::show_alerts(
+                                            ui,
+                                            &mut sound_guard,
+                                            &mut thresholds_guard,
+                                        );
+                                    }
+                                    settings::SettingsSection::Network => {
+                                        let now_unix_s = std::time::SystemTime::now()
+                                            .duration_since(std::time::UNIX_EPOCH)
+                                            .map(|d| d.as_secs())
+                                            .unwrap_or(0);
+                                        let mut listen_guard = network_listen
+                                            .lock()
+                                            .unwrap_or_else(|p| p.into_inner());
+                                        let actions = network_settings::show(
+                                            ui,
+                                            &network_pending,
+                                            &network_paired,
+                                            network_server_fingerprint.as_deref(),
+                                            now_unix_s,
+                                            &mut listen_guard,
+                                            &interfaces,
+                                            audio_running,
+                                        );
+                                        drop(listen_guard);
+                                        if !actions.is_empty() {
+                                            pending_network_actions
+                                                .lock()
+                                                .unwrap_or_else(|p| p.into_inner())
+                                                .extend(actions);
+                                            // Applied next `ui()` pass
+                                            // (`apply_pending_network_actions`)
+                                            // — a root repaint gets that pass
+                                            // running promptly instead of
+                                            // waiting on whatever unrelated
+                                            // input next wakes the main
+                                            // window, same convention as
+                                            // every other deferred-viewport
+                                            // click queued here.
+                                            ctx.request_repaint_of(egui::ViewportId::ROOT);
+                                        }
+                                    }
+                                    settings::SettingsSection::Telemetry => {
+                                        let mut form_guard = telemetry_source_form
+                                            .lock()
+                                            .unwrap_or_else(|p| p.into_inner());
+                                        let mut telemetry_actions = telemetry_settings::show(
+                                            ui,
+                                            &telemetry_sources,
+                                            &telemetry_bindings,
+                                            &telemetry_channels,
+                                            &telemetry_probe,
+                                            &mut form_guard,
+                                        );
+                                        drop(form_guard);
+                                        if telemetry_scan_visible {
+                                            ui.separator();
+                                            let mut scan_guard = telemetry_scan_panel
+                                                .lock()
+                                                .unwrap_or_else(|p| p.into_inner());
+                                            let channel_ids: Vec<u16> =
+                                                telemetry_channels.iter().map(|c| c.id).collect();
+                                            telemetry_actions.extend(telemetry_scan::show(
+                                                ui,
+                                                &mut scan_guard,
+                                                &telemetry_sources,
+                                                &channel_ids,
+                                                &telemetry_bindings,
+                                            ));
+                                        }
+                                        if !telemetry_actions.is_empty() {
+                                            pending_telemetry_actions
+                                                .lock()
+                                                .unwrap_or_else(|p| p.into_inner())
+                                                .extend(telemetry_actions);
+                                            // Applied next `ui()` pass
+                                            // (`apply_pending_telemetry_actions`),
+                                            // same convention as the network
+                                            // actions above.
+                                            ctx.request_repaint_of(egui::ViewportId::ROOT);
+                                        }
+                                    }
                                 }
                             });
                     });
