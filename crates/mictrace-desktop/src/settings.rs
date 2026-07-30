@@ -199,6 +199,7 @@ pub fn show(
         .show(ui, |ui| {
             ui.label("Input device");
             md3::select(
+                ui,
                 "settings-input-device",
                 device_label(settings.input_device.as_deref()),
             )
@@ -223,6 +224,7 @@ pub fn show(
 
             ui.label("Output device");
             md3::select(
+                ui,
                 "settings-output-device",
                 device_label(settings.output_device.as_deref()),
             )

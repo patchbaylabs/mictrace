@@ -1887,7 +1887,12 @@ impl Default for WindowSizes {
             // §5.3), which a 240 px window cramped badly. Still just a
             // starting point — the operator's own resize wins from then on.
             waveform: egui::vec2(680.0, 420.0),
-            patch_editor: egui::vec2(420.0, 480.0),
+            // Wide enough for the LTC strip's label column plus a full
+            // `md3::select`, tall enough that its two stacked selects and
+            // the status readout fit under a usable patch grid (X.50) —
+            // at the old 420x480 the strip was cut off at the bottom and
+            // the window had to be dragged bigger on every open.
+            patch_editor: egui::vec2(480.0, 560.0),
             // Section rail + one section body at its fixed width, plus the
             // margins between them — i.e. the window's own `min_inner_size`
             // (see the Settings viewport's builder). Opening at exactly the
@@ -4348,6 +4353,7 @@ impl MictraceApp {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             md3::select(
+                ui,
                 "wizard-client-output-device",
                 settings::device_label(audio_settings.output_device.as_deref()),
             )
@@ -12913,7 +12919,15 @@ impl MictraceApp {
                 egui::ViewportId::from_hash_of("patch-editor"),
                 egui::ViewportBuilder::default()
                     .with_title("Patch Editor")
-                    .with_inner_size(initial_size),
+                    .with_inner_size(initial_size)
+                    // The LTC strip is reserved out of the bottom of this
+                    // window (`patch_editor::show`), so shrinking past this
+                    // clips it rather than scrolling it — same floor-the-
+                    // window rationale as the Settings viewport. Both this
+                    // and the default size above are covered by
+                    // `patch_editor`'s `the_ltc_strip_fits_the_windows_it
+                    // _opens_at`.
+                    .with_min_inner_size(egui::vec2(440.0, 500.0)),
                 move |ui, _class| {
                     let ctx = ui.ctx().clone();
                     // Remember this window type's size (see `WindowSizes`)

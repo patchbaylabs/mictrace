@@ -205,7 +205,7 @@ pub fn show(ctx: &egui::Context, state: &mut ContributeDialogState) -> Vec<Contr
 
             ui.horizontal(|ui| {
                 ui.label("License:");
-                md3::select("contribute-license", state.license.clone()).show_ui(ui, |ui| {
+                md3::select(ui, "contribute-license", state.license.clone()).show_ui(ui, |ui| {
                     for choice in LICENSE_CHOICES {
                         ui.selectable_value(&mut state.license, choice.to_string(), choice);
                     }
