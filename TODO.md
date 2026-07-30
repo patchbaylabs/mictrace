@@ -4452,6 +4452,37 @@ running `make dev` against real hardware.
       same binary run from a permitted one works. `telemetry_scan`'s empty-scan
       message already names it; check there first when telemetry is dark.
 
+- [x] (2026-07-30) **X.52** Let the Big LTC window be moved. It's created
+      `.with_decorations(false)` — spec/05 §5.5's "borderless", so nothing eats
+      into the digits at projector size — which also means the OS gives it no
+      titlebar to drag, and nothing else offered one. The window opened wherever
+      the window manager first put it and stayed there permanently, which is
+      useless for a window whose entire job is being dragged onto the projector
+      display.
+
+      `start_drag_on` now claims two regions as drag handles: the clock face
+      (the window's whole body) and the leftover space in the header strip,
+      i.e. exactly where an operator reaches for the titlebar that isn't there.
+      The header handle is allocated *after* the ✕/Always-on-top controls so it
+      only ever covers what they didn't take and can't contend with them for the
+      pointer. Hovering either gets a grab cursor, since a borderless window has
+      nothing else to advertise that it's draggable.
+
+      `ViewportCommand::StartDrag` hands the drag to the window manager, which
+      owns it until the button is released — no per-frame delta to apply and no
+      way for our idea of the position to drift from the real one. Verified on
+      the real window: 560x220 at (476,216), dragged by the clock face to
+      (805,421) and by the header to (517,277), with ✕ and the always-on-top
+      checkbox still clicking through. The regression test asserts the command
+      rather than a position (there's no in-process movement to observe) and
+      fails against the old `Sense::hover`.
+
+      **Still open:** position isn't remembered across close/reopen the way size
+      is (`WindowSizes`) — reopening lands back at the default spot. Deliberately
+      left out: feeding a remembered position back through `ViewportBuilder::
+      with_position` risks re-commanding the window mid-drag and re-pinning it,
+      which is the bug this task just removed, so it wants its own careful pass.
+
 ### Embedded chat: sidestage (no spec section yet — X.39)
 
 In-app booth comms: A2 ↔ deck ↔ FOH text without alt-tabbing out of mictrace mid-show.
