@@ -12,7 +12,7 @@ device input (interleaved f32, N ch)
         └─[engine tick, ~5 ms]─► for each channel:
               ├─ meters      (RMS window + true-peak + peak-hold)
               ├─ FD         (feature extraction + fault score)
-              ├─ LTC decode  (only on the designated LTC channel)
+              ├─ LTC decode  (only on the designated LTC device input)
               ├─ decimator   (min/max pairs for waveform + timeline)
               ├─ replay ring (f32 → i16, write to in-RAM ring)
               └─ monitor mix (if channel is in any local listen selection)
@@ -130,8 +130,16 @@ detector changes must keep precision/recall on the fixture set (asserted in test
 
 ## 2.6 LTC decoder (`ltc.rs`)
 
-- Input: any designated channel (patchable). SMPTE 12M linear timecode,
-  biphase-mark-coded, 80-bit frames, 24/25/29.97DF/30 fps auto-detected.
+- Input: any designated **device input** (rev. 2026-07-30; originally "any
+  designated channel"). Timecode isn't a mic: designating the raw capture-device
+  input — persisted at the project level next to the patch, edited in the Patch
+  editor's LTC section — keeps LTC out of the ≤128 monitored channels entirely
+  (no meters/FD/replay spent on a square wave) and needs no patch entry. An input
+  that *is* also patched to a channel still decodes (the engine reads that
+  channel's drained block); it just spends the channel slot. SMPTE 12M linear
+  timecode, biphase-mark-coded, 80-bit frames, 24/25/29.97DF/30 fps auto-detected,
+  with a manual frame-rate override (default Auto) for feeds auto-detection might
+  mis-lock on.
 - Decoder: zero-crossing period tracking → bit clock recovery → sync-word alignment
   (`0011 1111 1111 1101`) → field extraction (HH:MM:SS:FF, drop-frame flag, user bits).
 - Robustness: tolerate ±10 % speed deviation, either polarity, and levels from

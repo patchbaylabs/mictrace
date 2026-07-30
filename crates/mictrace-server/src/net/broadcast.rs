@@ -65,7 +65,7 @@ use mictrace_proto::{
 };
 use tokio::time::MissedTickBehavior;
 
-use crate::engine_thread::{LatestMeters, LatestTimeline, LatestWaveforms};
+use crate::engine_thread::{LatestLtc, LatestMeters, LatestTimeline, LatestWaveforms};
 use crate::net::registry::ClientRegistry;
 use crate::net::ClockSource;
 
@@ -129,6 +129,31 @@ fn timeline_point_to_proto(
     }
 }
 
+/// `mictrace_engine::ltc::LtcFrame` -> its field-for-field wire mirror.
+/// Same "engine-type conversion stays in `mictrace-server`" rationale as
+/// [`meter_frame_to_proto`].
+fn ltc_frame_to_proto(frame: &mictrace_engine::ltc::LtcFrame) -> mictrace_proto::LtcFrame {
+    use mictrace_engine::ltc::Fps as EngineFps;
+    mictrace_proto::LtcFrame::new(
+        mictrace_proto::LtcTimecode {
+            hours: frame.hms_f.hours,
+            minutes: frame.hms_f.minutes,
+            seconds: frame.hms_f.seconds,
+            frames: frame.hms_f.frames,
+        },
+        match frame.fps {
+            EngineFps::Fps24 => mictrace_proto::Fps::Fps24,
+            EngineFps::Fps25 => mictrace_proto::Fps::Fps25,
+            EngineFps::Fps2997Df => mictrace_proto::Fps::Fps2997Df,
+            EngineFps::Fps30 => mictrace_proto::Fps::Fps30,
+        },
+        frame.drop_frame,
+        frame.locked,
+        frame.user_bits,
+        frame.age_frames,
+    )
+}
+
 /// `mictrace_engine::decimate::WaveformColumn` (engine, signed `f32` min/max
 /// bounded `-1..1`) -> its quantized wire pair (spec/03 §3.2). Lives here
 /// rather than `mictrace_proto` for the same "engine-type conversion stays
@@ -177,6 +202,7 @@ pub(crate) async fn run(
     meters: LatestMeters,
     timeline: LatestTimeline,
     waveforms: LatestWaveforms,
+    ltc: LatestLtc,
     clock: Arc<dyn ClockSource>,
 ) {
     // `Delay` is deliberate here, unlike `audio_encode`/`client_audio`'s
@@ -195,6 +221,13 @@ pub(crate) async fn run(
     let mut meters_seq: u32 = 0;
     let mut timeline_seq: u32 = 0;
     let mut waveform_seq: u32 = 0;
+    // Last LTC reading actually sent, for change-dedup: at 24-30 fps a new
+    // video frame lands at most once per ~33 ms, so the 30 Hz poll below
+    // would otherwise re-send an identical reading roughly every other
+    // tick — and unlike the datagram kinds above this rides the reliable
+    // control stream (`Event::Ltc`), where a duplicate isn't just wasted
+    // bandwidth but queued bytes ahead of real events.
+    let mut last_ltc_sent: Option<mictrace_proto::LtcFrame> = None;
     let channels = waveforms.channel_count();
     let mut waveform_scratch: Vec<WaveformColumn> = Vec::new();
     // Start at the current end (this module's own doc comment) rather than
@@ -219,6 +252,19 @@ pub(crate) async fn run(
                     &batch,
                     MeterBatch::encode,
                 );
+                // LTC rides the same 30 Hz poll (spec/02 §2.6, spec/03
+                // §3.3's `Event::Ltc`), deduped against the last reading
+                // actually sent — see `last_ltc_sent`'s own comment. A
+                // session with no LTC source designated never enters the
+                // send: `snapshot()` stays `None` and clients keep their
+                // (equally `None`) `Welcome`-reset state.
+                let current = ltc.snapshot().map(|f| ltc_frame_to_proto(&f));
+                if let Some(frame) = current {
+                    if last_ltc_sent != Some(frame) {
+                        last_ltc_sent = Some(frame);
+                        registry.broadcast_event(mictrace_proto::Event::Ltc(frame));
+                    }
+                }
             }
             _ = timeline_tick.tick() => {
                 if registry.is_empty() {

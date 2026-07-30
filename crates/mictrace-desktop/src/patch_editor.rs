@@ -9,9 +9,12 @@
 //! it in the "Channel" column.
 
 use mictrace_core::patch::{MonitorBus, OutputPatch, Patch};
-use mictrace_core::project::ChannelEntry;
+use mictrace_core::project::{ChannelEntry, LtcConfig};
+use mictrace_engine::ltc::{Fps, LtcFrame};
 
+use crate::ltc_window::{build_ltc_readout, LtcReadoutState};
 use crate::md3;
+use crate::theme;
 
 /// Which half of the patch editor is showing.
 ///
@@ -42,6 +45,12 @@ pub enum PatchTab {
 /// no corresponding `Command` (device-input mapping is server-hardware-
 /// bound; spec's §3.3 excerpt doesn't cover it) — the caller detects that
 /// change separately by comparing `patch` before/after this call.
+// Ten arguments: each is a distinct slice of shared app state this screen
+// edits or renders, with exactly two call sites (the deferred viewport and
+// the wizard's embed) — the same shape, and the same verdict,
+// `engine_thread::spawn`'s own too_many_arguments note reaches: a bundling
+// struct would only move the same names one level down.
+#[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut egui::Ui,
     tab: &mut PatchTab,
@@ -50,6 +59,9 @@ pub fn show(
     channels: &mut [ChannelEntry],
     device_input_count: u16,
     device_output_count: u16,
+    ltc: &mut LtcConfig,
+    ltc_status: Option<LtcFrame>,
+    audio_running: bool,
 ) -> Vec<(u16, String)> {
     ui.horizontal(|ui| {
         ui.heading("Patch editor");
@@ -65,13 +77,178 @@ pub fn show(
     });
     ui.separator();
 
-    match *tab {
-        PatchTab::Input => show_input(ui, patch, channels, device_input_count),
-        PatchTab::Output => {
-            show_output(ui, output_patch, device_output_count);
-            Vec::new()
+    // Reserve the LTC section's strip up front so the tab bodies' fill-all
+    // scroll areas can't push it off the bottom of the viewport — it sits
+    // below the input/output patch (spec/05 §5.9 rev. 2026-07-30) on both
+    // tabs, the same "designate while patching" placement channel naming
+    // already gets.
+    let ltc_reserved = 118.0;
+    let tab_height = (ui.available_height() - ltc_reserved).max(120.0);
+    let renames = ui
+        .scope(|ui| {
+            ui.set_min_height(tab_height);
+            ui.set_max_height(tab_height);
+            match *tab {
+                PatchTab::Input => show_input(ui, patch, channels, device_input_count),
+                PatchTab::Output => {
+                    show_output(ui, output_patch, device_output_count);
+                    Vec::new()
+                }
+            }
+        })
+        .inner;
+    ui.separator();
+    show_ltc(
+        ui,
+        ltc,
+        patch,
+        channels,
+        device_input_count,
+        ltc_status,
+        audio_running,
+    );
+    renames
+}
+
+/// Human label for a manual frame-rate choice; `None` is auto-detect.
+fn fps_override_label(fps: Option<Fps>) -> &'static str {
+    match fps {
+        None => "Auto",
+        Some(Fps::Fps24) => "24",
+        Some(Fps::Fps25) => "25",
+        Some(Fps::Fps2997Df) => "29.97 DF",
+        Some(Fps::Fps30) => "30",
+    }
+}
+
+/// LTC source designation + live status (spec/02 §2.6, spec/05 §5.9 rev.
+/// 2026-07-30): which raw device input carries timecode — a *device input*,
+/// not a channel, so the feed doesn't spend one of the 128 monitored slots
+/// (`mictrace_core::project::LtcConfig`'s own doc comment). Mutates `ltc`
+/// directly, same responsiveness convention as the patch/output tabs; the
+/// caller detects the change by before/after compare and pushes it to the
+/// live engine.
+fn show_ltc(
+    ui: &mut egui::Ui,
+    ltc: &mut LtcConfig,
+    patch: &Patch,
+    channels: &[ChannelEntry],
+    device_input_count: u16,
+    ltc_status: Option<LtcFrame>,
+    audio_running: bool,
+) {
+    ui.horizontal(|ui| {
+        ui.strong("LTC timecode");
+        ui.separator();
+        ui.small("Which device input carries SMPTE timecode — it needs no channel patch.");
+    });
+    ui.add_space(4.0);
+
+    ui.horizontal(|ui| {
+        ui.label("Source");
+        let current = ltc.source_input;
+        md3::select(
+            "ltc-source-input",
+            match current {
+                Some(input) => format!("Input {}", input + 1),
+                None => "None".to_string(),
+            },
+        )
+        .show_ui(ui, |ui| {
+            if ui.selectable_label(current.is_none(), "None").clicked() {
+                ltc.source_input = None;
+            }
+            for input in 0..device_input_count {
+                let selected = current == Some(input);
+                if ui
+                    .selectable_label(selected, format!("Input {}", input + 1))
+                    .clicked()
+                {
+                    ltc.source_input = Some(input);
+                }
+            }
+        });
+
+        ui.add_space(12.0);
+        ui.label("Frame rate");
+        let current_fps = ltc.fps_override;
+        md3::select("ltc-fps-override", fps_override_label(current_fps)).show_ui(ui, |ui| {
+            for choice in [
+                None,
+                Some(Fps::Fps24),
+                Some(Fps::Fps25),
+                Some(Fps::Fps2997Df),
+                Some(Fps::Fps30),
+            ] {
+                if ui
+                    .selectable_label(current_fps == choice, fps_override_label(choice))
+                    .clicked()
+                {
+                    ltc.fps_override = choice;
+                }
+            }
+        });
+        if ltc.fps_override.is_none() {
+            ui.small("auto-detects 24 / 25 / 29.97 DF / 30");
+        }
+    });
+
+    // A designated input that's also patched to a channel still decodes
+    // (the engine reads that channel's drained block), but timecode on a
+    // monitored channel wastes the slot on meters/FD/replay of a square
+    // wave — worth a nudge, not a hard error.
+    if let Some(input) = ltc.source_input {
+        if let Some(channel_id) = patch.channel_for_input(input) {
+            let name = channels
+                .iter()
+                .find(|c| c.id == channel_id)
+                .map(|c| c.name.as_str())
+                .unwrap_or("?");
+            ui.small(
+                egui::RichText::new(format!(
+                    "Input {} is also patched to \"{name}\" — timecode still decodes, but \
+                     consider unpatching it to free the channel.",
+                    input + 1
+                ))
+                .color(theme::WARN),
+            );
         }
     }
+
+    // Live status, mirroring the transport strip's readout formatting so
+    // the two never disagree about what a state looks like.
+    let vm = build_ltc_readout(ltc_status);
+    let (color, text) = match &vm.state {
+        LtcReadoutState::NoSignal => {
+            let hint = if !audio_running {
+                "start audio to decode"
+            } else if ltc.source_input.is_none() {
+                "no source designated"
+            } else {
+                "no signal"
+            };
+            (theme::TEXT_FAINT, format!("{}  {hint}", vm.digits))
+        }
+        LtcReadoutState::Locked => {
+            let df = if vm.drop_frame { " DF" } else { "" };
+            (
+                theme::OK,
+                format!("{} {}{df}  LOCK", vm.digits, vm.fps_label),
+            )
+        }
+        LtcReadoutState::Freewheel { age_label } => {
+            (theme::WARN, format!("{} FREE {age_label}", vm.digits))
+        }
+    };
+    ui.add(
+        egui::Label::new(
+            egui::RichText::new(text)
+                .monospace()
+                .size(13.0)
+                .color(color),
+        )
+        .selectable(false),
+    );
 }
 
 /// Where the stereo monitor mix lands on the output device (spec/05 §5.9).

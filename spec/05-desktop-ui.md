@@ -246,7 +246,10 @@ now) — only the audio you hear is historical, and the strip is prominently amb
 
 - Giant seven-segment-style `HH:MM:SS:FF` + fps/DF badge, lock indicator; freewheel
   shows dimmed digits + "FREE" and the age of last lock.
-- Also rendered mini in the transport strip and on the LTC source channel's card.
+- Also rendered mini in the transport strip. (Rev. 2026-07-30: the original "and
+  on the LTC source channel's card" no longer applies in general — the source is
+  designated at the *device input* level (02 §2.6) and the recommended designation
+  leaves that input unpatched, so there is usually no card to host it.)
 - Font scales to window; black background; optional always-on-top.
 
 ## 5.6 Mic Check mode
@@ -314,6 +317,15 @@ listen-through + rights affirmation to include audio) — see
     audio stream: on the interfaces this tool is used with (Dante cards, DVS)
     outputs 1-2 are usually already spoken for, so finding the right pair is
     trial-and-error an operator should be able to do while listening.
+  - *LTC section* (rev. 2026-07-30, below both tabs — designating timecode is
+    something an operator does while patching, same rationale as channel naming
+    living here): a source picker over the capture device's raw inputs ("None"
+    default — a *device input*, not a channel, 02 §2.6 / 04 §4.1), a frame-rate
+    override select (Auto default, 24 / 25 / 29.97 DF / 30), and a live status
+    readout (timecode, detected rate, LOCK/FREE/no-signal) formatted identically
+    to the transport strip's mini readout. Designating an input that's also
+    patched to a channel shows a warning nudge, not an error. Edits apply live
+    to a running session, like the patch itself.
 - **Network**: server name, port, a "Listen on" interface picker (03 §3.1: an "All
   interfaces" toggle, on by default, that when unchecked reveals a checkbox per
   network interface — checking one or more restricts the QUIC server to binding just

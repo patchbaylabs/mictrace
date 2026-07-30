@@ -4349,6 +4349,44 @@ running `make dev` against real hardware.
       the right place to decide whether the wizard should grow a card for it, not
       this one.)_
 
+- [x] (2026-07-30) **X.49** Wire LTC end-to-end: M3.8's decoder (and M3.14's big
+      window/mini readout) were built but orphaned — nothing designated a source,
+      nothing ran the decoder, `app.rs::ltc_frame` was permanently `None`. Now:
+      project-level `LtcConfig { source_input, fps_override }` (02 §2.6 / 04 §4.1
+      rev. 2026-07-30: designation moved from the spec'd per-channel
+      `ltc_source: bool` to a **raw device input** — timecode isn't a mic, so it
+      never spends one of the ≤128 monitored channel slots and needs no patch
+      entry), edited in a new LTC section below both Patch-editor tabs (05 §5.9
+      rev.) and in the wizard's Server I/O embed for free: source picker,
+      frame-rate override (Auto default; `LtcDecoder::set_fps_override` pins the
+      rate past both the coarse guess and the rollover confirm), and a live
+      status readout formatted identically to the transport strip's.
+
+      Engine side: the tick thread owns one `LtcDecoder` behind a lock-free
+      `LtcControl` (relaxed atomics — no multi-field consistency to protect, and
+      the tick thread must never block on a UI-held lock), publishing through
+      `LatestLtc` (LatestMeters' `Option` sibling, every tick). An **unpatched**
+      designated input (the recommended shape) is drained directly — nothing
+      else consumes that ring — with a 4-blocks-per-tick scratch so pre-
+      designation backlog catches up to live instead of decoding stale audio; a
+      designated input that's *also* patched decodes from that channel's already-
+      drained live block instead (double-draining an SPSC ring from its one
+      consumer side isn't a thing), with a warning nudge in the UI. Fresh
+      decoder on any source change so bit-clock/sync state never bleeds across
+      inputs. End-to-end test: `encode_frames` → ring → `spawn` → locked
+      `LatestLtc` reading.
+
+      Wire: `Event::Ltc` (dead in `mictrace-proto` since M4.1) now broadcasts
+      from the meter-cadence arm of `broadcast::run`, deduped per video frame —
+      it rides the reliable control stream, where a duplicate isn't just wasted
+      bandwidth but queued bytes ahead of real events. Client side lands in
+      `NetworkLtc` (NetworkTelemetry's single-value sibling, reset on every
+      Welcome *and* on disconnect — a frozen timecode still reads as a live
+      clock) and renders through the same toolbar readout + Big LTC window.
+      Deliberately **not** wire-editable (no `ChannelPatch`/`Command` surface):
+      the designation is server-hardware-bound exactly like the device patch,
+      which spec/03 §3.3's excerpt already excludes.
+
 ### Embedded chat: sidestage (no spec section yet — X.39)
 
 In-app booth comms: A2 ↔ deck ↔ FOH text without alt-tabbing out of mictrace mid-show.

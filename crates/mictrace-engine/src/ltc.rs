@@ -123,7 +123,12 @@ const HALF_BIT_EMA_ALPHA: f32 = 0.25;
 pub const FREEWHEEL_LOCK_LOSS_FRAMES: u32 = 2;
 
 /// Video frame rates spec/02 §2.6 requires auto-detecting.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// Serde derives (alone among this module's types): the operator's manual
+/// frame-rate override (spec/02 §2.6 rev. 2026-07-29) persists in the
+/// project file, so the setting's value type must serialize — the derived
+/// unit-variant form (`"Fps24"`, …) is the stored representation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Fps {
     Fps24,
     Fps25,
@@ -421,6 +426,12 @@ pub struct LtcDecoder {
     /// this guards.
     fresh_bits: u32,
     fps: Option<Fps>,
+    /// Manual frame-rate override (spec/02 §2.6 rev. 2026-07-29). While
+    /// `Some`, auto-detection (both the coarse bit-rate guess and the
+    /// rollover confirmation) is bypassed and every reading reports this
+    /// rate; freewheel extrapolation paces itself by it too. Cleared back
+    /// to `None`, auto-detection resumes on the next decode/rollover.
+    fps_override: Option<Fps>,
     drop_frame: bool,
     user_bits: u32,
     last_good: Option<LtcTimecode>,
@@ -444,6 +455,7 @@ impl LtcDecoder {
             shift_reg: 0,
             fresh_bits: 0,
             fps: None,
+            fps_override: None,
             drop_frame: false,
             user_bits: 0,
             last_good: None,
@@ -464,6 +476,20 @@ impl LtcDecoder {
 
     pub fn age_frames(&self) -> u32 {
         self.age_frames
+    }
+
+    /// Sets (or clears) the manual frame-rate override. `Some` takes effect
+    /// immediately: the current `fps` is replaced so readings — including
+    /// freewheel extrapolations already in flight — report the forced rate
+    /// without waiting for the next valid decode. `None` resumes
+    /// auto-detection, keeping the current rate until the next decode's
+    /// coarse guess / rollover confirmation corrects it (≤ ~1 s of signal),
+    /// rather than blanking `fps` and stalling freewheel in the meantime.
+    pub fn set_fps_override(&mut self, fps_override: Option<Fps>) {
+        self.fps_override = fps_override;
+        if fps_override.is_some() {
+            self.fps = fps_override;
+        }
     }
 
     /// Feeds one sample. Returns `Some` on every video-frame boundary this
@@ -549,11 +575,15 @@ impl LtcDecoder {
     }
 
     fn on_valid_decode(&mut self, tc: LtcTimecode, drop_frame: bool, user_bits: u32) {
-        if self.fps.is_none() {
-            self.fps = Some(self.coarse_fps_guess(drop_frame));
-        }
-        if let Some(confirmed) = self.confirm_fps_from_rollover(tc, drop_frame) {
-            self.fps = Some(confirmed);
+        if let Some(forced) = self.fps_override {
+            self.fps = Some(forced);
+        } else {
+            if self.fps.is_none() {
+                self.fps = Some(self.coarse_fps_guess(drop_frame));
+            }
+            if let Some(confirmed) = self.confirm_fps_from_rollover(tc, drop_frame) {
+                self.fps = Some(confirmed);
+            }
         }
         self.prev_decoded = Some((tc.seconds, tc.frames));
         self.drop_frame = drop_frame;
@@ -1090,5 +1120,42 @@ mod tests {
                 frames: 0,
             }
         );
+    }
+
+    #[test]
+    fn fps_override_pins_the_rate_and_clearing_resumes_auto_detection() {
+        let sample_rate = 48_000;
+        let true_fps = Fps::Fps25;
+        let samples_per_bit = nominal_samples_per_bit(sample_rate, true_fps);
+        // Spans a seconds rollover (frame 24 -> 0), so unforced
+        // auto-detection would confirm 25 from the frame-count field.
+        let mut frames = Vec::new();
+        let mut tc = LtcTimecode {
+            hours: 1,
+            minutes: 0,
+            seconds: 0,
+            frames: 20,
+        };
+        for _ in 0..15 {
+            frames.push((tc, 0));
+            tc = tc.increment(true_fps, false);
+        }
+        let signal = encode_frames(&frames, false, samples_per_bit, 0.5, false);
+
+        let mut decoder = LtcDecoder::new(sample_rate);
+        decoder.set_fps_override(Some(Fps::Fps24));
+        let last = decoder.process_block(&signal).unwrap();
+        assert_eq!(
+            last.fps,
+            Fps::Fps24,
+            "override must win over both the coarse guess and the rollover"
+        );
+        assert!(last.locked);
+
+        // Clearing the override resumes auto-detection: the same signal's
+        // next rollover re-confirms the real rate.
+        decoder.set_fps_override(None);
+        let last = decoder.process_block(&signal).unwrap();
+        assert_eq!(last.fps, true_fps);
     }
 }
