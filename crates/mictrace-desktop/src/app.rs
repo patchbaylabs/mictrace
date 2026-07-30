@@ -11843,6 +11843,11 @@ fn paint_big_ltc(
                 ui.colored_label(theme::AMBER_ADVISORY, format!("FREE {age_label}"));
             }
         }
+        // The rest of the header strip — i.e. exactly where an operator
+        // reaches for a titlebar that isn't there. Allocated *after* the
+        // controls above so it only ever covers the leftover space and
+        // can't contend with them for the pointer.
+        start_drag_on(ui, ui.available_rect_before_wrap());
     });
 
     // spec/05 §5.5: "freewheel shows dimmed digits" — same digit glyphs,
@@ -11857,8 +11862,32 @@ fn paint_big_ltc(
     };
 
     let rect = ui.available_rect_before_wrap();
-    ui.allocate_rect(rect, egui::Sense::hover());
+    // The clock face is the window's own drag handle (X.52). This viewport
+    // is deliberately undecorated (spec/05 §5.5, see the `with_decorations`
+    // note at its `show_viewport_deferred`), which leaves nothing for the
+    // OS to move it by — so before this it opened wherever the window
+    // manager first put it and stayed there for good, which is useless for
+    // a window whose whole job is to be dragged onto the projector display.
+    start_drag_on(ui, rect);
     paint_seven_segment_clock(ui.painter(), rect, &vm.digits, on_color, off_color);
+}
+
+/// Claims `rect` as a window-drag handle: dragging it moves the whole
+/// undecorated viewport, and hovering it says so with a grab cursor.
+///
+/// `ViewportCommand::StartDrag` hands the drag to the window manager, which
+/// then owns it until the button is released — so there's no per-frame
+/// delta to apply here, and no way for our idea of the position to drift
+/// from the real one. egui's own contract is that the button "should be
+/// pressed immediately before", which `drag_started_by` satisfies.
+fn start_drag_on(ui: &mut egui::Ui, rect: egui::Rect) -> egui::Response {
+    let response = ui
+        .allocate_rect(rect, egui::Sense::click_and_drag())
+        .on_hover_cursor(egui::CursorIcon::Grab);
+    if response.drag_started_by(egui::PointerButton::Primary) {
+        ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+    }
+    response
 }
 
 /// Draws `text` (digits, `:` separators, `-` placeholders — anything
@@ -14354,6 +14383,56 @@ mod tests {
     ///
     /// Alerts still has a painted toolbar label to drive through a real
     /// click (`click_toolbar_button`); Notebook and Groups don't any more
+    /// The Big LTC window is undecorated (spec/05 §5.5), so the OS gives it
+    /// no titlebar to move it by — dragging its own content is the only way
+    /// it can be repositioned at all, and before X.52 it wasn't, leaving the
+    /// window pinned wherever it first opened.
+    ///
+    /// Asserts the *command*, not a position: `StartDrag` hands the drag to
+    /// the window manager, so there's no in-process movement to observe.
+    #[test]
+    fn dragging_the_big_ltc_clock_asks_the_window_manager_to_move_it() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(560.0, 220.0));
+        let press = egui::pos2(280.0, 150.0);
+        let mut commands = Vec::new();
+        // Press, then move past egui's drag threshold on the next frame —
+        // `drag_started_by` only fires once the pointer has actually moved.
+        let frames = [
+            vec![egui::Event::PointerMoved(press)],
+            vec![egui::Event::PointerButton {
+                pos: press,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            }],
+            vec![egui::Event::PointerMoved(press + egui::vec2(40.0, 25.0))],
+        ];
+        for events in frames {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let rect = ui.available_rect_before_wrap();
+                    start_drag_on(ui, rect);
+                });
+            });
+            if let Some(root) = output.viewport_output.get(&egui::ViewportId::ROOT) {
+                commands.extend(root.commands.iter().cloned());
+            }
+        }
+        assert!(
+            commands
+                .iter()
+                .any(|c| matches!(c, egui::ViewportCommand::StartDrag)),
+            "dragging the clock face sent no StartDrag: {commands:?}"
+        );
+    }
+
     /// (TODO X.46 moved them into the Show menu), so they go through
     /// `toggle_sidebar_field` instead — same assertion, different trigger.
     #[cfg(debug_assertions)]
