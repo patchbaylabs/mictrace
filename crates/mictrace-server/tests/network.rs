@@ -1194,6 +1194,7 @@ async fn audio_streams_end_to_end_from_a_synthetic_engine_feed_to_a_real_client_
         vec![],
         mictrace_server::engine_thread::TransportControl::default(),
         audio_taps.clone(),
+        mictrace_server::engine_thread::SharedLtcControl::default(),
     );
 
     // The *same* `audio_taps` handle the tick thread above mixes into --
@@ -1340,19 +1341,21 @@ async fn client_transport_seek_replays_a_known_pattern_then_live_returns_to_the_
         mictrace_engine::replay::ReplayWriter::create_with_capacity(48_000, 48_000 * 30)
             .expect("build test replay ring");
 
-    let (engine_handle, .., engine_clock, _drift_stats) = mictrace_server::engine_thread::spawn(
-        device_rings,
-        patch,
-        1,
-        output,
-        48_000,
-        block_len,
-        30,
-        mictrace_server::engine_thread::SharedSelection::default(),
-        vec![Some(replay_writer)],
-        mictrace_server::engine_thread::TransportControl::default(),
-        audio_taps.clone(),
-    );
+    let (engine_handle, .., engine_clock, _drift_stats, _latest_ltc) =
+        mictrace_server::engine_thread::spawn(
+            device_rings,
+            patch,
+            1,
+            output,
+            48_000,
+            block_len,
+            30,
+            mictrace_server::engine_thread::SharedSelection::default(),
+            vec![Some(replay_writer)],
+            mictrace_server::engine_thread::TransportControl::default(),
+            audio_taps.clone(),
+            mictrace_server::engine_thread::SharedLtcControl::default(),
+        );
 
     let clock: Arc<dyn ClockSource> = Arc::new(engine_clock.clone());
     let server = start_test_server_with_audio_taps_clock_and_replay(
@@ -1869,27 +1872,39 @@ async fn meters_and_timeline_broadcast_reach_a_connected_client_session() {
     let block_len = 240;
     let audio_taps = ClientAudioTaps::new(block_len);
 
-    let (engine_handle, meters, _, _, _, waveforms, _, timeline, engine_clock, _drift_stats) =
-        mictrace_server::engine_thread::spawn(
-            device_rings,
-            patch,
-            1,
-            output,
-            48_000,
-            block_len,
-            mictrace_server::engine_thread::CARD_WAVEFORM_SECS,
-            mictrace_server::engine_thread::SharedSelection::default(),
-            vec![],
-            mictrace_server::engine_thread::TransportControl::default(),
-            audio_taps.clone(),
-        );
+    let (
+        engine_handle,
+        meters,
+        _,
+        _,
+        _,
+        waveforms,
+        _,
+        timeline,
+        engine_clock,
+        _drift_stats,
+        latest_ltc,
+    ) = mictrace_server::engine_thread::spawn(
+        device_rings,
+        patch,
+        1,
+        output,
+        48_000,
+        block_len,
+        mictrace_server::engine_thread::CARD_WAVEFORM_SECS,
+        mictrace_server::engine_thread::SharedSelection::default(),
+        vec![],
+        mictrace_server::engine_thread::TransportControl::default(),
+        audio_taps.clone(),
+        mictrace_server::engine_thread::SharedLtcControl::default(),
+    );
 
     let clock: Arc<dyn ClockSource> = Arc::new(engine_clock);
     let server = start_test_server_with_audio_taps_and_clock(store.clone(), audio_taps, clock);
     // The T3 broadcast task (TODO M4.7 + M4.12) -- separate call from
     // `spawn` itself, per `NetworkServer::spawn_meter_timeline_broadcast`'s
     // doc comment.
-    server.spawn_meter_timeline_broadcast(meters, timeline, waveforms);
+    server.spawn_meter_timeline_broadcast(meters, timeline, waveforms, latest_ltc);
 
     let session = ClientSession::connect(
         loopback_addr(&server),
@@ -2013,24 +2028,36 @@ async fn waveform_broadcast_reaches_a_connected_client_session_index_aligned() {
     let block_len = 240;
     let audio_taps = ClientAudioTaps::new(block_len);
 
-    let (engine_handle, meters, _, _, _, waveforms, _, timeline, engine_clock, _drift_stats) =
-        mictrace_server::engine_thread::spawn(
-            device_rings,
-            patch,
-            1,
-            output,
-            48_000,
-            block_len,
-            mictrace_server::engine_thread::CARD_WAVEFORM_SECS,
-            mictrace_server::engine_thread::SharedSelection::default(),
-            vec![],
-            mictrace_server::engine_thread::TransportControl::default(),
-            audio_taps.clone(),
-        );
+    let (
+        engine_handle,
+        meters,
+        _,
+        _,
+        _,
+        waveforms,
+        _,
+        timeline,
+        engine_clock,
+        _drift_stats,
+        latest_ltc,
+    ) = mictrace_server::engine_thread::spawn(
+        device_rings,
+        patch,
+        1,
+        output,
+        48_000,
+        block_len,
+        mictrace_server::engine_thread::CARD_WAVEFORM_SECS,
+        mictrace_server::engine_thread::SharedSelection::default(),
+        vec![],
+        mictrace_server::engine_thread::TransportControl::default(),
+        audio_taps.clone(),
+        mictrace_server::engine_thread::SharedLtcControl::default(),
+    );
 
     let clock: Arc<dyn ClockSource> = Arc::new(engine_clock);
     let server = start_test_server_with_audio_taps_and_clock(store.clone(), audio_taps, clock);
-    server.spawn_meter_timeline_broadcast(meters, timeline, waveforms.clone());
+    server.spawn_meter_timeline_broadcast(meters, timeline, waveforms.clone(), latest_ltc);
 
     let session = ClientSession::connect(
         loopback_addr(&server),
@@ -2131,19 +2158,21 @@ async fn audio_datagram_clock_is_monotonic_and_advances_about_one_frame_per_send
     let block_len = 240;
     let audio_taps = ClientAudioTaps::new(block_len);
 
-    let (engine_handle, .., engine_clock, _drift_stats) = mictrace_server::engine_thread::spawn(
-        device_rings,
-        patch,
-        1,
-        output,
-        48_000,
-        block_len,
-        mictrace_server::engine_thread::CARD_WAVEFORM_SECS,
-        mictrace_server::engine_thread::SharedSelection::default(),
-        vec![],
-        mictrace_server::engine_thread::TransportControl::default(),
-        audio_taps.clone(),
-    );
+    let (engine_handle, .., engine_clock, _drift_stats, _latest_ltc) =
+        mictrace_server::engine_thread::spawn(
+            device_rings,
+            patch,
+            1,
+            output,
+            48_000,
+            block_len,
+            mictrace_server::engine_thread::CARD_WAVEFORM_SECS,
+            mictrace_server::engine_thread::SharedSelection::default(),
+            vec![],
+            mictrace_server::engine_thread::TransportControl::default(),
+            audio_taps.clone(),
+            mictrace_server::engine_thread::SharedLtcControl::default(),
+        );
 
     let clock: Arc<dyn ClockSource> = Arc::new(engine_clock);
     let server = start_test_server_with_audio_taps_and_clock(store.clone(), audio_taps, clock);
@@ -2432,20 +2461,32 @@ async fn reconnect_resets_meters_timeline_and_clock_estimator_to_a_fresh_epoch()
     let block_len = 240;
     let audio_taps = ClientAudioTaps::new(block_len);
 
-    let (engine_handle, meters, _, _, _, waveforms, _, timeline, engine_clock, _drift_stats) =
-        mictrace_server::engine_thread::spawn(
-            device_rings,
-            patch,
-            1,
-            output,
-            48_000,
-            block_len,
-            mictrace_server::engine_thread::CARD_WAVEFORM_SECS,
-            mictrace_server::engine_thread::SharedSelection::default(),
-            vec![],
-            mictrace_server::engine_thread::TransportControl::default(),
-            audio_taps.clone(),
-        );
+    let (
+        engine_handle,
+        meters,
+        _,
+        _,
+        _,
+        waveforms,
+        _,
+        timeline,
+        engine_clock,
+        _drift_stats,
+        latest_ltc,
+    ) = mictrace_server::engine_thread::spawn(
+        device_rings,
+        patch,
+        1,
+        output,
+        48_000,
+        block_len,
+        mictrace_server::engine_thread::CARD_WAVEFORM_SECS,
+        mictrace_server::engine_thread::SharedSelection::default(),
+        vec![],
+        mictrace_server::engine_thread::TransportControl::default(),
+        audio_taps.clone(),
+        mictrace_server::engine_thread::SharedLtcControl::default(),
+    );
     let clock: Arc<dyn ClockSource> = Arc::new(engine_clock);
     let server1 = NetworkServer::spawn(
         NetworkConfig {
@@ -2464,7 +2505,7 @@ async fn reconnect_resets_meters_timeline_and_clock_estimator_to_a_fresh_epoch()
     )
     .expect("server1 must bind on an OS-chosen ephemeral port");
     let port = server1.local_addr().port();
-    server1.spawn_meter_timeline_broadcast(meters, timeline, waveforms);
+    server1.spawn_meter_timeline_broadcast(meters, timeline, waveforms, latest_ltc);
 
     let tofu_store = TofuStore::load_or_default_at(None);
     let verifier = Arc::new(resolve_verifier(None, &tofu_store));
@@ -3234,27 +3275,39 @@ async fn history_backfill_populates_a_late_joining_clients_rings_with_pre_connec
     let block_len = 240;
     let audio_taps = ClientAudioTaps::new(block_len);
 
-    let (engine_handle, meters, _, _, _, waveforms, _, timeline, engine_clock, _drift_stats) =
-        mictrace_server::engine_thread::spawn(
-            device_rings,
-            patch,
-            1,
-            output,
-            48_000,
-            block_len,
-            mictrace_server::engine_thread::CARD_WAVEFORM_SECS,
-            mictrace_server::engine_thread::SharedSelection::default(),
-            vec![],
-            mictrace_server::engine_thread::TransportControl::default(),
-            audio_taps.clone(),
-        );
+    let (
+        engine_handle,
+        meters,
+        _,
+        _,
+        _,
+        waveforms,
+        _,
+        timeline,
+        engine_clock,
+        _drift_stats,
+        latest_ltc,
+    ) = mictrace_server::engine_thread::spawn(
+        device_rings,
+        patch,
+        1,
+        output,
+        48_000,
+        block_len,
+        mictrace_server::engine_thread::CARD_WAVEFORM_SECS,
+        mictrace_server::engine_thread::SharedSelection::default(),
+        vec![],
+        mictrace_server::engine_thread::TransportControl::default(),
+        audio_taps.clone(),
+        mictrace_server::engine_thread::SharedLtcControl::default(),
+    );
 
     let clock: Arc<dyn ClockSource> = Arc::new(engine_clock);
     let server = start_test_server_with_audio_taps_and_clock(store.clone(), audio_taps, clock);
     // Unblocks `HistorySources` (this crate's own doc comment on that type)
     // *before* any client ever connects -- required for a connecting
     // client's `Welcome` to trigger a real backfill at all.
-    server.spawn_meter_timeline_broadcast(meters, timeline, waveforms);
+    server.spawn_meter_timeline_broadcast(meters, timeline, waveforms, latest_ltc);
 
     // Let real history accumulate with nobody connected -- long enough that
     // `net::broadcast`'s WAVEFORM/TIMELINE catch-up would, if it were the

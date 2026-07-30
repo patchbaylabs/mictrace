@@ -23,7 +23,7 @@
 //! the moment something feeds it a score" (TODO M3.12) since M3.9.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -33,6 +33,7 @@ use mictrace_engine::decimate::{
     ChannelDecimator, TimelinePoint, WaveformColumn, WAVEFORM_COLUMNS_PER_SEC,
 };
 use mictrace_engine::fd::{FdChannel, FdFusion, FdScore};
+use mictrace_engine::ltc::{Fps, LtcDecoder, LtcFrame};
 use mictrace_engine::meters::MeterFrame;
 use mictrace_engine::mixbus::ListenSelection;
 use mictrace_engine::replay::{i16_to_f32, ReplayWriter};
@@ -104,6 +105,80 @@ impl LatestFd {
     /// held across painting.
     pub fn snapshot(&self) -> Vec<FdScore> {
         self.0.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+}
+
+/// Live-editable LTC source designation + manual frame-rate override
+/// (spec/02 §2.6, spec/04 §4.2's project-level `ltc` block): the UI thread
+/// writes on every Patch-editor edit, the tick thread reads once per tick.
+/// Plain relaxed atomics rather than a `Mutex` — unlike [`SharedPatch`]
+/// there's no multi-field consistency to protect (a tick that sees a new
+/// source with the previous override, or vice versa, self-corrects next
+/// tick), and the tick thread never blocks on a UI-held lock.
+#[derive(Debug, Default)]
+pub struct LtcControl {
+    /// Designated raw device-input index **plus one**; `0` = no LTC source.
+    /// Offset encoding keeps the whole struct `Default`-constructible to
+    /// "off" without a sentinel constant.
+    source_plus_one: AtomicU32,
+    /// Manual fps override: `0` = auto-detect, `1..=4` = the
+    /// [`Fps`] variants in declaration order (24, 25, 29.97DF, 30).
+    fps_override: AtomicU8,
+}
+
+impl LtcControl {
+    /// UI-thread side: applies a whole settings edit at once.
+    pub fn set(&self, source_input: Option<u16>, fps_override: Option<Fps>) {
+        let encoded = source_input.map_or(0, |input| u32::from(input) + 1);
+        self.source_plus_one.store(encoded, Ordering::Relaxed);
+        let fps = match fps_override {
+            None => 0,
+            Some(Fps::Fps24) => 1,
+            Some(Fps::Fps25) => 2,
+            Some(Fps::Fps2997Df) => 3,
+            Some(Fps::Fps30) => 4,
+        };
+        self.fps_override.store(fps, Ordering::Relaxed);
+    }
+
+    fn source(&self) -> Option<usize> {
+        match self.source_plus_one.load(Ordering::Relaxed) {
+            0 => None,
+            n => Some((n - 1) as usize),
+        }
+    }
+
+    fn fps_override_value(&self) -> Option<Fps> {
+        match self.fps_override.load(Ordering::Relaxed) {
+            1 => Some(Fps::Fps24),
+            2 => Some(Fps::Fps25),
+            3 => Some(Fps::Fps2997Df),
+            4 => Some(Fps::Fps30),
+            _ => None,
+        }
+    }
+}
+
+pub type SharedLtcControl = Arc<LtcControl>;
+
+/// Latest-wins snapshot of the most recent LTC reading (spec/02 §2.6) —
+/// same `Arc<Mutex<..>>` shape as [`LatestMeters`]. `None` while no LTC
+/// source is designated (or before the first decoded/freewheeled frame),
+/// which the UI renders as the dashed "no signal" readout. Published every
+/// tick like [`LatestFd`] (a single `Option` copy, far below that one's
+/// already-accepted cost class).
+#[derive(Clone, Default)]
+pub struct LatestLtc(Arc<Mutex<Option<LtcFrame>>>);
+
+impl LatestLtc {
+    fn publish(&self, frame: Option<LtcFrame>) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = frame;
+    }
+
+    /// Snapshot for the UI's `ViewModel` layer: never blocks on core locks
+    /// held across painting.
+    pub fn snapshot(&self) -> Option<LtcFrame> {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner())
     }
 }
 
@@ -1310,6 +1385,11 @@ pub fn spawn(
     // clients (or `--no-network`) still passes an empty table here — see
     // `ClientAudioTaps::mix_tick`'s doc comment for why that's cheap.
     audio_taps: ClientAudioTaps,
+    // Live-editable LTC source/override (spec/02 §2.6) — the "LTC lands
+    // through M3" seam this argument list's own comment reserved. Shared
+    // like `patch`; a session with no LTC source designated passes a
+    // default ("off") control and pays one relaxed load per tick.
+    ltc_control: SharedLtcControl,
 ) -> (
     EngineThreadHandle,
     LatestMeters,
@@ -1321,6 +1401,7 @@ pub fn spawn(
     LatestTimeline,
     EngineClock,
     DriftStats,
+    LatestLtc,
 ) {
     let meters = LatestMeters::default();
     let meters_for_thread = meters.clone();
@@ -1340,6 +1421,8 @@ pub fn spawn(
     let engine_clock_for_thread = engine_clock.clone();
     let drift_stats = DriftStats::default();
     let drift_stats_for_thread = drift_stats.clone();
+    let latest_ltc = LatestLtc::default();
+    let latest_ltc_for_thread = latest_ltc.clone();
     let stop = Arc::new(AtomicBool::new(false));
     let stop_for_thread = stop.clone();
 
@@ -1418,6 +1501,18 @@ pub fn spawn(
             let mut rms_snapshot: Vec<f32> = vec![0.0; channel_count];
             let mut transport = Transport::new();
             let mut replay_i16 = vec![0i16; block_len];
+            // LTC decode state (spec/02 §2.6, §2.1's "only on the designated
+            // LTC channel"). The scratch is sized to drain faster than the
+            // callback fills (4 blocks out vs. 1 in per tick), so a ring
+            // that accumulated backlog while undesignated — nothing drains
+            // an unpatched input's ring until it becomes the LTC source —
+            // catches up to the live edge within a few ticks instead of
+            // decoding stale audio forever.
+            let mut ltc_decoder = LtcDecoder::new(sample_rate);
+            let mut ltc_active_source: Option<usize> = None;
+            let mut ltc_active_override: Option<Fps> = None;
+            let mut ltc_last_frame: Option<LtcFrame> = None;
+            let mut ltc_scratch = vec![0.0f32; block_len * 4];
             // The absolute sample clock (u64 samples since engine start,
             // spec/02 §2.3) — one block per tick, shared with the writers'
             // cursors since each gets exactly one block appended per tick.
@@ -1562,6 +1657,72 @@ pub fn spawn(
                     }
                 }
                 latest_fd_for_thread.publish(&fd_scores);
+
+                // LTC decode (spec/02 §2.6): run the designated device
+                // input's samples through the streaming decoder. All
+                // branches are allocation-free — `LtcDecoder::new` on a
+                // source change is a handful of scalars, not a heap
+                // construction — so this obeys the tick thread's own RT
+                // rules despite living behind a per-tick settings read.
+                let ltc_source = ltc_control.source();
+                if ltc_source != ltc_active_source {
+                    // Fresh decoder per source: bit-clock/sync state from
+                    // the previous input must not bleed into the new one.
+                    ltc_decoder = LtcDecoder::new(sample_rate);
+                    ltc_decoder.set_fps_override(ltc_active_override);
+                    ltc_active_source = ltc_source;
+                    ltc_last_frame = None;
+                }
+                let ltc_override = ltc_control.fps_override_value();
+                if ltc_override != ltc_active_override {
+                    ltc_active_override = ltc_override;
+                    ltc_decoder.set_fps_override(ltc_override);
+                }
+                if let Some(input) = ltc_source {
+                    let decoded = if let Some(ch) =
+                        channel_device_index.iter().position(|d| *d == Some(input))
+                    {
+                        // The LTC input is also patched to a channel: its
+                        // samples were already drained into that channel's
+                        // live block this tick (draining the ring again
+                        // would fight the fan-out for the same SPSC
+                        // consumer side), so decode the block. Stays live
+                        // even while a listener scrubs replay — channel
+                        // blocks are always the live drain (spec/05 §5.4).
+                        ltc_decoder.process_block(tick.channel_block(ch))
+                    } else if let Some(ring) = device_rings.get(input) {
+                        // Unpatched (the recommended designation): nothing
+                        // else consumes this ring, so drain whatever has
+                        // arrived — self-pacing against callback-vs-tick
+                        // drift, since a fixed-size drain would slowly lag
+                        // or starve.
+                        let mut n = 0;
+                        while n < ltc_scratch.len() {
+                            match ring.pop() {
+                                Some(sample) => {
+                                    ltc_scratch[n] = sample;
+                                    n += 1;
+                                }
+                                None => break,
+                            }
+                        }
+                        ltc_decoder.process_block(&ltc_scratch[..n])
+                    } else {
+                        // Designated input beyond the device's channel
+                        // count (e.g. the show file moved to a smaller
+                        // interface): nothing to decode; the stale `None`
+                        // publish below reads as "no signal", which is
+                        // true.
+                        None
+                    };
+                    if decoded.is_some() {
+                        ltc_last_frame = decoded;
+                    }
+                    latest_ltc_for_thread.publish(ltc_last_frame);
+                } else {
+                    latest_ltc_for_thread.publish(None);
+                }
+
                 live_edge += block_len as u64;
                 // Published every tick, unconditionally — see
                 // `EngineClock`'s own doc comment for why this doesn't wait
@@ -1615,6 +1776,7 @@ pub fn spawn(
         timeline,
         engine_clock,
         drift_stats,
+        latest_ltc,
     )
 }
 
@@ -2153,6 +2315,7 @@ mod tests {
             _timeline,
             _engine_clock,
             _drift_stats,
+            _latest_ltc,
         ) = spawn(
             device_rings,
             patch,
@@ -2165,6 +2328,7 @@ mod tests {
             vec![],
             TransportControl::default(),
             ClientAudioTaps::new(240),
+            SharedLtcControl::default(),
         );
 
         // Wait (bounded) for the tick thread to complete and publish a column.
@@ -2183,6 +2347,86 @@ mod tests {
             "the tick thread should have published a waveform column showing the signal"
         );
         assert_eq!(columns.len(), CARD_WAVEFORM_COLUMNS);
+    }
+
+    #[test]
+    fn spawn_decodes_ltc_from_an_unpatched_designated_input() {
+        use mictrace_engine::ltc::{encode_frames, LtcTimecode};
+
+        // Input 0 is the one patched (silent) mic channel; input 1 carries
+        // LTC and is deliberately NOT patched — the recommended designation
+        // (spec/02 §2.6), exercising the tick loop's direct ring drain.
+        let sample_rate = 48_000u32;
+        let fps = Fps::Fps25;
+        let samples_per_bit = sample_rate as f32 / (fps.nominal() * 80.0);
+        let mut frames = Vec::new();
+        let mut tc = LtcTimecode {
+            hours: 10,
+            minutes: 20,
+            seconds: 30,
+            frames: 0,
+        };
+        for _ in 0..50 {
+            frames.push((tc, 0));
+            tc = tc.increment(fps, false);
+        }
+        let signal = encode_frames(&frames, false, samples_per_bit, 0.5, false);
+
+        let ltc_ring = Arc::new(SampleRing::new(1 << 17));
+        for &sample in &signal {
+            ltc_ring.push(sample);
+        }
+        let device_rings: Vec<Arc<SampleRing>> = vec![Arc::new(SampleRing::new(8192)), ltc_ring];
+        let mut patch = Patch::new();
+        patch.map_one_to_one(1);
+        let patch = Arc::new(Mutex::new(patch));
+        let output = Arc::new(OutputRings::new(4096));
+        let ltc_control = SharedLtcControl::default();
+        ltc_control.set(Some(1), None);
+
+        let (
+            handle,
+            _meters,
+            _tick_load,
+            _pending_impulse,
+            _transport,
+            _waveforms,
+            _fd,
+            _timeline,
+            _engine_clock,
+            _drift_stats,
+            latest_ltc,
+        ) = spawn(
+            device_rings,
+            patch,
+            1,
+            output,
+            sample_rate,
+            240,
+            CARD_WAVEFORM_SECS,
+            SharedSelection::default(),
+            vec![],
+            TransportControl::default(),
+            ClientAudioTaps::new(240),
+            ltc_control,
+        );
+
+        // Wait (bounded) for the tick thread to drain the ring far enough
+        // for the decoder to lock and publish a fresh (non-freewheel) frame.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut frame = None;
+        while frame.is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            frame = latest_ltc
+                .snapshot()
+                .filter(|f| f.locked && f.age_frames == 0);
+        }
+        handle.stop();
+
+        let frame = frame.expect("LatestLtc never published a locked, freshly-decoded frame");
+        assert_eq!(frame.fps, fps);
+        assert_eq!(frame.hms_f.hours, 10);
+        assert_eq!(frame.hms_f.minutes, 20);
     }
 
     /// TODO M3.15's own wiring test: the tick loop must actually run FD
@@ -2217,6 +2461,7 @@ mod tests {
             timeline,
             _engine_clock,
             _drift_stats,
+            _latest_ltc,
         ) = spawn(
             device_rings,
             patch,
@@ -2229,6 +2474,7 @@ mod tests {
             vec![],
             TransportControl::default(),
             ClientAudioTaps::new(240),
+            SharedLtcControl::default(),
         );
 
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -2287,6 +2533,7 @@ mod tests {
             _timeline,
             _engine_clock,
             _drift_stats,
+            _latest_ltc,
         ) = spawn(
             device_rings,
             patch,
@@ -2299,6 +2546,7 @@ mod tests {
             vec![],
             TransportControl::default(),
             ClientAudioTaps::new(240),
+            SharedLtcControl::default(),
         );
 
         // Give it a few tick intervals to actually run.
@@ -2337,6 +2585,7 @@ mod tests {
             _timeline,
             engine_clock,
             _drift_stats,
+            _latest_ltc,
         ) = spawn(
             device_rings,
             patch,
@@ -2349,6 +2598,7 @@ mod tests {
             vec![],
             TransportControl::default(),
             ClientAudioTaps::new(block_len),
+            SharedLtcControl::default(),
         );
 
         // No assertion on the clock's value here: the tick thread starts
@@ -2428,6 +2678,7 @@ mod tests {
             _timeline,
             _engine_clock,
             _drift_stats,
+            _latest_ltc,
         ) = spawn(
             device_rings,
             patch,
@@ -2440,6 +2691,7 @@ mod tests {
             vec![],
             TransportControl::default(),
             audio_taps,
+            SharedLtcControl::default(),
         );
 
         // Wait (bounded) for the tap's ring to actually fill with loud
@@ -2489,6 +2741,7 @@ mod tests {
             _timeline,
             _engine_clock,
             _drift_stats,
+            _latest_ltc,
         ) = spawn(
             device_rings,
             patch,
@@ -2501,6 +2754,7 @@ mod tests {
             vec![Some(writer)],
             control.clone(),
             ClientAudioTaps::new(240),
+            SharedLtcControl::default(),
         );
 
         // Let a few ticks record, then scrub back to the start.
@@ -2585,6 +2839,7 @@ mod tests {
             _timeline,
             _engine_clock,
             _drift_stats,
+            _latest_ltc,
         ) = spawn(
             device_rings,
             patch,
@@ -2597,6 +2852,7 @@ mod tests {
             vec![Some(writer)],
             control.clone(),
             ClientAudioTaps::new(240),
+            SharedLtcControl::default(),
         );
 
         // Let a few ticks record silence, then make the live input loud:
@@ -2705,6 +2961,7 @@ mod tests {
             _timeline,
             _engine_clock,
             _drift_stats,
+            _latest_ltc,
         ) = spawn(
             device_rings,
             patch,
@@ -2717,6 +2974,7 @@ mod tests {
             vec![],
             TransportControl::default(),
             ClientAudioTaps::new(240),
+            SharedLtcControl::default(),
         );
         std::thread::sleep(TICK_INTERVAL * 10);
         handle.stop();

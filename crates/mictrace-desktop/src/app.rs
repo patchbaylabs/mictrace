@@ -19,7 +19,7 @@ use mictrace_core::mic_inventory::{
     RawFingerprint,
 };
 use mictrace_core::patch::{OutputPatch, Patch};
-use mictrace_core::project::{ChannelEntry, Project};
+use mictrace_core::project::{ChannelEntry, LtcConfig, Project};
 use mictrace_core::telemetry_cfg::{BindingTable, TelemetrySourceConfig};
 use mictrace_engine::decimate::{TimelinePoint, WaveformColumn};
 use mictrace_engine::ltc::LtcFrame;
@@ -30,9 +30,9 @@ use mictrace_engine::transport::TransportCommand;
 use mictrace_server::capture::{self, CaptureHost};
 use mictrace_server::device::{self, DeviceInfo, DeviceKind};
 use mictrace_server::engine_thread::{
-    self, DriftStats, EngineClock, EngineThreadHandle, LatestFd, LatestMeters, LatestTimeline,
-    LatestTransport, LatestWaveforms, PendingImpulse, SharedSelection, TickLoad, TransportControl,
-    TransportSnapshot, CARD_WAVEFORM_COLUMNS,
+    self, DriftStats, EngineClock, EngineThreadHandle, LatestFd, LatestLtc, LatestMeters,
+    LatestTimeline, LatestTransport, LatestWaveforms, PendingImpulse, SharedLtcControl,
+    SharedSelection, TickLoad, TransportControl, TransportSnapshot, CARD_WAVEFORM_COLUMNS,
 };
 use mictrace_server::latency::{self, LatencyResult};
 use mictrace_server::net::telemetry_poller::{LatestTelemetry, TelemetryPollerHandle};
@@ -181,6 +181,36 @@ fn denial_detail(permission: mictrace_proto::DeniedPermission) -> &'static str {
     }
 }
 
+/// `mictrace_proto::LtcFrame` (client mode's `Event::Ltc` mirror) -> the
+/// engine type every LTC readout in this crate renders from
+/// (`ltc_window::build_ltc_readout`) — the inverse of `mictrace-server`'s
+/// `broadcast::ltc_frame_to_proto`. `None` only for an fps variant this
+/// build doesn't know (`mictrace_proto::Fps` is `#[non_exhaustive]`; a
+/// newer server could grow one) — dropping the reading renders honest "no
+/// signal" dashes rather than guessing a rate.
+fn ltc_frame_from_proto(frame: mictrace_proto::LtcFrame) -> Option<LtcFrame> {
+    let fps = match frame.fps {
+        mictrace_proto::Fps::Fps24 => mictrace_engine::ltc::Fps::Fps24,
+        mictrace_proto::Fps::Fps25 => mictrace_engine::ltc::Fps::Fps25,
+        mictrace_proto::Fps::Fps2997Df => mictrace_engine::ltc::Fps::Fps2997Df,
+        mictrace_proto::Fps::Fps30 => mictrace_engine::ltc::Fps::Fps30,
+        _ => return None,
+    };
+    Some(LtcFrame {
+        hms_f: mictrace_engine::ltc::LtcTimecode {
+            hours: frame.hms_f.hours,
+            minutes: frame.hms_f.minutes,
+            seconds: frame.hms_f.seconds,
+            frames: frame.hms_f.frames,
+        },
+        fps,
+        drop_frame: frame.drop_frame,
+        locked: frame.locked,
+        user_bits: frame.user_bits,
+        age_frames: frame.age_frames,
+    })
+}
+
 struct AudioSession {
     capture: CaptureHost,
     /// The engine tick loop's own `channel_count` (`engine_thread::spawn`'s
@@ -228,6 +258,15 @@ struct AudioSession {
     /// sparkline (spec/05 §5.2) and the Timeline window's FD lane
     /// (spec/05 §5.3) like `waveforms` is for the level lane.
     timeline: LatestTimeline,
+    /// Latest-wins LTC reading from the tick thread's decoder (spec/02
+    /// §2.6) — feeds `self.ltc_frame` (toolbar readout + Big LTC window)
+    /// once per frame, exactly like its `meters`/`fd` siblings.
+    ltc: LatestLtc,
+    /// Live-editable LTC source/override handle into the tick thread —
+    /// written on every Patch-editor LTC edit and on show load, so a
+    /// designation change takes effect mid-session without a restart
+    /// (mirroring `patch`'s own live-edit contract).
+    ltc_control: SharedLtcControl,
     /// This session's replay rings — RAM-resident and transient (spec/02
     /// §2.3): they free themselves when the session (and any in-flight
     /// export worker's clone) drops, nothing to clean up on stop.
@@ -2007,6 +2046,12 @@ pub struct MictraceApp {
     /// Shared into the patch-editor viewport like `patch`; pushed to the live
     /// audio callback via `CaptureHost::routing()` whenever it changes.
     output_patch: Arc<Mutex<OutputPatch>>,
+    /// LTC source designation + manual fps override (spec/02 §2.6,
+    /// `mictrace_core::project::LtcConfig`'s own doc comment). Shared into
+    /// the patch-editor viewport like `patch`/`output_patch`; pushed to the
+    /// live tick thread via the session's `SharedLtcControl` whenever it
+    /// changes, persisted in the project like `patch`.
+    ltc_config: Arc<Mutex<LtcConfig>>,
     /// Which patch-editor tab is showing.
     patch_tab: Arc<Mutex<patch_editor::PatchTab>>,
     /// Settings→Audio's "Active input channels" **Apply** click, as a channel
@@ -2419,12 +2464,11 @@ pub struct MictraceApp {
     /// `&mut self` methods.
     big_ltc_always_on_top: Arc<AtomicBool>,
     /// Live LTC reading for the Big LTC Window + transport-strip mini
-    /// readout (spec/05 §5.5). Always `None` today — see
-    /// `crate::ltc_window`'s module doc comment for why: nothing in this
-    /// codebase wires `mictrace_engine::ltc::LtcDecoder` (M3.8) to a live
-    /// per-channel source yet. Kept as a real field (rather than a literal
-    /// `None` inlined at each read site) so the one place that eventually
-    /// feeds it a decoded reading only has to change here.
+    /// readout (spec/05 §5.5). Refreshed once per frame from the session's
+    /// `LatestLtc` (server mode); `None` while no session is running, no
+    /// LTC source is designated (spec/02 §2.6's device-input designation,
+    /// Patch editor → LTC section), or nothing has decoded yet — all of
+    /// which the readouts render as the dashed "no signal" state.
     ltc_frame: Option<LtcFrame>,
     /// The server's persisted TLS identity (spec/03 §3.1, TODO M4.2) —
     /// loaded once at startup so its SPKI fingerprint stays stable across
@@ -2905,6 +2949,7 @@ fn paint_rf_lane(
 impl MictraceApp {
     pub fn new(devices: Vec<DeviceInfo>, log_ring: LogRing, options: CliOptions) -> Self {
         let (mut channels, mut patch) = default_channels_and_patch(&devices);
+        let mut ltc_config = LtcConfig::default();
         let mut audio_settings = AudioSettings::default();
         let mut alert_thresholds = AlertThresholds::default();
         let mut alert_sound_settings = AlertSoundSettings::default();
@@ -2928,6 +2973,7 @@ impl MictraceApp {
                 match ShowFile::load(&last_path) {
                     Ok(show) => {
                         patch = show.project.patch;
+                        ltc_config = show.project.ltc;
                         channels = show.project.channels;
                         audio_settings = show.audio_settings;
                         alert_thresholds = show.alert_thresholds;
@@ -2998,6 +3044,7 @@ impl MictraceApp {
 
         Self {
             output_patch: Arc::new(Mutex::new(OutputPatch::stereo_front())),
+            ltc_config: Arc::new(Mutex::new(ltc_config)),
             patch_tab: Arc::new(Mutex::new(patch_editor::PatchTab::default())),
             pending_channel_resize: Arc::new(Mutex::new(None)),
             devices,
@@ -3966,8 +4013,11 @@ impl MictraceApp {
             let mut patch = self.patch.lock().unwrap_or_else(|p| p.into_inner());
             let mut output_patch = self.output_patch.lock().unwrap_or_else(|p| p.into_inner());
             let mut channels = self.channels.lock().unwrap_or_else(|p| p.into_inner());
+            let mut ltc_config = self.ltc_config.lock().unwrap_or_else(|p| p.into_inner());
             let patch_before = patch.clone();
             let output_before = output_patch.clone();
+            let ltc_before = *ltc_config;
+            let ltc_status = self.audio.as_ref().and_then(|a| a.ltc.snapshot());
             let renames = patch_editor::show(
                 ui,
                 &mut wiz.patch_tab,
@@ -3976,8 +4026,21 @@ impl MictraceApp {
                 &mut channels,
                 device_input_count,
                 device_output_count,
+                &mut ltc_config,
+                ltc_status,
+                self.audio.is_some(),
             );
             let patch_changed = *patch != patch_before;
+            // Same mid-show-reopen rationale as the routing push below: a
+            // designation edit must reach the live tick thread's decoder.
+            if *ltc_config != ltc_before {
+                if let Some(audio) = &self.audio {
+                    audio
+                        .ltc_control
+                        .set(ltc_config.source_input, ltc_config.fps_override);
+                }
+            }
+            drop(ltc_config);
             // On the first-run path audio isn't running yet and nothing
             // here matters beyond the mutated `Patch`/`OutputPatch` state
             // itself — but the wizard can be reopened mid-show (Window →
@@ -4575,6 +4638,7 @@ impl MictraceApp {
         ShowFile {
             project: Project {
                 output_patch: OutputPatch::stereo_front(),
+                ltc: *self.ltc_config.lock().unwrap_or_else(|p| p.into_inner()),
                 patch: self.patch.lock().unwrap_or_else(|p| p.into_inner()).clone(),
                 channels: self
                     .channels
@@ -4651,6 +4715,15 @@ impl MictraceApp {
     /// documents).
     fn apply_show_file(&mut self, show: ShowFile) {
         *self.patch.lock().unwrap_or_else(|p| p.into_inner()) = show.project.patch;
+        *self.ltc_config.lock().unwrap_or_else(|p| p.into_inner()) = show.project.ltc;
+        // A running session's decoder must follow the just-loaded show's
+        // designation, not the previous one's — same live-resync rationale
+        // as the telemetry poller push below.
+        if let Some(session) = self.audio.as_ref() {
+            session
+                .ltc_control
+                .set(show.project.ltc.source_input, show.project.ltc.fps_override);
+        }
         let channel_count = {
             let mut channels_guard = self.channels.lock().unwrap_or_else(|p| p.into_inner());
             *channels_guard = show.project.channels;
@@ -4730,6 +4803,10 @@ impl MictraceApp {
         let (channels, patch) = default_channels_and_patch(&self.devices);
         *self.channels.lock().unwrap_or_else(|p| p.into_inner()) = channels;
         *self.patch.lock().unwrap_or_else(|p| p.into_inner()) = patch;
+        *self.ltc_config.lock().unwrap_or_else(|p| p.into_inner()) = LtcConfig::default();
+        if let Some(session) = self.audio.as_ref() {
+            session.ltc_control.set(None, None);
+        }
         self.focused_index = 0;
         *self
             .audio_settings
@@ -5165,6 +5242,14 @@ impl MictraceApp {
         // mix_tick`'s doc comment for why a `--no-network`/client-less
         // session still creating this is cheap.
         let audio_taps = mictrace_server::audio_stream::ClientAudioTaps::new(block_len);
+        // Seeded from the project's persisted designation before the first
+        // tick, so a show with an LTC source starts decoding immediately —
+        // no "touch the setting once to arm it" gap.
+        let ltc_control = SharedLtcControl::default();
+        {
+            let ltc = self.ltc_config.lock().unwrap_or_else(|p| p.into_inner());
+            ltc_control.set(ltc.source_input, ltc.fps_override);
+        }
         let (
             engine,
             meters,
@@ -5176,6 +5261,7 @@ impl MictraceApp {
             timeline,
             engine_clock,
             drift_stats,
+            latest_ltc,
         ) = engine_thread::spawn(
             host.input_rings().to_vec(),
             self.patch.clone(),
@@ -5188,6 +5274,7 @@ impl MictraceApp {
             replay_writers,
             transport.clone(),
             audio_taps.clone(),
+            ltc_control.clone(),
         );
 
         // Only now — replay rings built, engine tick thread spawned and
@@ -5280,6 +5367,7 @@ impl MictraceApp {
                                 meters.clone(),
                                 timeline.clone(),
                                 waveforms.clone(),
+                                latest_ltc.clone(),
                             );
                             // Telemetry poller (spec/04 §4.5, TODO M5.4):
                             // same "separate call, own runtime" shape as
@@ -5326,6 +5414,8 @@ impl MictraceApp {
             waveforms,
             fd,
             timeline,
+            ltc: latest_ltc,
+            ltc_control,
             replay,
             replay_ram_bytes,
             replay_low_memory,
@@ -12244,6 +12334,19 @@ impl MictraceApp {
         // alerts sidebar is even open — card tinting (§5.2) and the local
         // sound cue both depend on it.
         self.evaluate_alerts();
+        // Live LTC reading (spec/02 §2.6): latest-wins snapshot like the
+        // meters, feeding the transport-strip readout + Big LTC window —
+        // server mode from the tick thread's decoder, client mode from the
+        // control stream's `Event::Ltc` mirror (spec/03 §3.3), same mode
+        // branch as `snapshot_active_telemetry`.
+        self.ltc_frame = if self.client_mode_active() {
+            self.client_session
+                .as_ref()
+                .and_then(|s| s.network_ltc().snapshot())
+                .and_then(ltc_frame_from_proto)
+        } else {
+            self.audio.as_ref().and_then(|a| a.ltc.snapshot())
+        };
         // Publishes this frame's canonical state to the network layer and,
         // on its own cadence, the state-hash desync check (spec/03, TODO
         // M4.5).
@@ -12790,6 +12893,14 @@ impl MictraceApp {
                 .as_ref()
                 .map(|a| a.capture.input_rings().len() as u16)
                 .unwrap_or_else(|| channels.lock().unwrap_or_else(|p| p.into_inner()).len() as u16);
+            // LTC designation (spec/02 §2.6): edits apply straight to the
+            // tick thread's lock-free control handle, same "no command
+            // round-trip" rationale as `output_routing` above; the status
+            // readout snapshots the latest decode each frame this viewport
+            // paints.
+            let ltc_config = self.ltc_config.clone();
+            let ltc_latest = self.audio.as_ref().map(|a| a.ltc.clone());
+            let ltc_control = self.audio.as_ref().map(|a| a.ltc_control.clone());
             let pending = self.pending_ui_commands.clone();
             let pending_server_commands = self.pending_server_commands.clone();
             let pending_patch_broadcast = self.pending_patch_broadcast.clone();
@@ -12834,8 +12945,19 @@ impl MictraceApp {
                         let mut output_patch_guard =
                             output_patch.lock().unwrap_or_else(|p| p.into_inner());
                         let mut tab_guard = patch_tab.lock().unwrap_or_else(|p| p.into_inner());
+                        let mut ltc_guard = ltc_config.lock().unwrap_or_else(|p| p.into_inner());
                         let patch_before = patch_guard.clone();
                         let output_before = output_patch_guard.clone();
+                        let ltc_before = *ltc_guard;
+                        let ltc_status = ltc_latest.as_ref().and_then(|l| l.snapshot());
+                        // The status readout advances on its own while a
+                        // session decodes — poll it at a relaxed cadence
+                        // rather than only on interaction (same rationale,
+                        // and a lazier rate, than the Big LTC window's own
+                        // repaint timer).
+                        if ltc_latest.is_some() {
+                            ctx.request_repaint_after(Duration::from_millis(200));
+                        }
                         let renames = patch_editor::show(
                             ui,
                             &mut tab_guard,
@@ -12844,9 +12966,19 @@ impl MictraceApp {
                             &mut channels_guard,
                             device_input_count,
                             device_output_count,
+                            &mut ltc_guard,
+                            ltc_status,
+                            ltc_latest.is_some(),
                         );
                         let patch_changed = *patch_guard != patch_before;
                         let output_patch_changed = *output_patch_guard != output_before;
+                        let ltc_changed = *ltc_guard != ltc_before;
+                        if ltc_changed {
+                            if let Some(control) = &ltc_control {
+                                control.set(ltc_guard.source_input, ltc_guard.fps_override);
+                            }
+                        }
+                        drop(ltc_guard);
                         drop(tab_guard);
                         drop(output_patch_guard);
                         drop(patch_guard);
