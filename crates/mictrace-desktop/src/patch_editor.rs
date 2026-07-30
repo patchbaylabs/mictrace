@@ -82,7 +82,21 @@ pub fn show(
     // below the input/output patch (spec/05 §5.9 rev. 2026-07-30) on both
     // tabs, the same "designate while patching" placement channel naming
     // already gets.
-    let ltc_reserved = 118.0;
+    //
+    // Reserve *last frame's measured height*, not a constant (X.50): the
+    // strip is two stacked selects, a conditional frame-rate hint, a
+    // conditional "also patched" warning that wraps at narrow widths, and a
+    // status readout, and it's all scaled by the operator's UI zoom
+    // (Settings → Appearance) — no hardcoded number survives that matrix,
+    // and the one that was here undercounted the stacked layout and let the
+    // status readout fall off the bottom edge. The measurement converges in
+    // one frame, since the reserve feeds the *tab* height and never the
+    // strip's own.
+    let reserve_id = ui.id().with("ltc-strip-height");
+    let ltc_reserved: f32 = ui
+        .ctx()
+        .data(|d| d.get_temp(reserve_id))
+        .unwrap_or(LTC_RESERVE_SEED);
     let tab_height = (ui.available_height() - ltc_reserved).max(120.0);
     let renames = ui
         .scope(|ui| {
@@ -97,6 +111,10 @@ pub fn show(
             }
         })
         .inner;
+    // Measured from *above* the separator: it's part of what the reserve
+    // has to pay for, and leaving it out overflowed the window by exactly
+    // one separator's height.
+    let ltc_top = ui.cursor().top();
     ui.separator();
     show_ltc(
         ui,
@@ -107,8 +125,21 @@ pub fn show(
         ltc_status,
         audio_running,
     );
+    let measured = ui.min_rect().bottom() - ltc_top;
+    if (measured - ltc_reserved).abs() > 0.5 {
+        ui.ctx().data_mut(|d| d.insert_temp(reserve_id, measured));
+        // Next frame lays the tab body out against the real height; without
+        // this the corrected reserve wouldn't be applied until some
+        // unrelated interaction happened to repaint.
+        ui.ctx().request_repaint();
+    }
     renames
 }
+
+/// What [`show`] reserves for the LTC strip on the very first frame, before
+/// it has measured one. Deliberately generous — an over-reserve costs the
+/// patch grid a few rows for one frame, an under-reserve clips the strip.
+const LTC_RESERVE_SEED: f32 = 200.0;
 
 /// Human label for a manual frame-rate choice; `None` is auto-detect.
 fn fps_override_label(fps: Option<Fps>) -> &'static str {
@@ -137,17 +168,23 @@ fn show_ltc(
     ltc_status: Option<LtcFrame>,
     audio_running: bool,
 ) {
-    ui.horizontal(|ui| {
-        ui.strong("LTC timecode");
-        ui.separator();
-        ui.small("Which device input carries SMPTE timecode — it needs no channel patch.");
-    });
+    ui.strong("LTC timecode");
+    // On its own line, not trailing the heading behind a separator: the
+    // sentence is wider than the window is (X.50) and egui clipped it at
+    // the right edge rather than wrapping it.
+    ui.small("Which device input carries SMPTE timecode — it needs no channel patch.");
     ui.add_space(4.0);
 
-    ui.horizontal(|ui| {
+    // Stacked, one labelled row each (X.50) rather than side by side: two
+    // 280 px selects on one line ran past the right edge of a
+    // default-width Patch Editor, and `settings.rs`'s device pickers
+    // already establish the label-column grid as this app's shape for a
+    // short stack of selects.
+    egui::Grid::new("ltc-fields").num_columns(2).show(ui, |ui| {
         ui.label("Source");
         let current = ltc.source_input;
         md3::select(
+            ui,
             "ltc-source-input",
             match current {
                 Some(input) => format!("Input {}", input + 1),
@@ -168,11 +205,11 @@ fn show_ltc(
                 }
             }
         });
+        ui.end_row();
 
-        ui.add_space(12.0);
         ui.label("Frame rate");
         let current_fps = ltc.fps_override;
-        md3::select("ltc-fps-override", fps_override_label(current_fps)).show_ui(ui, |ui| {
+        md3::select(ui, "ltc-fps-override", fps_override_label(current_fps)).show_ui(ui, |ui| {
             for choice in [
                 None,
                 Some(Fps::Fps24),
@@ -188,8 +225,12 @@ fn show_ltc(
                 }
             }
         });
+        ui.end_row();
+
         if ltc.fps_override.is_none() {
+            ui.label("");
             ui.small("auto-detects 24 / 25 / 29.97 DF / 30");
+            ui.end_row();
         }
     });
 
@@ -303,6 +344,7 @@ fn show_output(ui: &mut egui::Ui, patch: &mut OutputPatch, device_output_count: 
                         ui.label(format!("Output {}", output + 1));
                         let current = patch.bus_for_output(output);
                         md3::select(
+                            ui,
                             ("patch-output", output),
                             match current {
                                 Some(MonitorBus::Left) => "Monitor L",
@@ -377,6 +419,7 @@ fn show_input(
                         // label shown here is 1-indexed, to read consistently with
                         // `channel.name`'s "Ch N" convention.
                         md3::select(
+                            ui,
                             ("patch-input", channel.id),
                             match current {
                                 Some(input) => format!("Input {}", input + 1),
@@ -405,4 +448,92 @@ fn show_input(
                 });
         });
     renames
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Lays the whole editor out in a `window`-sized viewport and returns
+    /// the bottom edge of everything it painted.
+    fn ltc_strip_bottom(window: egui::Vec2, warned: bool) -> f32 {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut tab = PatchTab::Input;
+        let mut patch = Patch::new();
+        let mut output_patch = OutputPatch::stereo_front();
+        let mut channels: Vec<ChannelEntry> = (0..8)
+            .map(|id| ChannelEntry {
+                id,
+                name: format!("Ch {}", id + 1),
+                mic_link: None,
+                mic_check: Default::default(),
+                actor_link: None,
+                legacy_actor: None,
+            })
+            .collect();
+        let mut ltc = LtcConfig::default();
+        if warned {
+            // Designate an input that's also patched to a channel, which
+            // is the tallest the strip ever gets: `show_ltc`'s
+            // "consider unpatching it" warning wraps to a second line.
+            patch.map_one_to_one(channels.len() as u16);
+            ltc.source_input = Some(0);
+        }
+        let mut bottom = 0.0;
+        // Two passes: the first lays the grids out, the second sees the
+        // sizes egui memorised — the same reason `md3::select`'s arrow
+        // needs a frame before it can point anywhere.
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, window)),
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    show(
+                        ui,
+                        &mut tab,
+                        &mut patch,
+                        &mut output_patch,
+                        &mut channels,
+                        8,
+                        2,
+                        &mut ltc,
+                        None,
+                        false,
+                    );
+                    bottom = ui.min_rect().bottom();
+                });
+            });
+        }
+        bottom
+    }
+
+    /// The whole editor has to fit the window it opens at: `show` reserves
+    /// the LTC strip's height out of the tab body, so if that reserve
+    /// undercounts what `show_ltc` paints, the status readout falls off the
+    /// bottom edge and the operator has to drag the window bigger before
+    /// they can designate a timecode input (X.50).
+    ///
+    /// Checked at both `WindowSizes::default().patch_editor` and the
+    /// viewport's `min_inner_size` — change either in `app.rs` and this is
+    /// what tells you the strip stopped fitting — with and without the
+    /// "also patched to a channel" warning, the tallest the strip gets.
+    #[test]
+    fn the_ltc_strip_fits_the_windows_it_opens_at() {
+        for window in [egui::vec2(480.0, 560.0), egui::vec2(440.0, 500.0)] {
+            for warned in [false, true] {
+                let bottom = ltc_strip_bottom(window, warned);
+                assert!(
+                    bottom <= window.y,
+                    "patch editor content runs {:.1} px past the bottom of a \
+                     {}x{} window (warning shown: {warned})",
+                    bottom - window.y,
+                    window.x,
+                    window.y
+                );
+            }
+        }
+    }
 }

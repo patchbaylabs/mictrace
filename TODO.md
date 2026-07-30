@@ -4387,6 +4387,45 @@ running `make dev` against real hardware.
       the designation is server-hardware-bound exactly like the device patch,
       which spec/03 §3.3's excerpt already excludes.
 
+- [x] (2026-07-30) **X.50** Make X.49's LTC section legible in the window it opens
+      in. Three fixes, all of them things the operator hit on the first look:
+
+      **Stacked, not side by side.** Source and Frame rate were one `horizontal`
+      row of two 280 px selects plus a hint — wider than the Patch Editor, so the
+      right-hand one ran off the edge. Now an `egui::Grid` with a label column,
+      the shape `settings.rs`'s device pickers already use; the section's
+      "which device input carries timecode" sentence moves onto its own line for
+      the same reason (egui clipped it rather than wrapping it).
+
+      **The reserve is measured, not guessed.** `patch_editor::show` reserves the
+      LTC strip's height out of the tab body so the fill-all patch grid can't push
+      it off the bottom; that reserve was a hardcoded 118 px, which the stacked
+      layout overran and which no constant could have survived anyway (the strip
+      has two conditional lines, one of which wraps at narrow widths, and all of
+      it scales with the operator's UI zoom). It now reserves *last frame's
+      measured height* and repaints when the two disagree — converges in one
+      frame, since the reserve feeds the tab height and never the strip's own.
+      The Patch Editor window opens at 480x560 (was 420x480) with a 440x500
+      floor; `the_ltc_strip_fits_the_windows_it_opens_at` lays the real screen out
+      at both sizes, with and without the "also patched to a channel" warning,
+      and fails if anything lands past the bottom edge.
+
+      **The select arrow points where the menu goes.** egui 0.35 paints an
+      unconditional down-triangle — it used to flip and the feature was removed as
+      looking odd in edge cases (emilk/egui#5713) — but the LTC selects sit at the
+      bottom of the window, where the menu opens *upwards* essentially always, so
+      the arrow pointed away from its own popup every time. `md3::select` now
+      paints a direction-aware icon, deciding with `RectAlign::find_best_align` on
+      the same inputs `Popup::menu` will use (last frame's button rect, the popup
+      `Area`'s remembered size, zero gap, `BOTTOM_START` + symmetries +
+      `MENU_ALIGNS`) so the arrow can't disagree with where the menu lands. It
+      takes `ui` for that, hence the touched call sites across `settings.rs`/
+      `telemetry_settings.rs`/etc. Landmine worth knowing: `ComboBox` hashes its
+      salt *twice* (`from_id_salt` stores an `IdSalt`, then salts the `Ui` id with
+      it), so deriving the button id the obvious way silently misses every lookup
+      and the arrow never flips — `our_select_id_is_the_one_egui_gives_the_combo
+      _box` clicks a real select open and asks egui whose popup it is.
+
 ### Embedded chat: sidestage (no spec section yet — X.39)
 
 In-app booth comms: A2 ↔ deck ↔ FOH text without alt-tabbing out of mictrace mid-show.
