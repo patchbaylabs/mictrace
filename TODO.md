@@ -4426,6 +4426,32 @@ running `make dev` against real hardware.
       and the arrow never flips — `our_select_id_is_the_one_egui_gives_the_combo
       _box` clicks a real select open and asks egui whose popup it is.
 
+- [x] (2026-07-30) **X.51** Start the receiver scan on the NIC the receivers are
+      actually on. `telemetry_scan::show` defaulted its interface picker to
+      `interfaces.first()`, i.e. OS enumeration order, which on macOS is Wi-Fi
+      (`en0`) — the one network a wireless rig on a dedicated wired NIC is
+      guaranteed *not* to be reachable from. "Scan network" then correctly
+      reported "no network traffic was received at all" and the whole telemetry
+      feature read as broken. `default_scan_interface` now prefers the interface
+      sharing a /24 with an already-configured receiver (the show file knows
+      where its rig is), falling back to enumeration order only on a genuine
+      first run with nothing configured. /24 rather than the real netmask because
+      `net::interfaces::InterfaceInfo` doesn't carry one and every rig this
+      targets is flat; a wrong guess only picks which entry the picker starts on.
+
+      Verified against the ULX-D lab rig (8 × ULXD4Q on 10.249.2.39-.46 via en7):
+      picker now opens on `en7 — 10.249.2.171` and the scan finds 12 announcing
+      devices, where the old default found none.
+
+      **Not** a code bug, but worth recording next to this one because it presents
+      identically: macOS's Local Network privacy gate. Denied, every local-subnet
+      connect fails `EHOSTUNREACH` while off-subnet traffic is fine — so discovery
+      finds nothing, every receiver poll fails, and telemetry is completely dead
+      with no other symptom. It applies to whichever app *launched* mictrace, so a
+      binary run from a terminal that lacks the permission is gated even though the
+      same binary run from a permitted one works. `telemetry_scan`'s empty-scan
+      message already names it; check there first when telemetry is dark.
+
 ### Embedded chat: sidestage (no spec section yet — X.39)
 
 In-app booth comms: A2 ↔ deck ↔ FOH text without alt-tabbing out of mictrace mid-show.
