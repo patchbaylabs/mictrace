@@ -70,6 +70,86 @@ pub(crate) fn invalid_input(msg: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg)
 }
 
+/// An owned, immutable copy of one channel's replay ring at a moment in
+/// time — "pause the ring" (spec/05-desktop-ui.md §5.3).
+///
+/// The ring itself can never stop: it feeds fault detection, alerts, meters
+/// and every other channel, so halting the writer to hold a range still
+/// would starve all of them. Instead a technician who pauses a Timeline
+/// window to snip a fault out for a fixture gets this — the channel's whole
+/// readable window copied out once, at an absolute sample offset that never
+/// moves again. A selection dragged against a frozen clip cannot age out
+/// from under the person editing it, which is the entire point: without it,
+/// pausing for a few minutes over a 300 s ring silently evaporates the audio
+/// being annotated.
+///
+/// Immutable and `Arc`-shared, so publishing one to the tick thread costs a
+/// pointer rather than 28.8 MB (`ram_bytes_for`'s own worked example is
+/// exactly one of these at 48 kHz), and reading a block out of it on the
+/// tick path is a bounds check plus a copy — no allocation, no lock, no
+/// atomics, unlike the live ring's seqlock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrozenClip {
+    /// Absolute sample time of `samples[0]` — on the same "samples since
+    /// engine start" clock as [`ReplayWriter`]'s cursor, so a range captured
+    /// against the live ring stays meaningful against the clip.
+    start: u64,
+    samples: Arc<[i16]>,
+}
+
+impl FrozenClip {
+    /// Builds a clip directly from owned samples — for tests and for callers
+    /// that already hold the audio (the ring's own snapshot path is
+    /// [`ReplayReader::freeze`]).
+    pub fn new(start: u64, samples: impl Into<Arc<[i16]>>) -> Self {
+        Self {
+            start,
+            samples: samples.into(),
+        }
+    }
+
+    /// Absolute sample times this clip covers. Unlike a live ring's
+    /// `valid_range()`, this never moves.
+    pub fn range(&self) -> Range<u64> {
+        self.start..self.start + self.samples.len() as u64
+    }
+
+    pub fn len(&self) -> usize {
+        self.samples.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.samples.is_empty()
+    }
+
+    /// Bytes this clip pins for as long as it's held — the cost of a freeze,
+    /// for the UI to surface and for the low-memory guard to reason about.
+    pub fn ram_bytes(&self) -> u64 {
+        (self.samples.len() * BYTES_PER_SAMPLE) as u64
+    }
+
+    /// Samples at absolute time `start`, matching [`ReplayReader::read_at`]'s
+    /// contract exactly so the tick path can swap one for the other: returns
+    /// how many contiguous samples were written from `start`, or 0 when
+    /// `start` falls outside this clip. No seqlock re-check — a frozen clip
+    /// has no writer to race.
+    pub fn read_at(&self, start: u64, out: &mut [i16]) -> usize {
+        if !self.range().contains(&start) {
+            return 0;
+        }
+        let offset = (start - self.start) as usize;
+        let n = (self.samples.len() - offset).min(out.len());
+        out[..n].copy_from_slice(&self.samples[offset..offset + n]);
+        n
+    }
+
+    /// The whole clip, for the export/annotation paths that want the audio
+    /// rather than a block at a time.
+    pub fn samples(&self) -> &[i16] {
+        &self.samples
+    }
+}
+
 /// Copies samples for absolute times `[start, start + out.len())` into `out`,
 /// clamped to what the ring still holds. Returns how many samples were
 /// written (contiguous from `start`); 0 if `start` has already been
@@ -442,6 +522,47 @@ impl ReplayReader {
         n
     }
 
+    /// Copies everything currently readable into an owned [`FrozenClip`] —
+    /// the "pause the ring" snapshot (spec/02 §2.3, spec/05 §5.3). One
+    /// allocation of exactly `valid_range().len()` samples, taken off the
+    /// tick path by whoever is pausing.
+    ///
+    /// Reads in chunks against the same live-writer seqlock [`Self::read_at`]
+    /// uses, and **stops at the first chunk the writer laps** rather than
+    /// splicing a gap: the result is always one contiguous run, just possibly
+    /// shorter at the old end than `valid_range()` promised a moment earlier.
+    /// Returns `None` if nothing survived — a ring that aged out entirely
+    /// between the range read and the copy.
+    pub fn freeze(&self) -> Option<FrozenClip> {
+        let valid = self.valid_range();
+        let len = usize::try_from(valid.end.saturating_sub(valid.start)).ok()?;
+        if len == 0 {
+            return None;
+        }
+        let mut samples = vec![0i16; len];
+        // Chunked so one lapped chunk costs that chunk, not the whole copy —
+        // at 300 s the oldest end is always the part racing the writer.
+        const CHUNK: usize = 1 << 16;
+        let mut filled = 0usize;
+        while filled < len {
+            let take = CHUNK.min(len - filled);
+            let start = valid.start + filled as u64;
+            let n = self.read_at(start, &mut samples[filled..filled + take]);
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        if filled == 0 {
+            return None;
+        }
+        samples.truncate(filled);
+        Some(FrozenClip {
+            start: valid.start,
+            samples: samples.into(),
+        })
+    }
+
     /// Exports absolute sample times `[range.start, range.end)` to `path` as
     /// a mono 16-bit PCM WAV file at the ring's native rate (spec/02 §2.3:
     /// "any time range → WAV (i16) via `export_wav(range, path)`" — the
@@ -566,6 +687,77 @@ mod tests {
     /// recognizable absolute-time markers in assertions.
     fn marker(i: u64) -> f32 {
         i as f32 / 32767.0
+    }
+
+    // --- FrozenClip ("pause the ring", spec/05 §5.3) ---------------------
+
+    #[test]
+    fn frozen_clip_reads_match_the_live_rings_read_at_contract() {
+        let clip = FrozenClip::new(1_000, vec![10i16, 11, 12, 13]);
+        assert_eq!(clip.range(), 1_000..1_004);
+
+        let mut out = [0i16; 2];
+        assert_eq!(clip.read_at(1_001, &mut out), 2);
+        assert_eq!(out, [11, 12]);
+
+        // Short read at the end returns what exists, like the ring does.
+        let mut out = [0i16; 8];
+        assert_eq!(clip.read_at(1_002, &mut out), 2);
+        assert_eq!(&out[..2], &[12, 13]);
+
+        // Outside the clip reads nothing, never a padded or wrapped block.
+        assert_eq!(clip.read_at(999, &mut out), 0);
+        assert_eq!(clip.read_at(1_004, &mut out), 0);
+    }
+
+    /// The whole point of freezing: the clip's range is fixed, so a range
+    /// captured before the ring rolled on still reads back afterwards.
+    #[test]
+    fn frozen_clip_still_reads_after_the_live_ring_has_lapped_past_it() {
+        let (mut writer, handle) = ReplayWriter::create_with_capacity(48_000, 8).unwrap();
+        let reader = ReplayReader::open(&handle);
+        for i in 0..8 {
+            writer.append(&[marker(i)]);
+        }
+
+        let clip = reader.freeze().unwrap();
+        assert_eq!(clip.range(), 0..8);
+
+        // Lap the ring completely — every original sample is gone from it.
+        for i in 8..16 {
+            writer.append(&[marker(i)]);
+        }
+        let mut out = [0i16; 4];
+        assert_eq!(
+            reader.read_at(0, &mut out),
+            0,
+            "the live ring has legitimately aged this range out"
+        );
+
+        // The frozen copy is unaffected.
+        assert_eq!(clip.read_at(0, &mut out), 4);
+        assert_eq!(out, [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn freeze_captures_exactly_the_valid_range() {
+        let (mut writer, handle) = ReplayWriter::create_with_capacity(48_000, 8).unwrap();
+        let reader = ReplayReader::open(&handle);
+        // Half-full ring: valid_range is clamped to what was actually written.
+        for i in 0..4 {
+            writer.append(&[marker(i)]);
+        }
+        let clip = reader.freeze().unwrap();
+        assert_eq!(clip.range(), 0..4);
+        assert_eq!(clip.samples(), &[0, 1, 2, 3]);
+        assert_eq!(clip.ram_bytes(), 8);
+    }
+
+    #[test]
+    fn freeze_of_an_untouched_ring_is_none_rather_than_a_silent_clip() {
+        let (_writer, handle) = ReplayWriter::create_with_capacity(48_000, 8).unwrap();
+        let reader = ReplayReader::open(&handle);
+        assert!(reader.freeze().is_none());
     }
 
     #[test]

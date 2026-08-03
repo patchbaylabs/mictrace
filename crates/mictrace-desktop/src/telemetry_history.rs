@@ -38,12 +38,21 @@ const SAMPLE_INTERVAL: Duration = Duration::from_millis(500);
 /// configured `window_secs`, the same "elapsed behind now" idea every other
 /// lane's `marker_fraction`/`scrub_seek_sample` already use for the sample
 /// clock.
+///
+/// `battery`/`carrier` are not painted by the RF lane (spec/05 §5.3 lane 3
+/// is RF A/B + a quality heat strip) — they are retained for the second
+/// consumer this ring grew: `*.mtfixture` export's `telemetry.json`, which
+/// spec/08 §8.6 defines as "RF A/B, quality, battery, carrier over the same
+/// window". Keeping one ring that holds the full `TelemetryUpdate` reading
+/// beats accumulating a parallel export-only history off the same snapshot.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TelemetrySample {
     pub at: Instant,
     pub rf_a_dbm: Option<i16>,
     pub rf_b_dbm: Option<i16>,
     pub quality: Option<u8>,
+    pub battery: Option<u8>,
+    pub carrier: bool,
 }
 
 /// One channel's bounded RF/quality history ring — a plain `Vec` (this
@@ -59,13 +68,13 @@ impl TelemetryHistory {
     /// Appends a sample, but only if at least [`SAMPLE_INTERVAL`] has
     /// elapsed since the last one — see that constant's doc comment. A
     /// no-op (not even an eviction check) when called too soon.
-    pub fn push_if_due(
-        &mut self,
-        now: Instant,
-        rf_a_dbm: Option<i16>,
-        rf_b_dbm: Option<i16>,
-        quality: Option<u8>,
-    ) {
+    ///
+    /// Takes the whole wire reading rather than the individual axes it
+    /// retains: the ring now mirrors every field of `TelemetryUpdate` that
+    /// isn't routing metadata, and threading five `Option` scalars through
+    /// positionally is exactly the call site a later field addition
+    /// silently transposes.
+    pub fn push_if_due(&mut self, now: Instant, update: &mictrace_proto::TelemetryUpdate) {
         if let Some(last) = self.last_push {
             if now.saturating_duration_since(last) < SAMPLE_INTERVAL {
                 return;
@@ -74,9 +83,11 @@ impl TelemetryHistory {
         self.last_push = Some(now);
         self.samples.push(TelemetrySample {
             at: now,
-            rf_a_dbm,
-            rf_b_dbm,
-            quality,
+            rf_a_dbm: update.rf_a_dbm,
+            rf_b_dbm: update.rf_b_dbm,
+            quality: update.quality,
+            battery: update.battery,
+            carrier: update.carrier,
         });
         if self.samples.len() > TELEMETRY_HISTORY_LEN {
             let excess = self.samples.len() - TELEMETRY_HISTORY_LEN;
@@ -112,12 +123,10 @@ pub fn update_telemetry_history(
         let Some(channel) = update.channel else {
             continue;
         };
-        history.entry(u32::from(channel)).or_default().push_if_due(
-            now,
-            update.rf_a_dbm,
-            update.rf_b_dbm,
-            update.quality,
-        );
+        history
+            .entry(u32::from(channel))
+            .or_default()
+            .push_if_due(now, update);
     }
 }
 
@@ -142,23 +151,39 @@ mod tests {
     fn push_if_due_appends_the_first_sample_unconditionally() {
         let mut history = TelemetryHistory::default();
         let t0 = Instant::now();
-        history.push_if_due(t0, Some(-45), Some(-48), Some(4));
+        history.push_if_due(t0, &update(Some(4), Some(-45)));
         assert_eq!(history.samples().len(), 1);
         assert_eq!(history.samples()[0].rf_a_dbm, Some(-45));
+    }
+
+    /// The `battery`/`carrier` axes exist purely for `*.mtfixture` export
+    /// (this ring's `TelemetrySample` doc comment) — nothing paints them,
+    /// so only a test catches them being dropped on the way in.
+    #[test]
+    fn push_if_due_retains_every_axis_the_export_needs() {
+        let mut history = TelemetryHistory::default();
+        let t0 = Instant::now();
+        history.push_if_due(t0, &update(Some(4), Some(-45)));
+        let sample = history.samples()[0];
+        assert_eq!(sample.rf_a_dbm, Some(-45));
+        assert_eq!(sample.rf_b_dbm, Some(-48));
+        assert_eq!(sample.quality, Some(4));
+        assert_eq!(sample.battery, Some(80));
+        assert!(sample.carrier);
     }
 
     #[test]
     fn push_if_due_throttles_samples_closer_than_the_sample_interval() {
         let mut history = TelemetryHistory::default();
         let t0 = Instant::now();
-        history.push_if_due(t0, Some(-45), None, None);
-        history.push_if_due(t0 + Duration::from_millis(100), Some(-40), None, None);
+        history.push_if_due(t0, &update(Some(4), Some(-45)));
+        history.push_if_due(t0 + Duration::from_millis(100), &update(Some(4), Some(-40)));
         assert_eq!(
             history.samples().len(),
             1,
             "a sample well inside the 500ms throttle window must not append"
         );
-        history.push_if_due(t0 + Duration::from_millis(600), Some(-40), None, None);
+        history.push_if_due(t0 + Duration::from_millis(600), &update(Some(4), Some(-40)));
         assert_eq!(history.samples().len(), 2);
         assert_eq!(history.samples()[1].rf_a_dbm, Some(-40));
     }
@@ -170,9 +195,7 @@ mod tests {
         for i in 0..(TELEMETRY_HISTORY_LEN + 5) {
             history.push_if_due(
                 t0 + Duration::from_millis(500 * i as u64),
-                Some(i as i16),
-                None,
-                None,
+                &update(Some(4), Some(i as i16)),
             );
         }
         assert_eq!(history.samples().len(), TELEMETRY_HISTORY_LEN);

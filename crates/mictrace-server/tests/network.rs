@@ -1195,6 +1195,7 @@ async fn audio_streams_end_to_end_from_a_synthetic_engine_feed_to_a_real_client_
         mictrace_server::engine_thread::TransportControl::default(),
         audio_taps.clone(),
         mictrace_server::engine_thread::SharedLtcControl::default(),
+        mictrace_server::engine_thread::SharedFrozenClip::default(),
     );
 
     // The *same* `audio_taps` handle the tick thread above mixes into --
@@ -1355,6 +1356,7 @@ async fn client_transport_seek_replays_a_known_pattern_then_live_returns_to_the_
             mictrace_server::engine_thread::TransportControl::default(),
             audio_taps.clone(),
             mictrace_server::engine_thread::SharedLtcControl::default(),
+            mictrace_server::engine_thread::SharedFrozenClip::default(),
         );
 
     let clock: Arc<dyn ClockSource> = Arc::new(engine_clock.clone());
@@ -1897,6 +1899,7 @@ async fn meters_and_timeline_broadcast_reach_a_connected_client_session() {
         mictrace_server::engine_thread::TransportControl::default(),
         audio_taps.clone(),
         mictrace_server::engine_thread::SharedLtcControl::default(),
+        mictrace_server::engine_thread::SharedFrozenClip::default(),
     );
 
     let clock: Arc<dyn ClockSource> = Arc::new(engine_clock);
@@ -2053,6 +2056,7 @@ async fn waveform_broadcast_reaches_a_connected_client_session_index_aligned() {
         mictrace_server::engine_thread::TransportControl::default(),
         audio_taps.clone(),
         mictrace_server::engine_thread::SharedLtcControl::default(),
+        mictrace_server::engine_thread::SharedFrozenClip::default(),
     );
 
     let clock: Arc<dyn ClockSource> = Arc::new(engine_clock);
@@ -2172,6 +2176,7 @@ async fn audio_datagram_clock_is_monotonic_and_advances_about_one_frame_per_send
             mictrace_server::engine_thread::TransportControl::default(),
             audio_taps.clone(),
             mictrace_server::engine_thread::SharedLtcControl::default(),
+            mictrace_server::engine_thread::SharedFrozenClip::default(),
         );
 
     let clock: Arc<dyn ClockSource> = Arc::new(engine_clock);
@@ -2486,6 +2491,7 @@ async fn reconnect_resets_meters_timeline_and_clock_estimator_to_a_fresh_epoch()
         mictrace_server::engine_thread::TransportControl::default(),
         audio_taps.clone(),
         mictrace_server::engine_thread::SharedLtcControl::default(),
+        mictrace_server::engine_thread::SharedFrozenClip::default(),
     );
     let clock: Arc<dyn ClockSource> = Arc::new(engine_clock);
     let server1 = NetworkServer::spawn(
@@ -3300,6 +3306,7 @@ async fn history_backfill_populates_a_late_joining_clients_rings_with_pre_connec
         mictrace_server::engine_thread::TransportControl::default(),
         audio_taps.clone(),
         mictrace_server::engine_thread::SharedLtcControl::default(),
+        mictrace_server::engine_thread::SharedFrozenClip::default(),
     );
 
     let clock: Arc<dyn ClockSource> = Arc::new(engine_clock);

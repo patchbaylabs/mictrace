@@ -36,7 +36,7 @@ use mictrace_engine::fd::{FdChannel, FdFusion, FdScore};
 use mictrace_engine::ltc::{Fps, LtcDecoder, LtcFrame};
 use mictrace_engine::meters::MeterFrame;
 use mictrace_engine::mixbus::ListenSelection;
-use mictrace_engine::replay::{i16_to_f32, ReplayWriter};
+use mictrace_engine::replay::{i16_to_f32, FrozenClip, ReplayWriter};
 use mictrace_engine::ring::{InputDriftCompensator, SampleRing};
 use mictrace_engine::tick::{EngineTick, MixTap};
 use mictrace_engine::transport::{TapSource, Transport, TransportCommand, TransportState};
@@ -466,6 +466,52 @@ impl SharedSelection {
     }
 
     fn get(&self) -> ListenSelection {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+}
+
+/// The "paused ring" a Timeline window is currently holding, if any
+/// (spec/05-desktop-ui.md §5.3): one channel's replay ring copied out into an
+/// immutable [`FrozenClip`], so replay playback reads a range that cannot age
+/// out while the operator snips a fault out of it for a fixture.
+///
+/// **Only playback is redirected.** The live rings never stop being written —
+/// fault detection, alerts, meters, waveforms and every other channel run
+/// against live audio exactly as before, because halting the writer to hold a
+/// range still would starve all of them. "Pause the ring" is a monitoring and
+/// annotation concept, not an engine one.
+///
+/// Scoped to a single channel deliberately: a Timeline window is per-channel
+/// and freezing all 128 would pin ~3.7 GB, where one costs the 28.8 MB
+/// `replay::ram_bytes_for`'s own worked example describes.
+///
+/// Same plain-`Mutex`-read-once-per-tick shape as [`SharedSelection`] above,
+/// and cheaper than it: the tick-side read clones an `Arc` and a channel
+/// number, never sample data.
+/// The frozen channel and its snapshot — named so [`SharedFrozenClip`]'s own
+/// type doesn't spell out a triple-nested generic inline.
+pub type FrozenChannel = (u32, Arc<FrozenClip>);
+
+#[derive(Clone, Default)]
+pub struct SharedFrozenClip(Arc<Mutex<Option<FrozenChannel>>>);
+
+impl SharedFrozenClip {
+    /// Pins `clip` as `channel`'s playback source until [`Self::clear`].
+    /// Replaces whatever was frozen before — only one channel is ever held,
+    /// so freezing a second Timeline window thaws the first rather than
+    /// accumulating snapshots.
+    pub fn set(&self, channel: u32, clip: Arc<FrozenClip>) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = Some((channel, clip));
+    }
+
+    /// Back to the live ring, releasing the snapshot's memory.
+    pub fn clear(&self) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
+    /// The frozen channel and its clip, for the UI to render/annotate
+    /// against the same audio playback is reading.
+    pub fn get(&self) -> Option<FrozenChannel> {
         self.0.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 }
@@ -1131,6 +1177,7 @@ fn elevate_to_realtime() {
 fn fill_replay_blocks(
     tick: &mut EngineTick,
     writers: &[Option<ReplayWriter>],
+    frozen: Option<&FrozenChannel>,
     selection: &ListenSelection,
     start: u64,
     i16_scratch: &mut [i16],
@@ -1138,11 +1185,11 @@ fn fill_replay_blocks(
     match selection {
         ListenSelection::None => {}
         ListenSelection::Solo(channel) => {
-            fill_replay_block(tick, writers, *channel, start, i16_scratch);
+            fill_replay_block(tick, writers, frozen, *channel, start, i16_scratch);
         }
         ListenSelection::Multi(trims) => {
             for &channel in trims.keys() {
-                fill_replay_block(tick, writers, channel, start, i16_scratch);
+                fill_replay_block(tick, writers, frozen, channel, start, i16_scratch);
             }
         }
     }
@@ -1151,6 +1198,7 @@ fn fill_replay_blocks(
 fn fill_replay_block(
     tick: &mut EngineTick,
     writers: &[Option<ReplayWriter>],
+    frozen: Option<&FrozenChannel>,
     channel: u32,
     start: u64,
     i16_scratch: &mut [i16],
@@ -1158,10 +1206,20 @@ fn fill_replay_block(
     let Some(block) = tick.replay_block_mut(channel as usize) else {
         return;
     };
-    let n = writers
-        .get(channel as usize)
-        .and_then(|w| w.as_ref())
-        .map_or(0, |w| w.read_at(start, i16_scratch));
+    // A frozen channel plays from its snapshot instead of its live ring
+    // (`SharedFrozenClip`) — same `read_at` contract, so a seek past either
+    // end still pads with silence below rather than wrapping. Only the frozen
+    // channel is redirected; anything else in a `Multi` selection keeps
+    // playing live.
+    let n = match frozen {
+        Some((frozen_channel, clip)) if *frozen_channel == channel => {
+            clip.read_at(start, i16_scratch)
+        }
+        _ => writers
+            .get(channel as usize)
+            .and_then(|w| w.as_ref())
+            .map_or(0, |w| w.read_at(start, i16_scratch)),
+    };
     for (slot, &sample) in block.iter_mut().zip(i16_scratch[..n].iter()) {
         *slot = i16_to_f32(sample);
     }
@@ -1390,6 +1448,11 @@ pub fn spawn(
     // like `patch`; a session with no LTC source designated passes a
     // default ("off") control and pays one relaxed load per tick.
     ltc_control: SharedLtcControl,
+    // The "paused ring" snapshot a Timeline window may be holding (spec/05
+    // §5.3) — see `SharedFrozenClip`. Shared like `selection`; a session that
+    // never pauses pays one uncontended lock per *replay* tick and nothing at
+    // all while listening live.
+    frozen_clip: SharedFrozenClip,
 ) -> (
     EngineThreadHandle,
     LatestMeters,
@@ -1561,9 +1624,13 @@ pub fn spawn(
                     TapSource::Live => MixTap::Live,
                     TapSource::Silence => MixTap::Silence,
                     TapSource::Replay { start } => {
+                        // Read only on the replay path: a session that never
+                        // pauses never touches this lock (`SharedFrozenClip`).
+                        let frozen = frozen_clip.get();
                         fill_replay_blocks(
                             &mut tick,
                             &writers,
+                            frozen.as_ref(),
                             &current_selection,
                             start,
                             &mut replay_i16,
@@ -2329,6 +2396,7 @@ mod tests {
             TransportControl::default(),
             ClientAudioTaps::new(240),
             SharedLtcControl::default(),
+            SharedFrozenClip::default(),
         );
 
         // Wait (bounded) for the tick thread to complete and publish a column.
@@ -2409,6 +2477,7 @@ mod tests {
             TransportControl::default(),
             ClientAudioTaps::new(240),
             ltc_control,
+            SharedFrozenClip::default(),
         );
 
         // Wait (bounded) for the tick thread to drain the ring far enough
@@ -2475,6 +2544,7 @@ mod tests {
             TransportControl::default(),
             ClientAudioTaps::new(240),
             SharedLtcControl::default(),
+            SharedFrozenClip::default(),
         );
 
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -2547,6 +2617,7 @@ mod tests {
             TransportControl::default(),
             ClientAudioTaps::new(240),
             SharedLtcControl::default(),
+            SharedFrozenClip::default(),
         );
 
         // Give it a few tick intervals to actually run.
@@ -2599,6 +2670,7 @@ mod tests {
             TransportControl::default(),
             ClientAudioTaps::new(block_len),
             SharedLtcControl::default(),
+            SharedFrozenClip::default(),
         );
 
         // No assertion on the clock's value here: the tick thread starts
@@ -2692,6 +2764,7 @@ mod tests {
             TransportControl::default(),
             audio_taps,
             SharedLtcControl::default(),
+            SharedFrozenClip::default(),
         );
 
         // Wait (bounded) for the tap's ring to actually fill with loud
@@ -2755,6 +2828,7 @@ mod tests {
             control.clone(),
             ClientAudioTaps::new(240),
             SharedLtcControl::default(),
+            SharedFrozenClip::default(),
         );
 
         // Let a few ticks record, then scrub back to the start.
@@ -2786,6 +2860,76 @@ mod tests {
             "the tick loop should have appended blocks to the replay ring"
         );
         assert_eq!(reader.write_cursor() % 240, 0, "whole blocks only");
+    }
+
+    /// Spec/05 §5.3's "pause the ring": once a channel is frozen, replay
+    /// playback must read the snapshot rather than that channel's live ring.
+    ///
+    /// The two sources are deliberately opposites so the test discriminates:
+    /// the device input feeds silence (so the live replay ring records
+    /// silence, and a seek into it plays silence), while the frozen clip
+    /// holds loud DC. Anything audible on the output can therefore only have
+    /// come from the snapshot.
+    #[test]
+    fn a_frozen_channel_plays_from_its_snapshot_instead_of_its_live_ring() {
+        use mictrace_engine::replay::{FrozenClip, ReplayWriter};
+
+        let (writer, _ring_handle) = ReplayWriter::create_with_capacity(48_000, 48_000)
+            .unwrap_or_else(|e| panic!("create ring: {e}"));
+
+        // Device input stays silent -- never written to.
+        let device_rings: Vec<Arc<SampleRing>> = vec![Arc::new(SampleRing::new(4096))];
+        let mut patch = Patch::new();
+        patch.map_one_to_one(1);
+        let patch = Arc::new(Mutex::new(patch));
+        let output = Arc::new(OutputRings::new(4096));
+        let selection = SharedSelection::default();
+        selection.set(ListenSelection::solo(0));
+        let control = TransportControl::default();
+
+        let frozen_clip = SharedFrozenClip::default();
+        frozen_clip.set(0, Arc::new(FrozenClip::new(0, vec![20_000i16; 48_000])));
+
+        let (handle, ..) = spawn(
+            device_rings,
+            patch,
+            1,
+            output.clone(),
+            48_000,
+            240,
+            CARD_WAVEFORM_SECS,
+            selection,
+            vec![Some(writer)],
+            control.clone(),
+            ClientAudioTaps::new(240),
+            SharedLtcControl::default(),
+            frozen_clip.clone(),
+        );
+
+        std::thread::sleep(TICK_INTERVAL * 5);
+        control.send(TransportCommand::Seek(0));
+
+        // Drain until the frozen audio shows up (bounded) -- the transport
+        // fades between sources, so the first replay ticks ramp up from 0.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut heard_frozen = false;
+        while Instant::now() < deadline && !heard_frozen {
+            for _ in 0..4_096 {
+                let [l, r] = output.pop_frame();
+                if l.abs() > 0.3 || r.abs() > 0.3 {
+                    heard_frozen = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        handle.stop();
+
+        assert!(
+            heard_frozen,
+            "a frozen channel's replay playback must read the snapshot; the live ring \
+             recorded only silence, so audible output can only come from the clip"
+        );
     }
 
     // Spec/05 §5.4: "While in replay, the grid keeps showing *live* meters
@@ -2853,6 +2997,7 @@ mod tests {
             control.clone(),
             ClientAudioTaps::new(240),
             SharedLtcControl::default(),
+            SharedFrozenClip::default(),
         );
 
         // Let a few ticks record silence, then make the live input loud:
@@ -2975,6 +3120,7 @@ mod tests {
             TransportControl::default(),
             ClientAudioTaps::new(240),
             SharedLtcControl::default(),
+            SharedFrozenClip::default(),
         );
         std::thread::sleep(TICK_INTERVAL * 10);
         handle.stop();

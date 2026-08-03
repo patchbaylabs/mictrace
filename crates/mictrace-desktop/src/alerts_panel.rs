@@ -728,9 +728,11 @@ pub fn show(
         show_alert_rows(ui, rows, ack_all_confirm, &mut actions);
     }
 
-    if !mark_rows.is_empty() {
-        show_mark_rows(ui, mark_rows, &mut actions);
-    }
+    // Always rendered, empty or not. Hiding the section until the first mark
+    // existed meant a technician had no way to discover what marking is for,
+    // and — since a successful mark is otherwise silent — no way to tell "I
+    // haven't marked anything" from "marking is broken".
+    show_mark_rows(ui, mark_rows, &mut actions);
 
     actions
 }
@@ -773,9 +775,21 @@ fn show_alert_rows(
         }
     });
 
+    // Bounded, and allowed to shrink vertically to its content. With
+    // `auto_shrink([false, false])` and no `max_height` this scroll area
+    // expanded to fill the sidebar's entire remaining height, so the "Marks"
+    // section rendered after it landed below the visible area and was
+    // unreachable whenever any alert existed at all — the same failure the
+    // Timeline drag-select toolbar hit in M3.13 (`app.rs`'s own note there).
+    // Vertical auto-shrink keeps a short list short; the cap keeps a long one
+    // from pushing Marks off the bottom again, while still leaving the
+    // alert list the lion's share of the space.
+    let marks_reserve = 220.0;
+    let alerts_max = (ui.available_height() - marks_reserve).max(160.0);
     egui::ScrollArea::vertical()
         .id_salt("alerts-rows")
-        .auto_shrink([false, false])
+        .auto_shrink([false, true])
+        .max_height(alerts_max)
         .show(ui, |ui| {
             for row in rows {
                 // One raised card per alert -- md3::card in place of
@@ -853,6 +867,10 @@ fn show_alert_rows(
 fn show_mark_rows(ui: &mut egui::Ui, mark_rows: &[MarkRowVm], actions: &mut Vec<AlertAction>) {
     ui.separator();
     ui.label("Marks");
+    if mark_rows.is_empty() {
+        ui.small("No marks yet — drag-select on a Timeline window, then \"Mark as fault…\".");
+        return;
+    }
     egui::ScrollArea::vertical()
         .id_salt("mark-rows")
         .auto_shrink([false, false])
@@ -866,10 +884,14 @@ fn show_mark_rows(ui: &mut egui::Ui, mark_rows: &[MarkRowVm], actions: &mut Vec<
                         ui.small(format_age(row.age));
                     });
                     // spec/08 §8.6, spec/05 §5.3: the mark-side
-                    // [Contribute…] entry point (TODO M5.14). Marks are
-                    // always server-mode-only here (`app.rs` only ever
-                    // feeds `mark_rows` from the local session) — see
-                    // `build_mark_rows`'s own doc comment.
+                    // [Contribute…] entry point (TODO M5.14) — and the only
+                    // route for a fault FD never fired on, since the
+                    // Timeline's drag-select toolbar deliberately has no
+                    // [Contribute…] of its own: the tech marks it there and
+                    // contributes it here. Marks are always server-mode-only
+                    // here (`app.rs` only ever feeds `mark_rows` from the
+                    // local session) — see `build_mark_rows`'s own doc
+                    // comment.
                     if md3::text_button(ui, "Contribute…").clicked() {
                         actions.push(AlertAction::ContributeMark(row.id));
                     }
