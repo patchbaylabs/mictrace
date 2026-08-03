@@ -349,7 +349,9 @@ pub struct FdFeatures {
     /// block's own MAD (spec/02 §2.5).
     pub click_rate: f32,
     /// Energy above [`HF_SPLIT_HZ`] as a fraction of total block energy,
-    /// `0.0..=1.0` (spec/02 §2.5).
+    /// `0.0..=1.0` (spec/02 §2.5). The range is *enforced*, not merely
+    /// expected — see [`FdChannel::process_block`]'s band-split section for
+    /// the two ways the raw quotient leaves it.
     pub hf_ratio: f32,
     /// A > [`DROPOUT_COLLAPSE_DB`] envelope collapse was seen inside
     /// [`DROPOUT_LOOKBACK_MS`] (spec/02 §2.5).
@@ -730,7 +732,39 @@ impl FdChannel {
             let speech = sp_high - sp_low;
             speech_sum_sq += f64::from(speech) * f64::from(speech);
         }
-        let hf_ratio = (high_energy / (total_energy + ENERGY_EPS)) as f32;
+        // Clamped into the `0.0..=1.0` [`FdFeatures::hf_ratio`] documents,
+        // because the raw quotient leaves that range two different ways:
+        //
+        // - **Mildly, and legitimately.** `high = x - low` off a one-pole
+        //   split is *complementary*, not power-complementary: on a fast
+        //   transition `low` still lags at the previous sample's opposite
+        //   sign, so `|high|` can exceed `|x|` and the block's HF energy can
+        //   read slightly over its total. "All of this block's energy is
+        //   above the split" is the honest reading, and that is 1.0.
+        //
+        // - **Catastrophically, on the first near-silent block after a loud
+        //   one.** `high_energy` includes the split filter's still-ringing
+        //   state (carried across blocks, as it must be for the filter to
+        //   mean anything) while `total_energy` is strictly this block's
+        //   input. Digital silence after signal therefore divides real
+        //   ringing energy by `ENERGY_EPS`: measured at `3.4e9` one block
+        //   after a -6 dBFS sine, and `403` at the noise floor of real
+        //   contributed clips.
+        //
+        // The second one is not cosmetic. `FdFusion` was always insulated
+        // (`saturating_ratio` clamps identically, so **fused scores and
+        // alerts are bit-identical before and after this clamp**), but
+        // [`MoistureDetector`] averages the raw value into its buckets and
+        // then tests `recent_hf_mean <= early_hf_mean * (1 - drop)` — one
+        // spike in the window's early half makes that comparison trivially
+        // true for the window's whole lifetime, i.e. a silent-to-signal
+        // edge could hand `moisture` its `hf_falling` term for free.
+        //
+        // Clamping rather than special-casing silence to `0.0` is the
+        // deliberate choice: it is exactly what every current consumer
+        // already effectively saw, so it fixes the raw feature without
+        // moving the calibrated operating point in `fd_defaults.rs`.
+        let hf_ratio = (high_energy / (total_energy + ENERGY_EPS)).clamp(0.0, 1.0) as f32;
         let speech_rms = if n > 0 {
             (speech_sum_sq / n as f64).sqrt() as f32
         } else {
@@ -1420,6 +1454,59 @@ mod tests {
             last > 0.8,
             "expected high hf_ratio for a 16 kHz tone, got {last}"
         );
+    }
+
+    #[test]
+    fn hf_ratio_stays_in_range_when_a_loud_block_is_followed_by_silence() {
+        // The split filter's state rings on across the block boundary while
+        // `total_energy` collapses to this block's (zero) input, so the raw
+        // quotient reached ~3.4e9 here. `MoistureDetector` averages the raw
+        // value and compares halves of its window, so a single spike could
+        // hand it `hf_falling` for free -- see `process_block`'s band-split
+        // comment.
+        let mut fd = FdChannel::new(0, SR);
+        for _ in 0..4 {
+            let block = sine_block(0.5, 1_000.0, SR, 240, 0.0);
+            let ratio = fd.process_block(&block, None).hf_ratio;
+            assert!((0.0..=1.0).contains(&ratio), "loud block: got {ratio}");
+        }
+        let silence = [0.0f32; 240];
+        for i in 0..4 {
+            let ratio = fd.process_block(&silence, None).hf_ratio;
+            assert!(
+                (0.0..=1.0).contains(&ratio),
+                "silent block {i} after signal: got {ratio}"
+            );
+        }
+    }
+
+    #[test]
+    fn hf_ratio_clamp_leaves_the_fused_score_untouched() {
+        // The clamp's stated safety property: `FdFusion` already ran
+        // `hf_ratio` through `saturating_ratio`, so anything at or above
+        // `FUSION_HF_RATIO_FULL_SCORE` contributed identically whether it
+        // read 1.0 or 3.4e9. Fusing a hand-built over-unity feature and its
+        // clamped twin must therefore agree exactly.
+        let features = |hf_ratio: f32| FdFeatures {
+            channel: 0,
+            click_rate: 0.0,
+            hf_ratio,
+            dropout: false,
+            dc_offset: 0.0,
+            mute_stuck: false,
+            lf_thump: 0.0,
+            click_low: 0.0,
+            rattle: 0.0,
+            env_ceiling: false,
+        };
+        let mut unclamped = FdFusion::new(0);
+        let mut clamped = FdFusion::new(0);
+        for _ in 0..50 {
+            let a = unclamped.process(&features(3.4e9), -20.0, 0.005);
+            let b = clamped.process(&features(1.0), -20.0, 0.005);
+            assert_eq!(a.score, b.score);
+            assert_eq!(a.alert, b.alert);
+        }
     }
 
     #[test]

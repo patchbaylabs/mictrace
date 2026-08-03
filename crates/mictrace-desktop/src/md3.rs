@@ -560,20 +560,16 @@ pub fn list_item<R>(
         })
 }
 
-/// A modal dialog — `egui::Window` with MD3-appropriate defaults
-/// (non-collapsible, non-resizable; a dialog's size is its content's
-/// size, not something the operator drags). Already picks up
-/// `theme::apply`'s window fill/stroke/corner-radius globally. No stage
-/// 1-3 call site — Settings itself is a plain deferred viewport, not a
-/// dialog. `contribute_dialog.rs` (stage 4) is the first real caller: a
-/// genuine `egui::Window` opened inline in the Main Window, unlike
-/// `about_window.rs`/`connect_window.rs`, which render into their own
-/// deferred OS viewports (`app.rs`'s `ctx.show_viewport_deferred`) and so
-/// have no `egui::Window` for this constructor to wrap — see those two
-/// modules' own doc comments.
-pub fn dialog(title: impl Into<egui::WidgetText>) -> egui::Window<'static> {
-    egui::Window::new(title).collapsible(false).resizable(false)
-}
+// A `dialog()` constructor (`egui::Window` with non-collapsible/
+// non-resizable MD3 defaults) lived here through stage 4, when
+// `contribute_dialog.rs` was its only caller. That dialog moved into its own
+// deferred OS viewport once the Timeline — itself a separate window — grew a
+// `[Contribute…]` entry point, which left this with no call sites at all:
+// every other window in the app (`about_window.rs`, `connect_window.rs`,
+// Settings, Patch Editor, …) is already a deferred viewport with no
+// `egui::Window` for such a constructor to wrap. Removed rather than kept as
+// speculative API; `git log` has it if an inline modal ever earns its place
+// back.
 
 /// A row of mutually-exclusive selectable labels with the clicked index
 /// returned, if any — `ui.selectable_label` in a loop, the same pattern
@@ -840,7 +836,6 @@ mod tests {
             });
         });
         snackbar(&ctx, "test-snackbar", "Denied");
-        let _ = dialog("Test dialog");
     }
 
     #[test]

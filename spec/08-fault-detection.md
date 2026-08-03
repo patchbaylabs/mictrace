@@ -219,14 +219,81 @@ A single zip written to a user-chosen location:
 manifest.json    schema_ver, app_ver, stream: A|B,
                  source: alert (kind + ack/dismiss verdict) | manual mark,
                  fault class, mic kind (free text, e.g. "DPA 4061"), sample rate,
-                 license grant (CC0 | CC-BY-4.0), contributor handle (optional)
+                 license grant (CC0 | CC-BY-4.0), contributor handle (optional),
+                 regions: fault spans inside the clip, clip-relative seconds
 features.json    1 Hz feature + FD-score series, alert time ± 60 s
 telemetry.json   RF A/B, quality, battery, carrier over the same window (if bound)
 audio.wav        Stream A only: the alert's replay range (i16, native rate)
 ```
 
+**The clip is wider than the fault.** Exporting a mark or a drag-selection widens the
+range by 5 s of clean lead-in/lead-out on each side (clamped to what the replay ring
+still holds, and matching §8.10's own pre-roll), and carries the fault's own span
+through as `regions` — so `cargo xtask fixture import` writes §8.9's real ground-truth
+annotation instead of falling back to "the whole clip is the fault". That fallback
+still applies when a bundle carries no regions: an alert nobody marked bounds no span
+of its own, since FD fires on a rising edge. Every mark overlapping the widened clip
+contributes its own region, clamped to the clip — a tech who marked three separate
+crackles in one stretch annotated all three, and dropping the other two would relabel
+them as clean context.
+
 Channel names, actor names/photos, and notebook text are **stripped automatically** —
 they never enter a bundle.
+
+`features.json` is **re-detected from the exported clip**, not copied out of the live
+1 Hz series. The exporter runs the real detector (§2.5's meter → `FdChannel` →
+`FdFusion` pipeline, at the production block size) over the very samples the bundle
+ships, and reduces it to one point per second. Two reasons: an exported range is an
+arbitrary drag-selection or alert window that doesn't align to the decimator's own
+absolute second boundaries, and — more importantly — re-detection makes the series
+**reproducible by whoever receives the bundle**, which a copied-out snapshot of live
+state is not. Event-shaped features (`fd_score`, click rates, `rattle`, `lf_thump`)
+reduce by max within the second, matching the timeline decimator's own `fd_score`
+reduction; `hf_ratio` reduces by mean, since it is a proportion whose fault signature
+is a *fall*. Two consequences a consumer must read the series with: the detector
+starts cold at the clip's first sample (the 5 s lead-in absorbs the warm-up), and
+`mute_stuck` — defined jointly over audio and a telemetry carrier — is never evaluated,
+so `false` there means "not evaluated", not "clear".
+
+`telemetry.json` is a **series over the clip's own timebase**, not a single current
+reading: `t_s` is seconds from the start of the exported range, so an RF dip lines up
+with the audio artifact it caused. It is sourced from the desktop's per-channel
+RF/quality history ring — the same accumulation the Timeline's RF lane paints
+([05-desktop-ui.md](05-desktop-ui.md) §5.3) — which is a UI-side wall-clock
+accumulation rather than a replay of a server-authoritative series, so alignment is
+approximate: the two clocks are pinned at the live edge and drift across the gap back
+to the clip. At the ring's 500 ms cadence and §8.10's 65 s capture cap that stays well
+under one sample interval. A fixture whose fusion test needs tighter alignment than
+that wants scripted telemetry (§8.9: "real or scripted"). Readings outside the clip
+are dropped rather than clamped, and a channel with no bound telemetry source (or a
+clip older than the ring's ~5 min retention) exports an empty `telemetry.json` —
+never a backfilled fake reading.
+
+### Where `[Contribute…]` appears
+
+Two entry points, both in the alerts panel ([05-desktop-ui.md](05-desktop-ui.md) §5.8)
+and both server-mode only (Stream A needs the local replay store):
+
+- **An alert row** — its `features.json` is sampled off the replay ring over the
+  alert's replay range.
+- **A Marks row** — reuses the mark's own embedded `FeatureSlice` (§4.8), so it stays
+  contributable long after the replay range itself aged out.
+
+**A fault the detector missed entirely** — a labeled false negative, the single most
+valuable thing the corpus can receive — reaches the corpus through the second of those:
+the tech drag-selects it in the Timeline Window, marks it as a fault
+([05-desktop-ui.md](05-desktop-ui.md) §5.3), and contributes that mark's row. The
+Timeline's drag-select toolbar deliberately carries no `[Contribute…]` of its own.
+Routing through a mark costs one extra click and buys two things: one place in the app
+where contribution happens, and a local labeled record the tech keeps whether or not
+the bundle is ever submitted (§8.6's "labels are valuable even if never submitted") —
+which contributing a raw selection never left behind.
+
+Nothing classifies a live alert's fault class automatically, so the export dialog
+carries the §8.1 taxonomy picker itself, seeded from a mark's own class where there is
+one. An unclassified bundle still exports, but `cargo xtask fixture import` cannot file
+it — the corpus layout is keyed by class — so the dialog says so at export time rather
+than leaving it for a maintainer to discover.
 
 ### Consent UX (the export dialog)
 
@@ -411,7 +478,7 @@ mictrace-fixtures/
 
 ```json
 {
-  "schema_ver": 1,
+  "schema_ver": 2,
   "class": "solder-intermittent",
   "regions": [
     // where the fault actually manifests
@@ -419,9 +486,11 @@ mictrace-fixtures/
     { "start_s": 12.1, "end_s": 13.4 }
   ],
   "telemetry": [
-    // wireless-artifact classes only: real or
-    { "t_s": 12.0, "rf_a_dbm": -95, "carrier": true } // scripted RF context so
-  ], // fusion tests have both signals
+    // wireless-artifact classes only: real or scripted
+    // RF context so fusion tests have both signals
+    { "t_s": 12.0, "rf_a_dbm": -95, "rf_b_dbm": -92, "quality": 3, "battery": 68, "carrier": true },
+    { "t_s": 12.5, "quality": 0, "carrier": false } // every axis but carrier is optional
+  ],
   "mic": "DPA 4061",
   "method": "flexed known-broken TA4F at strain relief",
   "chain": "MOTU 8M ch 3, no processing",
@@ -433,6 +502,15 @@ mictrace-fixtures/
 
 Recordings need generous clean lead-in/lead-out around each fault region — the
 negative context _inside_ a positive file is part of the test.
+
+`telemetry` carries the same axes §8.6's `telemetry.json` does, so a contributed
+bundle imports without losing any of them. Every reading but `carrier` is
+optional: receiver families differ in what they report, and a bench-scripted
+fixture only fills in the axes its fusion test exercises. **A missing value means
+"not reported", never zero** — a fusion rule must not read an absent `rf_a_dbm`
+as a full-scale dropout. Schema v1 had only `rf_a_dbm`/`carrier` and made the
+former mandatory, which silently discarded exactly the `carrier: false` readings
+`rf-hits`/`squelch-mute` fixtures are built around.
 
 ### Recording workflow
 

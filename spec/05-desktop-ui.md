@@ -25,6 +25,8 @@ Actor Library          (the show's cast — add/edit actors, assign them to chan
 Settings               (device, patch editor, network, alerts, telemetry sources)
 Diagnostics            (xruns, tick load, client list, log ring, mDNS announce status)
 Connect                (mDNS browse + manual host:port, client-mode connect — 03 §3.1, M4.4)
+Contribute             (consent-gated *.mtfixture export — 08 §8.6; opened from an alert
+                        row or a mark row in the alerts panel)
 ```
 
 Reached from the menu bar's **Show** menu (Patch Editor, Actors, Groups, then Notebook
@@ -40,6 +42,15 @@ transport controls next to it, unlike the other six. macOS additionally carries
 **Settings… (⌘,)** in the app menu, the platform-conventional home for it — an *open*,
 not a toggle, unlike the Show/Window items; the cog and the window's close button are
 what close it. Other platforms have no app menu to put it in and get the cog only.
+
+**Contribute** has no menu entry at all — it opens only from a `[Contribute…]` click and
+closes when it's done. It gets its own window rather than being an inline modal in the
+Main Window, which is a deliberate exception to the "small dialogs stay inline" rule
+above: it is a multi-stage consent form whose listen-through drives replay of the exact
+clip, which the technician follows in that channel's Timeline Window — itself a separate
+window. Inline, the consent gate sat *behind* the window being watched, and on a second
+display potentially on another screen entirely. A consent gate that can be missed is
+worse than one that is merely inconvenient, so this dialog goes where the work is.
 
 The Setup Wizard is not reached from a menu on first run — it activates itself, in
 place of the Main Window, the moment there is no last-opened show to reopen (§5.13).
@@ -218,6 +229,72 @@ fault-class picker (taxonomy from [08-fault-detection.md](08-fault-detection.md)
 plus "unclassified") and an optional note, creating a `MarkedEvent`
 ([04-data-model.md](04-data-model.md) §4.8).
 
+There is deliberately **no [Contribute…] here**. Contribution is an alerts-panel action
+(§5.8): a fault FD never fired on gets marked here first, and that mark's row in the
+panel's Marks section is where it is contributed from
+([08-fault-detection.md](08-fault-detection.md) §8.6). One extra click buys a single
+place to contribute from, and a local labeled record the tech keeps either way — which
+a contribute-the-raw-selection path never left behind.
+
+### Pausing the ring
+
+⏸ in a Timeline Window **freezes that channel's replay ring**, not just the replay
+cursor. Pausing the cursor alone leaves the ring rolling underneath, so a range being
+annotated silently ages out of the 300 s window while the technician works on it —
+which is precisely the workflow marking a fault for contribution depends on.
+
+The ring itself never stops: it feeds fault detection, alerts, meters and every other
+channel, so halting the writer would starve all of them. Instead the channel's whole
+readable window is copied once into an immutable snapshot, and replay playback,
+drag-select and "Create mark" all read that snapshot until it's released.
+
+Freezing has to cover **both** the coordinates and the picture:
+
+- Every measurement in the window counts backwards from the clip's fixed end instead of
+  the advancing live edge, which is what keeps a dragged range pointing at the same
+  audio a minute later.
+- The lanes' own data is snapshotted at the same instant. The level and FD lanes read
+  decimator history that the engine keeps filling regardless of the transport, and the
+  RF lane positions samples as "elapsed behind now" — so pinning the coordinates alone
+  left all three still scrolling under a paused cursor. The held lane data is painted
+  verbatim, against a pinned clock, until release.
+- The playhead and the REPLAY readout are re-derived against the pinned edge too. Both
+  express the cursor as "how far behind the live edge" it sits, so measured against the
+  advancing edge they drift steadily leftward while frozen even though the cursor sample
+  never moves — which defeats the point, since pinpointing the fault against a held
+  picture is exactly what the playhead is for while paused.
+
+⏸ from LIVE enters replay paused at the live edge ("freeze now", [02-audio-engine.md](02-audio-engine.md) §2.3),
+so the playhead sits at the right edge of the held window and the held audio extends
+left from there. Scrubbing while frozen moves it within the clip and it stays put.
+
+- **Scope**: one channel — the Timeline Window is per-channel, and a second freeze
+  releases the first, so the cost is bounded at one snapshot (28.8 MB at 48 kHz/300 s,
+  [01-architecture.md](01-architecture.md) §memory budget) regardless of how many
+  windows have been opened. Every other channel keeps running live; FD and alerts are
+  untouched.
+- **Release**: ▶, LIVE, or closing the window. LIVE in particular must release — snapping
+  to the live edge with a frozen ring still pinned would play held audio labelled LIVE.
+- **Indicator**: the window shows `⏸ RING PAUSED — Ns held` beside the transport
+  readout, since "the lanes stopped moving" is otherwise the only cue.
+- Not key-bound: `P` stays a pure transport toggle, since freezing pins tens of MB and
+  shouldn't happen from a keystroke aimed at the main transport.
+
+### The focused Timeline is exclusively audible
+
+Focusing a Timeline Window solos its channel; returning to the main window (or any
+other) restores whatever was solo'd before. The Timeline is where a technician goes to
+listen to *one* channel closely — scrub it, hear the fault, snip it out for a fixture —
+and hearing three other soloed channels over the top defeats that. Anything that steals
+the selection while a Timeline is focused (an alert row's "▶ replay", a card click) is
+taken back on the next frame.
+
+Focus is a **sticky** state reported by the Timeline viewport on both edges, plus the
+main window's own focus as the authoritative release signal. A deferred viewport
+repaints independently of the main window, so most main-window frames carry no fresh
+report from it — treating "no report this frame" as "unfocused" makes the grid's solo
+state flicker every frame and destroys the parked selection on the first flip.
+
 **Client mode (TODO M4.14–M4.15)**: the Timeline Window opens and behaves
 identically on a client. Data sources swap, behavior doesn't: lanes render from the
 network history rings (waveform columns + 1 Hz points, sized to
@@ -230,8 +307,9 @@ transport"); the transport strip renders from the client's local `Transport`
 mirror against the estimated server clock. Drag-select Mark sends
 `Command::MarkFault` (mark permission, deny toast on refusal); drag-select Export
 pulls the range via `Command::RequestReplay` and writes the WAV locally. Marked events render as their own
-markers alongside alert markers; both are clickable, jump the cursor, and offer
-[Contribute…] while their audio is still inside the replay window.
+markers alongside alert markers; both are clickable and jump the cursor. Neither offers
+[Contribute…] — that lives on the alerts panel's alert and mark rows (§5.8), which is
+also server-mode only.
 
 ## 5.4 Instant Replay transport
 
@@ -287,6 +365,13 @@ which opens the consent-gated fixture-export dialog (feature-only by default,
 listen-through + rights affirmation to include audio) — see
 [08-fault-detection.md](08-fault-detection.md) §8.6. It only ever writes an
 `*.mtfixture` file to disk.
+
+Below the alert rows, a **Marks** section lists the session's `MarkedEvent`s
+([04-data-model.md](04-data-model.md) §4.8) — channel, fault class, age — each with its
+own **[Contribute…]**. These two rows are the *only* places contribution starts: a fault
+FD never fired on is drag-selected and marked in the Timeline Window (§5.3) and then
+contributed from its row here, so every contributed clip also leaves a local labeled
+record behind. Both are server-mode only (Stream A needs the local replay store).
 
 ## 5.9 Settings
 

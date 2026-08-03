@@ -72,7 +72,8 @@ telemetry ← server
 - `xtask` subcommands (see `xtask/src/main.rs`):
   - `cargo xtask fixture sync` — fetch `fixtures.lock`'s pinned revision into `.fixtures/`
   - `cargo xtask fixture new <class> <slug>` — scaffold a new fixture (stub)
-  - `cargo xtask fixture import <file>` — import a `*.mtfixture` bundle (stub)
+  - `cargo xtask fixture import <file>` — import a `*.mtfixture` bundle into
+    `faults/<class>/NNN-slug/` corpus layout
   - `cargo xtask fixture-gen` — synthesize fixtures at test time (stub)
   - `cargo xtask calibrate [--check]` — sweep the synced corpus, per-class ROC, write
     `crates/mictrace-engine/src/fd_defaults.rs` with corpus-hash provenance; `--check`
