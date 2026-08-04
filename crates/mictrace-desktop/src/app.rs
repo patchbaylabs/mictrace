@@ -2584,22 +2584,32 @@ pub struct MictraceApp {
     /// (`settings::show_alerts`). `Arc<Mutex<>>` for the same reason
     /// `audio_settings` is: the Settings deferred viewport's closure can't
     /// call `&mut self` methods, so it mutates through this lock instead.
-    /// Process-scoped only, same caveat as `audio_settings` — no project/
-    /// settings file to persist it in yet.
+    /// Persisted in the show file (`ShowFile::alert_sound_settings`).
     alert_sound_settings: Arc<Mutex<AlertSoundSettings>>,
-    /// Global alert threshold overrides (spec/04 §4.3's `AlertThresholds`),
-    /// edited from Settings→Alerts (`settings::show_alerts`) -- today just
-    /// `fd_score` and the `Silence` pair (`silence_dbfs`/`silence_hold_s`);
-    /// `peak_dbfs`/`battery_min`/`rf_min_dbm` stay at
-    /// `AlertThresholds::default()` (no UI for those yet). `fd_score`'s
-    /// default (60) is a placeholder pending real calibration (M3.7,
-    /// spec/08 §8.8) -- with the shipped placeholder fusion weights, no
-    /// single isolated fault can cross 60 alone, so a session never sees a
-    /// live FD alert unless an operator lowers this. Synced into
+    /// Global alert thresholds (spec/04 §4.3's `AlertThresholds`), all six
+    /// fields edited from Settings→Alerts (`settings::show_alerts`).
+    /// `fd_score`'s default (60) is a placeholder pending real calibration
+    /// (M3.7, spec/08 §8.8) -- with the shipped placeholder fusion weights,
+    /// no single isolated fault can cross 60 alone, so a session never sees
+    /// a live FD alert unless an operator lowers this. Synced into
     /// `session.alert_engine`'s live `AlertConfig` every `evaluate_alerts()`
     /// call, same `Arc<Mutex<>>` cross-closure relay as
-    /// `alert_sound_settings`, same process-scoped-only caveat.
+    /// `alert_sound_settings`; persisted in the show file
+    /// (`ShowFile::alert_thresholds`).
     alert_thresholds: Arc<Mutex<AlertThresholds>>,
+    /// Per-group threshold overrides (spec/04 §4.1's group leg of
+    /// `alert_overrides`, spec/05 §5.9's "per-group override matrix"),
+    /// edited from Settings→Alerts (`settings::show_group_overrides`). A
+    /// group absent from the map uses the globals; resolution order is
+    /// core's `AlertConfig::thresholds_for` (channel override > group >
+    /// global). Synced into the live engine each `evaluate_alerts()`
+    /// alongside `alert_thresholds` — deliberately *only* the group map:
+    /// `channel_overrides` stays engine-owned (alert-row threshold
+    /// suggestions and snapshot recall both write it there) and a sync
+    /// here would clobber it. Entries are pruned when their group is
+    /// removed (`dispatch_remove_group`); persisted in the show file
+    /// (`ShowFile::alert_group_overrides`).
+    alert_group_overrides: Arc<Mutex<HashMap<GroupId, AlertThresholds>>>,
     /// Whether the panel's "Ack all" confirm ("Ack all open alerts?") is
     /// currently showing.
     alert_ack_all_confirm: bool,
@@ -3221,9 +3231,11 @@ fn paint_rf_lane(
 impl MictraceApp {
     pub fn new(devices: Vec<DeviceInfo>, log_ring: LogRing, options: CliOptions) -> Self {
         let (mut channels, mut patch) = default_channels_and_patch(&devices);
+        let mut output_patch = OutputPatch::stereo_front();
         let mut ltc_config = LtcConfig::default();
         let mut audio_settings = AudioSettings::default();
         let mut alert_thresholds = AlertThresholds::default();
+        let mut alert_group_overrides: HashMap<GroupId, AlertThresholds> = HashMap::new();
         let mut alert_sound_settings = AlertSoundSettings::default();
         let mut network_listen = ListenSettings::default();
         let mut appearance_settings = AppearanceSettings::default();
@@ -3245,10 +3257,17 @@ impl MictraceApp {
                 match ShowFile::load(&last_path) {
                     Ok(show) => {
                         patch = show.project.patch;
+                        // The launch reopen restores field-for-field what
+                        // `apply_show_file` does — output_patch included
+                        // (missed when X.59 fixed the other three legs:
+                        // a saved monitor routing reverted to stereo-front
+                        // on every relaunch).
+                        output_patch = show.project.output_patch;
                         ltc_config = show.project.ltc;
                         channels = show.project.channels;
                         audio_settings = show.audio_settings;
                         alert_thresholds = show.alert_thresholds;
+                        alert_group_overrides = show.alert_group_overrides;
                         alert_sound_settings = show.alert_sound_settings;
                         network_listen = show.network_listen;
                         appearance_settings = show.appearance_settings;
@@ -3315,7 +3334,7 @@ impl MictraceApp {
             };
 
         Self {
-            output_patch: Arc::new(Mutex::new(OutputPatch::stereo_front())),
+            output_patch: Arc::new(Mutex::new(output_patch)),
             ltc_config: Arc::new(Mutex::new(ltc_config)),
             patch_tab: Arc::new(Mutex::new(patch_editor::PatchTab::default())),
             pending_channel_resize: Arc::new(Mutex::new(None)),
@@ -3438,6 +3457,7 @@ impl MictraceApp {
             pending_contribute_actions: Arc::new(Mutex::new(Vec::new())),
             alert_sound_settings: Arc::new(Mutex::new(alert_sound_settings)),
             alert_thresholds: Arc::new(Mutex::new(alert_thresholds)),
+            alert_group_overrides: Arc::new(Mutex::new(alert_group_overrides)),
             alert_ack_all_confirm: false,
             show_big_ltc: false,
             big_ltc_always_on_top: Arc::new(AtomicBool::new(false)),
@@ -4978,6 +4998,11 @@ impl MictraceApp {
                 .alert_thresholds
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()),
+            alert_group_overrides: self
+                .alert_group_overrides
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone(),
             alert_sound_settings: *self
                 .alert_sound_settings
                 .lock()
@@ -5036,6 +5061,10 @@ impl MictraceApp {
             .alert_thresholds
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = show.alert_thresholds;
+        *self
+            .alert_group_overrides
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = show.alert_group_overrides;
         *self
             .alert_sound_settings
             .lock()
@@ -5131,6 +5160,10 @@ impl MictraceApp {
             .alert_thresholds
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = AlertThresholds::default();
+        self.alert_group_overrides
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
         *self
             .alert_sound_settings
             .lock()
@@ -7223,7 +7256,9 @@ impl MictraceApp {
 
     /// `Command::RemoveGroup` (spec/03 §3.3, spec/04 §4.1): deletes the group
     /// and every snapshot scoped to it (`mictrace_core::groups::remove_group`'s
-    /// own doc comment).
+    /// own doc comment), plus its alert-threshold override — a recreated
+    /// group with a recycled id must not silently inherit a dead group's
+    /// thresholds.
     fn dispatch_remove_group(&mut self, origin: CommandOrigin, group: GroupId) {
         let delta = {
             let mut groups = self.groups.lock().unwrap_or_else(|p| p.into_inner());
@@ -7234,6 +7269,10 @@ impl MictraceApp {
                 group,
             )
         };
+        self.alert_group_overrides
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&group);
         tracing::debug!(?origin, group, "RemoveGroup applied");
         let network = self.audio.as_ref().and_then(|s| s.network.as_ref());
         broadcast_delta_via_network(network, delta);
@@ -7777,15 +7816,29 @@ impl MictraceApp {
         let Some(session) = &mut self.audio else {
             return;
         };
-        // Re-synced every call (cheap: one struct copy) rather than only on
-        // change, matching `sound_settings`'s snapshot-read-each-time
-        // pattern below -- the settings viewport's closure can't call back
-        // into `session.alert_engine.config_mut()` directly, so this is the
-        // one place that relay actually lands.
+        // Re-synced every call (cheap: one struct copy plus a
+        // few-entries-at-most map clone) rather than only on change,
+        // matching `sound_settings`'s snapshot-read-each-time pattern below
+        // -- the settings viewport's closure can't call back into
+        // `session.alert_engine.config_mut()` directly, so this is the one
+        // place that relay actually lands. Global and the group map only:
+        // `channel_overrides` stays engine-owned (alert-row threshold
+        // suggestions + snapshot recall write it there) and must not be
+        // clobbered from here.
         session.alert_engine.config_mut().global = *self
             .alert_thresholds
             .lock()
             .unwrap_or_else(|p| p.into_inner());
+        session
+            .alert_engine
+            .config_mut()
+            .group_overrides
+            .clone_from(
+                &self
+                    .alert_group_overrides
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()),
+            );
         let now = Instant::now();
         let dt_s = now.duration_since(session.alert_last_eval).as_secs_f32();
         session.alert_last_eval = now;
@@ -14111,6 +14164,11 @@ impl MictraceApp {
             let audio_settings = self.audio_settings.clone();
             let alert_sound_settings = self.alert_sound_settings.clone();
             let alert_thresholds = self.alert_thresholds.clone();
+            // Read for the Alerts section's per-group override matrix
+            // (rows come from the live group list) and its override map —
+            // same shared-`Arc` relay as `alert_thresholds` just above.
+            let settings_groups = self.groups.clone();
+            let alert_group_overrides = self.alert_group_overrides.clone();
             let appearance_settings = self.appearance_settings.clone();
             let audio_running = self.audio.is_some();
             let pending = self.pending_ui_commands.clone();
@@ -14308,10 +14366,18 @@ impl MictraceApp {
                                         let mut thresholds_guard = alert_thresholds
                                             .lock()
                                             .unwrap_or_else(|p| p.into_inner());
+                                        let groups_guard = settings_groups
+                                            .lock()
+                                            .unwrap_or_else(|p| p.into_inner());
+                                        let mut overrides_guard = alert_group_overrides
+                                            .lock()
+                                            .unwrap_or_else(|p| p.into_inner());
                                         settings::show_alerts(
                                             ui,
                                             &mut sound_guard,
                                             &mut thresholds_guard,
+                                            &groups_guard,
+                                            &mut overrides_guard,
                                         );
                                     }
                                     settings::SettingsSection::Network => {
@@ -15970,6 +16036,54 @@ mod tests {
             *other.output_patch.lock().unwrap(),
             OutputPatch::stereo_front(),
             "File > New must drop back to the default monitor routing"
+        );
+    }
+
+    #[test]
+    fn show_file_round_trips_the_group_alert_overrides() {
+        let app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let tuned = AlertThresholds {
+            rf_min_dbm: -70,
+            ..AlertThresholds::default()
+        };
+        app.alert_group_overrides.lock().unwrap().insert(5, tuned);
+        let show = app.build_show_file();
+        assert_eq!(show.alert_group_overrides.get(&5), Some(&tuned));
+
+        // Through actual JSON, not just the struct: the map is keyed by
+        // `GroupId` (u32), and serde_json stringifies integer keys — this
+        // is the assertion that they come back.
+        let json = serde_json::to_string(&show).expect("show file serializes");
+        let loaded: ShowFile =
+            serde_json::from_str(&json).expect("integer-keyed override map survives JSON");
+        assert_eq!(loaded.alert_group_overrides.get(&5), Some(&tuned));
+
+        let mut other = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        other.apply_show_file(loaded);
+        assert_eq!(
+            other.alert_group_overrides.lock().unwrap().get(&5),
+            Some(&tuned),
+            "File > Open must restore the saved group overrides"
+        );
+
+        other.new_show();
+        assert!(
+            other.alert_group_overrides.lock().unwrap().is_empty(),
+            "File > New must drop the previous show's group overrides"
+        );
+    }
+
+    #[test]
+    fn removing_a_group_drops_its_alert_override() {
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        app.alert_group_overrides
+            .lock()
+            .unwrap()
+            .insert(9, AlertThresholds::default());
+        app.dispatch_remove_group(CommandOrigin::Server, 9);
+        assert!(
+            app.alert_group_overrides.lock().unwrap().is_empty(),
+            "a recreated group with a recycled id must not inherit a dead group's thresholds"
         );
     }
 
