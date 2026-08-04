@@ -44,9 +44,10 @@
 //! determined, not operator-chosen), a codec/stream-buffer/monitor-level/
 //! solo-routing picker for client output (none of that is configurable —
 //! client output is a fixed pipeline, `mictrace-server/src/client_output.rs`),
-//! CSV cast import, and autosave controls (`mictrace_core::project::
-//! Autosave` isn't wired into the desktop build). All omitted here; see
-//! TODO.md's X.48 entry for exactly which task owns each.
+//! CSV cast import, and autosave controls (autosave itself runs always-on
+//! with the spec's fixed 2 s debounce — `MictraceApp::poll_autosave_at` —
+//! there are just no knobs for it). All omitted here; see TODO.md's X.48
+//! entry for exactly which task owns each.
 
 use std::path::PathBuf;
 

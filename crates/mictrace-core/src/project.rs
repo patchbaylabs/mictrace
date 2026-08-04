@@ -274,6 +274,20 @@ impl Autosave {
         }
     }
 
+    /// Whether a change is still waiting out the debounce window — i.e.
+    /// whether the caller should keep polling [`Self::should_save_at`]
+    /// (and keep its event loop awake to do so).
+    pub fn is_pending(&self) -> bool {
+        self.pending_since.is_some()
+    }
+
+    /// Drops any pending change without saving — for when it stops
+    /// mattering before the debounce fires: the edit was reverted, or a
+    /// manual save already wrote everything.
+    pub fn clear(&mut self) {
+        self.pending_since = None;
+    }
+
     /// Call periodically (e.g. once per UI frame). Returns `true` exactly
     /// once when the debounce window has elapsed, clearing the pending state.
     pub fn should_save_at(&mut self, now: Instant) -> bool {
@@ -868,6 +882,21 @@ mod tests {
 
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(&bak_path);
+    }
+
+    #[test]
+    fn autosave_pending_reads_back_and_clear_disarms() {
+        let mut autosave = Autosave::with_debounce(Duration::from_secs(2));
+        assert!(!autosave.is_pending());
+        let t0 = Instant::now();
+        autosave.mark_dirty_at(t0);
+        assert!(autosave.is_pending());
+        autosave.clear();
+        assert!(!autosave.is_pending());
+        assert!(
+            !autosave.should_save_at(t0 + Duration::from_secs(3)),
+            "a cleared pending change must not fire"
+        );
     }
 
     #[test]
