@@ -18,10 +18,12 @@
 //! saved by an earlier build without desktop settings is just `Project`'s
 //! JSON, and still loads here since every added field defaults).
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use mictrace_core::alerts::AlertThresholds;
+use mictrace_core::groups::GroupId;
 use mictrace_core::project::{Project, ProjectError};
 use serde::{Deserialize, Serialize};
 
@@ -38,6 +40,13 @@ pub struct ShowFile {
     pub audio_settings: AudioSettings,
     #[serde(default)]
     pub alert_thresholds: AlertThresholds,
+    /// Settings→Alerts' per-group override matrix (spec/05 §5.9, spec/04
+    /// §4.1's group leg) — absent groups use `alert_thresholds`. Keyed by
+    /// `GroupId`; an entry whose group no longer exists is harmless (the
+    /// resolver only ever looks up live group ids) but the app prunes on
+    /// group removal anyway.
+    #[serde(default)]
+    pub alert_group_overrides: HashMap<GroupId, AlertThresholds>,
     #[serde(default)]
     pub alert_sound_settings: AlertSoundSettings,
     /// Settings→Network's "Listen on" interface picker

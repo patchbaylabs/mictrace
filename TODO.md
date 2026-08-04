@@ -4736,6 +4736,33 @@ running `make dev` against real hardware.
       a wait the UI thread ending a session must never inherit. Regression
       test polls a `MockDemo` source through `spawn_standalone` to a published
       `LatestTelemetry` tick with no server anywhere.)_
+- [x] (2026-08-03) **X.61** Settings→Alerts grows the three missing threshold
+      sliders (peak/battery/RF) and spec/05 §5.9's per-group override matrix.
+
+      _(`peak_dbfs`/`battery_min`/`rf_min_dbm` were stuck at
+      `AlertThresholds::default()` forever — the Peak group was sound-only and
+      the battery/RF alert levels M5.5 wired couldn't be tuned at all. All six
+      thresholds now have sliders, each with a plain-language line on what
+      firing means. Battery/RF get no sound row on purpose: `AlertSoundSettings`
+      carries only the three original kinds and the chime table hardcodes them
+      Off — they move at telemetry pace, not audio-emergency pace.
+
+      Group overrides: a new shared `alert_group_overrides` map (desktop-side,
+      `HashMap<GroupId, AlertThresholds>`) renders as one row per group with an
+      Override checkbox — enabling seeds from the *current* globals, disabling
+      falls the group back to global — and syncs into the live engine each
+      `evaluate_alerts` alongside the global struct. Only the group map syncs:
+      `channel_overrides` stays engine-owned (alert-row threshold suggestions +
+      snapshot recall write there) and must not be clobbered. Resolution stays
+      core's `thresholds_for` (channel > group > global). Persisted in the show
+      file (`serde_json` stringifies the integer keys — round-trip asserted
+      through actual JSON), pruned on `RemoveGroup` so a recycled group id
+      can't inherit a dead group's thresholds.
+
+      Also: the launch reopen never restored `output_patch` — the fourth leg
+      X.59 missed (it fixed save/Open/New; a saved monitor routing still
+      reverted to stereo-front on every app relaunch). The reopen now restores
+      it field-for-field like `apply_show_file`.)_
 
 ### Embedded chat: sidestage (no spec section yet — X.39)
 
