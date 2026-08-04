@@ -1588,7 +1588,8 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       have force-reconnected every client on any telemetry edit).
       Follow-up flagged: desktop has no autosave-dirty subsystem for ANY
       dispatch handler (manual Save captures everything; spec 04 §4.6's 2 s
-      debounced autosave remains unimplemented app-wide, predating M5.4).)_
+      debounced autosave remained unimplemented app-wide, predating M5.4 —
+      closed by X.59's snapshot-compare autosave).)_
 - [x] (2026-07-24) **M5.5** Battery/LowRf alerts with thresholds (04 §4.3)
       _(Evaluated in `core::alerts::AlertEngine` via the same Schmitt-trigger
       + clear-dwell machinery Peak/Fd/Silence use — no parallel path; fed
@@ -4013,8 +4014,9 @@ running `make dev` against real hardware.
       editor. It edits a draft buffer rather than writing through, so
       half-typed names never broadcast and a picked headshot is copied into
       the project dir only on Save — a Revert can't orphan a file. Save also
-      persists the show when one is open, since this build still has no
-      autosave (see `finalize_mic_fingerprints`' note on that gap).
+      persists the show when one is open — originally because this build had
+      no autosave; kept after X.59 so a click on "Save" means saved *now*,
+      not saved-after-the-debounce.
 
      Follow-up in the same task (operator feedback on the first build): the
       card header now leads with the actor's **name** instead of the channel
@@ -4485,9 +4487,11 @@ running `make dev` against real hardware.
       output step's codec/stream-buffer/monitor-level/solo-routing pickers (none
       configurable — `mictrace-server/src/client_output.rs` is a fixed pipeline,
       narrowed to an output-device picker only), CSV cast import, and autosave
-      controls (`mictrace_core::project::Autosave` isn't wired into this desktop
-      build). The mock's fake data (interface list, receiver pool, shows list,
-      hosts) is all real enumeration.
+      controls (`mictrace_core::project::Autosave` wasn't wired into this desktop
+      build at the time; X.59 wired it always-on with the spec's fixed 2 s
+      debounce, so there are still no knobs for the wizard to show). The mock's
+      fake data (interface list, receiver pool, shows list, hosts) is all real
+      enumeration.
 
       Renders in the **main** viewport (`app.rs::render_root`'s early-return seam,
       right after `let ctx = …`), not a deferred OS viewport like Settings/Patch
@@ -4680,6 +4684,36 @@ running `make dev` against real hardware.
       left out: feeding a remembered position back through `ViewportBuilder::
       with_position` risks re-commanding the window mid-drag and re-pinning it,
       which is the bug this task just removed, so it wants its own careful pass.
+- [x] (2026-08-03) **X.59** Two show-file data-loss fixes: the output patch
+      survives Save/Open/New, and autosave (spec/01 §Persistence's "on change,
+      debounced 2 s") is finally wired into the desktop.
+
+      _(Output patch: `build_show_file` wrote `OutputPatch::stereo_front()`
+      instead of the live `self.output_patch` — every save silently discarded
+      the operator's monitor routing — and `apply_show_file`/`new_show` never
+      touched the field either, so Open couldn't have restored it anyway. Now
+      all three legs handle it, and Open/New push the loaded/default routing
+      into a running session's callback via the same `capture.routing().apply`
+      the Patch Editor's own output edits use.
+
+      Autosave: `mictrace_core::project::Autosave` existed (M1.6) but nothing
+      desktop-side ever instantiated it — the gap flagged in M5.4's follow-up
+      note. Rather than sprinkling mark-dirty calls through every dispatch
+      handler and viewport edit path, `MictraceApp::poll_autosave_at` (per
+      frame, internally throttled to 1 s) rebuilds the `ShowFile` snapshot and
+      compares it against the last-saved baseline — one place to be right, and
+      a reverted edit correctly reads as "nothing to save" (`Autosave` gained
+      `is_pending`/`clear` for that disarm). On debounce expiry the snapshot is
+      written to `current_show_path` silently; while pending, the caller keeps
+      `request_repaint_after` frames coming so the save fires even with egui
+      otherwise asleep between input events. Deliberately skipped: no-path
+      sessions (autosave never pops a Save dialog; the wizard forces a first
+      save before audio starts), client mode (the grid mirrors the *server's*
+      show — autosaving it would overwrite a locally-opened file with someone
+      else's state), and `finalize_mic_fingerprints` (debounced background
+      finalizes would shred fingerprint accumulation into per-2 s confetti;
+      explicit Save remains the spec/04 §4.7 trigger). Manual saves move the
+      baseline and disarm any pending debounce.)_
 
 ### Embedded chat: sidestage (no spec section yet — X.39)
 

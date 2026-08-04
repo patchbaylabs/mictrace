@@ -118,6 +118,12 @@ const DIAGNOSTICS_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
 /// frame", the right choice (unlike the snapshot publish itself, which
 /// *does* run every frame).
 const HASH_BROADCAST_INTERVAL: Duration = Duration::from_secs(5);
+/// How often `poll_autosave_at` rebuilds the `ShowFile` snapshot for its
+/// dirty compare. Coarser than the 2 s debounce itself would tolerate is
+/// pointless (a change could wait a whole extra interval before even
+/// arming the debounce); finer just burns clones — 1 s keeps worst-case
+/// change-to-disk latency at ~3 s for work that only has to beat a crash.
+const AUTOSAVE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Which side of the identical command path (spec/04 §4.6, TODO M4.5)
 /// originated a `Command` passed to [`MictraceApp::dispatch_command`] — the
@@ -2300,6 +2306,20 @@ pub struct MictraceApp {
     /// this path instead of prompting again.
     current_show_path: Option<PathBuf>,
     show_file_error: Option<String>,
+    /// Autosave (spec/01 §Persistence: "autosaves the project on change
+    /// (debounced 2 s)"): the core debounce tracker plus the last-saved
+    /// `ShowFile` it compares against. Dirty detection is a whole-snapshot
+    /// compare in `poll_autosave_at` rather than mark-dirty calls sprinkled
+    /// through every dispatch/viewport edit path — one place to be right,
+    /// and a reverted edit correctly reads as "nothing to save". `None`
+    /// baseline means "seed from current state on the next poll" (fresh
+    /// load, path change) — never "everything is dirty".
+    autosave: mictrace_core::project::Autosave,
+    autosave_baseline: Option<ShowFile>,
+    /// Throttles the snapshot compare to `AUTOSAVE_CHECK_INTERVAL` — a
+    /// full `build_show_file` clone every frame would be wasted work,
+    /// same internal-throttle shape as `refresh_occupancy_stats`.
+    autosave_last_check: Instant,
     /// macOS-native menu bar — App/File/Show/Window (see `native_menu.rs`)
     /// — other platforms use the in-window egui menu instead (`ui()`'s menu
     /// bar code). `None` in unit test builds: `muda` can only create menu
@@ -3357,6 +3377,9 @@ impl MictraceApp {
             telemetry_now: Vec::new(),
             current_show_path,
             show_file_error,
+            autosave: mictrace_core::project::Autosave::new(),
+            autosave_baseline: None,
+            autosave_last_check: Instant::now(),
             #[cfg(target_os = "macos")]
             native_menu: install_native_menu(),
             selection: ListenSelection::None,
@@ -3793,8 +3816,9 @@ impl MictraceApp {
             // library (and copies headshots — possible now that the write
             // above set `current_show_path`) but never writes the show
             // file itself, so without the second write the file saved a
-            // moment ago would be missing the entire cast until some later
-            // manual Save — and autosave isn't wired up to paper over that.
+            // moment ago would be missing the entire cast until autosave's
+            // debounce caught up — a window where a crash loses the cast
+            // the operator just watched get "saved".
             self.save_actor_library();
             self.write_show_to(&path);
             if let Some(err) = self.show_file_error.clone() {
@@ -4883,7 +4907,11 @@ impl MictraceApp {
     fn build_show_file(&self) -> ShowFile {
         ShowFile {
             project: Project {
-                output_patch: OutputPatch::stereo_front(),
+                output_patch: self
+                    .output_patch
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone(),
                 ltc: *self.ltc_config.lock().unwrap_or_else(|p| p.into_inner()),
                 patch: self.patch.lock().unwrap_or_else(|p| p.into_inner()).clone(),
                 channels: self
@@ -4961,6 +4989,17 @@ impl MictraceApp {
     /// documents).
     fn apply_show_file(&mut self, show: ShowFile) {
         *self.patch.lock().unwrap_or_else(|p| p.into_inner()) = show.project.patch;
+        {
+            let mut output_patch = self.output_patch.lock().unwrap_or_else(|p| p.into_inner());
+            *output_patch = show.project.output_patch;
+            // A running session's callback must route per the just-loaded
+            // show, not the previous one's — same live-resync rationale as
+            // the LTC/telemetry pushes below, same `apply` the Patch
+            // Editor's own output edits use.
+            if let Some(audio) = self.audio.as_ref() {
+                audio.capture.routing().apply(&output_patch);
+            }
+        }
         *self.ltc_config.lock().unwrap_or_else(|p| p.into_inner()) = show.project.ltc;
         // A running session's decoder must follow the just-loaded show's
         // designation, not the previous one's — same live-resync rationale
@@ -5040,6 +5079,11 @@ impl MictraceApp {
         // A Timeline window from the old session must not restore its
         // parked selection into the new one (spec/05 §5.3).
         self.timeline_prior_selection = None;
+        // The autosave baseline belonged to the *previous* show; `None`
+        // makes the next `poll_autosave_at` seed from the state just
+        // applied instead of seeing every field as an unsaved edit.
+        self.autosave_baseline = None;
+        self.autosave.clear();
     }
 
     /// File menu "New": discards the current show in memory (back to a
@@ -5052,6 +5096,15 @@ impl MictraceApp {
         let (channels, patch) = default_channels_and_patch(&self.devices);
         *self.channels.lock().unwrap_or_else(|p| p.into_inner()) = channels;
         *self.patch.lock().unwrap_or_else(|p| p.into_inner()) = patch;
+        {
+            let mut output_patch = self.output_patch.lock().unwrap_or_else(|p| p.into_inner());
+            *output_patch = OutputPatch::stereo_front();
+            // Same live-resync as `apply_show_file`'s: back to the default
+            // monitor routing, reaching a running callback immediately.
+            if let Some(audio) = self.audio.as_ref() {
+                audio.capture.routing().apply(&output_patch);
+            }
+        }
         *self.ltc_config.lock().unwrap_or_else(|p| p.into_inner()) = LtcConfig::default();
         if let Some(session) = self.audio.as_ref() {
             session.ltc_control.set(None, None);
@@ -5108,6 +5161,12 @@ impl MictraceApp {
         self.timeline_prior_selection = None;
         self.current_show_path = None;
         self.show_file_error = None;
+        // Same baseline reset as `apply_show_file` — with no
+        // `current_show_path` autosave is disarmed anyway, but a stale
+        // baseline must not survive into whatever show is saved/opened
+        // next.
+        self.autosave_baseline = None;
+        self.autosave.clear();
     }
 
     /// File menu "Save": reuses `current_show_path` once set, otherwise
@@ -5159,15 +5218,93 @@ impl MictraceApp {
                 show_file::remember_recent_show_path(path);
                 self.current_show_path = Some(path.to_path_buf());
                 self.show_file_error = None;
+                // A manual save just persisted everything: the autosave
+                // baseline moves here, and any debounce still pending is
+                // moot.
+                self.autosave_baseline = Some(show);
+                self.autosave.clear();
             }
             Err(e) => self.show_file_error = Some(format!("Failed to save show: {e}")),
         }
     }
 
+    /// Autosave (spec/01 §Persistence: "autosaves the project on change
+    /// (debounced 2 s)"). Called every frame from `ui()`; internally
+    /// throttled to [`AUTOSAVE_CHECK_INTERVAL`], at which point it rebuilds
+    /// the `ShowFile` snapshot and compares against `autosave_baseline` —
+    /// any difference arms the core debounce, and once that elapses the
+    /// snapshot is written to `current_show_path` silently. Returns whether
+    /// a change is still waiting out the debounce, so the caller can keep
+    /// requesting frames — egui sleeps between input events, and a save
+    /// must fire even with the operator's hands off the controls.
+    ///
+    /// Takes `now` explicitly so tests drive the debounce without sleeping,
+    /// same rationale as `Autosave::should_save_at` itself.
+    ///
+    /// Deliberately *not* `write_show_to`: that path runs
+    /// `finalize_mic_fingerprints` first, and finalizing every couple of
+    /// seconds would shred a show's fingerprint accumulation into confetti
+    /// (its own doc comment warns about fragmentation from mere repeated
+    /// manual saves). Fingerprints keep accumulating in memory and finalize
+    /// on the next explicit Save — autosave's job is only that an operator
+    /// edit survives a crash.
+    ///
+    /// No-ops without a `current_show_path` (autosave must never pop a
+    /// Save dialog; the wizard forces a first save before audio starts) and
+    /// in client mode — a client's grid mirrors the *server's* show over
+    /// the wire, and autosaving that into a locally-opened file would
+    /// overwrite the local show with someone else's state.
+    fn poll_autosave_at(&mut self, now: Instant) -> bool {
+        if self.client_mode_active() {
+            return false;
+        }
+        let Some(path) = self.current_show_path.clone() else {
+            return false;
+        };
+        if now.duration_since(self.autosave_last_check) >= AUTOSAVE_CHECK_INTERVAL {
+            self.autosave_last_check = now;
+            let snapshot = self.build_show_file();
+            match self.autosave_baseline.as_ref() {
+                // First poll since a load/path change: seed from current
+                // state. Nothing is dirty yet by definition.
+                None => self.autosave_baseline = Some(snapshot),
+                Some(baseline) if *baseline != snapshot => {
+                    self.autosave.mark_dirty_at(now);
+                    if self.autosave.should_save_at(now) {
+                        match snapshot.save(&path) {
+                            Ok(()) => {
+                                self.autosave_baseline = Some(snapshot);
+                                self.show_file_error = None;
+                            }
+                            Err(e) => {
+                                tracing::warn!(error = %e, path = %path.display(), "autosave failed");
+                                self.show_file_error = Some(format!("Autosave failed: {e}"));
+                                // Re-arm so the retry cadence (and the
+                                // caller's keep-awake frames) continue
+                                // until a save lands or the operator
+                                // intervenes.
+                                self.autosave.mark_dirty_at(now);
+                            }
+                        }
+                    }
+                }
+                // Snapshot matches the baseline again — either nothing
+                // changed, or an edit was reverted inside the debounce
+                // window. Either way there's nothing worth writing, and a
+                // stale pending flag must not keep the event loop awake
+                // forever.
+                Some(_) => self.autosave.clear(),
+            }
+        }
+        self.autosave.is_pending()
+    }
+
     /// spec/04 §4.7: "Drift detection ... runs on the server at show end /
-    /// project save". This desktop build has no autosave wired up yet
-    /// (TODO M5.4's own note on the app-wide gap) and no separate "show
-    /// ended" signal either, so — in this v1 wiring — every explicit
+    /// project save". "Project save" here means the *explicit* kind only:
+    /// autosave (`poll_autosave_at`) deliberately never calls this —
+    /// finalizing on every debounced background write would shred a show
+    /// into confetti-sized `ShowFingerprint` entries. With no separate
+    /// "show ended" signal either, in this v1 wiring every explicit
     /// Save/Save As is treated as that trigger: a technician saving several
     /// times during one long show fragments it into several smaller
     /// `ShowFingerprint` entries rather than one. That's a known
@@ -8215,13 +8352,12 @@ impl MictraceApp {
 
         self.rebuild_actor_library_draft();
 
-        // This desktop build has no autosave (`finalize_mic_fingerprints`'s
-        // own note on that app-wide gap), so committing to in-memory project
-        // state alone would leave "Save" meaning something weaker than it
-        // says — the cast would be gone on the next launch. With a show file
-        // open, persist it here; without one, the edits are live and File→
-        // Save As will write them, which is the same deal every other
-        // project edit in the app already has.
+        // Autosave would persist this commit within a few seconds, but the
+        // operator just clicked something called "Save" — write immediately
+        // so the click means what it says rather than "durable soonish".
+        // With a show file open, persist it here; without one, the edits
+        // are live and File→Save As will write them, which is the same
+        // deal every other project edit in the app already has.
         if let Some(path) = self.current_show_path.clone() {
             self.write_show_to(&path);
         }
@@ -13154,6 +13290,14 @@ impl MictraceApp {
         // on its own cadence, the state-hash desync check (spec/03, TODO
         // M4.5).
         self.publish_network_state();
+        // Autosave (spec/01 §Persistence): internally throttled like
+        // `refresh_occupancy_stats` above. While a change is waiting out
+        // the 2 s debounce, keep frames coming — with no session running
+        // egui otherwise sleeps after the last input event, and the save
+        // would sit unfired until the operator next touched something.
+        if self.poll_autosave_at(Instant::now()) {
+            ui.ctx().request_repaint_after(AUTOSAVE_CHECK_INTERVAL / 2);
+        }
 
         // TODO M4.8: client mode ("driven by whether an active
         // `ClientSession` exists," `client_mode_active`'s doc comment)
@@ -15751,6 +15895,118 @@ mod tests {
             app.telemetry_history.is_empty(),
             "File > Open must not let the previously-loaded show's RF history bleed into the \
              newly-opened one"
+        );
+    }
+
+    // --- show-file durability: output patch + autosave ---------------------
+
+    fn custom_output_patch() -> OutputPatch {
+        use mictrace_core::patch::MonitorBus;
+        let mut patch = OutputPatch::new();
+        patch.set(6, MonitorBus::Left);
+        patch.set(7, MonitorBus::Right);
+        patch
+    }
+
+    #[test]
+    fn show_file_round_trips_the_output_patch() {
+        let app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        *app.output_patch.lock().unwrap() = custom_output_patch();
+        let show = app.build_show_file();
+        assert_eq!(
+            show.project.output_patch,
+            custom_output_patch(),
+            "Save must write the operator's actual monitor routing, not the stereo-front default"
+        );
+
+        let mut other = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        other.apply_show_file(show);
+        assert_eq!(
+            *other.output_patch.lock().unwrap(),
+            custom_output_patch(),
+            "File > Open must restore the saved monitor routing"
+        );
+
+        other.new_show();
+        assert_eq!(
+            *other.output_patch.lock().unwrap(),
+            OutputPatch::stereo_front(),
+            "File > New must drop back to the default monitor routing"
+        );
+    }
+
+    fn autosave_temp_show_path(name: &str) -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "mictrace-autosave-test-{}-{}-{name}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir.join("show.mictrace")
+    }
+
+    #[test]
+    fn autosave_writes_the_show_after_the_debounce_without_a_manual_save() {
+        let path = autosave_temp_show_path("debounce");
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        app.current_show_path = Some(path.clone());
+
+        // The constructor stamps `autosave_last_check` at real "now", so the
+        // first past-the-throttle poll is one interval later.
+        let t0 = Instant::now() + AUTOSAVE_CHECK_INTERVAL;
+        assert!(
+            !app.poll_autosave_at(t0),
+            "first poll only seeds the baseline"
+        );
+        assert!(
+            !path.exists(),
+            "seeding the baseline must not write anything"
+        );
+
+        app.channels.lock().unwrap()[0].name = "Lead Vox".to_string();
+        let t1 = t0 + AUTOSAVE_CHECK_INTERVAL;
+        assert!(app.poll_autosave_at(t1), "a change arms the debounce");
+        assert!(
+            !path.exists(),
+            "nothing is written before the debounce elapses"
+        );
+
+        let t2 = t1 + Duration::from_secs(3);
+        assert!(
+            !app.poll_autosave_at(t2),
+            "once the debounce elapses the save fires and the pending flag clears"
+        );
+        let saved = ShowFile::load(&path).expect("the autosaved show loads back");
+        assert_eq!(
+            saved.project.channels[0].name, "Lead Vox",
+            "the autosaved file carries the unsaved edit"
+        );
+    }
+
+    #[test]
+    fn autosave_ignores_an_edit_reverted_inside_the_debounce_window() {
+        let path = autosave_temp_show_path("reverted");
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        app.current_show_path = Some(path.clone());
+
+        let t0 = Instant::now() + AUTOSAVE_CHECK_INTERVAL;
+        assert!(!app.poll_autosave_at(t0));
+        let original = app.channels.lock().unwrap()[0].name.clone();
+
+        app.channels.lock().unwrap()[0].name = "Oops".to_string();
+        let t1 = t0 + AUTOSAVE_CHECK_INTERVAL;
+        assert!(app.poll_autosave_at(t1), "the edit arms the debounce");
+
+        app.channels.lock().unwrap()[0].name = original;
+        let t2 = t1 + AUTOSAVE_CHECK_INTERVAL;
+        assert!(
+            !app.poll_autosave_at(t2),
+            "a reverted edit disarms the debounce instead of keeping the event loop awake"
+        );
+        assert!(
+            !path.exists(),
+            "nothing to save means nothing written — no churned .bak either"
         );
     }
 
