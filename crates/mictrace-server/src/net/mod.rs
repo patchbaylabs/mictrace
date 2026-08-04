@@ -509,6 +509,7 @@ impl NetworkServer {
         meters: crate::engine_thread::LatestMeters,
         timeline: crate::engine_thread::LatestTimeline,
         waveforms: crate::engine_thread::LatestWaveforms,
+        ltc: crate::engine_thread::LatestLtc,
     ) {
         // Unblocks `history_sources.build_backfill()` for every connection
         // from this point on (`HistorySources`'s own doc comment) — the
@@ -523,6 +524,7 @@ impl NetworkServer {
             meters,
             timeline,
             waveforms,
+            ltc,
             self.clock.clone(),
         ));
     }

@@ -11,6 +11,7 @@ keyboard.
 ## 5.1 Window map
 
 ```
+Setup Wizard           (full-window takeover shown before Main Window on first run; §5.13)
 Main Window
  ├─ Channel Grid (primary view)
  ├─ Sidebar: Alerts (badge count)
@@ -24,6 +25,8 @@ Actor Library          (the show's cast — add/edit actors, assign them to chan
 Settings               (device, patch editor, network, alerts, telemetry sources)
 Diagnostics            (xruns, tick load, client list, log ring, mDNS announce status)
 Connect                (mDNS browse + manual host:port, client-mode connect — 03 §3.1, M4.4)
+Contribute             (consent-gated *.mtfixture export — 08 §8.6; opened from an alert
+                        row or a mark row in the alerts panel)
 ```
 
 Reached from the menu bar's **Show** menu (Patch Editor, Actors, Groups, then Notebook
@@ -39,6 +42,21 @@ transport controls next to it, unlike the other six. macOS additionally carries
 **Settings… (⌘,)** in the app menu, the platform-conventional home for it — an *open*,
 not a toggle, unlike the Show/Window items; the cog and the window's close button are
 what close it. Other platforms have no app menu to put it in and get the cog only.
+
+**Contribute** has no menu entry at all — it opens only from a `[Contribute…]` click and
+closes when it's done. It gets its own window rather than being an inline modal in the
+Main Window, which is a deliberate exception to the "small dialogs stay inline" rule
+above: it is a multi-stage consent form whose listen-through drives replay of the exact
+clip, which the technician follows in that channel's Timeline Window — itself a separate
+window. Inline, the consent gate sat *behind* the window being watched, and on a second
+display potentially on another screen entirely. A consent gate that can be missed is
+worse than one that is merely inconvenient, so this dialog goes where the work is.
+
+The Setup Wizard is not reached from a menu on first run — it activates itself, in
+place of the Main Window, the moment there is no last-opened show to reopen (§5.13).
+Afterward it is reachable like the app menu's Settings item: a plain, non-toggling
+**Setup wizard…** entry in the Window menu, which always (re)starts the flow at
+Welcome rather than reopening wherever an earlier run left off.
 
 ## 5.2 Channel Grid
 
@@ -211,6 +229,72 @@ fault-class picker (taxonomy from [08-fault-detection.md](08-fault-detection.md)
 plus "unclassified") and an optional note, creating a `MarkedEvent`
 ([04-data-model.md](04-data-model.md) §4.8).
 
+There is deliberately **no [Contribute…] here**. Contribution is an alerts-panel action
+(§5.8): a fault FD never fired on gets marked here first, and that mark's row in the
+panel's Marks section is where it is contributed from
+([08-fault-detection.md](08-fault-detection.md) §8.6). One extra click buys a single
+place to contribute from, and a local labeled record the tech keeps either way — which
+a contribute-the-raw-selection path never left behind.
+
+### Pausing the ring
+
+⏸ in a Timeline Window **freezes that channel's replay ring**, not just the replay
+cursor. Pausing the cursor alone leaves the ring rolling underneath, so a range being
+annotated silently ages out of the 300 s window while the technician works on it —
+which is precisely the workflow marking a fault for contribution depends on.
+
+The ring itself never stops: it feeds fault detection, alerts, meters and every other
+channel, so halting the writer would starve all of them. Instead the channel's whole
+readable window is copied once into an immutable snapshot, and replay playback,
+drag-select and "Create mark" all read that snapshot until it's released.
+
+Freezing has to cover **both** the coordinates and the picture:
+
+- Every measurement in the window counts backwards from the clip's fixed end instead of
+  the advancing live edge, which is what keeps a dragged range pointing at the same
+  audio a minute later.
+- The lanes' own data is snapshotted at the same instant. The level and FD lanes read
+  decimator history that the engine keeps filling regardless of the transport, and the
+  RF lane positions samples as "elapsed behind now" — so pinning the coordinates alone
+  left all three still scrolling under a paused cursor. The held lane data is painted
+  verbatim, against a pinned clock, until release.
+- The playhead and the REPLAY readout are re-derived against the pinned edge too. Both
+  express the cursor as "how far behind the live edge" it sits, so measured against the
+  advancing edge they drift steadily leftward while frozen even though the cursor sample
+  never moves — which defeats the point, since pinpointing the fault against a held
+  picture is exactly what the playhead is for while paused.
+
+⏸ from LIVE enters replay paused at the live edge ("freeze now", [02-audio-engine.md](02-audio-engine.md) §2.3),
+so the playhead sits at the right edge of the held window and the held audio extends
+left from there. Scrubbing while frozen moves it within the clip and it stays put.
+
+- **Scope**: one channel — the Timeline Window is per-channel, and a second freeze
+  releases the first, so the cost is bounded at one snapshot (28.8 MB at 48 kHz/300 s,
+  [01-architecture.md](01-architecture.md) §memory budget) regardless of how many
+  windows have been opened. Every other channel keeps running live; FD and alerts are
+  untouched.
+- **Release**: ▶, LIVE, or closing the window. LIVE in particular must release — snapping
+  to the live edge with a frozen ring still pinned would play held audio labelled LIVE.
+- **Indicator**: the window shows `⏸ RING PAUSED — Ns held` beside the transport
+  readout, since "the lanes stopped moving" is otherwise the only cue.
+- Not key-bound: `P` stays a pure transport toggle, since freezing pins tens of MB and
+  shouldn't happen from a keystroke aimed at the main transport.
+
+### The focused Timeline is exclusively audible
+
+Focusing a Timeline Window solos its channel; returning to the main window (or any
+other) restores whatever was solo'd before. The Timeline is where a technician goes to
+listen to *one* channel closely — scrub it, hear the fault, snip it out for a fixture —
+and hearing three other soloed channels over the top defeats that. Anything that steals
+the selection while a Timeline is focused (an alert row's "▶ replay", a card click) is
+taken back on the next frame.
+
+Focus is a **sticky** state reported by the Timeline viewport on both edges, plus the
+main window's own focus as the authoritative release signal. A deferred viewport
+repaints independently of the main window, so most main-window frames carry no fresh
+report from it — treating "no report this frame" as "unfocused" makes the grid's solo
+state flicker every frame and destroys the parked selection on the first flip.
+
 **Client mode (TODO M4.14–M4.15)**: the Timeline Window opens and behaves
 identically on a client. Data sources swap, behavior doesn't: lanes render from the
 network history rings (waveform columns + 1 Hz points, sized to
@@ -223,8 +307,9 @@ transport"); the transport strip renders from the client's local `Transport`
 mirror against the estimated server clock. Drag-select Mark sends
 `Command::MarkFault` (mark permission, deny toast on refusal); drag-select Export
 pulls the range via `Command::RequestReplay` and writes the WAV locally. Marked events render as their own
-markers alongside alert markers; both are clickable, jump the cursor, and offer
-[Contribute…] while their audio is still inside the replay window.
+markers alongside alert markers; both are clickable and jump the cursor. Neither offers
+[Contribute…] — that lives on the alerts panel's alert and mark rows (§5.8), which is
+also server-mode only.
 
 ## 5.4 Instant Replay transport
 
@@ -239,7 +324,10 @@ now) — only the audio you hear is historical, and the strip is prominently amb
 
 - Giant seven-segment-style `HH:MM:SS:FF` + fps/DF badge, lock indicator; freewheel
   shows dimmed digits + "FREE" and the age of last lock.
-- Also rendered mini in the transport strip and on the LTC source channel's card.
+- Also rendered mini in the transport strip. (Rev. 2026-07-30: the original "and
+  on the LTC source channel's card" no longer applies in general — the source is
+  designated at the *device input* level (02 §2.6) and the recommended designation
+  leaves that input unpatched, so there is usually no card to host it.)
 - Font scales to window; black background; optional always-on-top.
 
 ## 5.6 Mic Check mode
@@ -278,6 +366,13 @@ listen-through + rights affirmation to include audio) — see
 [08-fault-detection.md](08-fault-detection.md) §8.6. It only ever writes an
 `*.mtfixture` file to disk.
 
+Below the alert rows, a **Marks** section lists the session's `MarkedEvent`s
+([04-data-model.md](04-data-model.md) §4.8) — channel, fault class, age — each with its
+own **[Contribute…]**. These two rows are the *only* places contribution starts: a fault
+FD never fired on is drag-selected and marked in the Timeline Window (§5.3) and then
+contributed from its row here, so every contributed clip also leaves a local labeled
+record behind. Both are server-mode only (Stream A needs the local replay store).
+
 ## 5.9 Settings
 
 - **Appearance**: card photo style (thumbnail / full-bleed) + global photo opacity,
@@ -307,6 +402,15 @@ listen-through + rights affirmation to include audio) — see
     audio stream: on the interfaces this tool is used with (Dante cards, DVS)
     outputs 1-2 are usually already spoken for, so finding the right pair is
     trial-and-error an operator should be able to do while listening.
+  - *LTC section* (rev. 2026-07-30, below both tabs — designating timecode is
+    something an operator does while patching, same rationale as channel naming
+    living here): a source picker over the capture device's raw inputs ("None"
+    default — a *device input*, not a channel, 02 §2.6 / 04 §4.1), a frame-rate
+    override select (Auto default, 24 / 25 / 29.97 DF / 30), and a live status
+    readout (timecode, detected rate, LOCK/FREE/no-signal) formatted identically
+    to the transport strip's mini readout. Designating an input that's also
+    patched to a channel shows a warning nudge, not an error. Edits apply live
+    to a running session, like the patch itself.
 - **Network**: server name, port, a "Listen on" interface picker (03 §3.1: an "All
   interfaces" toggle, on by default, that when unchecked reveals a checkbox per
   network interface — checking one or more restricts the QUIC server to binding just
@@ -403,3 +507,109 @@ editor: the library is project state a client holds no copy of). Reachable from 
   so it applies to the grid immediately and needs no Save. Like the other appearance
   settings it is per-machine, not wire-synced: a client can label its own grid either
   way, since roles ride the wire on the channel snapshot even though headshots don't.
+
+## 5.13 First-run setup
+
+§5.12 is reserved for the Sidestage crew-chat panel (TODO X.39-X.43, not yet built);
+this section takes the next number rather than contesting that reservation.
+
+**Activation.** The wizard replaces the Main Window (§5.1's window map) the moment
+there is no last-opened show to reopen — concretely, `show_file::last_show_path()`
+returns `None`, which on a fresh install is every launch until the first successful
+Save. It does **not** activate when `--connect=<host[:port]>` (04 §4.6, M4.8) was given
+at launch: the operator already chose client mode on the command line, and the wizard
+would only be in the way of the connection it's about to make on its own. Reopening
+later — the Window menu's **Setup wizard…** — always restarts the flow at Welcome,
+regardless of how far an earlier run got or whether a session is currently live. While
+active, the wizard enforces a minimum window size sized to its widest step (growing the
+window once on open if it is currently smaller), so every step is fully visible without
+horizontal scrolling; the floor is released when the wizard closes, and the Main Window
+keeps its usual freedom to shrink. While
+the wizard covers the window, the Main Window's per-frame UI processing (alert
+evaluation, applying commands arriving from clients) is paused — the session's own
+capture/engine/network threads keep running, and everything UI-applied resumes on the
+first frame after the wizard closes. The one exception is patch and output-routing
+edits made in the wizard's own embedded patch editor, which reach the live callback
+and connected clients immediately, exactly as the Patch Editor window's would.
+
+**Two flows**, chosen on the Mode screen (one Server per show; any number of Clients):
+
+```
+Welcome → (Load) → Mode →
+  Server: Connection → I/O & telemetry → Actor library → Save show → Finish
+  Client: Connection → Output → Finish
+```
+
+A left rail (only during the flow steps — Welcome/Load/Mode show none) numbers each
+step, checks off visited ones, and lets an operator click back to anything already
+visited; a bottom footer carries Back, a step counter, an optional Skip (Actor
+library only — every other step either has nothing worth skipping or is already
+optional in effect, e.g. an unscanned rig just shows no RF the same as skipping
+would), and the one primary Next action, labeled "Continue"/"Open show"/"Finish"/
+"Next →" depending on the step (§5.10's "at most one filled button per view").
+
+**What each step edits** — every one is the same live app state the rest of the UI
+edits, not a separate draft copied in at the end, so an operator can freely rail-click
+backward and the grid (once opened) looks exactly like what was on screen:
+
+- **Load** — recent show files on this machine (most-recently-used, capped, gone
+  files silently skipped), or Browse… for any `.mictrace` file; picking one runs the
+  identical open path File→Open does, then still asks for Mode and Connection, since
+  hardware differs per machine even for the same show.
+- **Connection (Server)** — the "Listen on" interface picker and port (§5.9's Network
+  settings, persisted per-machine); a short informational card about pairing (the real
+  protocol issues a fresh six-digit code per unknown client, confirmed from
+  Settings→Network — there is no static/regenerable code to configure here, unlike an
+  earlier design pass).
+- **I/O & telemetry (Server)** — device pickers and I/O buffer (§5.9's Audio
+  settings, applying immediately the way its own Apply button does), a receiver scan
+  (§5.9's Telemetry Scan sub-panel), and the patch editor (§5.9, both Input and Output
+  tabs).
+- **Actor library (Server)** — the real Actor Library panel (§5.11), sharing its
+  draft with the Show menu's own window. A picked headshot cannot be copied into a
+  project directory yet (no show has been saved), so — unlike opening Actor Library
+  directly — this step never commits the draft; it carries forward uncommitted until
+  the Save step below runs.
+- **Save show (Server)** — file name and destination folder (the same bundle-folder
+  convention as Save As…, 04 §4.6), an informational summary of what rides in the show
+  file, and the actual write: this is also where the Actor library step's still-
+  pending draft (headshots included) finally commits, now that a project directory
+  exists.
+- **Connection (Client)** — mDNS browse plus manual `host:port` entry (§5.1's Connect
+  window logic, reused directly); a row's version-mismatch warning shows before
+  connecting. The wizard stores the chosen target but does not connect yet — pairing
+  code entry, if a client is unrecognized, happens after connecting, in the Connect
+  window itself, same as it always has.
+- **Output (Client)** — an output-device picker only. Client output is a fixed
+  pipeline (codec, buffer, monitor level and solo-bus routing are not operator-
+  configurable), so this step is narrower than the mirrored Server I/O step.
+- **Finish** — a summary (mode; for Server: bind+port, devices, telemetry receiver
+  count or "not scanned", cast count or "skipped", show file name; for Client: server
+  target, output device), each row carrying an **edit** link that jumps back to the
+  screen that owns it. The one launch button is mode-specific: **"Open channel grid"**
+  saves first if somehow still unsaved, then starts audio exactly like the toolbar's
+  Start audio does (no separate "starting…" overlay — the wizard just closes and the
+  Main Window's own async-start feedback takes over); **"Connect & open grid"**
+  resolves and connects via the same path manual Connect-window entry uses, and opens
+  the Connect window so pairing/status stays visible. If a session or connection is
+  already live (the wizard was reopened mid-show), the launch button just closes the
+  wizard rather than restarting anything. **"Run setup again"** discards the flow
+  state and restarts at Welcome, touching nothing already saved or running.
+
+**Per-machine vs. in the show file.** Every field this wizard edits lands exactly
+where the equivalent Settings screen already puts it — nothing new. Device selection,
+I/O buffer, the "Listen on" interface picker, and appearance are per-machine but still
+persisted *in* the show file alongside patch/telemetry map/actor library/alert
+settings ([04-data-model.md](04-data-model.md) §4.6's `ShowFile`), so opening the same
+show on a different machine keeps the project data and simply re-validates the
+machine-specific bits (a missing device falls back to default, an unknown interface
+just shows unchecked) rather than erroring.
+
+**Deliberately out of scope**, all present in the original design mock but not in the
+shipped wizard because the underlying feature doesn't exist yet: Sidestage crew-chat
+hosting/joining (TODO X.39-X.43), an mDNS service-name field and advertise toggle
+(announcing is unconditional today), a CSV cast importer (Actor library step keeps
+only "Add actor"), and autosave controls (`mictrace_core::project::Autosave` is not
+wired into the desktop build). Each lands in this wizard, if ever, as part of the task
+that first builds the underlying feature — this wizard only ever surfaces what
+already exists elsewhere in the app.

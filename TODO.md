@@ -780,7 +780,8 @@ updated to match.)
     replay PCM*, which doesn't line up with the decimator's own absolute 1-second
     point boundaries unless the range happens to start exactly on one; aligning
     the two is a distinct problem this task's own scope ("the 1 Hz timeline series
-    + card FD sparkline") doesn't cover. 4 new unit tests in `decimate.rs`    (score joins the point, defaults to zero, takes the max within a point not the
+    + card FD sparkline") doesn't cover. **Closed by X.56**, which re-detects off
+    the exported buffer rather than aligning to the live series. 4 new unit tests in `decimate.rs`    (score joins the point, defaults to zero, takes the max within a point not the
     last value, resets after a point completes), 6 in`engine_thread.rs`
     (`LatestFd`publish/snapshot/overwrite,`LatestTimeline`snapshot/wraparound/
     unknown-channel, plus a live-thread wiring test — a sustained DC bias
@@ -1741,8 +1742,104 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       `xtask fixture import` un-stubbed with a full export→import→
       `fixture_gate::load_corpus` round-trip test; Stream B bundles print
       maintainer-PR guidance (the WAV corpus layout has no audio-less
-      slot). telemetry.json carries a single current reading, not a 1 Hz
-      series — no sample-time-correlated telemetry history exists yet.)_
+      slot). telemetry.json carried a single current reading at first — see
+      X.53, which replaced it with a real series.)_
+- [x] (2026-07-31) **X.53** `*.mtfixture` contribution, three gaps closed (08 §8.6/§8.9,
+      05 §5.3): telemetry.json becomes a real series; fixtures schema v2; a
+      third [Contribute…] entry point on a Timeline drag-selection
+      _(1. `telemetry.json` was one snapshot pinned at `t_s: 0.0`, useless for
+      the wireless-artifact classes that need it most — now sourced from
+      `telemetry_history`'s per-channel ring (widened to carry battery +
+      carrier) and rebased onto the clip's timebase, so an RF dip lands at the
+      offset it happened. Wall-clock↔sample-clock alignment is approximate and
+      documented on `telemetry_series_for_clip`. 2. Corpus `fixture.json`
+      schema v1→v2: `TelemetrySample` gained `rf_b_dbm`/`quality`/`battery`
+      and `rf_a_dbm` became optional, so `xtask fixture import` stops dropping
+      three axes and stops filtering out the `carrier: false` readings an
+      rf-hits/squelch-mute fusion test is built around. Corpus held zero
+      fixture.json files, so nothing needed migrating. 3. [Contribute…] on the
+      Timeline drag-select toolbar — the path for a fault FD never fired on
+      (a labeled false negative), which the alerts panel's two entry points
+      structurally cannot reach. Bundles now carry `regions`: a mark or
+      selection's clip is widened by 5 s of clean lead-in/lead-out (08 §8.9)
+      with the fault's own span carried through, so import writes real ground
+      truth instead of "the whole clip is the fault". The export dialog grew
+      the §8.1 taxonomy picker, since a bare selection has no class to inherit
+      and an unclassified bundle can't be filed by import.)_
+- [x] (2026-07-31) **X.54** "Pause the ring": ⏸ in a Timeline window freezes that
+      channel's replay ring into a snapshot, and the focused Timeline becomes
+      exclusively audible (05 §5.3)
+      _(⏸ paused the replay *cursor* while the ring kept rolling underneath, so
+      a range being annotated for a fixture silently aged out of the 300 s
+      window mid-edit — the X.53 contribute workflow's missing half. The writer
+      can't stop (FD/alerts/meters/other channels feed off it), so
+      `ReplayReader::freeze` copies the channel's readable window into an
+      immutable `Arc`-shared `FrozenClip`, published to the tick thread via
+      `SharedFrozenClip` (same read-once-per-tick shape as `SharedSelection`,
+      and cheaper — clones a pointer, never sample data). `fill_replay_block`
+      reads the clip for the frozen channel; the RT path gains no allocation,
+      no atomics, no seqlock. UI-side, the frozen clip's fixed end replaces
+      `live_edge` in that window, which pins the lanes and keeps drag-select
+      pointing at the same audio; `selection_still_replayable`/
+      `sample_feature_slice`/mark creation/all three [Contribute…] paths read
+      the clip too. Scoped to one channel (28.8 MB; freezing a second releases
+      the first) — 128 would pin ~3.7 GB. Released by ▶/LIVE/close; LIVE
+      especially, since holding a freeze there would play held audio labelled
+      LIVE. Not key-bound. Separately, focusing a Timeline window solos its
+      channel and parks the prior `ListenSelection`, restoring it on unfocus/
+      close — a stale focused frame for a closed window still restores exactly
+      once. Two bugs found in first use and fixed: (a) the lanes kept
+      scrolling — pinning `live_edge` freezes the *coordinates*, but the
+      level/FD lanes re-read `LatestWaveforms`/`LatestTimeline` every repaint
+      and the RF lane measures against a live `Instant::now()`, so `FrozenLanes`
+      now holds all three plus a pinned clock; (b) the grid's solo state
+      flickered every frame — a deferred viewport repaints independently of
+      the root, so consuming a per-frame focus level with `take()` read most
+      root frames as "unfocused" and oscillated, re-parking the hijacked
+      selection and destroying the real "before" on the first flip. Focus is
+      sticky and reported on both edges now, with the root's own focus as the
+      authoritative release. (c) the playhead/REPLAY readout still slid
+      leftward while frozen — both express the cursor as "how far behind the
+      live edge", so a frozen window re-derives its own `TransportStripVm`
+      against the pinned edge.)_
+- [x] (2026-07-31) **X.55** Alerts-sidebar layout fix + [Contribute…] moves to its own
+      window (05 §5.1)
+      _(The "Marks" section was unreachable whenever any alert existed: the
+      alert-row `ScrollArea` used `auto_shrink([false, false])` with no
+      `max_height`, so it filled the sidebar's whole remaining height and
+      everything after it laid out below the visible area — the same failure
+      the M3.13 Timeline toolbar hit. Now vertically auto-shrinking with a
+      computed cap that reserves room for Marks. The Marks section also
+      renders when empty (with a "drag-select on a Timeline" hint) and mark
+      creation reports success to the status line + `tracing`; previously only
+      the *failure* path said anything, so a created mark and a dropped one
+      were indistinguishable. Separately, `[Contribute…]` moved from an inline
+      `egui::Window` to its own deferred OS viewport: its Timeline entry point
+      (X.53) is in a different OS window, so the inline modal opened behind
+      the window the operator was working in. `md3::dialog` lost its only
+      caller and was removed.)_
+- [x] (2026-07-31) **X.58** Back to two [Contribute…] entry points: the Timeline
+      drag-select toolbar's is removed, contribution is an alerts-panel action
+      (05 §5.3/§5.8, 08 §8.6)
+      _(Reverts X.53's third entry point. Its premise was that a fault FD never
+      fired on had no route to the corpus — true when marks were hard to create
+      in the Timeline and the alerts panel's Marks section was unreachable
+      behind the sidebar layout bug X.55 fixed. Both are fixed, so that route
+      now exists: drag-select → "Mark as fault…" → [Contribute…] on the mark's
+      row. One extra click, and it ends with the local labeled record the
+      selection path never left behind (08 §8.6's "labels are valuable even if
+      never submitted") — a contributed clip and a kept label stop being two
+      separate workflows. Removed: the toolbar button,
+      `ContributeSelectionRequest`/`pending_contribute_selection` and its
+      cross-closure relay, `open_contribute_for_selection`, and
+      `ContributeSubject::Selection` (its two dialog tests re-expressed against
+      `Alert`, which is the remaining path that opens unclassified and is what
+      the taxonomy picker now exists for). The dialog stays its own OS window
+      rather than reverting to an inline modal: its listen-through drives replay
+      of the exact clip, which the tech follows in the per-channel Timeline
+      window, so an inline consent gate still sits behind the window being
+      watched. Spec/05 §5.8 gained the Marks-section paragraph it never had —
+      the panel has carried one since M5.14 and it is now load-bearing.)_
 
 **Gate:** 07 §M5 acceptance (mock/simulator drives RF end-to-end; parallel mic check
 consistent; snapshot round-trip; fusion + drift tests).
@@ -3486,6 +3583,107 @@ these improve in parallel with the milestones and never block a gate.
   revisiting when real fixtures land. Bench: 128-ch tick flat at ~61 µs vs.
   the 1.25 ms ceiling, "no change detected".)_
 
+- [x] (2026-07-31) **X.56** `features.json` carries a real feature series: re-detect FD
+      over the exported clip instead of shipping neutral placeholders (08 §8.6)
+      _(Every `*.mtfixture` written so far carried `fd_score`/`click_rate`/`hf_ratio`/
+      `dc_offset`/`lf_thump`/`click_low`/`rattle` at a flat `0.0` and every FD bool at
+      `false` — only `rms_db`/`peak_db` were real. Confirmed on two contributed
+      cable-strain/loose-housing bundles before the fix: 43 and 35 points, zero
+      non-neutral FD fields between them. That was M3.15's documented cut
+      (`timeline_window.rs` module doc): `feature_samples_from_pcm` samples an
+      arbitrary drag-selected/alert-widened range of raw replay PCM, which doesn't
+      line up with the decimator's absolute 1-second point boundaries.
+
+      Closed by **not** aligning to the live series at all: `fd_aggregates_from_pcm`
+      re-runs the real detector (`ChannelMeter` → `FdChannel` → `FdFusion`, at
+      `DEFAULT_BLOCK_LEN`, the same pipeline `calibrate::detector_for` drives offline)
+      over the exported buffer itself. Alignment-free, and — the better argument —
+      **reproducible by whoever receives the bundle**, which copied-out live state
+      never is. Blocks run continuously across the buffer, each folding into the
+      second its first sample lands in. On the two real bundles the series now tracks
+      the fault exactly: `fd_score` 0→35, `click_rate`/`rattle` 0→17k/s, `lf_thump`
+      0.0003→0.5 across the annotated region, quiet either side.
+
+      Reduction per second is per-feature, not one blanket rule: max for event-shaped
+      features (matching `decimate.rs`'s own `point_fd_max`), largest-magnitude-
+      signed for `dc_offset` (a plain max reports 0.0 for a steady *negative* offset
+      and drops the fault), and a sample-weighted mean for `hf_ratio` — it's a
+      proportion, `MoistureDetector` reduces it the same way, and moisture is
+      `hf_ratio` *falling*, which a max structurally cannot show.
+
+      **Engine artifact found while validating, deliberately not fixed here:**
+      `FdChannel`'s `hf_ratio` is `high_energy / (total_energy + 1e-12)` over a
+      complementary one-pole split, so the first digitally-silent block after a loud
+      one divides still-ringing filter state by ~zero — measured at `3.4e9` one block
+      after a −6 dBFS sine, and it was putting values like `403` into real clips at
+      their noise floor (contract says `0.0..=1.0`). Live FD is unaffected:
+      `FdFusion` runs it through `saturating_ratio`. `MoistureDetector`'s bucket mean
+      is *not* clamped and would be skewed by it — worth its own task. Here the fold
+      clamps per block, since one such block would swamp a second's mean; a
+      regression test drives a full signal→silence edge and asserts the exported
+      series stays in range.
+
+      `mute_stuck` remains `false` throughout, and that is now documented as "not
+      evaluated" rather than "clear": it's defined jointly over audio and a telemetry
+      carrier (02 §2.5), and this offline pass joins no telemetry (`carrier_present:
+      None`, same choice `calibrate::detector_for` makes). Joining the bundle's own
+      `telemetry.json` carrier track needs the approximate wall-clock rebasing
+      `telemetry_series_for_clip` documents — its own task. Detector cold-start is the
+      other stated limit; §8.9's 5 s lead-in absorbs it.
+
+      08 §8.6 gains a `features.json` provenance paragraph mirroring X.53's
+      `telemetry.json` one. 7 new unit tests in `timeline_window.rs` (silence stays
+      quiet; a click burst lands in the second it happened and not its neighbours;
+      signed DC survives the reducer; bright vs. dark `hf_ratio`; the clamp across a
+      signal→silence edge; `mute_stuck` pinned so a future telemetry join has to
+      rewrite it deliberately; empty/zero-rate buffers). `app.rs`'s
+      `sample_feature_slice` test flipped from asserting FD fields are zero to
+      asserting a constant +0.5 buffer reports positive `dc_offset` — i.e. that the
+      detector ran.)_
+
+- [x] (2026-07-31) **X.57** `fd::FdChannel`: bound `hf_ratio` to the `0.0..=1.0` it
+      documents — X.56 found it emitting `3.4e9` (02 §2.5)
+      _(Found while validating X.56's exported feature series. `hf_ratio` is
+      `high_energy / (total_energy + 1e-12)`, and the two energies aren't measured
+      over the same thing: `high_energy` includes the one-pole split filter's state,
+      which must carry across blocks for the filter to mean anything, while
+      `total_energy` is strictly the current block's input. A digitally-silent block
+      after a loud one therefore divides real ringing energy by ~zero — measured
+      `3.4e9` one block after a −6 dBFS sine, and `403` at the noise floor of real
+      contributed clips. (Separately and legitimately, a complementary — not
+      power-complementary — first-order split can read slightly over 1.0 on a fast
+      transition, where 1.0 is the honest answer.)
+
+      **This was reachable in live detection, not just in exports.**
+      `MoistureDetector` averages the raw value into its buckets and then tests
+      `recent_hf_mean <= early_hf_mean * (1 - MOISTURE_HF_RATIO_RELATIVE_DROP)`. One
+      spike in the window's early half makes that comparison trivially true for the
+      window's whole 60 s lifetime, so a silence→signal edge could hand `moisture`
+      its `hf_falling` term for free, leaving a two-of-three joint condition standing
+      on `click_rate` rising and RMS falling — which co-occur in exactly the
+      mute-then-crackle sequence moisture is meant to discriminate.
+
+      Fixed by clamping at the source. Clamping (rather than special-casing
+      near-silent blocks to `0.0`) is deliberate and is what makes this safe to land
+      without recalibrating: `FdFusion` already ran `hf_ratio` through
+      `saturating_ratio`, so **fused scores and alerts are bit-identical before and
+      after** — a regression test fuses `3.4e9` and `1.0` for 50 ticks and asserts
+      equal score/alert throughout. Special-casing to `0.0` would instead have moved
+      the fused contribution on those blocks and with it the operating point in
+      `fd_defaults.rs`. Second engine test drives a loud→silence edge and asserts the
+      range holds across it.
+
+      X.56's desktop-side clamp is removed in the same change rather than left as
+      belt-and-braces: a second enforcement point would mask a regression in the
+      guarantee this task just established, and its export-path test now covers the
+      whole stack. The two already-regenerated bundles are unaffected — a mean of
+      per-block clamped values is the same number either way.
+
+      Bench (AGENTS.md requires it for any engine change): 128-ch tick 45.3 µs vs the
+      1.25 ms ceiling, "No change in performance detected". `cargo xtask calibrate
+      --check` still skips — corpus unsynced — so `fd_defaults.rs` is untouched, as
+      the bit-identical-fusion argument requires.)_
+
 ### Telemetry: receiver discovery and read-only access (04 §4.5.1)
 
 Finding wireless receivers on the show network and talking to them without
@@ -4270,6 +4468,218 @@ running `make dev` against real hardware.
       eight receivers reported `XX`. **Not yet verified: an actual A→B switch** —
       2590 samples at ~6 Hz over 30 s held `AX` with a stationary pack. Needs someone
       walking a transmitter around.)_
+
+- [x] (2026-07-28) **X.48** First-run setup wizard: Welcome → (Load) → Mode, then a
+      Server flow (Connection → I/O & telemetry → Actor library → Save show → Finish)
+      or a Client flow (Connection → Output → Finish), replacing the Main Window
+      whenever there's no last-opened show to reopen (05 §5.13, new section)
+      _(Translated from an approved design mock into egui against what the app
+      actually has today, not what the mock also sketched: dropped the Sidestage
+      crew-chat cards entirely (owned by X.39-X.43, unstarted), the mDNS service-
+      name/advertise toggle (announcing is unconditional, `NetworkServer::spawn`),
+      the static/regeneratable pairing code and "require approval" toggle (the real
+      protocol issues a fresh six-digit code per unknown client, spec/03 §3.1 —
+      replaced with a short informational card pointing at Settings→Network's
+      pending list), the client's pairing-code field (that happens post-connect, in
+      the Connect window), a sample-rate select (device-determined), the client
+      output step's codec/stream-buffer/monitor-level/solo-routing pickers (none
+      configurable — `mictrace-server/src/client_output.rs` is a fixed pipeline,
+      narrowed to an output-device picker only), CSV cast import, and autosave
+      controls (`mictrace_core::project::Autosave` isn't wired into this desktop
+      build). The mock's fake data (interface list, receiver pool, shows list,
+      hosts) is all real enumeration.
+
+      Renders in the **main** viewport (`app.rs::render_root`'s early-return seam,
+      right after `let ctx = …`), not a deferred OS viewport like Settings/Patch
+      Editor/Actor Library — a full-window takeover has nowhere else to be the
+      first frame it shows, and rendering there means every step can lock
+      `MictraceApp`'s existing `Arc<Mutex<..>>` project state and call its existing
+      save/connect/audio-start methods directly instead of needing the
+      queue-and-apply-next-frame machinery a deferred viewport's `'static` closure
+      requires. `setup_wizard.rs` holds the pure flow state (screen/mode enums,
+      next/back/rail/counter/label functions, summary-row construction) unit-tested
+      without an `egui::Context`, plus the wizard-only screens with nothing to
+      embed (Welcome/Load/Mode/Save-fields/Ready); `app.rs` composes the shell
+      around the screens that embed a real panel — `network_settings::
+      show_listen_settings` (made `pub(crate)`) for bind interfaces,
+      `settings::show`/`telemetry_scan::show`/`patch_editor::show` for I/O &
+      telemetry, `actor_library_view::show` sharing the same draft the Show menu's
+      own window uses, `connect_window::MdnsBrowser` (owned directly on the wizard
+      state, polled from ordinary `&mut self` context like the real Connect window
+      does) for client discovery, and `settings::device_label`/`device_option_label`
+      (also made `pub(crate)`) for the client output-only device picker.
+
+      **Actor library step doesn't commit.** A picked headshot can only copy into a
+      project directory once one exists, and this flow visits Actors *before* Save
+      — committing early (like opening Actor Library from the Show menu does) would
+      silently drop the very first headshot anyone picks in this app. The draft
+      carries forward uncommitted; the Save step's write commits it once a
+      directory exists, same "copy on Save only" rule `actor_library_view`'s own
+      doc comment already documents.
+
+      **Activation is not part of `MictraceApp::new`.** Every existing unit test
+      constructs an app via `MictraceApp::new(vec![], LogRing::default(),
+      CliOptions::default())` directly, and `show_file::last_show_path()`'s
+      `cfg(test)` redirection to a per-process temp file means it returns `None` in
+      every test process — a naive check inside `new()` would have put every
+      `render_root` test into the wizard. `activate_first_run_wizard_if_needed`
+      is a separate method, called exactly once from `main.rs` right after
+      construction, so the whole test suite stays wizard-inactive without editing a
+      single existing test. Skipped when `--connect` was given (client mode already
+      chosen on the command line).
+
+      **New: recent-shows list** (`show_file::remember_recent_show_path`/
+      `recent_show_paths`, `~/.mictrace/recent_show_paths`, one path per line,
+      MRU-first, deduped, capped at 8) — the Load screen needs more than the
+      existing single last-show pointer offers (a technician setting up a *second*
+      machine for the same show, or resuming after starting a fresh one by
+      mistake). Called everywhere `remember_last_show_path` already is.
+      `open_show`'s post-pick logic was factored into `load_show_from_path` so the
+      Load screen's recents-row click and Browse… button share it exactly rather
+      than re-deriving `ShowFile::load`/`apply_show_file`/bookkeeping a second time.
+      `apply_pending_channel_resize`/`apply_pending_telemetry_actions` similarly
+      split into a queue-drain half (unchanged) and a direct-apply half the wizard
+      calls without a queue, since it isn't a deferred viewport and has no reason
+      to wait a frame.
+
+      Sidestage (X.39-X.43) and the mDNS service-name/pairing-code UI this wizard
+      omits remain owned by their existing tasks; when either lands, its own PR is
+      the right place to decide whether the wizard should grow a card for it, not
+      this one.)_
+
+- [x] (2026-07-30) **X.49** Wire LTC end-to-end: M3.8's decoder (and M3.14's big
+      window/mini readout) were built but orphaned — nothing designated a source,
+      nothing ran the decoder, `app.rs::ltc_frame` was permanently `None`. Now:
+      project-level `LtcConfig { source_input, fps_override }` (02 §2.6 / 04 §4.1
+      rev. 2026-07-30: designation moved from the spec'd per-channel
+      `ltc_source: bool` to a **raw device input** — timecode isn't a mic, so it
+      never spends one of the ≤128 monitored channel slots and needs no patch
+      entry), edited in a new LTC section below both Patch-editor tabs (05 §5.9
+      rev.) and in the wizard's Server I/O embed for free: source picker,
+      frame-rate override (Auto default; `LtcDecoder::set_fps_override` pins the
+      rate past both the coarse guess and the rollover confirm), and a live
+      status readout formatted identically to the transport strip's.
+
+      Engine side: the tick thread owns one `LtcDecoder` behind a lock-free
+      `LtcControl` (relaxed atomics — no multi-field consistency to protect, and
+      the tick thread must never block on a UI-held lock), publishing through
+      `LatestLtc` (LatestMeters' `Option` sibling, every tick). An **unpatched**
+      designated input (the recommended shape) is drained directly — nothing
+      else consumes that ring — with a 4-blocks-per-tick scratch so pre-
+      designation backlog catches up to live instead of decoding stale audio; a
+      designated input that's *also* patched decodes from that channel's already-
+      drained live block instead (double-draining an SPSC ring from its one
+      consumer side isn't a thing), with a warning nudge in the UI. Fresh
+      decoder on any source change so bit-clock/sync state never bleeds across
+      inputs. End-to-end test: `encode_frames` → ring → `spawn` → locked
+      `LatestLtc` reading.
+
+      Wire: `Event::Ltc` (dead in `mictrace-proto` since M4.1) now broadcasts
+      from the meter-cadence arm of `broadcast::run`, deduped per video frame —
+      it rides the reliable control stream, where a duplicate isn't just wasted
+      bandwidth but queued bytes ahead of real events. Client side lands in
+      `NetworkLtc` (NetworkTelemetry's single-value sibling, reset on every
+      Welcome *and* on disconnect — a frozen timecode still reads as a live
+      clock) and renders through the same toolbar readout + Big LTC window.
+      Deliberately **not** wire-editable (no `ChannelPatch`/`Command` surface):
+      the designation is server-hardware-bound exactly like the device patch,
+      which spec/03 §3.3's excerpt already excludes.
+
+- [x] (2026-07-30) **X.50** Make X.49's LTC section legible in the window it opens
+      in. Three fixes, all of them things the operator hit on the first look:
+
+      **Stacked, not side by side.** Source and Frame rate were one `horizontal`
+      row of two 280 px selects plus a hint — wider than the Patch Editor, so the
+      right-hand one ran off the edge. Now an `egui::Grid` with a label column,
+      the shape `settings.rs`'s device pickers already use; the section's
+      "which device input carries timecode" sentence moves onto its own line for
+      the same reason (egui clipped it rather than wrapping it).
+
+      **The reserve is measured, not guessed.** `patch_editor::show` reserves the
+      LTC strip's height out of the tab body so the fill-all patch grid can't push
+      it off the bottom; that reserve was a hardcoded 118 px, which the stacked
+      layout overran and which no constant could have survived anyway (the strip
+      has two conditional lines, one of which wraps at narrow widths, and all of
+      it scales with the operator's UI zoom). It now reserves *last frame's
+      measured height* and repaints when the two disagree — converges in one
+      frame, since the reserve feeds the tab height and never the strip's own.
+      The Patch Editor window opens at 480x560 (was 420x480) with a 440x500
+      floor; `the_ltc_strip_fits_the_windows_it_opens_at` lays the real screen out
+      at both sizes, with and without the "also patched to a channel" warning,
+      and fails if anything lands past the bottom edge.
+
+      **The select arrow points where the menu goes.** egui 0.35 paints an
+      unconditional down-triangle — it used to flip and the feature was removed as
+      looking odd in edge cases (emilk/egui#5713) — but the LTC selects sit at the
+      bottom of the window, where the menu opens *upwards* essentially always, so
+      the arrow pointed away from its own popup every time. `md3::select` now
+      paints a direction-aware icon, deciding with `RectAlign::find_best_align` on
+      the same inputs `Popup::menu` will use (last frame's button rect, the popup
+      `Area`'s remembered size, zero gap, `BOTTOM_START` + symmetries +
+      `MENU_ALIGNS`) so the arrow can't disagree with where the menu lands. It
+      takes `ui` for that, hence the touched call sites across `settings.rs`/
+      `telemetry_settings.rs`/etc. Landmine worth knowing: `ComboBox` hashes its
+      salt *twice* (`from_id_salt` stores an `IdSalt`, then salts the `Ui` id with
+      it), so deriving the button id the obvious way silently misses every lookup
+      and the arrow never flips — `our_select_id_is_the_one_egui_gives_the_combo
+      _box` clicks a real select open and asks egui whose popup it is.
+
+- [x] (2026-07-30) **X.51** Start the receiver scan on the NIC the receivers are
+      actually on. `telemetry_scan::show` defaulted its interface picker to
+      `interfaces.first()`, i.e. OS enumeration order, which on macOS is Wi-Fi
+      (`en0`) — the one network a wireless rig on a dedicated wired NIC is
+      guaranteed *not* to be reachable from. "Scan network" then correctly
+      reported "no network traffic was received at all" and the whole telemetry
+      feature read as broken. `default_scan_interface` now prefers the interface
+      sharing a /24 with an already-configured receiver (the show file knows
+      where its rig is), falling back to enumeration order only on a genuine
+      first run with nothing configured. /24 rather than the real netmask because
+      `net::interfaces::InterfaceInfo` doesn't carry one and every rig this
+      targets is flat; a wrong guess only picks which entry the picker starts on.
+
+      Verified against the ULX-D lab rig (8 × ULXD4Q on 10.249.2.39-.46 via en7):
+      picker now opens on `en7 — 10.249.2.171` and the scan finds 12 announcing
+      devices, where the old default found none.
+
+      **Not** a code bug, but worth recording next to this one because it presents
+      identically: macOS's Local Network privacy gate. Denied, every local-subnet
+      connect fails `EHOSTUNREACH` while off-subnet traffic is fine — so discovery
+      finds nothing, every receiver poll fails, and telemetry is completely dead
+      with no other symptom. It applies to whichever app *launched* mictrace, so a
+      binary run from a terminal that lacks the permission is gated even though the
+      same binary run from a permitted one works. `telemetry_scan`'s empty-scan
+      message already names it; check there first when telemetry is dark.
+
+- [x] (2026-07-30) **X.52** Let the Big LTC window be moved. It's created
+      `.with_decorations(false)` — spec/05 §5.5's "borderless", so nothing eats
+      into the digits at projector size — which also means the OS gives it no
+      titlebar to drag, and nothing else offered one. The window opened wherever
+      the window manager first put it and stayed there permanently, which is
+      useless for a window whose entire job is being dragged onto the projector
+      display.
+
+      `start_drag_on` now claims two regions as drag handles: the clock face
+      (the window's whole body) and the leftover space in the header strip,
+      i.e. exactly where an operator reaches for the titlebar that isn't there.
+      The header handle is allocated *after* the ✕/Always-on-top controls so it
+      only ever covers what they didn't take and can't contend with them for the
+      pointer. Hovering either gets a grab cursor, since a borderless window has
+      nothing else to advertise that it's draggable.
+
+      `ViewportCommand::StartDrag` hands the drag to the window manager, which
+      owns it until the button is released — no per-frame delta to apply and no
+      way for our idea of the position to drift from the real one. Verified on
+      the real window: 560x220 at (476,216), dragged by the clock face to
+      (805,421) and by the header to (517,277), with ✕ and the always-on-top
+      checkbox still clicking through. The regression test asserts the command
+      rather than a position (there's no in-process movement to observe) and
+      fails against the old `Sense::hover`.
+
+      **Still open:** position isn't remembered across close/reopen the way size
+      is (`WindowSizes`) — reopening lands back at the default spot. Deliberately
+      left out: feeding a remembered position back through `ViewportBuilder::
+      with_position` risks re-commanding the window mid-drag and re-pinning it,
+      which is the bug this task just removed, so it wants its own careful pass.
 
 ### Embedded chat: sidestage (no spec section yet — X.39)
 

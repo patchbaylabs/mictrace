@@ -359,10 +359,13 @@ impl ActorProfileEntry {
 
 /// `Command::EditChannel`'s payload. `mictrace_core::project::ChannelEntry`
 /// only has `{ id, name, actor }` today — the full `Channel` entity
-/// (receiver_link, mic_link, ltc_source, alert_overrides, color; spec/04
-/// §4.1) lands with later M5.x tasks. `name`/`actor` are edit-able over the
-/// wire; every field here is `Option` so new ones can be added without a
-/// breaking change once the entity grows.
+/// (receiver_link, mic_link, alert_overrides, color; spec/04 §4.1) lands
+/// with later M5.x tasks. (`ltc_source` left this list at X.49: spec/04
+/// rev. 2026-07-30 moved LTC designation to the project's device-input
+/// level, server-hardware-bound like the patch, so it is deliberately not
+/// wire-editable.) `name`/`actor` are edit-able over the wire; every field
+/// here is `Option` so new ones can be added without a breaking change once
+/// the entity grows.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct ChannelPatch {

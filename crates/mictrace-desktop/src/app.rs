@@ -19,20 +19,20 @@ use mictrace_core::mic_inventory::{
     RawFingerprint,
 };
 use mictrace_core::patch::{OutputPatch, Patch};
-use mictrace_core::project::{ChannelEntry, Project};
+use mictrace_core::project::{ChannelEntry, LtcConfig, Project};
 use mictrace_core::telemetry_cfg::{BindingTable, TelemetrySourceConfig};
 use mictrace_engine::decimate::{TimelinePoint, WaveformColumn};
 use mictrace_engine::ltc::LtcFrame;
 use mictrace_engine::mixbus::ListenSelection;
-use mictrace_engine::replay::{ReplayHandle, ReplayReader, ReplayWriter};
+use mictrace_engine::replay::{FrozenClip, ReplayHandle, ReplayReader, ReplayWriter};
 use mictrace_engine::ring::SampleRing;
 use mictrace_engine::transport::TransportCommand;
 use mictrace_server::capture::{self, CaptureHost};
 use mictrace_server::device::{self, DeviceInfo, DeviceKind};
 use mictrace_server::engine_thread::{
-    self, DriftStats, EngineClock, EngineThreadHandle, LatestFd, LatestMeters, LatestTimeline,
-    LatestTransport, LatestWaveforms, PendingImpulse, SharedSelection, TickLoad, TransportControl,
-    TransportSnapshot, CARD_WAVEFORM_COLUMNS,
+    self, DriftStats, EngineClock, EngineThreadHandle, LatestFd, LatestLtc, LatestMeters,
+    LatestTimeline, LatestTransport, LatestWaveforms, PendingImpulse, SharedLtcControl,
+    SharedSelection, TickLoad, TransportControl, TransportSnapshot, CARD_WAVEFORM_COLUMNS,
 };
 use mictrace_server::latency::{self, LatencyResult};
 use mictrace_server::net::telemetry_poller::{LatestTelemetry, TelemetryPollerHandle};
@@ -56,6 +56,7 @@ use crate::network_settings::{self, ListenSettings};
 use crate::notebook_panel::{self, NotebookAction, NotebookPanelState};
 use crate::patch_editor;
 use crate::settings::{self, AudioSettings};
+use crate::setup_wizard::{self, WizardMode, WizardScreen};
 use crate::show_file::{self, ShowFile};
 use crate::telemetry_history::{self, TelemetryHistory, TelemetrySample};
 use crate::telemetry_scan;
@@ -180,6 +181,36 @@ fn denial_detail(permission: mictrace_proto::DeniedPermission) -> &'static str {
     }
 }
 
+/// `mictrace_proto::LtcFrame` (client mode's `Event::Ltc` mirror) -> the
+/// engine type every LTC readout in this crate renders from
+/// (`ltc_window::build_ltc_readout`) — the inverse of `mictrace-server`'s
+/// `broadcast::ltc_frame_to_proto`. `None` only for an fps variant this
+/// build doesn't know (`mictrace_proto::Fps` is `#[non_exhaustive]`; a
+/// newer server could grow one) — dropping the reading renders honest "no
+/// signal" dashes rather than guessing a rate.
+fn ltc_frame_from_proto(frame: mictrace_proto::LtcFrame) -> Option<LtcFrame> {
+    let fps = match frame.fps {
+        mictrace_proto::Fps::Fps24 => mictrace_engine::ltc::Fps::Fps24,
+        mictrace_proto::Fps::Fps25 => mictrace_engine::ltc::Fps::Fps25,
+        mictrace_proto::Fps::Fps2997Df => mictrace_engine::ltc::Fps::Fps2997Df,
+        mictrace_proto::Fps::Fps30 => mictrace_engine::ltc::Fps::Fps30,
+        _ => return None,
+    };
+    Some(LtcFrame {
+        hms_f: mictrace_engine::ltc::LtcTimecode {
+            hours: frame.hms_f.hours,
+            minutes: frame.hms_f.minutes,
+            seconds: frame.hms_f.seconds,
+            frames: frame.hms_f.frames,
+        },
+        fps,
+        drop_frame: frame.drop_frame,
+        locked: frame.locked,
+        user_bits: frame.user_bits,
+        age_frames: frame.age_frames,
+    })
+}
+
 struct AudioSession {
     capture: CaptureHost,
     /// The engine tick loop's own `channel_count` (`engine_thread::spawn`'s
@@ -227,6 +258,22 @@ struct AudioSession {
     /// sparkline (spec/05 §5.2) and the Timeline window's FD lane
     /// (spec/05 §5.3) like `waveforms` is for the level lane.
     timeline: LatestTimeline,
+    /// Latest-wins LTC reading from the tick thread's decoder (spec/02
+    /// §2.6) — feeds `self.ltc_frame` (toolbar readout + Big LTC window)
+    /// once per frame, exactly like its `meters`/`fd` siblings.
+    ltc: LatestLtc,
+    /// Live-editable LTC source/override handle into the tick thread —
+    /// written on every Patch-editor LTC edit and on show load, so a
+    /// designation change takes effect mid-session without a restart
+    /// (mirroring `patch`'s own live-edit contract).
+    ltc_control: SharedLtcControl,
+    /// The "paused ring" snapshot a Timeline window is currently holding, if
+    /// any (spec/05 §5.3) — see `engine_thread::SharedFrozenClip`. Written by
+    /// the Timeline's ⏸/▶/LIVE handling here, read by the tick thread on the
+    /// replay path, and read back by the UI so lanes, drag-select and mark
+    /// creation all resolve against the exact audio playback is hearing
+    /// rather than a live ring that has since rolled on.
+    frozen_clip: engine_thread::SharedFrozenClip,
     /// This session's replay rings — RAM-resident and transient (spec/02
     /// §2.3): they free themselves when the session (and any in-flight
     /// export worker's clone) drops, nothing to clean up on stop.
@@ -577,12 +624,63 @@ fn write_replay_export_wav(
 /// left to sample. Used by the Timeline window's mark-as-fault form to
 /// disable "Create mark" and warn instead of silently creating a featureless
 /// mark (M3.13 review major finding).
-fn selection_still_replayable(store: &ReplayStore, channel: u32, range: &Range<u64>) -> bool {
-    let Ok(reader) = store.open_reader(channel) else {
-        return false;
+///
+/// A frozen ring (spec/05 §5.3) answers from the snapshot instead: its range
+/// is the audio that will actually be read, and it deliberately outlives the
+/// live ring's own window — holding a range still while it gets annotated is
+/// the entire point of pausing, so consulting the live ring here would
+/// disable "Create mark" on exactly the selection the freeze was taken to
+/// protect.
+fn selection_still_replayable(
+    store: &ReplayStore,
+    frozen: Option<&FrozenClip>,
+    channel: u32,
+    range: &Range<u64>,
+) -> bool {
+    let valid = match frozen {
+        Some(clip) => clip.range(),
+        None => {
+            let Ok(reader) = store.open_reader(channel) else {
+                return false;
+            };
+            reader.valid_range()
+        }
     };
-    let valid = reader.valid_range();
     range.start.max(valid.start) < range.end.min(valid.end)
+}
+
+/// The UI-side companion to the engine's `FrozenClip` (spec/05 §5.3's "pause
+/// the ring"): the Timeline's lane *data*, captured once at freeze time.
+///
+/// Pinning the window's `live_edge` to the clip's fixed end freezes every
+/// coordinate the lanes are measured in, but not what they plot — the level
+/// and FD lanes re-read `LatestWaveforms`/`LatestTimeline` on every repaint,
+/// and those keep advancing because the engine never stops decimating. So the
+/// lanes kept scrolling under a paused transport. Holding the snapshots here
+/// and painting them verbatim while frozen is what actually stops the picture.
+///
+/// The RF lane needs its clock pinned too, not just its data: it positions
+/// samples as "elapsed behind `Instant::now()`", so leaving `now` live would
+/// walk a frozen history leftward off the lane.
+struct FrozenLanes {
+    channel: u32,
+    columns: Vec<mictrace_engine::decimate::WaveformColumn>,
+    fd_points: Vec<mictrace_engine::decimate::TimelinePoint>,
+    rf_history: Vec<TelemetrySample>,
+    /// Wall clock at freeze time — the RF lane's "now".
+    at: Instant,
+}
+
+/// `session`'s frozen snapshot, but only if it belongs to `channel` (spec/05
+/// §5.3's "pause the ring"). A free function rather than a `MictraceApp`
+/// method so the `[Contribute…]`/mark paths can call it while they already
+/// hold a `&session` borrow.
+fn frozen_clip_of(session: &AudioSession, channel: u32) -> Option<Arc<FrozenClip>> {
+    session
+        .frozen_clip
+        .get()
+        .filter(|(frozen_channel, _)| *frozen_channel == channel)
+        .map(|(_, clip)| clip)
 }
 
 /// Builds a marked event's embedded `FeatureSlice` (spec/04 §4.8) by reading
@@ -605,11 +703,34 @@ fn selection_still_replayable(store: &ReplayStore, channel: u32, range: &Range<u
 /// range often succeeds where the first attempt raced (M3.13 review major
 /// finding — this path previously swallowed both cases into a silently
 /// empty `FeatureSlice`).
+///
+/// A frozen ring (spec/05 §5.3) short-circuits all of that: the snapshot has
+/// no writer to race and a range that never moves, so one clamped read either
+/// succeeds or the range genuinely lies outside the held clip.
 fn sample_feature_slice(
     store: &ReplayStore,
+    frozen: Option<&FrozenClip>,
     channel: u32,
     range: &Range<u64>,
 ) -> Result<FeatureSlice, String> {
+    if let Some(clip) = frozen {
+        let valid = clip.range();
+        let clamped = range.start.max(valid.start)..range.end.min(valid.end);
+        if clamped.start >= clamped.end {
+            return Err("selection lies outside the paused clip".to_string());
+        }
+        let mut buf = vec![0i16; (clamped.end - clamped.start) as usize];
+        let read = clip.read_at(clamped.start, &mut buf);
+        buf.truncate(read);
+        return Ok(FeatureSlice::new(feature_samples_from_pcm(
+            &buf,
+            clamped.start,
+            store
+                .open_reader(channel)
+                .map(|r| r.sample_rate())
+                .unwrap_or_default(),
+        )));
+    }
     let reader = store
         .open_reader(channel)
         .map_err(|err| format!("no replay ring for this channel: {err}"))?;
@@ -799,6 +920,49 @@ fn apply_edit_channel(
 /// resolve the local offset), and the note is a tracing hook until M5.11's
 /// Notebook lands a real destination — revisit the formatting there if
 /// local time matters then.
+/// Current wall-clock time as Unix seconds, `0` if the clock is somehow
+/// before the epoch — same `unwrap_or(0)`-never-panics convention as
+/// [`wall_clock_hms`]. Used wherever a "how long ago" label
+/// (`network_settings::relative_time_label`) needs a "now" to compare
+/// against: the Settings→Network paired-clients list, and the first-run
+/// setup wizard's Load screen (spec/05 §5.13, TODO X.48).
+fn unix_now_s() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// What a frame of the first-run setup wizard (spec/05 §5.13, TODO X.48)
+/// wants `render_setup_wizard` to do with `MictraceApp::setup_wizard` once
+/// rendering finishes — `Continue` (put the possibly-edited state back),
+/// `Close` (leave it `None` — Launch, or "just close" when audio/a client
+/// session is already running), or `Restart` (replace it with a fresh
+/// `SetupWizardState` — "Run setup again").
+enum WizardExit {
+    Continue,
+    Close,
+    Restart,
+}
+
+/// Every screen transition in the wizard goes through this — even the ones
+/// that don't need it (most just do `wiz.screen = target`) — because
+/// navigating *to* the Load screen has a side effect (building the recents
+/// cache, `setup_wizard::build_recent_show_rows`'s own doc comment on why
+/// that must happen once per visit, never per frame) that every call site
+/// would otherwise have to remember to special-case. A free function, not a
+/// method: it needs nothing from `MictraceApp`, and every wizard click
+/// handler already holds a `&mut SetupWizardState` (taken out of `self.
+/// setup_wizard` — see `render_setup_wizard`'s doc comment on why) that
+/// this can just take directly instead of routing through `&mut self`.
+fn wizard_go(wiz: &mut setup_wizard::SetupWizardState, target: WizardScreen) {
+    if target == WizardScreen::Load {
+        wiz.recents = setup_wizard::build_recent_show_rows(unix_now_s());
+        wiz.load_pick = 0;
+    }
+    wiz.screen = target;
+}
+
 fn wall_clock_hms() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -842,6 +1006,7 @@ fn mic_check_status_label(state: &mictrace_core::mic_check::CheckState) -> Strin
 #[allow(clippy::too_many_arguments)]
 fn apply_mark_fault(
     replay: &ReplayStore,
+    frozen: Option<&FrozenClip>,
     marked_events: &mut Vec<MarkedEvent>,
     next_id: &mut u64,
     at: mictrace_core::alerts::SampleTime,
@@ -851,7 +1016,7 @@ fn apply_mark_fault(
     actor: String,
     mic_links: &HashMap<mictrace_proto::ChannelId, MicAssetId>,
 ) -> Result<MarkedEvent, String> {
-    let features = sample_feature_slice(replay, u32::from(channel), &range)?;
+    let features = sample_feature_slice(replay, frozen, u32::from(channel), &range)?;
     let event = MarkedEvent::create(
         *next_id, channel, range, class, features, actor, at, mic_links,
     );
@@ -1794,6 +1959,10 @@ struct WindowSizes {
     /// Notebook window (spec/05 §5.1/§5.7, TODO M5.11) — same move as
     /// `groups`.
     notebook: egui::Vec2,
+    /// `[Contribute…]` export dialog (spec/08 §8.6) — a form, not a
+    /// data view, so it starts narrow and tall enough for the consent
+    /// controls without scrolling.
+    contribute: egui::Vec2,
 }
 
 impl Default for WindowSizes {
@@ -1804,7 +1973,12 @@ impl Default for WindowSizes {
             // §5.3), which a 240 px window cramped badly. Still just a
             // starting point — the operator's own resize wins from then on.
             waveform: egui::vec2(680.0, 420.0),
-            patch_editor: egui::vec2(420.0, 480.0),
+            // Wide enough for the LTC strip's label column plus a full
+            // `md3::select`, tall enough that its two stacked selects and
+            // the status readout fit under a usable patch grid (X.50) —
+            // at the old 420x480 the strip was cut off at the bottom and
+            // the window had to be dragged bigger on every open.
+            patch_editor: egui::vec2(480.0, 560.0),
             // Section rail + one section body at its fixed width, plus the
             // margins between them — i.e. the window's own `min_inner_size`
             // (see the Settings viewport's builder). Opening at exactly the
@@ -1817,6 +1991,7 @@ impl Default for WindowSizes {
             actor_library: egui::vec2(620.0, 560.0),
             groups: egui::vec2(360.0, 520.0),
             notebook: egui::vec2(380.0, 520.0),
+            contribute: egui::vec2(420.0, 560.0),
         }
     }
 }
@@ -1963,6 +2138,12 @@ pub struct MictraceApp {
     /// Shared into the patch-editor viewport like `patch`; pushed to the live
     /// audio callback via `CaptureHost::routing()` whenever it changes.
     output_patch: Arc<Mutex<OutputPatch>>,
+    /// LTC source designation + manual fps override (spec/02 §2.6,
+    /// `mictrace_core::project::LtcConfig`'s own doc comment). Shared into
+    /// the patch-editor viewport like `patch`/`output_patch`; pushed to the
+    /// live tick thread via the session's `SharedLtcControl` whenever it
+    /// changes, persisted in the project like `patch`.
+    ltc_config: Arc<Mutex<LtcConfig>>,
     /// Which patch-editor tab is showing.
     patch_tab: Arc<Mutex<patch_editor::PatchTab>>,
     /// Settings→Audio's "Active input channels" **Apply** click, as a channel
@@ -2274,6 +2455,26 @@ pub struct MictraceApp {
     /// channel Export button, just carrying an explicit range instead of
     /// `export_range()`'s cursor-derived one.
     pending_range_export: Arc<Mutex<Option<RangeExportRequest>>>,
+    /// Which channel's Timeline window holds OS focus this frame, written by
+    /// that deferred viewport's own closure (which can't touch `&mut self`)
+    /// and cleared by `update()` after it reads it — a per-frame level, not
+    /// an edge, so a window that stops reporting focus simply stops setting
+    /// it.
+    timeline_focus: Arc<Mutex<Option<u32>>>,
+    /// The listen selection to restore when the focused Timeline window loses
+    /// focus (spec/05 §5.3): while one is focused, that channel is
+    /// exclusively audible, so whatever the operator had solo'd before is
+    /// parked here and put back on the way out.
+    ///
+    /// `Some` exactly while a Timeline is holding the selection hostage,
+    /// which is also how `update()` recognizes the focus-lost edge. Deliberately
+    /// not persisted — a session that ends with a Timeline focused restores
+    /// nothing, because there is no "before" left to restore to.
+    timeline_prior_selection: Option<ListenSelection>,
+    /// Lane data held still while a ring is frozen — see [`FrozenLanes`].
+    /// Captured by `freeze_ring`, dropped by `thaw_ring`, so its lifetime is
+    /// exactly the engine-side `FrozenClip`'s.
+    frozen_lanes: Option<FrozenLanes>,
     /// `Command`s a deferred-viewport closure (which can't call `&mut self`
     /// methods) queued for dispatch through the identical command path
     /// (spec/04 §4.6, TODO M4.5) — the Timeline window's "Create mark"
@@ -2333,11 +2534,19 @@ pub struct MictraceApp {
     /// needed) and toggled the same way those are.
     show_alerts_panel: bool,
     /// The consent-gated `*.mtfixture` export dialog (spec/08 §8.6, spec/05
-    /// §5.8/§5.3, TODO M5.14), opened by `[Contribute…]` on an alert or
-    /// mark row. Same "rendered inline, plain `&mut self`, no `Arc<Mutex<>>`
-    /// cross-closure relay" shape as `show_alerts_panel` just above — a
-    /// small modal `egui::Window`, not a deferred OS viewport.
-    contribute_dialog: contribute_dialog::ContributeDialogState,
+    /// §5.8), opened by `[Contribute…]` on an alert row or a mark row — the
+    /// alerts panel's two entry points, which are all of them.
+    ///
+    /// Its own deferred OS viewport, so `Arc<Mutex<>>` like every other
+    /// window's state (`window_sizes`' own doc comment covers why: the
+    /// closure can't call `&mut self` methods). It began as an inline modal
+    /// next to the alerts sidebar — see `contribute_dialog::show` for why it
+    /// stays a window even now that both entry points are back in this one.
+    contribute_dialog: Arc<Mutex<contribute_dialog::ContributeDialogState>>,
+    /// Clicks the contribute viewport's closure collected this frame, drained
+    /// by `render_contribute_dialog` — same cross-closure relay as
+    /// `pending_ui_commands`, since the closure can't apply them itself.
+    pending_contribute_actions: Arc<Mutex<Vec<contribute_dialog::ContributeDialogAction>>>,
     /// Per-kind sound preference (spec/05 §5.8), edited from Settings→Alerts
     /// (`settings::show_alerts`). `Arc<Mutex<>>` for the same reason
     /// `audio_settings` is: the Settings deferred viewport's closure can't
@@ -2375,12 +2584,11 @@ pub struct MictraceApp {
     /// `&mut self` methods.
     big_ltc_always_on_top: Arc<AtomicBool>,
     /// Live LTC reading for the Big LTC Window + transport-strip mini
-    /// readout (spec/05 §5.5). Always `None` today — see
-    /// `crate::ltc_window`'s module doc comment for why: nothing in this
-    /// codebase wires `mictrace_engine::ltc::LtcDecoder` (M3.8) to a live
-    /// per-channel source yet. Kept as a real field (rather than a literal
-    /// `None` inlined at each read site) so the one place that eventually
-    /// feeds it a decoded reading only has to change here.
+    /// readout (spec/05 §5.5). Refreshed once per frame from the session's
+    /// `LatestLtc` (server mode); `None` while no session is running, no
+    /// LTC source is designated (spec/02 §2.6's device-input designation,
+    /// Patch editor → LTC section), or nothing has decoded yet — all of
+    /// which the readouts render as the dashed "no signal" state.
     ltc_frame: Option<LtcFrame>,
     /// The server's persisted TLS identity (spec/03 §3.1, TODO M4.2) —
     /// loaded once at startup so its SPKI fingerprint stays stable across
@@ -2532,6 +2740,13 @@ pub struct MictraceApp {
     /// connected session is silent, rather than a generic "no sound."
     /// Cleared on every successful open and whenever the session ends.
     client_output_error: Option<String>,
+    /// First-run setup wizard (spec/05 §5.13, TODO X.48): `Some` while
+    /// active, in which case `render_root` renders it and returns before
+    /// the menu bar/grid/deferred viewports. `None` on every existing test
+    /// path (`MictraceApp::new` never sets this — see
+    /// `activate_first_run_wizard_if_needed`'s doc comment) and whenever
+    /// the wizard's own Launch/"Run setup again" close it.
+    setup_wizard: Option<setup_wizard::SetupWizardState>,
 }
 
 /// Ids are 0-indexed to match `Patch`/`EngineTick`/`MeterFrame`, which all
@@ -2674,6 +2889,121 @@ fn rf_samples_in_window(
     &rf_history[first_visible..]
 }
 
+/// Clean lead-in/lead-out padded around a contributed clip's fault region
+/// (spec/08 §8.9: "recordings need generous clean lead-in/lead-out around
+/// each fault region — the negative context _inside_ a positive file is part
+/// of the test"). Matches §8.10's own 5 s FD-capture pre-roll rather than
+/// inventing a second number for the same idea.
+const CONTRIBUTE_LEAD_SECS: u64 = 5;
+
+/// Widens a fault's own range by [`CONTRIBUTE_LEAD_SECS`] on each side,
+/// clamped to what the replay ring still actually holds — the exported clip
+/// for a mark, as distinct from the fault region *inside* it that
+/// [`regions_within_clip`] annotates.
+///
+/// An alert doesn't go through this: its `replay_range` is already
+/// `at-10s..at+5s` (`open_contribute_for_alert`), which is lead-in/lead-out
+/// by construction.
+fn padded_clip_range(valid: &Range<u64>, range: &Range<u64>, sample_rate: u32) -> Range<u64> {
+    let lead = CONTRIBUTE_LEAD_SECS * u64::from(sample_rate.max(1));
+    let start = range.start.saturating_sub(lead).max(valid.start);
+    let end = range.end.saturating_add(lead).min(valid.end);
+    // A range that no longer intersects the ring at all leaves the caller's
+    // own aged-out handling to fire, rather than being silently inverted.
+    if start >= end {
+        return range.clone();
+    }
+    start..end
+}
+
+/// The `MarkedEvent`s on `channel` that overlap `clip`, rebased to seconds
+/// from the clip's start — spec/08 §8.9's `regions`, which is what makes the
+/// lead-in/lead-out [`padded_clip_range`] adds meaningful: §8.9 wants clean
+/// negative context inside a positive file, and that only reads as negative
+/// if the positive part is bounded.
+///
+/// Every overlapping mark contributes, not just the one that opened the
+/// dialog: a tech who marked three separate crackles inside one stretch has
+/// annotated all three, and dropping the other two would relabel them as
+/// clean context. Clamped to the clip (a mark running past either edge
+/// contributes only its visible part) and sorted, since `fixture.json`'s
+/// regions read as an ordered annotation.
+fn regions_within_clip(
+    marks: &[MarkedEvent],
+    channel: ChannelId,
+    clip: &Range<u64>,
+    sample_rate: u32,
+) -> Vec<mictrace_core::mtfixture::FaultRegion> {
+    let rate = f64::from(sample_rate.max(1));
+    let mut regions: Vec<mictrace_core::mtfixture::FaultRegion> = marks
+        .iter()
+        .filter(|mark| mark.channel == channel)
+        .filter_map(|mark| {
+            let start = mark.range.start.max(clip.start);
+            let end = mark.range.end.min(clip.end);
+            (start < end).then(|| mictrace_core::mtfixture::FaultRegion {
+                start_s: (start - clip.start) as f64 / rate,
+                end_s: (end - clip.start) as f64 / rate,
+            })
+        })
+        .collect();
+    regions.sort_by(|a, b| a.start_s.total_cmp(&b.start_s));
+    regions
+}
+
+/// Rebases a channel's retained RF/telemetry ring onto an exported clip's
+/// own timebase — spec/08 §8.6's `telemetry.json`, "RF A/B, quality,
+/// battery, carrier over the same window". Split out as a free function for
+/// the same reason [`rf_samples_in_window`] is: unit-testable without a
+/// live `AudioSession`.
+///
+/// **The two clocks don't match, and that's the documented cost here.** The
+/// ring is a UI-side accumulation stamped with wall-clock `Instant`s
+/// (`crate::telemetry_history::TelemetrySample::at`'s own doc comment: there
+/// is no server-authoritative telemetry series to replay, so there is no
+/// shared sample clock to place it on), while `range` is in absolute
+/// samples. `live_edge` is the one point the two are known to coincide at,
+/// so each sample's position in the clip is derived by walking back from
+/// there: a reading `elapsed` behind `now` sits `elapsed` behind the live
+/// edge, and the clip starts `(live_edge - range.start) / rate` behind it.
+/// Any drift between the audio device's clock and the host's accumulates
+/// across that gap — at the ring's 500 ms sample cadence and the ≤ 65 s
+/// clips §8.10 caps captures at, it stays far below the cadence itself, so
+/// it cannot move a reading into the wrong second of the fixture. A
+/// fixture whose fusion test needs tighter alignment than that wants
+/// scripted telemetry (spec/08 §8.9: "real or scripted"), not this.
+///
+/// Readings outside the clip are dropped rather than clamped, same hard-cull
+/// reasoning [`rf_samples_in_window`] documents: a bundle claiming a reading
+/// at `t_s: 0` that was actually taken a minute later is worse than a
+/// bundle with no reading there.
+fn telemetry_series_for_clip(
+    rf_history: &[TelemetrySample],
+    now: Instant,
+    live_edge: u64,
+    range: &Range<u64>,
+    sample_rate: u32,
+) -> Vec<mictrace_core::mtfixture::TelemetryEntry> {
+    let rate = f64::from(sample_rate.max(1));
+    let clip_start_behind_now_s = live_edge.saturating_sub(range.start) as f64 / rate;
+    let clip_len_s = range.end.saturating_sub(range.start) as f64 / rate;
+    rf_history
+        .iter()
+        .filter_map(|sample| {
+            let t_s =
+                clip_start_behind_now_s - now.saturating_duration_since(sample.at).as_secs_f64();
+            (t_s >= 0.0 && t_s <= clip_len_s).then_some(mictrace_core::mtfixture::TelemetryEntry {
+                t_s,
+                rf_a_dbm: sample.rf_a_dbm,
+                rf_b_dbm: sample.rf_b_dbm,
+                quality: sample.quality,
+                battery: sample.battery,
+                carrier: sample.carrier,
+            })
+        })
+        .collect()
+}
+
 /// The pure "find this channel's resolved telemetry, if any" half of
 /// [`MictraceApp::evaluate_alerts`]'s per-channel join, split out so it's
 /// unit-testable without a live `AudioSession` (same reasoning as
@@ -2795,14 +3125,18 @@ fn paint_alert_markers(
 /// `rf_history` (a channel with no bound telemetry) paints an empty lane,
 /// never a flatlined fake reading (spec/05 §5.2 "unbound... reads as
 /// silence").
+/// `now` is passed in rather than read here so a frozen ring can pin it
+/// (spec/05 §5.3): this lane positions every sample as "elapsed behind now",
+/// so a live clock would walk a held history leftward off the lane even
+/// though the samples themselves never change.
 fn paint_rf_lane(
     painter: &egui::Painter,
     rect: egui::Rect,
     rf_history: &[TelemetrySample],
     window_secs: u64,
+    now: Instant,
 ) {
     painter.rect_filled(rect, 2.0, theme::TIMELINE_SUBLANE_BG);
-    let now = Instant::now();
     let window = Duration::from_secs(window_secs.max(1));
     let visible = rf_samples_in_window(rf_history, now, window);
     if !visible.is_empty() {
@@ -2854,6 +3188,7 @@ fn paint_rf_lane(
 impl MictraceApp {
     pub fn new(devices: Vec<DeviceInfo>, log_ring: LogRing, options: CliOptions) -> Self {
         let (mut channels, mut patch) = default_channels_and_patch(&devices);
+        let mut ltc_config = LtcConfig::default();
         let mut audio_settings = AudioSettings::default();
         let mut alert_thresholds = AlertThresholds::default();
         let mut alert_sound_settings = AlertSoundSettings::default();
@@ -2877,6 +3212,7 @@ impl MictraceApp {
                 match ShowFile::load(&last_path) {
                     Ok(show) => {
                         patch = show.project.patch;
+                        ltc_config = show.project.ltc;
                         channels = show.project.channels;
                         audio_settings = show.audio_settings;
                         alert_thresholds = show.alert_thresholds;
@@ -2947,6 +3283,7 @@ impl MictraceApp {
 
         Self {
             output_patch: Arc::new(Mutex::new(OutputPatch::stereo_front())),
+            ltc_config: Arc::new(Mutex::new(ltc_config)),
             patch_tab: Arc::new(Mutex::new(patch_editor::PatchTab::default())),
             pending_channel_resize: Arc::new(Mutex::new(None)),
             devices,
@@ -3050,20 +3387,1489 @@ impl MictraceApp {
             pending_channel_export: Arc::new(Mutex::new(None)),
             timeline_drag: Arc::new(Mutex::new(HashMap::new())),
             pending_range_export: Arc::new(Mutex::new(None)),
+            timeline_focus: Arc::new(Mutex::new(None)),
+            timeline_prior_selection: None,
+            frozen_lanes: None,
             pending_server_commands: Arc::new(Mutex::new(Vec::new())),
             pending_client_commands: Arc::new(Mutex::new(Vec::new())),
             pending_client_replay_export: Arc::new(Mutex::new(HashMap::new())),
             pending_patch_broadcast: Arc::new(Mutex::new(false)),
             window_sizes: Arc::new(Mutex::new(WindowSizes::default())),
             show_alerts_panel: false,
-            contribute_dialog: contribute_dialog::ContributeDialogState::default(),
+            contribute_dialog: Arc::new(Mutex::new(
+                contribute_dialog::ContributeDialogState::default(),
+            )),
+            pending_contribute_actions: Arc::new(Mutex::new(Vec::new())),
             alert_sound_settings: Arc::new(Mutex::new(alert_sound_settings)),
             alert_thresholds: Arc::new(Mutex::new(alert_thresholds)),
             alert_ack_all_confirm: false,
             show_big_ltc: false,
             big_ltc_always_on_top: Arc::new(AtomicBool::new(false)),
             ltc_frame: None,
+            setup_wizard: None,
         }
+    }
+
+    /// Activates the first-run setup wizard (spec/05 §5.13, TODO X.48) if
+    /// this looks like a genuinely fresh install: `show_file::
+    /// last_show_path()` returns `None` (no last-opened-show pointer at
+    /// all — a missing/unloadable *file* it points at still counts as "had
+    /// one", same as `new()`'s own reopen-attempt treats it), and the
+    /// operator hasn't already chosen client mode via `--connect` (`cli.rs`'s
+    /// `CliOptions::connect`, stashed in `pending_cli_connect` by `new()` —
+    /// checking that field here instead of re-parsing CLI options keeps this
+    /// method needing nothing `new()` didn't already compute).
+    ///
+    /// **Deliberately not called from `MictraceApp::new` itself.** Every
+    /// existing unit test constructs an app via `MictraceApp::new(vec![],
+    /// LogRing::default(), CliOptions::default())` directly, and
+    /// `show_file::last_show_path()`'s `cfg(test)` redirection to a
+    /// per-process temp file (that method's own doc comment) means it
+    /// returns `None` in literally every test process — so a naive
+    /// activation check inside `new()` would have put every existing
+    /// `render_root` test into the wizard and broken the suite. Splitting
+    /// activation into its own method, called exactly once from `main.rs`
+    /// right after construction, keeps the wizard inert for every test
+    /// without either editing those tests or teaching `show_file` about a
+    /// wizard it has no other reason to know exists.
+    pub fn activate_first_run_wizard_if_needed(&mut self) {
+        if self.pending_cli_connect.is_some() {
+            return;
+        }
+        if show_file::last_show_path().is_some() {
+            return;
+        }
+        self.setup_wizard = Some(setup_wizard::SetupWizardState::new());
+    }
+
+    /// Reopens the setup wizard at Welcome (its menu-bar "Setup wizard…"
+    /// entry, Window section — spec/05 §5.1/§5.13, TODO X.48). Always
+    /// starts fresh, regardless of whether the wizard was ever run before
+    /// or how far an earlier run got.
+    fn open_setup_wizard(&mut self) {
+        self.setup_wizard = Some(setup_wizard::SetupWizardState::new());
+    }
+
+    /// The wizard's whole per-frame UI (spec/05 §5.13, TODO X.48) — shell
+    /// (rail + footer, `setup_wizard`'s pure layout helpers) around
+    /// whichever screen is active.
+    ///
+    /// **The take-then-put-back pattern.** `self.setup_wizard` is `take()`n
+    /// into a local `wiz` for the whole call, rather than matched with
+    /// `if let Some(wiz) = self.setup_wizard.as_mut() { .. }` — the latter
+    /// would hold a mutable borrow of `self.setup_wizard` for the entire
+    /// function, and every screen below needs `&mut self` at the same time
+    /// (to lock `self.channels`/`self.patch`/etc. and call
+    /// `self.start_audio()`/`self.write_show_to()`/etc. — this module's own
+    /// doc comment on why the wizard can do that directly, unlike a
+    /// deferred viewport). Taking the state out first turns `wiz` into an
+    /// ordinary local variable with no borrow relationship to `self` at
+    /// all, so the rest of this function (and everything it calls) can use
+    /// `self` and `wiz` freely, in any order, without the borrow checker
+    /// treating them as aliased. [`WizardExit`] is what tells this function
+    /// what to put back when it's done.
+    fn render_setup_wizard(&mut self, ui: &mut egui::Ui) {
+        let Some(mut wiz) = self.setup_wizard.take() else {
+            return;
+        };
+        let screen = wiz.screen;
+
+        // The wizard's layout is designed down to `setup_wizard::
+        // MIN_INNER_SIZE` and no further (that constant's doc comment), so
+        // for as long as it's active the OS window enforces that floor —
+        // and if the window is currently *smaller* (reopened from the menu
+        // after the operator shrank the grid), grow it once to fit. Once
+        // per wizard, not per frame (`window_sized`'s doc comment); the
+        // constraint itself is released in the `WizardExit::Close` arm
+        // below so the grid keeps its freedom to shrink.
+        if !wiz.window_sized {
+            wiz.window_sized = true;
+            let ctx = ui.ctx();
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(
+                setup_wizard::MIN_INNER_SIZE,
+            ));
+            // Same `viewport().inner_rect` read every window-size-
+            // remembering viewport closure in this file uses; `None`
+            // (headless test contexts) just skips the one-shot grow.
+            let current = ctx.input(|i| i.viewport().inner_rect).map(|r| r.size());
+            if let Some(current) = current {
+                if current.x < setup_wizard::MIN_INNER_SIZE.x
+                    || current.y < setup_wizard::MIN_INNER_SIZE.y
+                {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
+                        current.max(setup_wizard::MIN_INNER_SIZE),
+                    ));
+                }
+            }
+        }
+
+        if setup_wizard::shows_rail(screen) {
+            egui::Panel::left("wizard-rail")
+                .exact_size(246.0)
+                .resizable(false)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(theme::BG_CHROME)
+                        .inner_margin(egui::Margin::symmetric(10, 20)),
+                )
+                .show(ui, |ui| {
+                    self.wizard_paint_rail(ui, &mut wiz);
+                });
+        }
+        if setup_wizard::shows_footer(screen) {
+            egui::Panel::bottom("wizard-footer")
+                .exact_size(64.0)
+                .resizable(false)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(theme::BG_CHROME)
+                        .stroke(egui::Stroke::new(1.0, theme::STROKE_SUBTLE))
+                        .inner_margin(egui::Margin::symmetric(20, 0)),
+                )
+                .show(ui, |ui| {
+                    self.wizard_paint_footer(ui, &mut wiz);
+                });
+        }
+
+        let mut exit = WizardExit::Continue;
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme::BG_APP)
+                    .inner_margin(egui::Margin::symmetric(32, 28)),
+            )
+            .show(ui, |ui| {
+                // The I/O screen alone gets a horizontal scrollbar: its
+                // embedded Settings panels (Audio, Telemetry Scan, the
+                // patch editor) have minimum widths sized for the Settings
+                // window. `setup_wizard::MIN_INNER_SIZE` is chosen so they
+                // fit without it — this is the safety net for the case
+                // where the OS didn't honor the floor (some tiling window
+                // managers ignore min-size hints), not a path a normal
+                // resize can reach. Every other screen fits and stays
+                // vertical-only. The screen is part of the salt so each
+                // screen keeps its own scroll state — one shared offset
+                // would carry the I/O screen's horizontal scroll position
+                // into screens that can't scroll back.
+                let scroll = if screen == WizardScreen::ServerIo {
+                    egui::ScrollArea::both()
+                } else {
+                    egui::ScrollArea::vertical()
+                };
+                scroll
+                    .id_salt(("wizard-content-scroll", screen))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| match screen {
+                        WizardScreen::Welcome => self.wizard_show_welcome(ui, &mut wiz),
+                        WizardScreen::Load => self.wizard_show_load(ui, &mut wiz),
+                        WizardScreen::Mode => self.wizard_show_mode(ui, &mut wiz),
+                        WizardScreen::ServerConnection => {
+                            self.wizard_show_server_connection(ui, &mut wiz)
+                        }
+                        WizardScreen::ServerIo => self.wizard_show_server_io(ui, &mut wiz),
+                        WizardScreen::Actors => self.wizard_show_actors(ui, &mut wiz),
+                        WizardScreen::Save => self.wizard_show_save(ui, &mut wiz),
+                        WizardScreen::ClientConnection => {
+                            self.wizard_show_client_connection(ui, &mut wiz)
+                        }
+                        WizardScreen::ClientOutput => self.wizard_show_client_output(ui, &mut wiz),
+                        WizardScreen::Ready => exit = self.wizard_show_ready(ui, &mut wiz),
+                    });
+            });
+
+        match exit {
+            WizardExit::Continue => self.setup_wizard = Some(wiz),
+            WizardExit::Close => {
+                self.setup_wizard = None;
+                // Release the wizard's minimum-size floor (set in the
+                // `window_sized` block above) — zero means unconstrained,
+                // the same state the window launches in.
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::Vec2::ZERO));
+            }
+            WizardExit::Restart => {
+                // Deliberately keeps the fresh state's `window_sized:
+                // false`: re-asserting the (already-satisfied) floor once
+                // is harmless, and it means Restart and first activation
+                // share one code path.
+                self.setup_wizard = Some(setup_wizard::SetupWizardState::new());
+            }
+        }
+    }
+
+    /// The left rail's numbered/check step dots (spec/05 §5.13) — only
+    /// painted for flow screens (`render_setup_wizard`'s `shows_rail`
+    /// guard). Clicking a visited or current step jumps to it; future
+    /// steps are inert (`setup_wizard::RailStepState`'s doc comment).
+    fn wizard_paint_rail(&mut self, ui: &mut egui::Ui, wiz: &mut setup_wizard::SetupWizardState) {
+        let steps = setup_wizard::rail_steps(wiz.screen, wiz.mode);
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.add_space(10.0);
+            ui.label(
+                egui::RichText::new(match wiz.mode {
+                    Some(WizardMode::Client) => "CLIENT SETUP",
+                    _ => "SERVER SETUP",
+                })
+                .color(theme::TEXT_FAINT)
+                .small(),
+            );
+        });
+        ui.add_space(10.0);
+
+        let mut clicked_target = None;
+        for (i, step) in steps.iter().enumerate() {
+            let is_current = step.state == setup_wizard::RailStepState::Current;
+            let (mark, dot_color) = match step.state {
+                setup_wizard::RailStepState::Done => ("✓".to_string(), theme::OK),
+                setup_wizard::RailStepState::Current => ((i + 1).to_string(), theme::ACCENT),
+                setup_wizard::RailStepState::Future => ((i + 1).to_string(), theme::TEXT_FAINT),
+            };
+            let text_color = if is_current {
+                theme::TEXT
+            } else if step.state == setup_wizard::RailStepState::Done {
+                theme::TEXT_DIM
+            } else {
+                theme::TEXT_FAINT
+            };
+            let clickable = step.state != setup_wizard::RailStepState::Future;
+            let mut clicked = false;
+            ui.horizontal(|ui| {
+                ui.add_space(6.0);
+                ui.colored_label(dot_color, mark);
+                ui.add_enabled_ui(clickable, |ui| {
+                    if ui
+                        .selectable_label(
+                            is_current,
+                            egui::RichText::new(step.label).color(text_color),
+                        )
+                        .clicked()
+                    {
+                        clicked = true;
+                    }
+                });
+            });
+            if clicked {
+                clicked_target = Some(step.screen);
+            }
+        }
+        if let Some(target) = clicked_target {
+            wizard_go(wiz, target);
+        }
+
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+            ui.add_space(14.0);
+            ui.separator();
+            let show_file_label = wiz
+                .loaded_show_name
+                .clone()
+                .unwrap_or_else(|| format!("{}.mictrace (new)", wiz.file_name));
+            ui.label(
+                egui::RichText::new(show_file_label)
+                    .color(theme::TEXT_DIM)
+                    .small(),
+            );
+            ui.label(
+                egui::RichText::new("SHOW FILE")
+                    .color(theme::TEXT_FAINT)
+                    .small(),
+            );
+        });
+    }
+
+    /// The bottom footer bar: "← Back", the step counter, an optional
+    /// "Skip" (Actors step only), and the primary Next button (spec/05
+    /// §5.13). One handler for Skip and Next — the mock's own script wires
+    /// both to `next()`, since Skip is just a lower-emphasis way to trigger
+    /// the identical transition.
+    fn wizard_paint_footer(&mut self, ui: &mut egui::Ui, wiz: &mut setup_wizard::SetupWizardState) {
+        let screen = wiz.screen;
+        let mode = wiz.mode;
+        ui.horizontal(|ui| {
+            let back_enabled = screen != WizardScreen::Welcome;
+            ui.add_enabled_ui(back_enabled, |ui| {
+                if md3::outlined_button(ui, "← Back").clicked() {
+                    self.wizard_handle_back(wiz);
+                }
+            });
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let has_recents = !wiz.recents.is_empty();
+                let disabled = setup_wizard::next_disabled(screen, mode, has_recents);
+                ui.add_enabled_ui(!disabled, |ui| {
+                    if md3::filled_button(ui, setup_wizard::next_label(screen, mode)).clicked() {
+                        self.wizard_handle_next(wiz);
+                    }
+                });
+                if setup_wizard::can_skip(screen) && md3::text_button(ui, "Skip").clicked() {
+                    self.wizard_handle_next(wiz);
+                }
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(setup_wizard::counter_text(screen, mode))
+                        .color(theme::TEXT_FAINT)
+                        .small(),
+                );
+            });
+        });
+    }
+
+    fn wizard_handle_back(&mut self, wiz: &mut setup_wizard::SetupWizardState) {
+        let loaded = wiz.loaded_show_name.is_some();
+        let target = setup_wizard::back_screen(wiz.screen, wiz.mode, loaded);
+        wizard_go(wiz, target);
+    }
+
+    /// The one Next/Skip/Continue/"Open show"/"Finish" handler — most
+    /// screens have no side effect beyond `setup_wizard::next_screen`, but
+    /// Load (open the picked show) and Save (write the show file, then
+    /// commit any pending actor-library edits) do, and only advance on
+    /// success.
+    fn wizard_handle_next(&mut self, wiz: &mut setup_wizard::SetupWizardState) {
+        match wiz.screen {
+            WizardScreen::Load => {
+                if let Some(row) = wiz.recents.get(wiz.load_pick).cloned() {
+                    if self.load_show_from_path(row.path) {
+                        wiz.loaded_show_name = Some(row.name);
+                        wizard_go(wiz, setup_wizard::next_screen(WizardScreen::Load, wiz.mode));
+                    }
+                }
+            }
+            WizardScreen::Save => self.wizard_commit_save(wiz),
+            screen => wizard_go(wiz, setup_wizard::next_screen(screen, wiz.mode)),
+        }
+    }
+
+    /// The Save screen's Next/"Finish" — turns the file-name/folder fields
+    /// into a real bundle path (same `bundle_show_path`/`create_bundle_dirs`
+    /// call pair `save_show_as` uses for its `rfd` save panel result, just
+    /// fed from the wizard's own two text fields instead) and writes it via
+    /// [`write_show_to`](Self::write_show_to) — the exact save path every
+    /// other Save/Save As in the app uses, so a wizard-created show is in
+    /// every way an ordinarily-saved one.
+    ///
+    /// The actor library draft is committed **here**, not on the Actors
+    /// step, deliberately: a picked headshot can only be copied into a
+    /// project directory once one exists (`actor_library_view`'s own doc
+    /// comment on why headshots copy only on Save), and in this flow that
+    /// directory is created by *this* method — committing any earlier would
+    /// silently drop the very first headshot an operator ever picks in this
+    /// app (spec/05 §5.13's own note on this ordering).
+    fn wizard_commit_save(&mut self, wiz: &mut setup_wizard::SetupWizardState) {
+        let file_name = wiz.file_name.trim().to_string();
+        let folder = wiz.folder.trim().to_string();
+        if file_name.is_empty() {
+            wiz.save_error = Some("Enter a file name.".to_string());
+            return;
+        }
+        if folder.is_empty() {
+            wiz.save_error = Some("Choose a folder (Browse…).".to_string());
+            return;
+        }
+        let picked = PathBuf::from(&folder).join(&file_name);
+        let Some(path) = show_file::bundle_show_path(&picked) else {
+            wiz.save_error = Some(format!(
+                "Couldn't use that name for a show folder: {}",
+                picked.display()
+            ));
+            return;
+        };
+        if let Err(e) = show_file::create_bundle_dirs(&path) {
+            wiz.save_error = Some(format!("Failed to create the show folder: {e}"));
+            return;
+        }
+        self.write_show_to(&path);
+        if let Some(err) = self.show_file_error.clone() {
+            wiz.save_error = Some(err);
+            return;
+        }
+        let draft_dirty = self
+            .actor_library_draft
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_dirty();
+        if draft_dirty {
+            // `save_actor_library` commits the draft into the *live*
+            // library (and copies headshots — possible now that the write
+            // above set `current_show_path`) but never writes the show
+            // file itself, so without the second write the file saved a
+            // moment ago would be missing the entire cast until some later
+            // manual Save — and autosave isn't wired up to paper over that.
+            self.save_actor_library();
+            self.write_show_to(&path);
+            if let Some(err) = self.show_file_error.clone() {
+                wiz.save_error = Some(err);
+                return;
+            }
+        }
+        wiz.save_error = None;
+        let target = setup_wizard::next_screen(WizardScreen::Save, wiz.mode);
+        wizard_go(wiz, target);
+    }
+
+    // --- Welcome / Load / Mode -----------------------------------------
+
+    fn wizard_show_welcome(&mut self, ui: &mut egui::Ui, wiz: &mut setup_wizard::SetupWizardState) {
+        ui.vertical_centered(|ui| {
+            ui.add_space((ui.available_height() * 0.5 - 190.0).max(20.0));
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(76.0, 76.0), egui::Sense::hover());
+            ui.painter().rect_stroke(
+                rect,
+                theme::RADIUS_CARD,
+                egui::Stroke::new(2.0, theme::ACCENT),
+                egui::StrokeKind::Inside,
+            );
+            ui.painter()
+                .circle_filled(rect.center(), 13.0, theme::ACCENT);
+            ui.add_space(26.0);
+            ui.label(
+                egui::RichText::new("MICTRACE")
+                    .font(theme::mono(36.0))
+                    .color(theme::TEXT),
+            );
+            ui.add_space(12.0);
+            ui.label(
+                egui::RichText::new(
+                    "Wireless microphone monitoring for live theatre.\nNo show is loaded. \
+                     Start a new one, or resume.",
+                )
+                .color(theme::TEXT_DIM),
+            );
+            ui.add_space(34.0);
+            ui.horizontal(|ui| {
+                // `vertical_centered` centers single widgets but starts a
+                // `horizontal` row at the left edge; egui has no
+                // centered-row primitive, so nudge by half the leftover
+                // width (the pair measures ~230px at the default text
+                // size — an estimate is fine, a few px off is invisible).
+                ui.add_space(((ui.available_width() - 230.0) / 2.0).max(0.0));
+                if md3::filled_button(ui, "New show").clicked() {
+                    wiz.mode = None;
+                    wiz.loaded_show_name = None;
+                    wizard_go(wiz, WizardScreen::Mode);
+                }
+                if md3::outlined_button(ui, "Load show…").clicked() {
+                    wizard_go(wiz, WizardScreen::Load);
+                }
+            });
+            ui.add_space(44.0);
+            ui.label(
+                egui::RichText::new(
+                    "Booth machine → run as Server. Wings / FOH / A2 tablet → run as Client.",
+                )
+                .color(theme::TEXT_FAINT)
+                .small(),
+            );
+        });
+    }
+
+    fn wizard_show_load(&mut self, ui: &mut egui::Ui, wiz: &mut setup_wizard::SetupWizardState) {
+        ui.label(
+            egui::RichText::new("Load show")
+                .font(theme::title_large())
+                .color(theme::TEXT),
+        );
+        ui.label(
+            egui::RichText::new(
+                "Recent show files on this machine. Loading restores channels, patch, \
+                 telemetry map and actor library.",
+            )
+            .color(theme::TEXT_FAINT),
+        );
+        ui.add_space(22.0);
+
+        if wiz.recents.is_empty() {
+            ui.label(
+                egui::RichText::new("No recent shows on this machine yet.").color(theme::TEXT_DIM),
+            );
+        } else {
+            egui::Frame::new()
+                .stroke(egui::Stroke::new(1.0, theme::STROKE_CARD))
+                .corner_radius(theme::RADIUS_CARD)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    for (i, row) in wiz.recents.iter().enumerate() {
+                        let selected = wiz.load_pick == i;
+                        let resp = md3::list_item(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.vertical(|ui| {
+                                ui.label(egui::RichText::new(&row.name).color(theme::TEXT));
+                                ui.label(
+                                    egui::RichText::new(row.path.display().to_string())
+                                        .color(theme::TEXT_FAINT)
+                                        .small(),
+                                );
+                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{} ch · {}",
+                                            row.channel_count, row.when
+                                        ))
+                                        .color(theme::TEXT_DIM)
+                                        .small(),
+                                    );
+                                },
+                            );
+                        });
+                        let region = ui.interact(
+                            resp.response.rect,
+                            ui.id().with(("wizard-load-row", i)),
+                            egui::Sense::click(),
+                        );
+                        if selected {
+                            ui.painter().rect_stroke(
+                                region.rect,
+                                theme::RADIUS_CARD,
+                                egui::Stroke::new(1.0, theme::ACCENT),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        if region.clicked() {
+                            wiz.load_pick = i;
+                        }
+                    }
+                });
+        }
+
+        ui.add_space(18.0);
+        ui.horizontal(|ui| {
+            if md3::outlined_button(ui, "Browse…").clicked() {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("Open Show")
+                    .add_filter("mictrace show", &["mictrace"])
+                    .pick_file()
+                {
+                    let name = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("show")
+                        .to_string();
+                    if self.load_show_from_path(path) {
+                        wiz.loaded_show_name = Some(name);
+                        wizard_go(wiz, WizardScreen::Mode);
+                    }
+                }
+            }
+            ui.label(
+                egui::RichText::new(
+                    "A loaded show still asks for mode and connection — hardware differs per \
+                     machine.",
+                )
+                .color(theme::TEXT_FAINT)
+                .small(),
+            );
+        });
+        if let Some(err) = &self.show_file_error {
+            ui.colored_label(theme::DANGER, err);
+        }
+    }
+
+    fn wizard_show_mode(&mut self, ui: &mut egui::Ui, wiz: &mut setup_wizard::SetupWizardState) {
+        ui.label(
+            egui::RichText::new("Run this machine as")
+                .font(theme::title_large())
+                .color(theme::TEXT),
+        );
+        ui.label(
+            egui::RichText::new("One Server per show. Any number of Clients.")
+                .color(theme::TEXT_FAINT),
+        );
+        ui.add_space(24.0);
+        // `columns`, not a `horizontal` of `set_width` scopes: columns cap
+        // each child's *max* width too, which is what makes the body text
+        // wrap instead of one long line dragging its card past the
+        // window's right edge (set_width alone only raises the minimum).
+        ui.columns(2, |cols| {
+            self.wizard_mode_card(
+                &mut cols[0],
+                wiz,
+                WizardMode::Server,
+                "Server",
+                "Owns the audio hardware and receiver telemetry. Runs the channel grid, \
+                 replay ring and fault detection. Booth machine, alongside the A1.",
+                &[
+                    "Input + output devices, patch editor",
+                    "Receiver scan & channel mapping",
+                    "Actor library, show file",
+                ],
+            );
+            self.wizard_mode_card(
+                &mut cols[1],
+                wiz,
+                WizardMode::Client,
+                "Client",
+                "Mirrors the server's grid over the network and monitors solo audio \
+                 locally. For an A2 supervising and triaging mics during the run.",
+                &[
+                    "Discover or pair with a server",
+                    "Local output device",
+                    "No hardware ownership",
+                ],
+            );
+        });
+    }
+
+    fn wizard_mode_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        wiz: &mut setup_wizard::SetupWizardState,
+        mode: WizardMode,
+        title: &str,
+        body: &str,
+        bullets: &[&str],
+    ) {
+        let selected = wiz.mode == Some(mode);
+        let frame = egui::Frame::new()
+            .fill(if selected {
+                theme::BG_CARD_HOVER
+            } else {
+                theme::BG_CARD
+            })
+            .stroke(egui::Stroke::new(
+                1.0,
+                if selected {
+                    theme::ACCENT
+                } else {
+                    theme::STROKE_CARD
+                },
+            ))
+            .corner_radius(theme::RADIUS_CARD)
+            .inner_margin(egui::Margin::same(20));
+        let resp = frame.show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let dot_color = if selected {
+                    theme::ACCENT
+                } else {
+                    theme::STROKE_CARD
+                };
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+                ui.painter().circle_filled(rect.center(), 6.0, dot_color);
+                ui.label(
+                    egui::RichText::new(title)
+                        .font(theme::title_medium())
+                        .color(theme::TEXT),
+                );
+            });
+            ui.add_space(12.0);
+            ui.label(egui::RichText::new(body).color(theme::TEXT_DIM).small());
+            ui.add_space(14.0);
+            for bullet in bullets {
+                ui.label(
+                    egui::RichText::new(format!("· {bullet}"))
+                        .color(theme::TEXT_FAINT)
+                        .small(),
+                );
+            }
+        });
+        let region = ui.interact(
+            resp.response.rect,
+            ui.id().with(("wizard-mode-card", title)),
+            egui::Sense::click(),
+        );
+        if region.clicked() {
+            wiz.mode = Some(mode);
+        }
+    }
+
+    // --- Server flow -----------------------------------------------------
+
+    /// Server Connection step: bind interfaces (the real `ListenSettings`
+    /// editor, `network_settings::show_listen_settings`) and port, plus a
+    /// short informational Pairing card — the mock's static/regeneratable
+    /// pairing code and "require approval" toggle don't exist in the real
+    /// protocol (spec/03 §3.1 generates a fresh six-digit code per unknown
+    /// client, surfaced via Settings→Network's pending list), so this just
+    /// says so rather than pretending to configure it.
+    fn wizard_show_server_connection(
+        &mut self,
+        ui: &mut egui::Ui,
+        _wiz: &mut setup_wizard::SetupWizardState,
+    ) {
+        ui.label(
+            egui::RichText::new("Connection — Server")
+                .font(theme::title_large())
+                .color(theme::TEXT),
+        );
+        ui.label(egui::RichText::new("Where clients reach this machine.").color(theme::TEXT_FAINT));
+        ui.add_space(16.0);
+
+        md3::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            md3::section_heading(ui, "Bind interfaces");
+            ui.add_space(6.0);
+            let interfaces = mictrace_server::net::interfaces::enumerate_interfaces();
+            let audio_running = self.audio.is_some();
+            let mut listen = self
+                .network_listen
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            network_settings::show_listen_settings(ui, &mut listen, &interfaces, audio_running);
+            drop(listen);
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label("Port");
+                ui.add(egui::DragValue::new(&mut self.network_port).range(1..=65535));
+            });
+            ui.small("`--port` at launch still overrides this.");
+        });
+
+        ui.add_space(16.0);
+        md3::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            md3::section_heading(ui, "Pairing");
+            ui.add_space(4.0);
+            ui.small(
+                "First-time clients trigger a six-digit code prompt on this machine. Approve \
+                 or cancel it any time from Settings → Network.",
+            );
+        });
+    }
+
+    /// The Server I/O step's Devices card — the real Settings→Audio panel
+    /// (`settings::show`), whose Apply resizes the grid the same way it
+    /// does there.
+    fn wizard_io_devices_card(&mut self, ui: &mut egui::Ui) {
+        md3::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            // No card heading of our own — `settings::show` paints its own
+            // "Devices" section heading on its first row.
+            let audio_running = self.audio.is_some();
+            let devices = self.devices.clone();
+            let mut audio_settings = self
+                .audio_settings
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let apply = settings::show(ui, &devices, &mut audio_settings, audio_running);
+            drop(audio_settings);
+            if let Some(count) = apply {
+                self.apply_channel_resize(count);
+            }
+        });
+    }
+
+    /// The Server I/O step's Receiver-telemetry card — the real
+    /// Settings→Telemetry Scan sub-panel (`telemetry_scan::show`), with the
+    /// same per-frame `ScanPanel::poll` the Settings viewport gives it (a
+    /// started scan's results land via `poll`, never via `show`) and a
+    /// periodic repaint while a scan runs so those results appear without
+    /// waiting for the next input event.
+    fn wizard_io_telemetry_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        wiz: &mut setup_wizard::SetupWizardState,
+    ) {
+        md3::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            md3::section_heading(ui, "Receiver telemetry");
+            let configured = self
+                .telemetry_sources
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            let bindings = self
+                .bindings
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            let channel_ids: Vec<u16> = self
+                .channels
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .map(|c| c.id)
+                .collect();
+            wiz.scan_panel.poll(&configured);
+            if wiz.scan_panel.is_scanning() {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(200));
+            }
+            let actions = telemetry_scan::show(
+                ui,
+                &mut wiz.scan_panel,
+                &configured,
+                &channel_ids,
+                &bindings,
+            );
+            for action in actions {
+                self.apply_telemetry_action(action);
+            }
+        });
+    }
+
+    /// Server I/O & telemetry step: devices (`settings::show`'s Apply
+    /// resizes the grid the same way Settings→Audio does), receiver scan
+    /// (`telemetry_scan::show`), and the patch editor (`patch_editor::show`,
+    /// paints its own Input/Output tabs).
+    fn wizard_show_server_io(
+        &mut self,
+        ui: &mut egui::Ui,
+        wiz: &mut setup_wizard::SetupWizardState,
+    ) {
+        ui.label(
+            egui::RichText::new("I/O & telemetry")
+                .font(theme::title_large())
+                .color(theme::TEXT),
+        );
+        ui.label(
+            egui::RichText::new("Audio devices, patch, and receiver mapping.")
+                .color(theme::TEXT_FAINT),
+        );
+        ui.add_space(16.0);
+
+        // Side by side only when there's genuinely room for two of the
+        // embedded Settings panels (the design mock's 1100px layout);
+        // stacked below that — the app's initial window is 640px wide, and
+        // a half-column of that is unusable for either panel. `columns`
+        // rather than `set_width` scopes for the same wrap-vs-overflow
+        // reason as `wizard_show_mode`.
+        if ui.available_width() >= 900.0 {
+            ui.columns(2, |cols| {
+                self.wizard_io_devices_card(&mut cols[0]);
+                self.wizard_io_telemetry_card(&mut cols[1], wiz);
+            });
+        } else {
+            self.wizard_io_devices_card(ui);
+            ui.add_space(16.0);
+            self.wizard_io_telemetry_card(ui, wiz);
+        }
+
+        ui.add_space(16.0);
+        md3::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let device_input_count = self.audio.as_ref().map_or_else(
+                || {
+                    self.channels
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .len() as u16
+                },
+                |a| a.capture.input_rings().len() as u16,
+            );
+            let device_output_count = self
+                .audio
+                .as_ref()
+                .map(|a| a.capture.routing().len() as u16)
+                .unwrap_or(0);
+            let mut patch = self.patch.lock().unwrap_or_else(|p| p.into_inner());
+            let mut output_patch = self.output_patch.lock().unwrap_or_else(|p| p.into_inner());
+            let mut channels = self.channels.lock().unwrap_or_else(|p| p.into_inner());
+            let mut ltc_config = self.ltc_config.lock().unwrap_or_else(|p| p.into_inner());
+            let patch_before = patch.clone();
+            let output_before = output_patch.clone();
+            let ltc_before = *ltc_config;
+            let ltc_status = self.audio.as_ref().and_then(|a| a.ltc.snapshot());
+            let renames = patch_editor::show(
+                ui,
+                &mut wiz.patch_tab,
+                &mut patch,
+                &mut output_patch,
+                &mut channels,
+                device_input_count,
+                device_output_count,
+                &mut ltc_config,
+                ltc_status,
+                self.audio.is_some(),
+            );
+            let patch_changed = *patch != patch_before;
+            // Same mid-show-reopen rationale as the routing push below: a
+            // designation edit must reach the live tick thread's decoder.
+            if *ltc_config != ltc_before {
+                if let Some(audio) = &self.audio {
+                    audio
+                        .ltc_control
+                        .set(ltc_config.source_input, ltc_config.fps_override);
+                }
+            }
+            drop(ltc_config);
+            // On the first-run path audio isn't running yet and nothing
+            // here matters beyond the mutated `Patch`/`OutputPatch` state
+            // itself — but the wizard can be reopened mid-show (Window →
+            // Setup wizard…), and then an edit in this embed must reach
+            // the live callback's routing table and connected clients the
+            // same way the Patch Editor window's identical edit would.
+            if *output_patch != output_before {
+                if let Some(audio) = &self.audio {
+                    audio.capture.routing().apply(&output_patch);
+                }
+            }
+            drop(patch);
+            drop(output_patch);
+            drop(channels);
+            if patch_changed {
+                // Flag set and drained in the same frame: the pump run
+                // that normally drains it doesn't happen while the wizard
+                // has taken over the frame (`render_root`'s early return),
+                // so waiting on it would postpone the broadcast until the
+                // wizard closed.
+                *self
+                    .pending_patch_broadcast
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = true;
+                self.apply_pending_patch_broadcast();
+            }
+            for (channel, name) in renames {
+                self.dispatch_command(
+                    CommandOrigin::Server,
+                    mictrace_proto::Command::EditChannel {
+                        channel,
+                        patch: mictrace_proto::ChannelPatch::new(Some(name)),
+                    },
+                );
+            }
+        });
+    }
+
+    /// Actor library step: the real Actor Library panel
+    /// (`actor_library_view::show`), sharing `self.actor_library_draft`
+    /// with the real Actor Library window (so leaving the wizard open and
+    /// editing via the menu, or vice versa, never diverges). Deliberately
+    /// does **not** commit the draft — see
+    /// [`wizard_commit_save`](Self::wizard_commit_save)'s doc comment on
+    /// why headshot copies have to wait for the Save step.
+    fn wizard_show_actors(&mut self, ui: &mut egui::Ui, _wiz: &mut setup_wizard::SetupWizardState) {
+        ui.label(
+            egui::RichText::new("Actor library")
+                .font(theme::title_large())
+                .color(theme::TEXT),
+        );
+        ui.label(
+            egui::RichText::new(
+                "Optional now. Cast can be added or edited any time from the grid — this step \
+                 just gets a list in place before the first cue-to-cue.",
+            )
+            .color(theme::TEXT_FAINT),
+        );
+        ui.add_space(16.0);
+
+        let dirty = self
+            .actor_library_draft
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_dirty();
+        if !dirty {
+            self.rebuild_actor_library_draft();
+        }
+
+        let choices = {
+            let channels = self.channels.lock().unwrap_or_else(|p| p.into_inner());
+            actor_library_view::channel_choices(&channels)
+        };
+        let project_dir = self
+            .current_show_path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(|p| p.to_path_buf());
+        let mut draft = self
+            .actor_library_draft
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut appearance = self
+            .appearance_settings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut photos = self
+            .actor_library_photos
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let actions = actor_library_view::show(
+            ui,
+            &mut draft,
+            &choices,
+            &mut appearance.card_label,
+            |ui, actor| {
+                paint_actor_thumbnail(ui, &mut photos, project_dir.as_deref(), actor);
+            },
+        );
+        drop(draft);
+        drop(appearance);
+        drop(photos);
+        for action in actions {
+            match action {
+                actor_library_view::ActorAction::PickPhoto(index) => self.pick_actor_photo(index),
+                actor_library_view::ActorAction::Revert => self.rebuild_actor_library_draft(),
+                // Deliberately inert here — see this method's doc comment.
+                // The panel's own "● unsaved" marker stays accurate either
+                // way, since nothing here clears `dirty`.
+                actor_library_view::ActorAction::Save => {}
+            }
+        }
+    }
+
+    fn wizard_show_save(&mut self, ui: &mut egui::Ui, wiz: &mut setup_wizard::SetupWizardState) {
+        ui.label(
+            egui::RichText::new("Save show")
+                .font(theme::title_large())
+                .color(theme::TEXT),
+        );
+        ui.label(
+            egui::RichText::new(
+                "Everything above — patch, telemetry map, cast — is written to one file.",
+            )
+            .color(theme::TEXT_FAINT),
+        );
+        ui.add_space(16.0);
+
+        md3::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::Grid::new("wizard-save-fields")
+                .num_columns(2)
+                .show(ui, |ui| {
+                    ui.label("File name");
+                    ui.horizontal(|ui| {
+                        ui.text_edit_singleline(&mut wiz.file_name);
+                        ui.label(egui::RichText::new(".mictrace").color(theme::TEXT_FAINT));
+                    });
+                    ui.end_row();
+
+                    ui.label("Folder");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut wiz.folder).desired_width(280.0));
+                        if md3::outlined_button(ui, "Browse…").clicked() {
+                            if let Some(folder) = rfd::FileDialog::new()
+                                .set_title("Choose a folder")
+                                .pick_folder()
+                            {
+                                wiz.folder = folder.display().to_string();
+                            }
+                        }
+                    });
+                    ui.end_row();
+                });
+        });
+
+        ui.add_space(12.0);
+        md3::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                egui::RichText::new("WRITTEN TO FILE")
+                    .color(theme::TEXT_FAINT)
+                    .small(),
+            );
+            ui.add_space(6.0);
+            for line in [
+                "Input / output patch",
+                "Receiver → channel map",
+                "Actor library + headshots",
+                "Alert thresholds & sounds",
+                "Audio device selection & buffer",
+                "Network listen interfaces & appearance",
+            ] {
+                ui.label(
+                    egui::RichText::new(format!("· {line}"))
+                        .color(theme::TEXT_DIM)
+                        .small(),
+                );
+            }
+        });
+
+        if let Some(err) = &wiz.save_error {
+            ui.add_space(8.0);
+            ui.colored_label(theme::DANGER, err);
+        }
+    }
+
+    // --- Client flow -------------------------------------------------------
+
+    /// Client Connection step: live mDNS browse (owned directly on `wiz`,
+    /// polled from this ordinary `&mut self` context — never from inside a
+    /// deferred-viewport closure, `connect_window::MdnsBrowser`'s own doc
+    /// comment) plus manual `host:port` entry. Does **not** connect yet —
+    /// only stores the target text; the actual connect attempt is the
+    /// Ready screen's Launch action.
+    fn wizard_show_client_connection(
+        &mut self,
+        ui: &mut egui::Ui,
+        wiz: &mut setup_wizard::SetupWizardState,
+    ) {
+        ui.label(
+            egui::RichText::new("Connection — Client")
+                .font(theme::title_large())
+                .color(theme::TEXT),
+        );
+        ui.label(
+            egui::RichText::new("Find the booth server, or type its address.")
+                .color(theme::TEXT_FAINT),
+        );
+        ui.add_space(16.0);
+
+        if wiz.mdns_browser.is_none() {
+            match connect_window::MdnsBrowser::start() {
+                Ok(browser) => wiz.mdns_browser = Some(browser),
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "wizard: failed to start mDNS browser; manual host:port entry still works"
+                    );
+                }
+            }
+        }
+        if let Some(browser) = wiz.mdns_browser.as_mut() {
+            browser.poll();
+        }
+        // A browse row can arrive on its own timer, independent of any
+        // input in this step — same "keep a passive-monitoring screen
+        // live" rationale as the real Connect window's identical call.
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(500));
+
+        md3::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            md3::section_heading(ui, "Servers on this network");
+            let rows = wiz
+                .mdns_browser
+                .as_ref()
+                .map(|b| b.rows())
+                .unwrap_or_default();
+            if rows.is_empty() {
+                ui.small("No servers found yet — enter a host below if this network blocks mDNS.");
+            } else {
+                for row in &rows {
+                    let label = match row.addr {
+                        Some(addr) => format!("{} — {addr}", row.name),
+                        None => format!("{} (no address)", row.name),
+                    };
+                    let text = if connect_window::row_has_version_mismatch(row) {
+                        egui::RichText::new(format!("{label}  ⚠ version mismatch"))
+                            .color(theme::WARN)
+                    } else {
+                        egui::RichText::new(label).color(theme::TEXT)
+                    };
+                    if ui.selectable_label(false, text).clicked() {
+                        if let Some(addr) = row.addr {
+                            wiz.manual_host = addr.to_string();
+                        }
+                    }
+                }
+            }
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.label("Manual host:port");
+                ui.add(egui::TextEdit::singleline(&mut wiz.manual_host).desired_width(220.0));
+            });
+            ui.small(
+                "First-time connections show a six-digit code prompt to confirm on the booth.",
+            );
+            if let Some(err) = &wiz.connect_error {
+                ui.colored_label(theme::DANGER, err);
+            }
+        });
+    }
+
+    /// Client Output step: an output-device picker only — codec/buffer/
+    /// monitor-level/solo-routing aren't configurable (client output is a
+    /// fixed pipeline, `mictrace-server/src/client_output.rs`).
+    fn wizard_show_client_output(
+        &mut self,
+        ui: &mut egui::Ui,
+        _wiz: &mut setup_wizard::SetupWizardState,
+    ) {
+        ui.label(
+            egui::RichText::new("Output")
+                .font(theme::title_large())
+                .color(theme::TEXT),
+        );
+        ui.label(
+            egui::RichText::new("Local monitoring only. Nothing here changes the booth's output.")
+                .color(theme::TEXT_FAINT),
+        );
+        ui.add_space(16.0);
+
+        md3::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            md3::section_heading(ui, "Device");
+            ui.add_space(6.0);
+            let outputs: Vec<&DeviceInfo> = self
+                .devices
+                .iter()
+                .filter(|d| d.kind == DeviceKind::Output)
+                .collect();
+            let mut audio_settings = self
+                .audio_settings
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            md3::select(
+                ui,
+                "wizard-client-output-device",
+                settings::device_label(audio_settings.output_device.as_deref()),
+            )
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(audio_settings.output_device.is_none(), "System default")
+                    .clicked()
+                {
+                    audio_settings.output_device = None;
+                }
+                for d in &outputs {
+                    let selected = audio_settings.output_device.as_deref() == Some(d.name.as_str());
+                    if ui
+                        .selectable_label(selected, settings::device_option_label(d))
+                        .clicked()
+                    {
+                        audio_settings.output_device = Some(d.name.clone());
+                    }
+                }
+            });
+            drop(audio_settings);
+            ui.add_space(6.0);
+            ui.small("Solo audio streams as Opus, encoded at the server's sample rate.");
+        });
+    }
+
+    // --- Finish ------------------------------------------------------------
+
+    fn wizard_show_ready(
+        &mut self,
+        ui: &mut egui::Ui,
+        wiz: &mut setup_wizard::SetupWizardState,
+    ) -> WizardExit {
+        let mut exit = WizardExit::Continue;
+        let is_client = wiz.mode == Some(WizardMode::Client);
+
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::hover());
+            ui.painter()
+                .circle_stroke(rect.center(), 15.0, egui::Stroke::new(2.0, theme::OK));
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "✓",
+                theme::mono(16.0),
+                theme::OK,
+            );
+            ui.vertical(|ui| {
+                ui.label(
+                    egui::RichText::new(if is_client {
+                        "Client ready"
+                    } else {
+                        "Server ready"
+                    })
+                    .font(theme::title_large())
+                    .color(theme::TEXT),
+                );
+                ui.label(
+                    egui::RichText::new(if is_client {
+                        "Connecting opens the mirrored grid. Solo audio streams to your local \
+                         output."
+                    } else {
+                        "Opening the grid starts the audio engine and the replay ring."
+                    })
+                    .color(theme::TEXT_FAINT)
+                    .small(),
+                );
+            });
+        });
+        ui.add_space(16.0);
+
+        let rows = if is_client {
+            self.wizard_client_summary(wiz).rows()
+        } else {
+            self.wizard_server_summary(wiz).rows()
+        };
+        let mut edit_target = None;
+        md3::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            for row in &rows {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(row.key)
+                            .color(theme::TEXT_FAINT)
+                            .small(),
+                    );
+                    // Right-to-left first so the edit link claims its spot
+                    // at the row's right edge before the value — which
+                    // then truncates into whatever is left, instead of a
+                    // long value ("not scanned — …") shoving the link off
+                    // the edge at narrow window widths.
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.link("edit").clicked() {
+                            edit_target = Some(row.edit_target);
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&row.value).color(theme::TEXT),
+                                )
+                                .truncate(),
+                            );
+                        });
+                    });
+                });
+                ui.separator();
+            }
+        });
+        if let Some(target) = edit_target {
+            wizard_go(wiz, target);
+        }
+
+        ui.add_space(16.0);
+        ui.horizontal(|ui| {
+            let launch_label = if is_client {
+                "Connect & open grid"
+            } else {
+                "Open channel grid"
+            };
+            if md3::filled_button(ui, launch_label).clicked() {
+                exit = self.wizard_launch(wiz);
+            }
+            if md3::outlined_button(ui, "Run setup again").clicked() {
+                exit = WizardExit::Restart;
+            }
+            ui.label(
+                egui::RichText::new("Setup can be reopened from the Window menu at any time.")
+                    .color(theme::TEXT_FAINT)
+                    .small(),
+            );
+        });
+
+        exit
+    }
+
+    fn wizard_server_summary(
+        &mut self,
+        wiz: &setup_wizard::SetupWizardState,
+    ) -> setup_wizard::ServerSummary {
+        let listen = self
+            .network_listen
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let bind = if listen.all_interfaces {
+            format!("All interfaces · :{}", self.network_port)
+        } else if listen.selected.is_empty() {
+            format!("No interfaces selected · :{}", self.network_port)
+        } else {
+            format!(
+                "{} · :{}",
+                listen
+                    .selected
+                    .iter()
+                    .map(|a| a.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                self.network_port
+            )
+        };
+        drop(listen);
+
+        let audio_settings = self
+            .audio_settings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let devices = format!(
+            "{} · {}",
+            settings::device_label(audio_settings.input_device.as_deref()),
+            audio_settings
+                .buffer_frames
+                .map(|f| format!("{f} buffer"))
+                .unwrap_or_else(|| "auto buffer".to_string()),
+        );
+        drop(audio_settings);
+
+        let receiver_count = self
+            .telemetry_sources
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len();
+        let telemetry = if receiver_count > 0 {
+            format!("{receiver_count} receiver(s) mapped")
+        } else {
+            "not scanned — grid will show no RF".to_string()
+        };
+
+        let cast_count = self
+            .actor_library_draft
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .actors
+            .iter()
+            .filter(|a| !a.is_blank())
+            .count();
+        let cast = if cast_count > 0 {
+            format!("{cast_count} actor(s)")
+        } else {
+            "skipped — add from the grid".to_string()
+        };
+
+        let show_file = self
+            .current_show_path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .or_else(|| {
+                wiz.loaded_show_name
+                    .clone()
+                    .map(|name| format!("{name}.mictrace"))
+            })
+            .unwrap_or_else(|| format!("{}.mictrace", wiz.file_name));
+
+        setup_wizard::ServerSummary {
+            bind,
+            devices,
+            telemetry,
+            cast,
+            show_file,
+        }
+    }
+
+    fn wizard_client_summary(
+        &mut self,
+        wiz: &setup_wizard::SetupWizardState,
+    ) -> setup_wizard::ClientSummary {
+        let server = if wiz.manual_host.trim().is_empty() {
+            "not selected".to_string()
+        } else {
+            wiz.manual_host.clone()
+        };
+        let audio_settings = self
+            .audio_settings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let output = settings::device_label(audio_settings.output_device.as_deref());
+        drop(audio_settings);
+        setup_wizard::ClientSummary { server, output }
+    }
+
+    /// The Finish screen's Launch button. Server: saves first if somehow
+    /// still unsaved, then starts audio the same way the toolbar's "Start
+    /// audio" does (`start_audio`/`poll_audio_start` — the latter already
+    /// runs every frame from the normal `update()` pump once the wizard
+    /// closes, so this doesn't need to poll it itself, per this module's
+    /// own doc comment on "just close the wizard and let the normal UI
+    /// show status"). Client: resolves/connects via the same path manual
+    /// Connect-window entry uses, and opens the Connect window so
+    /// pairing/status stays visible. Either way, if a session/connection is
+    /// already live (the wizard was reopened mid-show), Launch just closes.
+    fn wizard_launch(&mut self, wiz: &mut setup_wizard::SetupWizardState) -> WizardExit {
+        match wiz.mode {
+            Some(WizardMode::Client) => {
+                if self.client_mode_active() {
+                    return WizardExit::Close;
+                }
+                self.start_client_connect_from_manual_text(&wiz.manual_host);
+                self.show_connect_window = true;
+            }
+            _ => {
+                if self.audio.is_some() {
+                    return WizardExit::Close;
+                }
+                if self.current_show_path.is_none() {
+                    self.wizard_commit_save(wiz);
+                    if self.current_show_path.is_none() {
+                        // The save failed — `wiz.save_error`/
+                        // `self.show_file_error` already carry why; stay on
+                        // the Ready screen rather than starting audio with
+                        // nowhere to persist to.
+                        return WizardExit::Continue;
+                    }
+                }
+                self.start_audio();
+            }
+        }
+        WizardExit::Close
     }
 
     /// Snapshots current channel names/patch (spec/04 §4.1) plus the
@@ -3078,6 +4884,7 @@ impl MictraceApp {
         ShowFile {
             project: Project {
                 output_patch: OutputPatch::stereo_front(),
+                ltc: *self.ltc_config.lock().unwrap_or_else(|p| p.into_inner()),
                 patch: self.patch.lock().unwrap_or_else(|p| p.into_inner()).clone(),
                 channels: self
                     .channels
@@ -3154,6 +4961,15 @@ impl MictraceApp {
     /// documents).
     fn apply_show_file(&mut self, show: ShowFile) {
         *self.patch.lock().unwrap_or_else(|p| p.into_inner()) = show.project.patch;
+        *self.ltc_config.lock().unwrap_or_else(|p| p.into_inner()) = show.project.ltc;
+        // A running session's decoder must follow the just-loaded show's
+        // designation, not the previous one's — same live-resync rationale
+        // as the telemetry poller push below.
+        if let Some(session) = self.audio.as_ref() {
+            session
+                .ltc_control
+                .set(show.project.ltc.source_input, show.project.ltc.fps_override);
+        }
         let channel_count = {
             let mut channels_guard = self.channels.lock().unwrap_or_else(|p| p.into_inner());
             *channels_guard = show.project.channels;
@@ -3221,6 +5037,9 @@ impl MictraceApp {
         // (or none at all), so stale RF from the old show must never survive
         // into this one (spec/05 §5.2 "unbound... reads as silence").
         self.telemetry_history.clear();
+        // A Timeline window from the old session must not restore its
+        // parked selection into the new one (spec/05 §5.3).
+        self.timeline_prior_selection = None;
     }
 
     /// File menu "New": discards the current show in memory (back to a
@@ -3233,6 +5052,10 @@ impl MictraceApp {
         let (channels, patch) = default_channels_and_patch(&self.devices);
         *self.channels.lock().unwrap_or_else(|p| p.into_inner()) = channels;
         *self.patch.lock().unwrap_or_else(|p| p.into_inner()) = patch;
+        *self.ltc_config.lock().unwrap_or_else(|p| p.into_inner()) = LtcConfig::default();
+        if let Some(session) = self.audio.as_ref() {
+            session.ltc_control.set(None, None);
+        }
         self.focused_index = 0;
         *self
             .audio_settings
@@ -3280,6 +5103,9 @@ impl MictraceApp {
         }
         // Same stale-RF-history guard as `apply_show_file`'s own doc comment.
         self.telemetry_history.clear();
+        // A Timeline window from the old session must not restore its
+        // parked selection into the new one (spec/05 §5.3).
+        self.timeline_prior_selection = None;
         self.current_show_path = None;
         self.show_file_error = None;
     }
@@ -3330,6 +5156,7 @@ impl MictraceApp {
         match show.save(path) {
             Ok(()) => {
                 show_file::remember_last_show_path(path);
+                show_file::remember_recent_show_path(path);
                 self.current_show_path = Some(path.to_path_buf());
                 self.show_file_error = None;
             }
@@ -3428,14 +5255,33 @@ impl MictraceApp {
             .add_filter("mictrace show", &["mictrace"])
             .pick_file()
         {
-            match ShowFile::load(&path) {
-                Ok(show) => {
-                    self.apply_show_file(show);
-                    show_file::remember_last_show_path(&path);
-                    self.current_show_path = Some(path);
-                    self.show_file_error = None;
-                }
-                Err(e) => self.show_file_error = Some(format!("Failed to open show: {e}")),
+            self.load_show_from_path(path);
+        }
+    }
+
+    /// Loads a show file at `path` into live app state — the reusable half
+    /// of [`open_show`](Self::open_show)'s post-pick logic, factored out so
+    /// the first-run setup wizard's Load screen (spec/05 §5.13, TODO
+    /// X.48) can share it exactly rather than re-deriving the same
+    /// `ShowFile::load`/`apply_show_file`/`remember_*_show_path` sequence
+    /// for its Browse… button and its recents list. Returns whether the
+    /// load succeeded, which the wizard needs (to decide whether to
+    /// advance past the Load screen) and `open_show` doesn't (it always
+    /// just falls through either way, `self.show_file_error` carrying the
+    /// failure same as before this was split out).
+    fn load_show_from_path(&mut self, path: PathBuf) -> bool {
+        match ShowFile::load(&path) {
+            Ok(show) => {
+                self.apply_show_file(show);
+                show_file::remember_last_show_path(&path);
+                show_file::remember_recent_show_path(&path);
+                self.current_show_path = Some(path);
+                self.show_file_error = None;
+                true
+            }
+            Err(e) => {
+                self.show_file_error = Some(format!("Failed to open show: {e}"));
+                false
             }
         }
     }
@@ -3648,6 +5494,17 @@ impl MictraceApp {
         // mix_tick`'s doc comment for why a `--no-network`/client-less
         // session still creating this is cheap.
         let audio_taps = mictrace_server::audio_stream::ClientAudioTaps::new(block_len);
+        // Seeded from the project's persisted designation before the first
+        // tick, so a show with an LTC source starts decoding immediately —
+        // no "touch the setting once to arm it" gap.
+        let ltc_control = SharedLtcControl::default();
+        {
+            let ltc = self.ltc_config.lock().unwrap_or_else(|p| p.into_inner());
+            ltc_control.set(ltc.source_input, ltc.fps_override);
+        }
+        // Starts thawed: a fresh session is listening live, and nothing is
+        // frozen until a Timeline window's ⏸ takes a snapshot (spec/05 §5.3).
+        let frozen_clip = engine_thread::SharedFrozenClip::default();
         let (
             engine,
             meters,
@@ -3659,6 +5516,7 @@ impl MictraceApp {
             timeline,
             engine_clock,
             drift_stats,
+            latest_ltc,
         ) = engine_thread::spawn(
             host.input_rings().to_vec(),
             self.patch.clone(),
@@ -3671,6 +5529,8 @@ impl MictraceApp {
             replay_writers,
             transport.clone(),
             audio_taps.clone(),
+            ltc_control.clone(),
+            frozen_clip.clone(),
         );
 
         // Only now — replay rings built, engine tick thread spawned and
@@ -3763,6 +5623,7 @@ impl MictraceApp {
                                 meters.clone(),
                                 timeline.clone(),
                                 waveforms.clone(),
+                                latest_ltc.clone(),
                             );
                             // Telemetry poller (spec/04 §4.5, TODO M5.4):
                             // same "separate call, own runtime" shape as
@@ -3809,6 +5670,9 @@ impl MictraceApp {
             waveforms,
             fd,
             timeline,
+            ltc: latest_ltc,
+            ltc_control,
+            frozen_clip,
             replay,
             replay_ram_bytes,
             replay_low_memory,
@@ -3878,6 +5742,9 @@ impl MictraceApp {
         // resolve against entirely different receivers, so the old
         // session's RF readings must never bleed into the next one's lanes.
         self.telemetry_history.clear();
+        // A Timeline window from the old session must not restore its
+        // parked selection into the new one (spec/05 §5.3).
+        self.timeline_prior_selection = None;
     }
 
     /// Samples input-ring occupancy into `occupancy_history`/
@@ -4690,8 +6557,19 @@ impl MictraceApp {
             return;
         };
         let at = session.transport_view.snapshot().live_edge;
+        // A mark created while this channel's ring is paused (spec/05 §5.3)
+        // samples its embedded `FeatureSlice` from the snapshot — that clip
+        // is what the tech is actually looking at, and it outlives the live
+        // ring's window, which is the whole reason for pausing before
+        // annotating.
+        let frozen = session
+            .frozen_clip
+            .get()
+            .filter(|(frozen_channel, _)| *frozen_channel == u32::from(channel))
+            .map(|(_, clip)| clip);
         match apply_mark_fault(
             &session.replay,
+            frozen.as_deref(),
             &mut session.marked_events,
             &mut session.next_marked_event_id,
             at,
@@ -4702,12 +6580,31 @@ impl MictraceApp {
             &mic_links,
         ) {
             Ok(event) => {
+                let total = session.marked_events.len();
                 broadcast_delta_via_network(
                     session.network.as_ref(),
                     mictrace_proto::DeltaPayload::MarkedEventAdded(
                         mictrace_core::wire::marked_event_to_proto(&event),
                     ),
                 );
+                // Creating a mark used to be entirely silent — no toast, no
+                // log, and (until the Marks section grew an empty state) no
+                // visible list either, so a mark that *was* created and one
+                // that failed looked identical. Both outcomes say so now.
+                tracing::info!(
+                    ?origin,
+                    channel,
+                    id = event.id,
+                    class = ?event.class,
+                    total,
+                    "MarkFault: mark created"
+                );
+                if origin == CommandOrigin::Server {
+                    *self.export_status.lock().unwrap_or_else(|p| p.into_inner()) = Some(format!(
+                        "Mark created on Ch {} ({total} this session) — see Alerts ▸ Marks",
+                        channel + 1
+                    ));
+                }
             }
             Err(err) => {
                 tracing::warn!(?origin, channel, error = %err, "MarkFault: could not sample features; mark dropped");
@@ -7120,29 +9017,41 @@ impl MictraceApp {
         })
     }
 
-    /// This channel's single "current reading" telemetry entry (spec/08
-    /// §8.6's `telemetry.json`, "if bound") — see `mictrace_core::mtfixture`'s
-    /// module doc comment for why this is one best-effort snapshot rather
-    /// than a real sample-time-correlated series (documented scope cut, not
-    /// an oversight).
+    /// This channel's `telemetry.json` series for an exported clip (spec/08
+    /// §8.6: "RF A/B, quality, battery, carrier **over the same window**").
+    ///
+    /// Reads `telemetry_history`'s per-channel ring — the same accumulation
+    /// the Timeline's RF lane paints — rather than the single
+    /// `telemetry_now` snapshot this used to emit at a hardcoded `t_s: 0.0`.
+    /// That snapshot was enough to tag a bundle and useless for the
+    /// wireless-artifact classes that need it most: an `rf-hits` fixture's
+    /// whole point is the RF dip lining up with the audio artifact, which a
+    /// one-point series cannot show.
+    ///
+    /// Empty for a channel with no bound telemetry source, and for a clip
+    /// older than the ring's ~5 min of retention — never backfilled with a
+    /// fake reading, same "unbound reads as silence" contract the RF lane
+    /// itself follows.
     fn contribute_telemetry_for_channel(
         &self,
         channel: ChannelId,
+        range: &Range<u64>,
+        sample_rate: u32,
     ) -> Vec<mictrace_core::mtfixture::TelemetryEntry> {
-        self.telemetry_now
-            .iter()
-            .find(|t| t.channel == Some(channel))
-            .map(|t| {
-                vec![mictrace_core::mtfixture::TelemetryEntry {
-                    t_s: 0.0,
-                    rf_a_dbm: t.rf_a_dbm,
-                    rf_b_dbm: t.rf_b_dbm,
-                    quality: t.quality,
-                    battery: t.battery,
-                    carrier: t.carrier,
-                }]
-            })
-            .unwrap_or_default()
+        let Some(session) = &self.audio else {
+            return Vec::new();
+        };
+        let history = match self.telemetry_history.get(&u32::from(channel)) {
+            Some(history) => history.samples(),
+            None => return Vec::new(),
+        };
+        telemetry_series_for_clip(
+            history,
+            Instant::now(),
+            session.transport_view.snapshot().live_edge,
+            range,
+            sample_rate,
+        )
     }
 
     /// Opens the `[Contribute…]` dialog for an alert row (spec/08 §8.6,
@@ -7165,38 +9074,72 @@ impl MictraceApp {
         };
         let channel = u32::from(event.channel);
         let range = event.replay_range.clone();
-        let features = match sample_feature_slice(&session.replay, channel, &range) {
-            Ok(slice) => slice.samples,
-            Err(err) => {
-                self.set_export_status(&format!(
-                    "Nothing left to contribute for that alert: {err}"
-                ));
-                return;
-            }
-        };
+        let frozen = frozen_clip_of(session, channel);
+        let features =
+            match sample_feature_slice(&session.replay, frozen.as_deref(), channel, &range) {
+                Ok(slice) => slice.samples,
+                Err(err) => {
+                    self.set_export_status(&format!(
+                        "Nothing left to contribute for that alert: {err}"
+                    ));
+                    return;
+                }
+            };
         let sample_rate = session.capture.sample_rate();
 
-        self.contribute_dialog.open(
-            contribute_dialog::ContributeSubject::Alert(id),
-            contribute_dialog::ContributePrefill {
-                channel,
-                channel_display: format!("Ch {}", channel + 1),
-                mic: self.contribute_mic_for_channel(event.channel),
-                fault_class: None,
-                source: mictrace_core::mtfixture::source_from_alert(event.kind, &event.status),
-                sample_rate,
-                features,
-                telemetry: self.contribute_telemetry_for_channel(event.channel),
-                range,
-            },
-        );
+        self.contribute_dialog
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .open(
+                contribute_dialog::ContributeSubject::Alert(id),
+                contribute_dialog::ContributePrefill {
+                    channel,
+                    channel_display: format!("Ch {}", channel + 1),
+                    mic: self.contribute_mic_for_channel(event.channel),
+                    fault_class: None,
+                    source: mictrace_core::mtfixture::source_from_alert(event.kind, &event.status),
+                    sample_rate,
+                    features,
+                    telemetry: self.contribute_telemetry_for_channel(
+                        event.channel,
+                        &range,
+                        sample_rate,
+                    ),
+                    // Nothing bounds an alert's fault region on its own — FD
+                    // fires on a rising edge, not a span — so the only
+                    // annotation available is whatever marks the tech dropped
+                    // inside the same stretch. None is the common case, and
+                    // leaves `xtask fixture import`'s whole-clip fallback to
+                    // fire exactly as before.
+                    regions: regions_within_clip(
+                        &session.marked_events,
+                        event.channel,
+                        &range,
+                        sample_rate,
+                    ),
+                    range,
+                },
+            );
     }
 
-    /// Opens the `[Contribute…]` dialog for a "Marks" section row. Unlike
-    /// an alert, a `MarkedEvent` already embeds its own `FeatureSlice`
-    /// (spec/04 §4.8: "replay rings are transient, marks are not") — reused
-    /// verbatim rather than resampled, so a mark stays contributable
-    /// (Stream B, at least) long after its replay range itself has aged out.
+    /// Opens the `[Contribute…]` dialog for a "Marks" section row.
+    ///
+    /// The exported clip is the mark's range **widened by
+    /// [`CONTRIBUTE_LEAD_SECS`] of clean lead-in/lead-out** (spec/08 §8.9),
+    /// with the mark itself carried through as the fault `region` inside it —
+    /// so the corpus gets the tech's own annotation of where the fault
+    /// actually happens instead of `xtask fixture import`'s "the whole clip
+    /// is the fault" fallback. Any other mark overlapping the widened clip
+    /// comes along as its own region (see [`regions_within_clip`]).
+    ///
+    /// Widening needs the replay ring, and a `MarkedEvent` outlives it
+    /// (spec/04 §4.8: "replay rings are transient, marks are not"). So when
+    /// the ring can still cover the padded range the features are resampled
+    /// across it — keeping `features.json` and `audio.wav` describing the
+    /// same span — and when it can't, this falls back to the mark's own
+    /// embedded `FeatureSlice` over its exact range, unwidened. That
+    /// fallback is what keeps an aged-out mark contributable as Stream B at
+    /// all; it just contributes a clip with no clean context around it.
     fn open_contribute_for_mark(&mut self, id: mictrace_core::marked_events::MarkedEventId) {
         let Some(session) = &self.audio else {
             return;
@@ -7208,36 +9151,285 @@ impl MictraceApp {
         let channel = u32::from(mark.channel);
         let sample_rate = session.capture.sample_rate();
 
-        self.contribute_dialog.open(
-            contribute_dialog::ContributeSubject::Mark(id),
-            contribute_dialog::ContributePrefill {
-                channel,
-                channel_display: format!("Ch {}", channel + 1),
-                mic: self.contribute_mic_for_channel(mark.channel),
-                fault_class: mark.class.map(|c| c.slug().to_string()),
-                source: mictrace_core::mtfixture::source_from_mark(),
-                sample_rate,
-                features: mark.features.samples.clone(),
-                telemetry: self.contribute_telemetry_for_channel(mark.channel),
-                range: mark.range.clone(),
-            },
-        );
+        // Try the widened clip first; fall back to the mark's own range and
+        // embedded slice if the ring can't back it. A paused ring (spec/05
+        // §5.3) bounds the widening instead — its range is fixed, so the
+        // lead-in/lead-out can't be clamped away by the live ring aging
+        // between the mark and this export.
+        let frozen = frozen_clip_of(session, channel);
+        let valid = match &frozen {
+            Some(clip) => Some(clip.range()),
+            None => session
+                .replay
+                .open_reader(channel)
+                .ok()
+                .map(|r| r.valid_range()),
+        };
+        let widened = valid
+            .map(|valid| padded_clip_range(&valid, &mark.range, sample_rate))
+            .filter(|padded| *padded != mark.range);
+        let (range, features) = match widened.and_then(|padded| {
+            Some((
+                padded.clone(),
+                sample_feature_slice(&session.replay, frozen.as_deref(), channel, &padded).ok()?,
+            ))
+        }) {
+            Some((padded, slice)) => (padded, slice.samples),
+            None => (mark.range.clone(), mark.features.samples.clone()),
+        };
+        let regions =
+            regions_within_clip(&session.marked_events, mark.channel, &range, sample_rate);
+
+        self.contribute_dialog
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .open(
+                contribute_dialog::ContributeSubject::Mark(id),
+                contribute_dialog::ContributePrefill {
+                    channel,
+                    channel_display: format!("Ch {}", channel + 1),
+                    mic: self.contribute_mic_for_channel(mark.channel),
+                    fault_class: mark.class.map(|c| c.slug().to_string()),
+                    source: mictrace_core::mtfixture::source_from_mark(),
+                    sample_rate,
+                    features,
+                    telemetry: self.contribute_telemetry_for_channel(
+                        mark.channel,
+                        &range,
+                        sample_rate,
+                    ),
+                    regions,
+                    range,
+                },
+            );
     }
 
-    /// Renders the `[Contribute…]` dialog (if open) and applies whatever it
-    /// produced this frame — called once per frame from `ui()`, same shape
-    /// `render_alerts_panel` follows for its own action list.
+    /// Makes the focused Timeline window's channel exclusively audible, and
+    /// restores what was playing before once it loses focus (spec/05 §5.3).
+    ///
+    /// The Timeline is where a technician goes to listen to *one* channel
+    /// closely — scrub it, hear the fault, snip it out for a fixture — and
+    /// hearing three other soloed channels over the top defeats that. So
+    /// focusing the window solos its channel, and returning to the main
+    /// window (or any other) puts the previous selection back.
+    ///
+    /// `timeline_focus` is **sticky, not per-frame**, and this reads it
+    /// without clearing it. A deferred viewport repaints on its own schedule,
+    /// independently of the root's, so on most root frames the Timeline
+    /// closure has not run at all. Treating "no report this frame" as
+    /// "unfocused" made the root oscillate between soloing the Timeline's
+    /// channel and restoring the previous selection every frame — visibly
+    /// flickering the grid's solo state — and, worse, each oscillation
+    /// re-parked the *hijacked* selection, so the operator's real "before"
+    /// was destroyed after the first flip. The closure therefore reports both
+    /// edges explicitly and this only ever reads.
+    ///
+    /// The root's own focus is the second, authoritative signal: if the main
+    /// window is focused then the Timeline is not, which resolves "clicked
+    /// back to the main window" on the frame it happens rather than waiting
+    /// for the deferred viewport to repaint and notice it lost focus (it may
+    /// not repaint promptly, or at all, once it's in the background).
+    ///
+    /// `timeline_prior_selection` is both the parked selection and the
+    /// "currently hijacked" flag, so a Timeline that vanishes without ever
+    /// reporting unfocus (window closed, app quit) still restores exactly
+    /// once.
+    ///
+    /// Deliberately not routed through `handle_command`: this is a
+    /// *consequence* of window focus, not an operator action, and pushing it
+    /// through the command path would make it indistinguishable from a
+    /// deliberate solo in anything replaying that path.
+    fn apply_timeline_focus_exclusivity(&mut self, root_focused: bool) {
+        let focused = *self
+            .timeline_focus
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        // A Timeline that's been closed can't be focused, whatever it last
+        // reported — guards the case where the viewport's final focused frame
+        // lands after the close request. Nor can one be focused while the
+        // main window is.
+        let focused = focused
+            .filter(|_| !root_focused)
+            .filter(|channel| self.open_waveform_window == Some(*channel));
+
+        match (focused, self.timeline_prior_selection.clone()) {
+            // Focus gained: park what's playing, solo this channel.
+            (Some(channel), None) => {
+                self.timeline_prior_selection = Some(self.selection.clone());
+                self.apply_selection(ListenSelection::solo(channel));
+            }
+            // Still focused. Re-solo only if something else changed the
+            // selection out from under us (an alert's "▶ replay", a card
+            // click on the main window) — otherwise this would fight the
+            // operator's own drag-select solo every frame.
+            (Some(channel), Some(_)) => {
+                let expected = ListenSelection::solo(channel);
+                if self.selection != expected {
+                    self.apply_selection(expected);
+                }
+            }
+            // Focus lost: put back whatever was playing before.
+            (None, Some(prior)) => {
+                self.timeline_prior_selection = None;
+                self.apply_selection(prior);
+            }
+            (None, None) => {}
+        }
+    }
+
+    /// "Pause the ring" for `channel` (spec/05 §5.3, `UiCommand::FreezeRing`):
+    /// copies its replay ring into an immutable snapshot and publishes it, so
+    /// replay playback, the Timeline's lanes, drag-select and mark creation
+    /// all read a range that can no longer age out while it's being
+    /// annotated.
+    ///
+    /// The copy happens here, on the UI thread, not on the tick thread —
+    /// ~28.8 MB at 48 kHz/300 s (`replay::ram_bytes_for`'s worked example),
+    /// which is a visible hitch on a big ring but a one-off at the moment the
+    /// operator asked for it. Only the tick thread's *pointer* to it is
+    /// published.
+    ///
+    /// Freezing a second channel thaws the first (`SharedFrozenClip` holds
+    /// one), so the memory cost is bounded at one snapshot regardless of how
+    /// many Timeline windows are open.
+    fn freeze_ring(&mut self, channel: u32) {
+        let Some(session) = &self.audio else {
+            return;
+        };
+        let Ok(reader) = session.replay.open_reader(channel) else {
+            self.set_export_status("Nothing to pause: no replay ring for this channel");
+            return;
+        };
+        let Some(clip) = reader.freeze() else {
+            self.set_export_status("Nothing to pause: this channel's replay ring is empty");
+            return;
+        };
+        let secs = clip.len() as f64 / f64::from(session.capture.sample_rate().max(1));
+        let mib = clip.ram_bytes() as f64 / (1024.0 * 1024.0);
+        // The lanes' own data has to be held still alongside the audio — see
+        // `FrozenLanes`. Captured here, in the same operation, so the picture
+        // and the audio always describe the same instant.
+        let mut columns = Vec::new();
+        session.waveforms.snapshot_channel(channel, &mut columns);
+        let mut fd_points = Vec::new();
+        session.timeline.snapshot_channel(channel, &mut fd_points);
+        let rf_history = self
+            .telemetry_history
+            .get(&channel)
+            .map(|h| h.samples().to_vec())
+            .unwrap_or_default();
+        self.frozen_lanes = Some(FrozenLanes {
+            channel,
+            columns,
+            fd_points,
+            rf_history,
+            at: Instant::now(),
+        });
+
+        let Some(session) = &self.audio else {
+            return;
+        };
+        session.frozen_clip.set(channel, Arc::new(clip));
+        self.set_export_status(&format!(
+            "Ring paused on Ch {}: {secs:.0}s held ({mib:.0} MB). Press ▶ or LIVE to resume.",
+            channel + 1
+        ));
+    }
+
+    /// Drops any frozen snapshot and returns to the live ring
+    /// (`UiCommand::ThawRing`). Idempotent — every path that could end a
+    /// freeze (▶, LIVE, closing the window, ending the session) calls this
+    /// unconditionally rather than tracking whether it was the one that
+    /// froze.
+    fn thaw_ring(&mut self) {
+        self.frozen_lanes = None;
+        let Some(session) = &self.audio else {
+            return;
+        };
+        if session.frozen_clip.get().is_some() {
+            session.frozen_clip.clear();
+            self.set_export_status("Ring resumed — back to live.");
+        }
+    }
+
+    /// Hosts the `[Contribute…]` dialog's own deferred OS viewport (spec/05
+    /// §5.1, spec/08 §8.6) and applies whatever it produced this frame —
+    /// called once per frame from `ui()`, same shape every other deferred
+    /// viewport in this file follows.
+    ///
+    /// Its own window rather than an inline modal: see `contribute_dialog::
+    /// show`'s doc comment for why the Timeline entry point forced the move.
     fn render_contribute_dialog(&mut self, ctx: &egui::Context) {
-        if !self.contribute_dialog.is_open() {
+        if !self
+            .contribute_dialog
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_open()
+        {
             return;
         }
-        let actions = contribute_dialog::show(ctx, &mut self.contribute_dialog);
+
+        let state = self.contribute_dialog.clone();
+        let collected = self.pending_contribute_actions.clone();
+        let window_sizes = self.window_sizes.clone();
+        let initial_size = window_sizes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contribute;
+
+        ctx.show_viewport_deferred(
+            egui::ViewportId::from_hash_of("contribute-dialog"),
+            egui::ViewportBuilder::default()
+                .with_title("Contribute…")
+                .with_inner_size(initial_size),
+            move |ui, _class| {
+                let ctx = ui.ctx().clone();
+                if let Some(rect) = ctx.input(|i| i.viewport().inner_rect) {
+                    window_sizes
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .contribute = rect.size();
+                }
+                // The OS close button is a Cancel — a consent dialog must
+                // never be dismissable into a state that still exports.
+                if ctx.input(|i| i.viewport().close_requested()) {
+                    collected
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .push(contribute_dialog::ContributeDialogAction::Cancel);
+                    ctx.request_repaint_of(egui::ViewportId::ROOT);
+                }
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let mut state = state.lock().unwrap_or_else(|p| p.into_inner());
+                    let actions = contribute_dialog::show(ui, &mut state);
+                    if !actions.is_empty() {
+                        collected
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .extend(actions);
+                        ctx.request_repaint_of(egui::ViewportId::ROOT);
+                    }
+                });
+            },
+        );
+
+        let actions: Vec<contribute_dialog::ContributeDialogAction> = std::mem::take(
+            &mut *self
+                .pending_contribute_actions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()),
+        );
         for action in actions {
             match action {
                 contribute_dialog::ContributeDialogAction::PlayExactClip => {
-                    if let Some(prefill) = &self.contribute_dialog.prefill {
-                        let channel = prefill.channel;
-                        let start = prefill.range.start;
+                    let clip = self
+                        .contribute_dialog
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .prefill
+                        .as_ref()
+                        .map(|prefill| (prefill.channel, prefill.range.start));
+                    if let Some((channel, start)) = clip {
                         // Same solo-then-seek pairing the alerts panel's own
                         // "▶ replay" action uses — a seek away from Live
                         // starts playback immediately
@@ -7248,13 +9440,20 @@ impl MictraceApp {
                         self.handle_command(UiCommand::SoloChannel(channel));
                         self.handle_command(UiCommand::TransportSeek(start));
                     }
-                    self.contribute_dialog.consent.mark_listened();
+                    self.contribute_dialog
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .consent
+                        .mark_listened();
                 }
                 contribute_dialog::ContributeDialogAction::Export => {
                     self.export_contribution();
                 }
                 contribute_dialog::ContributeDialogAction::Cancel => {
-                    self.contribute_dialog.close();
+                    self.contribute_dialog
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .close();
                 }
             }
         }
@@ -7270,13 +9469,39 @@ impl MictraceApp {
     /// Export is caught here rather than silently exporting stale/short
     /// audio.
     fn export_contribution(&mut self) {
-        let Some(prefill) = self.contribute_dialog.prefill.clone() else {
-            return;
+        // Everything this needs off the dialog, read once under a single
+        // lock — the viewport's own closure can take that lock on any frame,
+        // so a per-field re-lock could in principle straddle a state change
+        // (a Cancel landing between the consent check and the read of what
+        // to export). One consistent snapshot removes the question.
+        let (prefill, stream, include_audio, license, contributor, fault_class) = {
+            let dialog = self
+                .contribute_dialog
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let Some(prefill) = dialog.prefill.clone() else {
+                return;
+            };
+            if !dialog.consent.can_export() {
+                return;
+            }
+            (
+                prefill,
+                dialog.consent.stream(),
+                dialog.consent.include_audio(),
+                dialog.license.clone(),
+                if dialog.contributor.trim().is_empty() {
+                    None
+                } else {
+                    Some(dialog.contributor.trim().to_string())
+                },
+                // The dialog's picker, not the prefill's seed value — see
+                // `ContributeDialogState::fault_class`'s doc comment (the
+                // Selection path has no class to inherit, and a mark's can
+                // be corrected here).
+                dialog.fault_class.map(|class| class.slug().to_string()),
+            )
         };
-        if !self.contribute_dialog.consent.can_export() {
-            return;
-        }
-        let include_audio = self.contribute_dialog.consent.include_audio();
 
         let audio_i16 = if include_audio {
             let Some(session) = &self.audio else {
@@ -7307,18 +9532,11 @@ impl MictraceApp {
             None
         };
 
-        let stream = self.contribute_dialog.consent.stream();
-        let license = self.contribute_dialog.license.clone();
-        let contributor = if self.contribute_dialog.contributor.trim().is_empty() {
-            None
-        } else {
-            Some(self.contribute_dialog.contributor.trim().to_string())
-        };
         let bundle =
             mictrace_core::mtfixture::Bundle::build(mictrace_core::mtfixture::BuildParams {
                 stream,
                 source: prefill.source,
-                fault_class: prefill.fault_class,
+                fault_class,
                 mic: prefill.mic,
                 sample_rate: prefill.sample_rate,
                 license,
@@ -7326,6 +9544,7 @@ impl MictraceApp {
                 app_ver: crate::version::VERSION.to_string(),
                 features: prefill.features,
                 telemetry: prefill.telemetry,
+                regions: prefill.regions,
                 audio_i16,
             });
         let bundle = match bundle {
@@ -7353,7 +9572,10 @@ impl MictraceApp {
         else {
             return;
         };
-        self.contribute_dialog.close();
+        self.contribute_dialog
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .close();
         self.set_export_status("Exporting fixture…");
         let status = self.export_status.clone();
         std::thread::spawn(move || {
@@ -7376,6 +9598,15 @@ impl MictraceApp {
             | UiCommand::TransportTogglePlay
             | UiCommand::TransportSeek(_) => {
                 self.apply_transport(cmd);
+                return;
+            }
+            // "Pause the ring" (spec/05 §5.3) — see `UiCommand::FreezeRing`.
+            UiCommand::FreezeRing(channel) => {
+                self.freeze_ring(channel);
+                return;
+            }
+            UiCommand::ThawRing => {
+                self.thaw_ring();
                 return;
             }
             // Deferred-viewport close requests (native red close button on
@@ -7451,6 +9682,11 @@ impl MictraceApp {
                 if self.open_waveform_window == Some(channel) {
                     self.open_waveform_window = None;
                 }
+                // Closing the window that froze the ring releases the
+                // snapshot (spec/05 §5.3) — otherwise ~28.8 MB stays pinned
+                // with no UI left to thaw it. Unconditional and idempotent,
+                // like the `TransportLive` beside it.
+                self.handle_command(UiCommand::ThawRing);
                 self.handle_command(UiCommand::TransportLive);
                 return;
             }
@@ -7569,6 +9805,8 @@ impl MictraceApp {
             | UiCommand::CloseMicHistory
             | UiCommand::MicCheckCheckFocused
             | UiCommand::MicCheckAttentionFocused
+            | UiCommand::FreezeRing(_)
+            | UiCommand::ThawRing
             | UiCommand::CloseMicCheckMode => {}
         }
     }
@@ -7726,6 +9964,15 @@ impl MictraceApp {
         else {
             return;
         };
+        self.apply_channel_resize(count);
+    }
+
+    /// The actual resize (the queue-drain half above, and the first-run
+    /// setup wizard's Server I/O step — spec/05 §5.13, TODO X.48 — both
+    /// call this; the wizard runs in ordinary `&mut self` context and has
+    /// no reason to round-trip through `pending_channel_resize` the way a
+    /// deferred viewport's closure must).
+    fn apply_channel_resize(&mut self, count: u16) {
         let count = count.clamp(1, MAX_CHANNEL_COUNT);
         {
             let mut channels = self.channels.lock().unwrap_or_else(|p| p.into_inner());
@@ -7746,19 +9993,30 @@ impl MictraceApp {
                 .unwrap_or_else(|p| p.into_inner()),
         );
         for action in actions {
-            let command = match action {
-                TelemetryAction::UpsertSource(entry) => {
-                    mictrace_proto::Command::UpsertTelemetrySource(entry)
-                }
-                TelemetryAction::RemoveSource(source_id) => {
-                    mictrace_proto::Command::RemoveTelemetrySource { source_id }
-                }
-                TelemetryAction::SetBinding { channel, binding } => {
-                    mictrace_proto::Command::SetReceiverBinding { channel, binding }
-                }
-            };
-            self.dispatch_command(CommandOrigin::Server, command);
+            self.apply_telemetry_action(action);
         }
+    }
+
+    /// One `TelemetryAction` turned into its `Command` and dispatched — the
+    /// queue-drain half above, and the first-run setup wizard's Server I/O
+    /// step (spec/05 §5.13, TODO X.48), both call this directly: the
+    /// wizard runs in ordinary `&mut self` context (not a deferred-viewport
+    /// closure), so it applies each `telemetry_scan::show` result the
+    /// instant it's returned rather than queueing through
+    /// `pending_telemetry_actions` and waiting a frame.
+    fn apply_telemetry_action(&mut self, action: TelemetryAction) {
+        let command = match action {
+            TelemetryAction::UpsertSource(entry) => {
+                mictrace_proto::Command::UpsertTelemetrySource(entry)
+            }
+            TelemetryAction::RemoveSource(source_id) => {
+                mictrace_proto::Command::RemoveTelemetrySource { source_id }
+            }
+            TelemetryAction::SetBinding { channel, binding } => {
+                mictrace_proto::Command::SetReceiverBinding { channel, binding }
+            }
+        };
+        self.dispatch_command(CommandOrigin::Server, command);
     }
 
     /// Drains the Connect window's queued Connect/SubmitPairingCode/
@@ -7803,6 +10061,10 @@ impl MictraceApp {
                     // `start_client_connect`), so the old rig's RF readings
                     // must not linger into whatever connects next.
                     self.telemetry_history.clear();
+                    // A Timeline window from the old session must not
+                    // restore its parked selection into the new one
+                    // (spec/05 §5.3).
+                    self.timeline_prior_selection = None;
                 }
             }
         }
@@ -7940,6 +10202,9 @@ impl MictraceApp {
                 // completely different show/rig, and old RF history must
                 // never render as this one's.
                 self.telemetry_history.clear();
+                // A Timeline window from the old session must not restore
+                // its parked selection into the new one (spec/05 §5.3).
+                self.timeline_prior_selection = None;
             }
             Err(err) => {
                 *self.connect_error.lock().unwrap_or_else(|p| p.into_inner()) =
@@ -8463,6 +10728,16 @@ impl MictraceApp {
         };
         let sample_rate = session.capture.sample_rate();
         let snapshot = session.transport_view.snapshot();
+        // While a ring is frozen (spec/05 §5.3), every lane, crosshair and
+        // drag-select in that channel's window measures against the clip's
+        // fixed end instead of the advancing live edge. That one substitution
+        // is what makes "pause" mean pause: `drag_select_range`/
+        // `scrub_seek_sample`/`marker_fraction` all derive absolute sample
+        // times by counting backwards from this value, so pinning it stops
+        // the lanes scrolling *and* keeps a dragged range pointing at the
+        // same audio a minute later. Other channels' windows are untouched —
+        // `frozen_clip` names exactly one channel.
+        let frozen = session.frozen_clip.get();
         let live_edge = snapshot.live_edge;
         let waveforms = session.waveforms.clone();
         let timeline = session.timeline.clone();
@@ -8487,38 +10762,14 @@ impl MictraceApp {
         // is computed once and shown identically in every open per-channel
         // window rather than per-channel (there's only one replay cursor,
         // whichever channel(s) are currently selected).
+        // The live-edge-relative baseline. A frozen window re-derives its own
+        // copy from the pinned edge below; everything read off this one
+        // (playhead position, LIVE/REPLAY label, which of ⏸/▶ is enabled)
+        // has to come from whichever copy actually applies, so those are all
+        // computed there rather than here.
         let transport_vm = build_transport_strip(snapshot, sample_rate, window_secs);
-        // Where the shared replay cursor falls across this window (0 = the
-        // window's left edge, 1 = now) — painted as a vertical playhead over
-        // every open scrub plot below, same value as the main strip would
-        // use, since there's only one cursor regardless of channel.
-        let cursor_fraction = transport_vm.cursor_fraction;
-        // Whether sound is currently advancing at all (live is always
-        // advancing; replay only while its own `playing` flag is set) —
-        // gates which of the ⏸/▶ buttons below is actually clickable, since
-        // both drive the same `TogglePlay` command and only one direction
-        // does anything from the current state.
-        let advancing = !transport_vm.in_replay || transport_vm.playing;
         let amber = theme::AMBER_ADVISORY;
         let live_green = theme::LIVE_GREEN;
-        let readout_color = if transport_vm.in_replay {
-            amber
-        } else {
-            live_green
-        };
-        let readout = if transport_vm.in_replay {
-            format!(
-                "REPLAY {} ({})",
-                transport_vm.cursor_label,
-                if transport_vm.playing {
-                    "playing"
-                } else {
-                    "paused"
-                }
-            )
-        } else {
-            transport_vm.cursor_label.clone()
-        };
 
         // A window's own closure queues insert/remove-adjacent commands (via
         // SoloChannel) but never mutates `open_waveform_window` directly, so
@@ -8542,21 +10793,89 @@ impl MictraceApp {
             }) else {
                 return;
             };
+            // This window's own frozen clip, if it's the frozen channel — and
+            // the pinned edge every measurement below uses in place of the
+            // live one. See `frozen`'s own comment above.
+            let frozen_clip = frozen
+                .as_ref()
+                .filter(|(frozen_channel, _)| *frozen_channel == channel)
+                .map(|(_, clip)| clip.clone());
+            let live_edge = frozen_clip
+                .as_ref()
+                .map_or(live_edge, |clip| clip.range().end);
+            // The playhead is "how far behind the live edge the cursor is"
+            // (`build_transport_strip`), so it has to be recomputed against
+            // the pinned edge as well. Measured against the advancing live
+            // edge it slid steadily leftward while frozen even though the
+            // cursor sample never moved — which made it useless for
+            // pinpointing the fault, the one job it has while paused. The
+            // outer `transport_vm` stays correct for the live case and for
+            // the main window's own strip; only this window's copy is
+            // re-based.
+            let transport_vm = match &frozen_clip {
+                Some(_) => build_transport_strip(
+                    TransportSnapshot {
+                        live_edge,
+                        ..snapshot
+                    },
+                    sample_rate,
+                    window_secs,
+                ),
+                None => transport_vm.clone(),
+            };
+            let cursor_fraction = transport_vm.cursor_fraction;
+            let advancing = !transport_vm.in_replay || transport_vm.playing;
+            let readout_color = if transport_vm.in_replay {
+                amber
+            } else {
+                live_green
+            };
+            let readout = if transport_vm.in_replay {
+                format!(
+                    "REPLAY {} ({})",
+                    transport_vm.cursor_label,
+                    if transport_vm.playing {
+                        "playing"
+                    } else {
+                        "paused"
+                    }
+                )
+            } else {
+                transport_vm.cursor_label.clone()
+            };
             let waveforms = waveforms.clone();
             let timeline = timeline.clone();
+            // The lane data held still at freeze time, if this is the frozen
+            // channel (see `FrozenLanes`) — pinning `live_edge` above freezes
+            // the *coordinates*, this freezes what's plotted in them.
+            let frozen_lanes = self
+                .frozen_lanes
+                .as_ref()
+                .filter(|lanes| lanes.channel == channel);
             // This channel's RF/quality history ring (spec/05 §5.3 item 3,
             // TODO M5.4) — cloned out into an owned `Vec` before entering
             // the deferred viewport closure, same "closure can't hold a
             // `&mut self` reference" reason `waveforms`/`timeline` are
             // cloned rather than referenced.
-            let rf_history: Vec<TelemetrySample> = self
-                .telemetry_history
-                .get(&channel)
-                .map(|h| h.samples().to_vec())
-                .unwrap_or_default();
+            let rf_history: Vec<TelemetrySample> = match frozen_lanes {
+                Some(lanes) => lanes.rf_history.clone(),
+                None => self
+                    .telemetry_history
+                    .get(&channel)
+                    .map(|h| h.samples().to_vec())
+                    .unwrap_or_default(),
+            };
+            // The RF lane measures "elapsed behind now", so a frozen history
+            // needs its clock pinned too or it walks off the lane.
+            let rf_now = frozen_lanes.map_or_else(Instant::now, |lanes| lanes.at);
+            // Level/FD lane snapshots, taken here rather than inside the
+            // closure when frozen so the closure paints the held picture.
+            let frozen_lane_data =
+                frozen_lanes.map(|lanes| (lanes.columns.clone(), lanes.fd_points.clone()));
             let pending = self.pending_ui_commands.clone();
             let pending_channel_export = self.pending_channel_export.clone();
             let pending_range_export = self.pending_range_export.clone();
+            let timeline_focus = self.timeline_focus.clone();
             let pending_server_commands = self.pending_server_commands.clone();
             let timeline_drag = self.timeline_drag.clone();
             // The Timeline header's mic-asset chip (spec/05 §5.3, M5.8) reads
@@ -8659,6 +10978,36 @@ impl MictraceApp {
                             .unwrap_or_else(|p| p.into_inner())
                             .push(UiCommand::CloseWaveformWindow(channel));
                         ctx.request_repaint_of(egui::ViewportId::ROOT);
+                    }
+                    // Relays this viewport's OS focus so `update()` can make
+                    // the focused Timeline exclusively audible (spec/05 §5.3)
+                    // — see `timeline_focus`'s doc comment. `focused` is
+                    // `None` on platforms/frames that don't report it, which
+                    // is treated as "not focused" rather than guessed at.
+                    // Both edges are reported explicitly, and the value is
+                    // sticky between repaints — see
+                    // `apply_timeline_focus_exclusivity`'s doc comment for
+                    // why "didn't report this frame" must not mean
+                    // "unfocused". `None` means the platform didn't say, so
+                    // the last known state stands rather than being guessed.
+                    match ctx.input(|i| i.viewport().focused) {
+                        Some(true) => {
+                            let mut focus =
+                                timeline_focus.lock().unwrap_or_else(|p| p.into_inner());
+                            if *focus != Some(channel) {
+                                *focus = Some(channel);
+                                ctx.request_repaint_of(egui::ViewportId::ROOT);
+                            }
+                        }
+                        Some(false) => {
+                            let mut focus =
+                                timeline_focus.lock().unwrap_or_else(|p| p.into_inner());
+                            if *focus == Some(channel) {
+                                *focus = None;
+                                ctx.request_repaint_of(egui::ViewportId::ROOT);
+                            }
+                        }
+                        None => {}
                     }
                     // A scrub view is for navigating recent history, not
                     // reading live meters — 15 Hz is plenty and cheaper
@@ -8786,6 +11135,17 @@ impl MictraceApp {
 
                         ui.horizontal(|ui| {
                             ui.colored_label(readout_color, &readout);
+                            // A frozen ring changes what every lane below
+                            // means (spec/05 §5.3) — say so, rather than
+                            // leaving the tech to infer it from lanes that
+                            // stopped moving.
+                            if let Some(clip) = &frozen_clip {
+                                let held = clip.len() as f64 / f64::from(sample_rate.max(1));
+                                ui.colored_label(
+                                    amber,
+                                    format!("⏸ RING PAUSED — {held:.0}s held"),
+                                );
+                            }
                             ui.small("keys: L = LIVE, R = back 10 s, P = play/pause");
                         });
                         ui.horizontal(|ui| {
@@ -8815,17 +11175,21 @@ impl MictraceApp {
                             // that would actually change something is
                             // enabled, so the visibly-live one is always the
                             // no-op-safe click.
+                            // Pausing here also freezes this channel's ring
+                            // (spec/05 §5.3) — the cursor stopping is only
+                            // half of "pause" when the ring underneath keeps
+                            // rolling; a range being annotated would age out
+                            // of the 300 s window while the tech works on it.
+                            // ▶ thaws again, so the pair stays symmetric.
                             if ui.add_enabled(advancing, egui::Button::new("||")).clicked() {
-                                pending
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner())
-                                    .push(UiCommand::TransportTogglePlay);
+                                let mut pending = pending.lock().unwrap_or_else(|p| p.into_inner());
+                                pending.push(UiCommand::TransportTogglePlay);
+                                pending.push(UiCommand::FreezeRing(channel));
                             }
                             if ui.add_enabled(!advancing, egui::Button::new(">")).clicked() {
-                                pending
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner())
-                                    .push(UiCommand::TransportTogglePlay);
+                                let mut pending = pending.lock().unwrap_or_else(|p| p.into_inner());
+                                pending.push(UiCommand::TransportTogglePlay);
+                                pending.push(UiCommand::ThawRing);
                             }
                             if ui.button(">>").clicked() {
                                 pending
@@ -8836,10 +11200,13 @@ impl MictraceApp {
                             // >| snap to LIVE — the right edge of every
                             // scrub window.
                             if ui.button(">|").clicked() {
-                                pending
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner())
-                                    .push(UiCommand::TransportLive);
+                                // LIVE means live: snapping back to the live
+                                // edge with a frozen ring still pinned would
+                                // play held audio labelled "LIVE" (spec/05
+                                // §5.3).
+                                let mut pending = pending.lock().unwrap_or_else(|p| p.into_inner());
+                                pending.push(UiCommand::TransportLive);
+                                pending.push(UiCommand::ThawRing);
                             }
                             ui.separator();
                             // Unlike every other export path (auto-named
@@ -8920,6 +11287,13 @@ impl MictraceApp {
                                         if ui.button("Mark as fault…").clicked() {
                                             state.mark_form.open = true;
                                         }
+                                        // No `[Contribute…]` here: contributing
+                                        // a fault FD never fired on goes
+                                        // "Mark as fault…" above first, then
+                                        // `[Contribute…]` on that mark's row in
+                                        // the alerts panel (spec/08 §8.6) —
+                                        // which also leaves the tech the local
+                                        // labeled record this button never did.
                                         if ui.button("Clear selection").clicked() {
                                             state.selection = None;
                                             state.mark_form.reset();
@@ -8961,8 +11335,13 @@ impl MictraceApp {
                                             // is exactly the part that ages
                                             // out first (M3.13 review major
                                             // finding).
+                                            // …unless the ring is paused, in
+                                            // which case the held clip is what
+                                            // will be read and nothing is
+                                            // aging at all (spec/05 §5.3).
                                             let replayable = selection_still_replayable(
                                                 &replay_store,
+                                                frozen_clip.as_deref(),
                                                 channel,
                                                 &selection,
                                             );
@@ -9030,8 +11409,12 @@ impl MictraceApp {
                         // per-repaint allocation here is fine — this is UI
                         // paint work at ~15 Hz, not the audio tick path the
                         // crate's no-alloc guarantees actually cover.
+                        // A frozen ring paints the snapshot taken at freeze
+                        // time instead (spec/05 §5.3) — these two holders
+                        // keep advancing regardless of the transport, so
+                        // re-reading them here is what kept the lanes
+                        // scrolling under a paused cursor.
                         let mut columns = Vec::new();
-                        waveforms.snapshot_channel(channel, &mut columns);
                         // Local scratch for the FD lane below (same
                         // rationale as `columns` above — this closure has no
                         // access to `self`). Snapshotted up front, not lazily
@@ -9041,7 +11424,16 @@ impl MictraceApp {
                         // covers all the stacked lanes, not just level), so
                         // it needs `fd_points` before that point.
                         let mut fd_points = Vec::new();
-                        timeline.snapshot_channel(channel, &mut fd_points);
+                        match &frozen_lane_data {
+                            Some((frozen_columns, frozen_fd)) => {
+                                columns.clone_from(frozen_columns);
+                                fd_points.clone_from(frozen_fd);
+                            }
+                            None => {
+                                waveforms.snapshot_channel(channel, &mut columns);
+                                timeline.snapshot_channel(channel, &mut fd_points);
+                            }
+                        }
                         let mut fd_amps = Vec::new();
                         let total_size = ui.available_size().max(egui::vec2(200.0, 160.0));
                         let fd_lane_height: f32 = 60.0;
@@ -9419,7 +11811,7 @@ impl MictraceApp {
                             egui::vec2(total_size.x, rf_lane_height),
                             egui::Sense::hover(),
                         );
-                        paint_rf_lane(ui.painter(), rf_rect, &rf_history, window_secs);
+                        paint_rf_lane(ui.painter(), rf_rect, &rf_history, window_secs, rf_now);
 
                         // Write this frame's state back — a brief re-lock,
                         // not held across everything above (see this fn's
@@ -10132,7 +12524,16 @@ impl MictraceApp {
                         egui::vec2(total_size.x, rf_lane_height),
                         egui::Sense::hover(),
                     );
-                    paint_rf_lane(ui.painter(), rf_rect, &rf_history, window_secs);
+                    // Live clock: "pause the ring" is server-mode only (it
+                    // needs the local `ReplayStore`), so a client's RF lane
+                    // never has a frozen history to pin.
+                    paint_rf_lane(
+                        ui.painter(),
+                        rf_rect,
+                        &rf_history,
+                        window_secs,
+                        Instant::now(),
+                    );
 
                     timeline_drag
                         .lock()
@@ -10210,6 +12611,11 @@ fn paint_big_ltc(
                 ui.colored_label(theme::AMBER_ADVISORY, format!("FREE {age_label}"));
             }
         }
+        // The rest of the header strip — i.e. exactly where an operator
+        // reaches for a titlebar that isn't there. Allocated *after* the
+        // controls above so it only ever covers the leftover space and
+        // can't contend with them for the pointer.
+        start_drag_on(ui, ui.available_rect_before_wrap());
     });
 
     // spec/05 §5.5: "freewheel shows dimmed digits" — same digit glyphs,
@@ -10224,8 +12630,32 @@ fn paint_big_ltc(
     };
 
     let rect = ui.available_rect_before_wrap();
-    ui.allocate_rect(rect, egui::Sense::hover());
+    // The clock face is the window's own drag handle (X.52). This viewport
+    // is deliberately undecorated (spec/05 §5.5, see the `with_decorations`
+    // note at its `show_viewport_deferred`), which leaves nothing for the
+    // OS to move it by — so before this it opened wherever the window
+    // manager first put it and stayed there for good, which is useless for
+    // a window whose whole job is to be dragged onto the projector display.
+    start_drag_on(ui, rect);
     paint_seven_segment_clock(ui.painter(), rect, &vm.digits, on_color, off_color);
+}
+
+/// Claims `rect` as a window-drag handle: dragging it moves the whole
+/// undecorated viewport, and hovering it says so with a grab cursor.
+///
+/// `ViewportCommand::StartDrag` hands the drag to the window manager, which
+/// then owns it until the button is released — so there's no per-frame
+/// delta to apply here, and no way for our idea of the position to drift
+/// from the real one. egui's own contract is that the button "should be
+/// pressed immediately before", which `drag_started_by` satisfies.
+fn start_drag_on(ui: &mut egui::Ui, rect: egui::Rect) -> egui::Response {
+    let response = ui
+        .allocate_rect(rect, egui::Sense::click_and_drag())
+        .on_hover_cursor(egui::CursorIcon::Grab);
+    if response.drag_started_by(egui::PointerButton::Primary) {
+        ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+    }
+    response
 }
 
 /// Draws `text` (digits, `:` separators, `-` placeholders — anything
@@ -10320,6 +12750,45 @@ impl MictraceApp {
     /// be constructed outside `eframe`.
     fn render_root(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+
+        // First-run setup wizard (spec/05 §5.13, TODO X.48): a full-window
+        // takeover, so when it's active this is the *entire* frame — no
+        // menu bar, toolbar, grid, or any of the deferred-viewport blocks
+        // below get a chance to run. Kept to a single, obvious early
+        // return right at the top of this function rather than threading
+        // an `if !wizard_active` guard through everything below it.
+        //
+        // That also means the per-frame pump run below (inbound client
+        // commands, alert evaluation, network state publishing, …) pauses
+        // for as long as the wizard is up. On the first-run path there is
+        // nothing live to pump; on the reopened-mid-show path (Window →
+        // Setup wizard…) the session's own threads (capture, engine, QUIC)
+        // keep running and everything UI-applied simply resumes on the
+        // first frame after the wizard closes — a documented spec/05 §5.13
+        // trade-off, chosen over teaching the wizard which subset of the
+        // pumps is safe to run without the grid's own frame machinery.
+        // The two edits the wizard *can* make that a live session must see
+        // immediately (patch and output-routing changes in its embedded
+        // patch editor) apply/broadcast themselves inline instead of
+        // waiting on the paused pump — see `wizard_show_server_io`.
+        //
+        // macOS still drains (and discards) native-menu events while the
+        // wizard is up, rather than skipping `poll()` entirely: `muda`
+        // queues clicks on its own dispatch thread regardless of whether
+        // this function is reading them (`native_menu.rs`'s own doc
+        // comment), so a stray click on a now-invisible native menu item
+        // must not sit in that queue and fire the moment the wizard
+        // closes. There is nothing to *act on* here either way — the app
+        // menu's Quit never reaches `MenuAction` at all (`MenuAction`'s own
+        // doc comment), and every other item just opens a window the
+        // wizard is already covering.
+        if self.setup_wizard.is_some() {
+            #[cfg(target_os = "macos")]
+            while self.native_menu.as_ref().and_then(|m| m.poll()).is_some() {}
+            self.render_setup_wizard(ui);
+            return;
+        }
+
         // Show file (channel names/patch/settings, spec/04 §4.6) — pulled
         // forward from its later-milestone home for testing convenience
         // (TODO.md's cross-cutting entry). macOS gets a real native menu
@@ -10430,6 +12899,17 @@ impl MictraceApp {
                     {
                         ui.close();
                     }
+                    ui.separator();
+                    // Setup wizard… (spec/05 §5.13, TODO X.48): a plain
+                    // button, not a checkbox like Connect/Diagnostics above
+                    // — see `native_menu::MenuAction::SetupWizard`'s doc
+                    // comment for why "checked" has no clean meaning for a
+                    // full-window takeover with its own internal flow
+                    // state. Always (re)starts at Welcome.
+                    if ui.button("Setup wizard…").clicked() {
+                        self.open_setup_wizard();
+                        ui.close();
+                    }
                 });
                 ui.menu_button("Help", |ui| {
                     if ui.button("About mictrace").clicked() {
@@ -10507,6 +12987,9 @@ impl MictraceApp {
                 }
                 crate::native_menu::MenuAction::Diagnostics => {
                     self.show_diagnostics = !self.show_diagnostics;
+                }
+                crate::native_menu::MenuAction::SetupWizard => {
+                    self.open_setup_wizard();
                 }
             }
         }
@@ -10654,6 +13137,19 @@ impl MictraceApp {
         // alerts sidebar is even open — card tinting (§5.2) and the local
         // sound cue both depend on it.
         self.evaluate_alerts();
+        // Live LTC reading (spec/02 §2.6): latest-wins snapshot like the
+        // meters, feeding the transport-strip readout + Big LTC window —
+        // server mode from the tick thread's decoder, client mode from the
+        // control stream's `Event::Ltc` mirror (spec/03 §3.3), same mode
+        // branch as `snapshot_active_telemetry`.
+        self.ltc_frame = if self.client_mode_active() {
+            self.client_session
+                .as_ref()
+                .and_then(|s| s.network_ltc().snapshot())
+                .and_then(ltc_frame_from_proto)
+        } else {
+            self.audio.as_ref().and_then(|a| a.ltc.snapshot())
+        };
         // Publishes this frame's canonical state to the network layer and,
         // on its own cadence, the state-hash desync check (spec/03, TODO
         // M4.5).
@@ -10674,13 +13170,13 @@ impl MictraceApp {
         // Settings→Telemetry's live probe all read this same frame's value
         // instead of each locking+cloning the active holder separately.
         self.telemetry_now = self.snapshot_active_telemetry();
-        // spec/08 §8.6, spec/05 §5.8/§5.3, TODO M5.14: the `[Contribute…]`
-        // dialog is a plain `egui::Window`, not docked into `ui` like the
-        // alerts panel's `egui::Panel` below — rendered once per frame
-        // regardless of client/server mode (`render_contribute_dialog`
-        // itself is a no-op unless a session actually opened it, and
-        // opening it is server-mode-only, see `alerts_panel::AlertRowVm::
-        // contribute_allowed`'s doc comment).
+        // spec/08 §8.6, spec/05 §5.1/§5.8: the `[Contribute…]` dialog is
+        // its own deferred OS viewport, so (like Groups/Notebook below) it
+        // doesn't need docking into `ui` — ordering here is irrelevant.
+        // Rendered once per frame regardless of client/server mode
+        // (`render_contribute_dialog` is a no-op unless a session actually
+        // opened it, and opening it is server-mode-only, see
+        // `alerts_panel::AlertRowVm::contribute_allowed`'s doc comment).
         let contribute_dialog_ctx = ui.ctx().clone();
         self.render_contribute_dialog(&contribute_dialog_ctx);
         // Groups/Notebook windows (spec/05 §5.1, TODO M5.9/M5.11) — deferred
@@ -11200,6 +13696,14 @@ impl MictraceApp {
                 .as_ref()
                 .map(|a| a.capture.input_rings().len() as u16)
                 .unwrap_or_else(|| channels.lock().unwrap_or_else(|p| p.into_inner()).len() as u16);
+            // LTC designation (spec/02 §2.6): edits apply straight to the
+            // tick thread's lock-free control handle, same "no command
+            // round-trip" rationale as `output_routing` above; the status
+            // readout snapshots the latest decode each frame this viewport
+            // paints.
+            let ltc_config = self.ltc_config.clone();
+            let ltc_latest = self.audio.as_ref().map(|a| a.ltc.clone());
+            let ltc_control = self.audio.as_ref().map(|a| a.ltc_control.clone());
             let pending = self.pending_ui_commands.clone();
             let pending_server_commands = self.pending_server_commands.clone();
             let pending_patch_broadcast = self.pending_patch_broadcast.clone();
@@ -11212,7 +13716,15 @@ impl MictraceApp {
                 egui::ViewportId::from_hash_of("patch-editor"),
                 egui::ViewportBuilder::default()
                     .with_title("Patch Editor")
-                    .with_inner_size(initial_size),
+                    .with_inner_size(initial_size)
+                    // The LTC strip is reserved out of the bottom of this
+                    // window (`patch_editor::show`), so shrinking past this
+                    // clips it rather than scrolling it — same floor-the-
+                    // window rationale as the Settings viewport. Both this
+                    // and the default size above are covered by
+                    // `patch_editor`'s `the_ltc_strip_fits_the_windows_it
+                    // _opens_at`.
+                    .with_min_inner_size(egui::vec2(440.0, 500.0)),
                 move |ui, _class| {
                     let ctx = ui.ctx().clone();
                     // Remember this window type's size (see `WindowSizes`)
@@ -11244,8 +13756,19 @@ impl MictraceApp {
                         let mut output_patch_guard =
                             output_patch.lock().unwrap_or_else(|p| p.into_inner());
                         let mut tab_guard = patch_tab.lock().unwrap_or_else(|p| p.into_inner());
+                        let mut ltc_guard = ltc_config.lock().unwrap_or_else(|p| p.into_inner());
                         let patch_before = patch_guard.clone();
                         let output_before = output_patch_guard.clone();
+                        let ltc_before = *ltc_guard;
+                        let ltc_status = ltc_latest.as_ref().and_then(|l| l.snapshot());
+                        // The status readout advances on its own while a
+                        // session decodes — poll it at a relaxed cadence
+                        // rather than only on interaction (same rationale,
+                        // and a lazier rate, than the Big LTC window's own
+                        // repaint timer).
+                        if ltc_latest.is_some() {
+                            ctx.request_repaint_after(Duration::from_millis(200));
+                        }
                         let renames = patch_editor::show(
                             ui,
                             &mut tab_guard,
@@ -11254,9 +13777,19 @@ impl MictraceApp {
                             &mut channels_guard,
                             device_input_count,
                             device_output_count,
+                            &mut ltc_guard,
+                            ltc_status,
+                            ltc_latest.is_some(),
                         );
                         let patch_changed = *patch_guard != patch_before;
                         let output_patch_changed = *output_patch_guard != output_before;
+                        let ltc_changed = *ltc_guard != ltc_before;
+                        if ltc_changed {
+                            if let Some(control) = &ltc_control {
+                                control.set(ltc_guard.source_input, ltc_guard.fps_override);
+                            }
+                        }
+                        drop(ltc_guard);
                         drop(tab_guard);
                         drop(output_patch_guard);
                         drop(patch_guard);
@@ -11867,6 +14400,11 @@ impl MictraceApp {
         // (spec/05 §5.2, M3.16 — see `show_card`); opening a different
         // channel's window replaces it rather than stacking another one.
         self.show_waveform_windows(&ctx);
+        // The root's own focus is read here, in the root's `update` — inside
+        // a deferred viewport's closure `i.viewport()` describes *that*
+        // viewport, not this one (spec/05 §5.3).
+        let root_focused = ctx.input(|i| i.viewport().focused.unwrap_or(false));
+        self.apply_timeline_focus_exclusivity(root_focused);
 
         // Mic-asset history view (spec/05 §5.3, M5.8) — opened by clicking
         // the Timeline header's chip (`mic_asset_view::show_chip`). Server-
@@ -12618,6 +15156,56 @@ mod tests {
     ///
     /// Alerts still has a painted toolbar label to drive through a real
     /// click (`click_toolbar_button`); Notebook and Groups don't any more
+    /// The Big LTC window is undecorated (spec/05 §5.5), so the OS gives it
+    /// no titlebar to move it by — dragging its own content is the only way
+    /// it can be repositioned at all, and before X.52 it wasn't, leaving the
+    /// window pinned wherever it first opened.
+    ///
+    /// Asserts the *command*, not a position: `StartDrag` hands the drag to
+    /// the window manager, so there's no in-process movement to observe.
+    #[test]
+    fn dragging_the_big_ltc_clock_asks_the_window_manager_to_move_it() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(560.0, 220.0));
+        let press = egui::pos2(280.0, 150.0);
+        let mut commands = Vec::new();
+        // Press, then move past egui's drag threshold on the next frame —
+        // `drag_started_by` only fires once the pointer has actually moved.
+        let frames = [
+            vec![egui::Event::PointerMoved(press)],
+            vec![egui::Event::PointerButton {
+                pos: press,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            }],
+            vec![egui::Event::PointerMoved(press + egui::vec2(40.0, 25.0))],
+        ];
+        for events in frames {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let rect = ui.available_rect_before_wrap();
+                    start_drag_on(ui, rect);
+                });
+            });
+            if let Some(root) = output.viewport_output.get(&egui::ViewportId::ROOT) {
+                commands.extend(root.commands.iter().cloned());
+            }
+        }
+        assert!(
+            commands
+                .iter()
+                .any(|c| matches!(c, egui::ViewportCommand::StartDrag)),
+            "dragging the clock face sent no StartDrag: {commands:?}"
+        );
+    }
+
     /// (TODO X.46 moved them into the Show menu), so they go through
     /// `toggle_sidebar_field` instead — same assertion, different trigger.
     #[cfg(debug_assertions)]
@@ -12807,6 +15395,8 @@ mod tests {
             rf_a_dbm,
             rf_b_dbm: None,
             quality: None,
+            battery: None,
+            carrier: true,
         }
     }
 
@@ -12833,6 +15423,210 @@ mod tests {
         let history = vec![sample_at(t0, Some(-50)), sample_at(t0, Some(-51))];
         let visible = rf_samples_in_window(&history, t0, Duration::from_secs(300));
         assert_eq!(visible.len(), 2);
+    }
+
+    // --- telemetry_series_for_clip (spec/08 §8.6's telemetry.json) --------
+
+    const RATE: u32 = 48_000;
+
+    /// Absolute sample-time `secs` seconds behind a `live_edge` of 600 s.
+    fn samples_behind(secs: f64) -> u64 {
+        (600.0 - secs) as u64 * u64::from(RATE)
+    }
+
+    #[test]
+    fn telemetry_series_rebases_readings_onto_the_clips_own_timebase() {
+        let now = Instant::now();
+        // Readings 30 s, 20 s and 10 s behind now.
+        let history = vec![
+            sample_at(now - Duration::from_secs(30), Some(-50)),
+            sample_at(now - Duration::from_secs(20), Some(-90)),
+            sample_at(now - Duration::from_secs(10), Some(-55)),
+        ];
+        // A 15 s clip starting 30 s behind the live edge — so the first
+        // reading lands at t_s 0, the second at 10, and the third (which
+        // would land at 20) falls past its end.
+        let live_edge = 600 * u64::from(RATE);
+        let range = samples_behind(30.0)..samples_behind(15.0);
+
+        let series = telemetry_series_for_clip(&history, now, live_edge, &range, RATE);
+
+        assert_eq!(series.len(), 2);
+        assert!((series[0].t_s - 0.0).abs() < 0.01, "{}", series[0].t_s);
+        assert_eq!(series[0].rf_a_dbm, Some(-50));
+        assert!((series[1].t_s - 10.0).abs() < 0.01, "{}", series[1].t_s);
+        assert_eq!(series[1].rf_a_dbm, Some(-90));
+    }
+
+    /// The wireless-artifact case this whole change exists for: the RF dip
+    /// has to survive into the bundle at the offset it actually happened,
+    /// not collapse to a single `t_s: 0` snapshot.
+    #[test]
+    fn telemetry_series_preserves_an_rf_dip_at_its_offset_in_the_clip() {
+        let now = Instant::now();
+        let history: Vec<TelemetrySample> = (0..60)
+            .map(|i| {
+                let secs_behind = 60 - i;
+                // A dip 40 s behind now, i.e. 20 s into a clip that starts
+                // 60 s back.
+                let rf = if secs_behind == 40 { -95 } else { -45 };
+                sample_at(now - Duration::from_secs(secs_behind), Some(rf))
+            })
+            .collect();
+        let live_edge = 600 * u64::from(RATE);
+        let range = samples_behind(60.0)..samples_behind(0.0);
+
+        let series = telemetry_series_for_clip(&history, now, live_edge, &range, RATE);
+
+        let dip = series
+            .iter()
+            .find(|e| e.rf_a_dbm == Some(-95))
+            .expect("the dip must survive into the exported series");
+        assert!((dip.t_s - 20.0).abs() < 0.01, "{}", dip.t_s);
+        assert!(
+            series.len() > 1,
+            "a real series, not the one-snapshot export this replaced"
+        );
+    }
+
+    /// Never backfilled with a fake reading — a clip older than the ring's
+    /// retention exports no telemetry rather than a misdated one.
+    #[test]
+    fn telemetry_series_is_empty_for_a_clip_the_ring_no_longer_covers() {
+        let now = Instant::now();
+        let history = vec![sample_at(now - Duration::from_secs(5), Some(-50))];
+        let live_edge = 600 * u64::from(RATE);
+        // A 10 s clip that ended 100 s ago; the only retained reading is 5 s
+        // old and so sits well past its end.
+        let range = samples_behind(110.0)..samples_behind(100.0);
+
+        let series = telemetry_series_for_clip(&history, now, live_edge, &range, RATE);
+
+        assert!(series.is_empty());
+    }
+
+    #[test]
+    fn telemetry_series_carries_every_axis_through_to_the_bundle() {
+        let now = Instant::now();
+        let mut sample = sample_at(now, Some(-45));
+        sample.rf_b_dbm = Some(-48);
+        sample.quality = Some(3);
+        sample.battery = Some(72);
+        sample.carrier = false;
+        let live_edge = 600 * u64::from(RATE);
+        let range = samples_behind(1.0)..samples_behind(0.0);
+
+        let series = telemetry_series_for_clip(&[sample], now, live_edge, &range, RATE);
+
+        assert_eq!(series.len(), 1);
+        assert_eq!(series[0].rf_a_dbm, Some(-45));
+        assert_eq!(series[0].rf_b_dbm, Some(-48));
+        assert_eq!(series[0].quality, Some(3));
+        assert_eq!(series[0].battery, Some(72));
+        assert!(!series[0].carrier);
+    }
+
+    // --- padded_clip_range / regions_within_clip (spec/08 §8.9) -----------
+
+    fn mark_over(id: u64, channel: ChannelId, range: Range<u64>) -> MarkedEvent {
+        MarkedEvent {
+            id,
+            channel,
+            mic: None,
+            range,
+            class: None,
+            features: mictrace_core::marked_events::FeatureSlice {
+                samples: Vec::new(),
+            },
+            author: "tester".to_string(),
+            at: 0,
+            note: None,
+        }
+    }
+
+    #[test]
+    fn padded_clip_range_adds_lead_in_and_lead_out_around_the_fault() {
+        let valid = 0..(600 * u64::from(RATE));
+        let fault = 100 * u64::from(RATE)..102 * u64::from(RATE);
+        let clip = padded_clip_range(&valid, &fault, RATE);
+        assert_eq!(clip.start, 95 * u64::from(RATE));
+        assert_eq!(clip.end, 107 * u64::from(RATE));
+    }
+
+    /// The ring is the hard limit — padding can't invent audio that aged out
+    /// the back of it, or run past the live edge.
+    #[test]
+    fn padded_clip_range_clamps_to_what_the_replay_ring_still_holds() {
+        let valid = 99 * u64::from(RATE)..103 * u64::from(RATE);
+        let fault = 100 * u64::from(RATE)..102 * u64::from(RATE);
+        let clip = padded_clip_range(&valid, &fault, RATE);
+        assert_eq!(clip, valid);
+    }
+
+    /// A range the ring no longer intersects at all is handed back untouched
+    /// so the caller's own aged-out path reports it, rather than being
+    /// silently inverted into a backwards range here.
+    #[test]
+    fn padded_clip_range_leaves_a_fully_aged_out_range_alone() {
+        let valid = 500 * u64::from(RATE)..600 * u64::from(RATE);
+        let fault = 10 * u64::from(RATE)..12 * u64::from(RATE);
+        assert_eq!(padded_clip_range(&valid, &fault, RATE), fault);
+    }
+
+    /// The point of the whole change: the tech's mark lands as a bounded
+    /// region *inside* the clip, at the right offset, instead of the import
+    /// falling back to "the whole clip is the fault".
+    #[test]
+    fn regions_within_clip_rebases_a_mark_onto_the_clips_timebase() {
+        let clip = 95 * u64::from(RATE)..107 * u64::from(RATE);
+        let marks = vec![mark_over(
+            1,
+            4,
+            100 * u64::from(RATE)..102 * u64::from(RATE),
+        )];
+        let regions = regions_within_clip(&marks, 4, &clip, RATE);
+        assert_eq!(regions.len(), 1);
+        assert!((regions[0].start_s - 5.0).abs() < 0.001);
+        assert!((regions[0].end_s - 7.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn regions_within_clip_keeps_every_overlapping_mark_in_order() {
+        let clip = 0..20 * u64::from(RATE);
+        let marks = vec![
+            mark_over(1, 4, 12 * u64::from(RATE)..13 * u64::from(RATE)),
+            mark_over(2, 4, 3 * u64::from(RATE)..4 * u64::from(RATE)),
+        ];
+        let regions = regions_within_clip(&marks, 4, &clip, RATE);
+        assert_eq!(
+            regions.len(),
+            2,
+            "a second marked crackle is not clean context"
+        );
+        assert!(regions[0].start_s < regions[1].start_s);
+    }
+
+    #[test]
+    fn regions_within_clip_ignores_other_channels_and_non_overlapping_marks() {
+        let clip = 0..20 * u64::from(RATE);
+        let marks = vec![
+            mark_over(1, 5, 3 * u64::from(RATE)..4 * u64::from(RATE)),
+            mark_over(2, 4, 90 * u64::from(RATE)..91 * u64::from(RATE)),
+        ];
+        assert!(regions_within_clip(&marks, 4, &clip, RATE).is_empty());
+    }
+
+    /// A mark running past the clip edge contributes only its visible part —
+    /// claiming fault past the end of `audio.wav` would score the fixture
+    /// gate against a span that doesn't exist.
+    #[test]
+    fn regions_within_clip_clamps_a_mark_overhanging_the_clip() {
+        let clip = 10 * u64::from(RATE)..20 * u64::from(RATE);
+        let marks = vec![mark_over(1, 4, 5 * u64::from(RATE)..25 * u64::from(RATE))];
+        let regions = regions_within_clip(&marks, 4, &clip, RATE);
+        assert_eq!(regions.len(), 1);
+        assert!((regions[0].start_s - 0.0).abs() < 0.001);
+        assert!((regions[0].end_s - 10.0).abs() < 0.001);
     }
 
     #[test]
@@ -12932,7 +15726,7 @@ mod tests {
     fn stub_telemetry_history() -> HashMap<u32, TelemetryHistory> {
         let mut history = HashMap::new();
         let mut ring = TelemetryHistory::default();
-        ring.push_if_due(Instant::now(), Some(-45), Some(-48), Some(4));
+        ring.push_if_due(Instant::now(), &telemetry_update(Some(0), Some(80)));
         history.insert(0, ring);
         history
     }
@@ -13789,7 +16583,7 @@ mod tests {
         writer.append(&[0.5_f32; 96_000]);
         let store = ReplayStore(vec![Some(handle)]);
 
-        let slice = sample_feature_slice(&store, 0, &(0..48_000))
+        let slice = sample_feature_slice(&store, None, 0, &(0..48_000))
             .unwrap_or_else(|e| panic!("sample_feature_slice: {e}"));
 
         assert_eq!(slice.samples.len(), 1);
@@ -13805,16 +16599,20 @@ mod tests {
             "got {}",
             slice.samples[0].peak_db
         );
-        // FD-derived fields are neutral placeholders (see
-        // `crate::timeline_window`'s doc comment) — not fabricated data.
-        assert_eq!(slice.samples[0].fd_score, 0.0);
-        assert!(!slice.samples[0].moisture);
+        // FD-derived fields are re-detected off the same buffer (X.56), and
+        // a constant +0.5 signal is a textbook DC fault — so the point this
+        // pins is that the detector actually ran, not that it stayed quiet.
+        assert!(
+            slice.samples[0].dc_offset > 0.0,
+            "a constant +0.5 buffer must report a positive DC offset, got {}",
+            slice.samples[0].dc_offset
+        );
     }
 
     #[test]
     fn sample_feature_slice_reports_an_error_when_the_channel_has_no_ring() {
         let store = ReplayStore(vec![None]);
-        let result = sample_feature_slice(&store, 0, &(0..1_000));
+        let result = sample_feature_slice(&store, None, 0, &(0..1_000));
         assert!(
             result.is_err(),
             "a channel with no ring at all has nothing to embed and must not fabricate a slice"
@@ -13829,7 +16627,7 @@ mod tests {
         writer.append(&[0.5_f32; 2_500]);
         let store = ReplayStore(vec![Some(handle)]);
 
-        let slice = sample_feature_slice(&store, 0, &(0..2_500))
+        let slice = sample_feature_slice(&store, None, 0, &(0..2_500))
             .unwrap_or_else(|e| panic!("sample_feature_slice: {e}"));
 
         // Only the 1000 surviving samples are read, starting at the clamped
@@ -13845,7 +16643,7 @@ mod tests {
         writer.append(&[0.5_f32; 5_000]); // valid range is now 4000..5000
         let store = ReplayStore(vec![Some(handle)]);
 
-        let result = sample_feature_slice(&store, 0, &(0..500));
+        let result = sample_feature_slice(&store, None, 0, &(0..500));
 
         assert!(
             result.is_err(),
@@ -13861,7 +16659,68 @@ mod tests {
         writer.append(&[0.5_f32; 5_000]); // valid range is now 4000..5000
         let store = ReplayStore(vec![Some(handle)]);
 
-        assert!(!selection_still_replayable(&store, 0, &(0..500)));
+        assert!(!selection_still_replayable(&store, None, 0, &(0..500)));
+    }
+
+    /// "Pause the ring" (spec/05 §5.3) exists so a range being annotated
+    /// survives the live ring rolling past it — so the frozen clip, not the
+    /// live ring, has to be what answers here. Otherwise "Create mark" would
+    /// grey out on exactly the selection the pause was taken to protect.
+    #[test]
+    fn a_frozen_clip_keeps_a_selection_markable_after_the_live_ring_aged_it_out() {
+        let (mut writer, handle) = ReplayWriter::create_with_capacity(48_000, 1_000)
+            .unwrap_or_else(|e| panic!("create ring: {e}"));
+        writer.append(&[0.5_f32; 5_000]); // live valid range is now 4000..5000
+        let store = ReplayStore(vec![Some(handle)]);
+        let selection = 0..500;
+
+        assert!(
+            !selection_still_replayable(&store, None, 0, &selection),
+            "precondition: the live ring really has aged this range out"
+        );
+
+        let frozen = FrozenClip::new(0, vec![0i16; 1_000]);
+        assert!(selection_still_replayable(
+            &store,
+            Some(&frozen),
+            0,
+            &selection
+        ));
+    }
+
+    /// The same substitution on the read path: sampling a mark's embedded
+    /// slice must come out of the held clip, not fail against the live ring.
+    #[test]
+    fn sample_feature_slice_reads_the_frozen_clip_when_one_is_held() {
+        let (mut writer, handle) = ReplayWriter::create_with_capacity(48_000, 1_000)
+            .unwrap_or_else(|e| panic!("create ring: {e}"));
+        writer.append(&[0.5_f32; 5_000]);
+        let store = ReplayStore(vec![Some(handle)]);
+
+        // Live valid range is 4000..5000, so this sits entirely behind it.
+        let aged_out = 0..1_000;
+        assert!(
+            sample_feature_slice(&store, None, 0, &aged_out).is_err(),
+            "precondition: aged out against the live ring"
+        );
+
+        let frozen = FrozenClip::new(0, vec![16_000i16; 48_000]);
+        let slice = sample_feature_slice(&store, Some(&frozen), 0, &aged_out)
+            .unwrap_or_else(|e| panic!("frozen read: {e}"));
+        assert!(!slice.samples.is_empty());
+    }
+
+    /// A range outside the held clip is a genuine miss, not a fallback to the
+    /// live ring — the clip is the source of truth while paused.
+    #[test]
+    fn sample_feature_slice_rejects_a_range_outside_the_frozen_clip() {
+        let (mut writer, handle) = ReplayWriter::create_with_capacity(48_000, 1_000)
+            .unwrap_or_else(|e| panic!("create ring: {e}"));
+        writer.append(&[0.5_f32; 5_000]);
+        let store = ReplayStore(vec![Some(handle)]);
+
+        let frozen = FrozenClip::new(0, vec![16_000i16; 1_000]);
+        assert!(sample_feature_slice(&store, Some(&frozen), 0, &(90_000..91_000)).is_err());
     }
 
     #[test]
@@ -13873,13 +16732,13 @@ mod tests {
 
         // The caller's range (0..2500) only partly survives (1500..2500),
         // but that's still real audio to embed — not a rejection case.
-        assert!(selection_still_replayable(&store, 0, &(0..2_500)));
+        assert!(selection_still_replayable(&store, None, 0, &(0..2_500)));
     }
 
     #[test]
     fn selection_still_replayable_is_false_without_a_ring() {
         let store = ReplayStore(vec![None]);
-        assert!(!selection_still_replayable(&store, 0, &(0..1_000)));
+        assert!(!selection_still_replayable(&store, None, 0, &(0..1_000)));
     }
 
     /// `apply_pending_server_commands` must drain the queue (so it never
@@ -14218,6 +17077,7 @@ mod tests {
 
         let event = apply_mark_fault(
             &store,
+            None,
             &mut marked_events,
             &mut next_id,
             500,
@@ -14260,6 +17120,7 @@ mod tests {
 
         let event = apply_mark_fault(
             &store,
+            None,
             &mut marked_events,
             &mut next_id,
             500,
@@ -14282,6 +17143,7 @@ mod tests {
 
         let result = apply_mark_fault(
             &store,
+            None,
             &mut marked_events,
             &mut next_id,
             0,
@@ -14693,6 +17555,200 @@ mod tests {
     }
 
     // --- M4.13: client solo parity — mode-aware selection chokepoint ---
+
+    // --- Timeline focus exclusivity (spec/05 §5.3) ------------------------
+
+    /// Drives one frame of `apply_timeline_focus_exclusivity` with `focused`
+    /// as the sticky state the viewport closure would have left behind. The
+    /// main window is treated as unfocused unless a test says otherwise.
+    fn tick_timeline_focus(app: &mut MictraceApp, focused: Option<u32>) {
+        *app.timeline_focus.lock().unwrap_or_else(|p| p.into_inner()) = focused;
+        app.apply_timeline_focus_exclusivity(false);
+    }
+
+    #[test]
+    fn focusing_a_timeline_window_solos_its_channel_and_parks_the_previous() {
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        app.open_waveform_window = Some(7);
+        app.apply_selection(ListenSelection::solo(3));
+
+        tick_timeline_focus(&mut app, Some(7));
+
+        assert_eq!(app.selection, ListenSelection::solo(7));
+        assert_eq!(
+            app.timeline_prior_selection,
+            Some(ListenSelection::solo(3)),
+            "the previous selection must be parked, not discarded"
+        );
+    }
+
+    #[test]
+    fn unfocusing_a_timeline_window_restores_the_previous_selection() {
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        app.open_waveform_window = Some(7);
+        app.apply_selection(ListenSelection::solo(3));
+
+        tick_timeline_focus(&mut app, Some(7));
+        tick_timeline_focus(&mut app, None);
+
+        assert_eq!(app.selection, ListenSelection::solo(3));
+        assert_eq!(app.timeline_prior_selection, None);
+    }
+
+    /// Closing the window is a focus-lost edge too — the viewport's last
+    /// focused frame can land after the close request, and restoring must
+    /// still happen exactly once.
+    #[test]
+    fn closing_the_window_restores_even_if_a_focused_frame_arrives_late() {
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        app.open_waveform_window = Some(7);
+        app.apply_selection(ListenSelection::solo(3));
+        tick_timeline_focus(&mut app, Some(7));
+
+        app.open_waveform_window = None;
+        tick_timeline_focus(&mut app, Some(7)); // stale focus for a closed window
+
+        assert_eq!(app.selection, ListenSelection::solo(3));
+        assert_eq!(app.timeline_prior_selection, None);
+    }
+
+    /// Something else stealing the selection while the Timeline is focused
+    /// (an alert row's "▶ replay", a card click) is taken back — the focused
+    /// Timeline is meant to be the only thing audible.
+    #[test]
+    fn a_focused_timeline_reclaims_the_selection_if_something_else_changes_it() {
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        app.open_waveform_window = Some(7);
+        tick_timeline_focus(&mut app, Some(7));
+
+        app.apply_selection(ListenSelection::solo(2));
+        tick_timeline_focus(&mut app, Some(7));
+
+        assert_eq!(app.selection, ListenSelection::solo(7));
+    }
+
+    /// Regression: the playhead is positioned as "how far behind the live
+    /// edge the cursor is", so while a ring was frozen it kept sliding
+    /// leftward — the cursor sample was fixed, but the live edge it was
+    /// measured against kept advancing. That made it useless for pinpointing
+    /// a fault, which is the one job it has while paused. A frozen window
+    /// measures against the clip's pinned end instead.
+    #[test]
+    fn a_frozen_windows_playhead_holds_still_while_the_live_edge_advances() {
+        let cursor = 500 * u64::from(RATE);
+        let pinned_edge = 600 * u64::from(RATE);
+        let state = mictrace_engine::transport::TransportState::Replay {
+            cursor,
+            playing: false,
+        };
+
+        let at_freeze = build_transport_strip(
+            TransportSnapshot {
+                state,
+                live_edge: pinned_edge,
+            },
+            RATE,
+            300,
+        );
+
+        // 30 s of wall-clock later the engine's live edge has moved on.
+        let live_edge_later = pinned_edge + 30 * u64::from(RATE);
+        let against_live = build_transport_strip(
+            TransportSnapshot {
+                state,
+                live_edge: live_edge_later,
+            },
+            RATE,
+            300,
+        );
+        assert!(
+            (against_live.cursor_fraction - at_freeze.cursor_fraction).abs() > 0.05,
+            "precondition: measuring against the advancing live edge really does drift"
+        );
+
+        // Measured against the pinned edge, it hasn't moved at all.
+        let against_pinned = build_transport_strip(
+            TransportSnapshot {
+                state,
+                live_edge: pinned_edge,
+            },
+            RATE,
+            300,
+        );
+        assert_eq!(against_pinned.cursor_fraction, at_freeze.cursor_fraction);
+        assert_eq!(against_pinned.cursor_label, at_freeze.cursor_label);
+    }
+
+    /// Regression: a deferred viewport repaints on its own schedule, so on
+    /// most root frames the Timeline closure hasn't run. When the focus
+    /// signal was per-frame and consumed with `take()`, those frames read as
+    /// "unfocused" and the root flipped between soloing the Timeline's
+    /// channel and restoring the previous selection *every frame* — a
+    /// visibly flickering solo state in the grid — while each flip re-parked
+    /// the already-hijacked selection, destroying the real "before". The
+    /// state is sticky now, so root frames with no fresh report change
+    /// nothing.
+    #[test]
+    fn root_frames_without_a_fresh_focus_report_do_not_flicker_the_selection() {
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        app.open_waveform_window = Some(7);
+        app.apply_selection(ListenSelection::solo(3));
+
+        // One focused report from the viewport closure...
+        tick_timeline_focus(&mut app, Some(7));
+        // ...then many root frames where it never repaints. The sticky value
+        // stays `Some(7)`, so none of these may change anything.
+        for _ in 0..20 {
+            app.apply_timeline_focus_exclusivity(false);
+            assert_eq!(
+                app.selection,
+                ListenSelection::solo(7),
+                "the Timeline's channel must stay soloed between viewport repaints"
+            );
+            assert_eq!(
+                app.timeline_prior_selection,
+                Some(ListenSelection::solo(3)),
+                "the parked selection must never be overwritten by the hijacked one"
+            );
+        }
+
+        tick_timeline_focus(&mut app, None);
+        assert_eq!(app.selection, ListenSelection::solo(3));
+    }
+
+    /// The main window being focused settles it immediately, without waiting
+    /// for the background Timeline viewport to repaint and notice — it may
+    /// not repaint promptly once backgrounded.
+    #[test]
+    fn a_focused_main_window_releases_the_selection_even_if_the_timeline_still_claims_focus() {
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        app.open_waveform_window = Some(7);
+        app.apply_selection(ListenSelection::solo(3));
+        tick_timeline_focus(&mut app, Some(7));
+
+        // Timeline still reports focus (stale), but the root has it.
+        app.apply_timeline_focus_exclusivity(true);
+
+        assert_eq!(app.selection, ListenSelection::solo(3));
+        assert_eq!(app.timeline_prior_selection, None);
+    }
+
+    /// Repeated focused frames must not re-park the (already hijacked)
+    /// selection — that would overwrite the parked value with `solo(7)` and
+    /// lose the real "before" forever.
+    #[test]
+    fn staying_focused_does_not_overwrite_the_parked_selection() {
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        app.open_waveform_window = Some(7);
+        app.apply_selection(ListenSelection::solo(3));
+
+        for _ in 0..5 {
+            tick_timeline_focus(&mut app, Some(7));
+        }
+        tick_timeline_focus(&mut app, None);
+
+        assert_eq!(app.selection, ListenSelection::solo(3));
+    }
 
     /// The pure mode-branch decision [`apply_selection`] delegates to
     /// (TODO M4.13) — server mode routes through `SharedSelection`, client

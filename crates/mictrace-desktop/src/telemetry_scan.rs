@@ -377,6 +377,52 @@ impl ScanPanel {
     }
 }
 
+/// Which interface a fresh scan should start on.
+///
+/// **Not simply the first one** (X.51): interface enumeration order is the
+/// OS's, which on a Mac puts Wi-Fi (`en0`) first, while a wireless rig lives
+/// on a dedicated wired NIC on its own subnet — so the default scanned the
+/// one network the receivers are guaranteed *not* to be on, reported "no
+/// network traffic was received at all", and read as telemetry being
+/// completely broken. The show already knows where its receivers are, so
+/// prefer the interface sharing a /24 with one of them.
+///
+/// /24 rather than the interface's real netmask because `InterfaceInfo`
+/// doesn't carry one (`net::interfaces`), and every rig this targets is a
+/// flat /24. A wrong guess is not costly — it only picks which entry the
+/// picker starts on, and the operator can still choose any interface.
+///
+/// Falls back to the first non-loopback IPv4 when nothing is configured yet
+/// (a genuinely first-run scan, where there's nothing better to go on).
+fn default_scan_interface(
+    interfaces: &[(String, Ipv4Addr)],
+    configured: &[TelemetrySourceConfig],
+) -> Option<Ipv4Addr> {
+    // The *core* kind (what `TelemetrySourceConfig` holds), not the proto
+    // one this module imports unqualified — same aliasing `source_label`
+    // below already needs.
+    use mictrace_core::telemetry_cfg::TelemetrySourceKind as CoreKind;
+    let receivers: Vec<Ipv4Addr> = configured
+        .iter()
+        .filter_map(|source| match &source.kind {
+            CoreKind::ShureSlp { host, .. } | CoreKind::SennheiserSsc { host, .. } => {
+                host.parse().ok()
+            }
+            // The mock has no host to match against.
+            CoreKind::MockDemo { .. } => None,
+        })
+        .collect();
+    interfaces
+        .iter()
+        .map(|(_, addr)| *addr)
+        .find(|addr| {
+            receivers
+                .iter()
+                .any(|rx| addr.octets()[..3] == rx.octets()[..3])
+        })
+        .or_else(|| interfaces.first().map(|(_, addr)| *addr))
+}
+
 /// Draws the Scan sub-panel, returning any actions the operator triggered.
 pub fn show(
     ui: &mut egui::Ui,
@@ -399,7 +445,7 @@ pub fn show(
         })
         .collect();
     if panel.interface.is_none() {
-        panel.interface = interfaces.first().map(|(_, addr)| *addr);
+        panel.interface = default_scan_interface(&interfaces, configured);
     }
 
     ui.horizontal(|ui| {
@@ -414,7 +460,7 @@ pub fn show(
                     .unwrap_or_else(|| addr.to_string())
             })
             .unwrap_or_else(|| "none".to_string());
-        md3::select("telemetry-scan-interface", selected).show_ui(ui, |ui| {
+        md3::select(ui, "telemetry-scan-interface", selected).show_ui(ui, |ui| {
             for (name, addr) in &interfaces {
                 ui.selectable_value(
                     &mut panel.interface,
@@ -635,6 +681,68 @@ fn show_assign_controls(ui: &mut egui::Ui, panel: &mut ScanPanel) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn slp_source(host: &str) -> TelemetrySourceConfig {
+        TelemetrySourceConfig {
+            source_id: format!("shure-slp:{host}"),
+            label: host.to_string(),
+            kind: mictrace_core::telemetry_cfg::TelemetrySourceKind::ShureSlp {
+                host: host.to_string(),
+                port: 2202,
+                family: mictrace_core::telemetry_cfg::ShureSlpFamily::UlxQlx,
+                channels: 4,
+            },
+        }
+    }
+
+    fn iface(name: &str, addr: [u8; 4]) -> (String, Ipv4Addr) {
+        (
+            name.to_string(),
+            Ipv4Addr::new(addr[0], addr[1], addr[2], addr[3]),
+        )
+    }
+
+    /// The scan must start on the NIC the show's receivers are actually on,
+    /// not whichever one the OS enumerated first (X.51) — on a Mac that's
+    /// Wi-Fi, which is the one network a wired rig is guaranteed not to be
+    /// reachable on.
+    #[test]
+    fn scan_defaults_to_the_interface_the_receivers_are_on() {
+        let interfaces = [
+            iface("en0", [172, 21, 18, 216]),
+            iface("utun10", [100, 115, 98, 2]),
+            iface("en7", [10, 249, 2, 171]),
+        ];
+        let configured = [slp_source("10.249.2.39"), slp_source("10.249.2.40")];
+        assert_eq!(
+            default_scan_interface(&interfaces, &configured),
+            Some(Ipv4Addr::new(10, 249, 2, 171))
+        );
+    }
+
+    /// Nothing configured yet (a genuine first run) — there's no better
+    /// signal than enumeration order, so the old behaviour stands.
+    #[test]
+    fn scan_falls_back_to_the_first_interface_with_nothing_configured() {
+        let interfaces = [
+            iface("en0", [172, 21, 18, 216]),
+            iface("en7", [10, 249, 2, 171]),
+        ];
+        assert_eq!(
+            default_scan_interface(&interfaces, &[]),
+            Some(Ipv4Addr::new(172, 21, 18, 216))
+        );
+        // ...and likewise when the only source is one with no host at all.
+        let mock = TelemetrySourceConfig {
+            source_id: "mock".to_string(),
+            label: "Mock".to_string(),
+            kind: mictrace_core::telemetry_cfg::TelemetrySourceKind::MockDemo { channels: 4 },
+        };
+        assert_eq!(
+            default_scan_interface(&interfaces, &[mock]),
+            Some(Ipv4Addr::new(172, 21, 18, 216))
+        );
+    }
 
     fn device(name: &str, key: &str, chan_names: &[&str]) -> DiscoveredSource {
         DiscoveredSource {

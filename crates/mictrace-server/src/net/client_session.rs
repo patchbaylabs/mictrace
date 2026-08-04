@@ -39,12 +39,13 @@
 //! mismatch sets it, so a desync becomes "drop + reconnect for a fresh
 //! snapshot" rather than a flag nothing ever clears.
 //!
-//! ## Scope cut (TODO M4.4, updated at M4.8)
-//! `Event::Alert`/`Ltc` are still just logged — rendering either is
+//! ## Scope cut (TODO M4.4, updated at M4.8; narrowed at X.49)
+//! `Event::Alert` is still just logged — rendering it is
 //! `mictrace-desktop`'s job (TODO M4.8's client-mode grid/alerts panel
 //! render from [`ClientSession::mirror`]/[`ClientSession::network_meters`]/
-//! [`ClientSession::network_timeline`] instead, and LTC has no client-mode
-//! consumer yet).
+//! [`ClientSession::network_timeline`] instead). `Event::Ltc` left the cut
+//! at X.49: it lands in [`NetworkLtc`] and `mictrace-desktop`'s toolbar
+//! readout + Big LTC window render it in client mode too.
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -708,6 +709,35 @@ impl NetworkTelemetry {
     }
 }
 
+/// Latest-wins received LTC reading (spec/02 §2.6, spec/03 §3.3's
+/// `Event::Ltc`) — `NetworkTelemetry`'s single-value sibling, populated
+/// straight from `connected_loop`'s event match for the same
+/// reliable-control-stream reasons that type's own doc comment gives.
+/// `None` until the first `Event::Ltc` arrives (the server only sends one
+/// when a source is designated and decoding), which `mictrace-desktop`'s
+/// readouts render as the same "no signal" dashes server mode shows.
+#[derive(Clone, Default)]
+pub struct NetworkLtc(Arc<Mutex<Option<mictrace_proto::LtcFrame>>>);
+
+impl NetworkLtc {
+    fn publish(&self, frame: mictrace_proto::LtcFrame) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(frame);
+    }
+
+    /// Snapshot for the UI's `ViewModel` layer — never blocks on core locks
+    /// held across painting, same convention as `NetworkMeters::snapshot`.
+    pub fn snapshot(&self) -> Option<mictrace_proto::LtcFrame> {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Epoch reset on every fresh `Welcome` (same rationale as
+    /// `NetworkTelemetry::reset`): a stale pre-reconnect timecode must
+    /// never render as current.
+    pub fn reset(&self) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+}
+
 /// A running (or in-progress) client connection. Owns its dedicated tokio
 /// runtime end to end, so `mictrace-desktop`'s plain (non-async) UI thread
 /// can hold it as an opaque handle exactly like `net::NetworkServer` —
@@ -773,6 +803,10 @@ pub struct ClientSession {
     /// just populated from the control stream instead of a datagram (see
     /// [`NetworkTelemetry`]'s own doc comment).
     network_telemetry: NetworkTelemetry,
+    /// Latest-wins received LTC reading (spec/02 §2.6), reset on every
+    /// reconnect — `network_telemetry`'s single-value sibling (see
+    /// [`NetworkLtc`]'s own doc comment).
+    network_ltc: NetworkLtc,
     /// Per-channel pending/completed `ReplayAudio` uni-stream replies
     /// (spec/03 §3.2, TODO M4.15) — same eager-allocation shape as
     /// `network_waveforms`, reset on every reconnect (a previous
@@ -846,6 +880,7 @@ impl ClientSession {
             replay_exports,
         ) = client_audio::new_handles();
         let network_telemetry = NetworkTelemetry::default();
+        let network_ltc = NetworkLtc::default();
         let clock_sync = ClockSync::default();
         let denial = DenialTracker::default();
         let replay_window = ReplayWindow::default();
@@ -861,6 +896,7 @@ impl ClientSession {
         let network_timeline_for_task = network_timeline.clone();
         let network_waveforms_for_task = network_waveforms.clone();
         let network_telemetry_for_task = network_telemetry.clone();
+        let network_ltc_for_task = network_ltc.clone();
         let replay_exports_for_task = replay_exports.clone();
         let clock_sync_for_task = clock_sync.clone();
         let denial_for_task = denial.clone();
@@ -881,6 +917,7 @@ impl ClientSession {
             network_timeline_for_task,
             network_waveforms_for_task,
             network_telemetry_for_task,
+            network_ltc_for_task,
             replay_exports_for_task,
             clock_sync_for_task,
             denial_for_task,
@@ -904,6 +941,7 @@ impl ClientSession {
             network_timeline,
             network_waveforms,
             network_telemetry,
+            network_ltc,
             replay_exports,
             clock_sync,
             denial,
@@ -987,6 +1025,13 @@ impl ClientSession {
     /// `Pong` lands.
     pub fn clock_sync(&self) -> ClockSync {
         self.clock_sync.clone()
+    }
+
+    /// Latest received LTC reading (spec/02 §2.6) — `mictrace-desktop`'s
+    /// client-mode toolbar readout + Big LTC window poll this once per
+    /// frame, same convention as [`network_telemetry`](Self::network_telemetry).
+    pub fn network_ltc(&self) -> NetworkLtc {
+        self.network_ltc.clone()
     }
 
     /// This connection's `Event::Denied` tracking (spec/03 §3.6, TODO
@@ -1279,6 +1324,7 @@ async fn connected_loop(
     network_timeline: &NetworkTimeline,
     network_waveforms: &NetworkWaveforms,
     network_telemetry: &NetworkTelemetry,
+    network_ltc: &NetworkLtc,
     replay_window: &ReplayWindow,
     sample_rate: u32,
     started: Instant,
@@ -1400,6 +1446,13 @@ async fn connected_loop(
                         // than in `client_audio`'s datagram loop.
                         network_telemetry.publish(updates);
                     }
+                    Ok(Some(Event::Ltc(frame))) => {
+                        // Latest-wins timecode (spec/02 §2.6) — same
+                        // control-stream residency rationale as Telemetry
+                        // above; the server already dedupes per video
+                        // frame (`broadcast::run`'s `last_ltc_sent`).
+                        network_ltc.publish(frame);
+                    }
                     Ok(Some(event)) => {
                         tracing::debug!(?event, "received event (consumption not yet wired, TODO M4.8)");
                     }
@@ -1445,6 +1498,7 @@ async fn run_once(
     network_timeline: &NetworkTimeline,
     network_waveforms: &NetworkWaveforms,
     network_telemetry: &NetworkTelemetry,
+    network_ltc: &NetworkLtc,
     replay_exports: &ReplayExports,
     clock_sync: &ClockSync,
     denial: &DenialTracker,
@@ -1542,6 +1596,7 @@ async fn run_once(
             network_timeline.reset();
             network_waveforms.reset();
             network_telemetry.reset();
+            network_ltc.reset();
             replay_exports.reset();
             audio_stats.reset();
             clock_sync.reset();
@@ -1638,6 +1693,7 @@ async fn run_once(
         network_timeline,
         network_waveforms,
         network_telemetry,
+        network_ltc,
         replay_window,
         sample_rate,
         started,
@@ -1696,6 +1752,7 @@ async fn supervise(
     network_timeline: NetworkTimeline,
     network_waveforms: NetworkWaveforms,
     network_telemetry: NetworkTelemetry,
+    network_ltc: NetworkLtc,
     replay_exports: ReplayExports,
     clock_sync: ClockSync,
     denial: DenialTracker,
@@ -1725,6 +1782,7 @@ async fn supervise(
             &network_timeline,
             &network_waveforms,
             &network_telemetry,
+            &network_ltc,
             &replay_exports,
             &clock_sync,
             &denial,
@@ -1753,6 +1811,9 @@ async fn supervise(
         // scratch regardless, so resetting here can only ever matter for
         // this gap.
         network_telemetry.reset();
+        // Same stale-gap reasoning, worse failure mode: a frozen timecode
+        // still reads as a live clock.
+        network_ltc.reset();
 
         match outcome {
             AttemptOutcome::Connected { .. } => {

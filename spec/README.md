@@ -30,7 +30,7 @@ or jump to the document you need:
 - [x] Instant Replay: 5 minutes of audio per channel, always recording
 - [ ] Mic Check mode (mark channels checked / unchecked)
 - [ ] Notebook mode (notes per mic / actor / performer)
-- [ ] LTC display on a channel + dedicated big LTC window
+- [x] LTC decode from a designated device input + dedicated big LTC window
 - [x] FD fault detector for broken mics and cables (clicks, dropouts, microphonics, moisture)
 - [ ] RF-aware fault classification (RF-link vs. hardware cause on FD alerts)
 - [ ] Mic inventory with per-asset health trends (capsule aging, drift → maintenance advisories)
