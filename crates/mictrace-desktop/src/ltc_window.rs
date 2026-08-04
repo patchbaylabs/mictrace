@@ -6,29 +6,22 @@
 //! [`SEGMENT_ENDPOINTS`] into each digit's on-screen rect and colors them
 //! from [`LtcReadoutVm::state`].
 //!
-//! Scope cut (spec is normative — matching this branch's own precedent for
-//! "the detector/decoder module exists but nothing feeds it a live reading
-//! yet", set by M3.13's FD lane and M3.9-M3.12's `fd_score` field):
-//! `mictrace_engine::ltc::LtcDecoder` (M3.8) is a standalone module, not
-//! wired into `tick.rs`'s per-channel pipeline, and `ltc_source: bool`
-//! (spec/04 §4.1, "this channel carries LTC") lives on the full `Channel`
-//! entity that `mictrace_core::project::ChannelEntry`'s own doc comment
-//! defers to "M3-M5" — there is nowhere in this codebase yet to designate
-//! *which* channel is the LTC source, let alone a live decoder tapping it.
-//! Wiring that is real-time engine/core work, out of scope for a task whose
-//! own TODO line reads "UI: Big LTC window ... + transport-strip mini LTC"
-//! (no engine/core work listed). [`build_ltc_readout`] therefore takes an
-//! `Option<LtcFrame>` — `app.rs` always passes `None` today, which renders
-//! the spec-required "no signal" state (dashes, dim digits) rather than a
-//! fabricated timecode — and the window paints correctly the moment a later
-//! integration task starts feeding it real decoder output.
+//! Live since X.49 (rev. 2026-07-30): the tick thread runs
+//! `mictrace_engine::ltc::LtcDecoder` over whichever raw *device input* the
+//! project designates (`mictrace_core::project::LtcConfig`, edited in the
+//! Patch editor's LTC section — a device input rather than spec/04's
+//! original per-channel `ltc_source: bool`, so timecode never spends a
+//! monitored channel slot), publishing latest-wins readings through
+//! `engine_thread::LatestLtc` into `app.rs`'s `ltc_frame` each frame.
+//! [`build_ltc_readout`]'s `Option<LtcFrame>` is `None` only when nothing
+//! is designated/decoded — still rendering the spec-required "no signal"
+//! state (dashes, dim digits) rather than a fabricated timecode.
 //!
-//! Second scope cut, same reasoning: spec/05 §5.5's "Also rendered mini ...
-//! on the LTC source channel's card" is out — there's no `ltc_source`
-//! designation anywhere in the data model to hang a per-card badge off yet
-//! (mirrors M3.13's identical cut of the Timeline header's mic-asset chip
-//! for want of `MicAsset`). TODO's own M3.14 line only lists the big window
-//! plus the transport-strip mini, matching this cut.
+//! Remaining scope cut: spec/05 §5.5's "Also rendered mini ... on the LTC
+//! source channel's card" — with the source now designated at the device-
+//! input level there is usually no card to host that badge at all (the
+//! recommended designation leaves the LTC input unpatched), so the cut is
+//! now load-bearing design rather than a deferral.
 
 use mictrace_engine::ltc::{Fps, LtcFrame};
 

@@ -60,6 +60,22 @@ pub enum UiCommand {
     /// `close_requested` path as `ClosePatchEditor`, scoped to the channel
     /// whose viewport was closed.
     CloseWaveformWindow(u32),
+    /// "Pause the ring" for one channel (spec/05 §5.3): copies its replay
+    /// ring into an immutable snapshot that replay playback, the Timeline's
+    /// lanes, and drag-select all read until [`UiCommand::ThawRing`].
+    ///
+    /// Produced by a Timeline window's ⏸ alongside `TransportTogglePlay` —
+    /// pausing the *cursor* alone leaves the ring rolling underneath, so a
+    /// range being annotated silently ages out of the 300 s window while the
+    /// technician works on it. Not key-bound: `P` stays a pure transport
+    /// toggle, since freezing pins ~28.8 MB and shouldn't happen from a
+    /// keystroke aimed at the main transport.
+    FreezeRing(u32),
+    /// Drops the frozen snapshot and returns to the live ring (spec/05
+    /// §5.3) — a Timeline window's ▶ or LIVE, or closing it. Idempotent:
+    /// thawing when nothing is frozen is a no-op, which is what lets every
+    /// one of those paths emit it unconditionally.
+    ThawRing,
     /// Zeroes Diagnostics' input-xrun/output-slip/output-underrun counters
     /// (its own "Reset stats" button) — lets an operator clear a one-time
     /// startup burst without restarting the session. Not key-bound.

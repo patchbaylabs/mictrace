@@ -28,6 +28,7 @@ mod network_settings;
 mod notebook_panel;
 mod patch_editor;
 mod settings;
+mod setup_wizard;
 mod show_file;
 mod telemetry_history;
 mod telemetry_scan;
@@ -83,7 +84,15 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(window_title())
-            .with_inner_size([640.0, 480.0])
+            // Sized so both launch views open usable without a manual
+            // resize: the first-run setup wizard (spec/05 §5.13) needs
+            // `setup_wizard::MIN_INNER_SIZE` to show its embedded Settings
+            // panels un-clipped, and the channel grid fits a realistic
+            // first row count at this size too. The wizard also *enforces*
+            // its minimum while it's open (`render_setup_wizard`), but the
+            // enforced floor is released when it closes — this is just the
+            // starting size.
+            .with_inner_size([1100.0, 760.0])
             .with_icon(load_app_icon()),
         ..Default::default()
     };
@@ -93,7 +102,18 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| {
             theme::apply(&cc.egui_ctx);
-            let app = MictraceApp::new(devices, log_ring, cli_options);
+            let mut app = MictraceApp::new(devices, log_ring, cli_options);
+            // First-run setup wizard (spec/05 §5.13, TODO X.48): deliberately
+            // NOT part of `MictraceApp::new` itself — every existing unit
+            // test constructs an app via `MictraceApp::new` directly and
+            // must keep rendering with the wizard inactive regardless of
+            // what `show_file::last_show_path()` returns on the machine
+            // running the test (see that method's own doc comment on why a
+            // naive check inside `new()` would have put every `render_root`
+            // test into the wizard). Calling this only from `main.rs` keeps
+            // that guarantee without the test suite having to know the
+            // wizard exists.
+            app.activate_first_run_wizard_if_needed();
             // Lets a native menu click schedule its own frame instead of
             // waiting for one — without this, clicking the macOS menu bar
             // (pointer outside our window, so no egui input) leaves the

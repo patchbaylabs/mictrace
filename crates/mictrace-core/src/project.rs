@@ -8,6 +8,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use mictrace_engine::ltc::Fps;
 use serde::{Deserialize, Serialize};
 
 use crate::groups::{Group, Snapshot};
@@ -64,6 +65,25 @@ pub struct ChannelEntry {
     pub legacy_actor: Option<crate::actor::ActorProfile>,
 }
 
+/// Which raw device input carries SMPTE LTC timecode, if any (spec/02 §2.6,
+/// spec/04 §4.2 rev. 2026-07-29). A *device input*, not a monitored channel:
+/// timecode isn't a mic — designating it at the input level keeps it out of
+/// the 128-channel grid entirely (no meters/FD/replay spent on it) and it
+/// needs no patch entry. An input that *is* also patched to a channel still
+/// decodes fine (the engine reads that channel's drained block instead of
+/// the ring), it just costs the channel slot.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LtcConfig {
+    /// 0-based device-input index on the capture device; `None` = no LTC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_input: Option<u16>,
+    /// Manual frame-rate override; `None` = auto-detect (the default —
+    /// the decoder's rollover-based detection is authoritative for clean
+    /// feeds, this exists for signals it might mis-lock on).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fps_override: Option<Fps>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Project {
     pub patch: Patch,
@@ -74,6 +94,12 @@ pub struct Project {
     /// output-1/output-2 routing the callback used to hardcode.
     #[serde(default)]
     pub output_patch: OutputPatch,
+    /// LTC source designation (spec/02 §2.6) — device-scoped like `patch`,
+    /// so it lives in the project alongside it. `#[serde(default)]`: shows
+    /// saved before this existed load with no LTC source, matching their
+    /// behavior at the time they were saved.
+    #[serde(default)]
+    pub ltc: LtcConfig,
     pub channels: Vec<ChannelEntry>,
     /// Manual fault labels (spec/04 §4.8) — persisted like everything else
     /// in the project file (M3.10).
@@ -301,6 +327,38 @@ mod tests {
         let loaded = Project::load(&path).expect("load");
         assert_eq!(project, loaded);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn ltc_config_persists_and_is_absent_by_default() {
+        let path = temp_path("ltc-round-trip.mictrace");
+        let project = Project {
+            ltc: LtcConfig {
+                source_input: Some(31),
+                fps_override: Some(Fps::Fps2997Df),
+            },
+            ..Project::default()
+        };
+        project.save(&path).expect("save");
+        let loaded = Project::load(&path).expect("load");
+        assert_eq!(loaded.ltc, project.ltc);
+        let _ = fs::remove_file(&path);
+
+        // A pre-LTC project file (no `ltc` key at all) loads as "no source,
+        // auto fps" — and a default config serializes to an empty object,
+        // keeping untouched shows' JSON diff-clean.
+        let mut value = serde_json::to_value(Project::default()).expect("to_value");
+        value
+            .as_object_mut()
+            .expect("project serializes to an object")
+            .remove("ltc");
+        let bare: Project = serde_json::from_value(value).expect("pre-LTC project parses");
+        assert_eq!(bare.ltc, LtcConfig::default());
+        let json = serde_json::to_string(&Project::default()).expect("serialize");
+        assert!(
+            json.contains(r#""ltc":{}"#),
+            "default LtcConfig should hold no keys: {json}"
+        );
     }
 
     #[test]

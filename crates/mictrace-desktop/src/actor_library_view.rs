@@ -520,29 +520,32 @@ pub fn show(
                                         let current =
                                             channel_label(choices, draft.actors[index].channel);
                                         let mut assign_to = None;
-                                        md3::select("actor-channel", current).show_ui(ui, |ui| {
-                                            if ui
-                                                .selectable_label(
-                                                    draft.actors[index].channel.is_none(),
-                                                    "Unassigned",
-                                                )
-                                                .clicked()
-                                            {
-                                                assign_to = Some(None);
-                                            }
-                                            for choice in choices {
+                                        md3::select(ui, "actor-channel", current).show_ui(
+                                            ui,
+                                            |ui| {
                                                 if ui
                                                     .selectable_label(
-                                                        draft.actors[index].channel
-                                                            == Some(choice.id),
-                                                        &choice.label,
+                                                        draft.actors[index].channel.is_none(),
+                                                        "Unassigned",
                                                     )
                                                     .clicked()
                                                 {
-                                                    assign_to = Some(Some(choice.id));
+                                                    assign_to = Some(None);
                                                 }
-                                            }
-                                        });
+                                                for choice in choices {
+                                                    if ui
+                                                        .selectable_label(
+                                                            draft.actors[index].channel
+                                                                == Some(choice.id),
+                                                            &choice.label,
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        assign_to = Some(Some(choice.id));
+                                                    }
+                                                }
+                                            },
+                                        );
                                         if let Some(target) = assign_to {
                                             draft.assign_channel(index, target);
                                         }

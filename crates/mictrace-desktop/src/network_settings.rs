@@ -125,7 +125,13 @@ fn kind_label(kind: ClientKind) -> &'static str {
 /// today's only behavior) that, when unchecked, reveals a checkbox per
 /// `InterfaceInfo` — see [`ListenSettings`]'s doc comment for why this
 /// mutates `listen` directly rather than returning actions.
-fn show_listen_settings(
+///
+/// `pub(crate)`, not private: the first-run setup wizard's Server
+/// Connection step (spec/05 §5.13, TODO X.48) embeds just this sub-panel
+/// rather than the full [`show`] below (which also renders the paired-
+/// clients/pending-pairing lists — meaningless before a session has ever
+/// accepted a client).
+pub(crate) fn show_listen_settings(
     ui: &mut egui::Ui,
     listen: &mut ListenSettings,
     interfaces: &[InterfaceInfo],

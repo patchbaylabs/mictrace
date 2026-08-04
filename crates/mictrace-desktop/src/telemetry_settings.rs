@@ -396,7 +396,7 @@ fn show_sources_section(
         .num_columns(2)
         .show(ui, |ui| {
             ui.label("Kind");
-            md3::select("telemetry-source-kind", form.kind.label()).show_ui(ui, |ui| {
+            md3::select(ui, "telemetry-source-kind", form.kind.label()).show_ui(ui, |ui| {
                 for choice in SourceKindChoice::ALL {
                     if ui
                         .selectable_value(&mut form.kind, choice, choice.label())
@@ -430,6 +430,7 @@ fn show_sources_section(
             if form.kind == SourceKindChoice::ShureSlp {
                 ui.label("Family");
                 md3::select(
+                    ui,
                     "telemetry-shure-family",
                     match form.shure_family {
                         ShureSlpFamily::UlxQlx => "ULX-D / QLX-D",
@@ -452,6 +453,7 @@ fn show_sources_section(
             if form.kind == SourceKindChoice::SennheiserSsc {
                 ui.label("Family");
                 md3::select(
+                    ui,
                     "telemetry-sennheiser-family",
                     match form.sennheiser_family {
                         SennheiserSscFamily::EwDx => "EW-DX",
@@ -527,31 +529,34 @@ fn show_bindings_section(
                     }
                     None => "Unbound".to_string(),
                 };
-                md3::select(("telemetry-binding", channel.id), selected_text).show_ui(ui, |ui| {
-                    if ui.selectable_label(current.is_none(), "Unbound").clicked() {
-                        actions.push(TelemetryAction::SetBinding {
-                            channel: channel.id,
-                            binding: None,
-                        });
-                    }
-                    for source in sources {
-                        // `rx` is the value the poller resolves against;
-                        // `shown` is the front-panel number. They differ for
-                        // every real receiver — see `kind_channel_base`.
-                        for (rx, shown) in binding_candidates(&source.kind) {
-                            let selected = current.is_some_and(|entry| {
-                                entry.source_id == source.source_id && entry.rx_channel == rx
+                md3::select(ui, ("telemetry-binding", channel.id), selected_text).show_ui(
+                    ui,
+                    |ui| {
+                        if ui.selectable_label(current.is_none(), "Unbound").clicked() {
+                            actions.push(TelemetryAction::SetBinding {
+                                channel: channel.id,
+                                binding: None,
                             });
-                            let label = format!("{} rx {}", source.label, shown);
-                            if ui.selectable_label(selected, label).clicked() {
-                                actions.push(TelemetryAction::SetBinding {
-                                    channel: channel.id,
-                                    binding: Some((source.source_id.clone(), rx)),
+                        }
+                        for source in sources {
+                            // `rx` is the value the poller resolves against;
+                            // `shown` is the front-panel number. They differ for
+                            // every real receiver — see `kind_channel_base`.
+                            for (rx, shown) in binding_candidates(&source.kind) {
+                                let selected = current.is_some_and(|entry| {
+                                    entry.source_id == source.source_id && entry.rx_channel == rx
                                 });
+                                let label = format!("{} rx {}", source.label, shown);
+                                if ui.selectable_label(selected, label).clicked() {
+                                    actions.push(TelemetryAction::SetBinding {
+                                        channel: channel.id,
+                                        binding: Some((source.source_id.clone(), rx)),
+                                    });
+                                }
                             }
                         }
-                    }
-                });
+                    },
+                );
                 ui.end_row();
             }
         });

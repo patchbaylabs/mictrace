@@ -19,7 +19,17 @@ use std::path::{Path, PathBuf};
 /// The only `schema_ver` this loader accepts. Bump alongside a breaking
 /// `fixture.json` shape change, migrating existing corpus files in the same
 /// PR (spec/08-fault-detection.md §8.9).
-pub const SCHEMA_VER: u32 = 1;
+///
+/// **v2** widened [`TelemetrySample`] from the single scripted
+/// `rf_a_dbm`/`carrier` pair to the full "RF A/B, quality, battery,
+/// carrier" set spec/08 §8.6 already names for a `*.mtfixture` bundle's
+/// `telemetry.json`, and made `rf_a_dbm` optional — a receiver that reports
+/// quality but no RF reading (or a `carrier: false` dropout with nothing to
+/// report at all) is a real sample, not one to discard. Breaking in the
+/// read-old-loader/new-file direction, hence the bump rather than a purely
+/// additive change; the corpus held zero `fixture.json` files at the time,
+/// so there was nothing to migrate.
+pub const SCHEMA_VER: u32 = 2;
 
 /// One `fixture.json`: the ground-truth annotation for a corpus WAV.
 ///
@@ -76,10 +86,30 @@ impl Region {
 }
 
 /// One scripted or logged RF/telemetry sample, time-aligned to `audio.wav`.
+///
+/// Every reading but `carrier` is optional: receiver families differ in what
+/// they report (spec/03 §3.6's normalization notes), and a bench-scripted
+/// fixture only fills in the axes its fusion test actually exercises.
+/// `None` means "not reported", never "zero" — a fusion rule must not read
+/// an absent RF value as a full-scale dropout.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct TelemetrySample {
+    /// Seconds from the start of the sibling `audio.wav`.
     pub t_s: f64,
-    pub rf_a_dbm: f64,
+    /// RF antenna A signal strength, dBm.
+    #[serde(default)]
+    pub rf_a_dbm: Option<f64>,
+    /// RF antenna B signal strength, dBm.
+    #[serde(default)]
+    pub rf_b_dbm: Option<f64>,
+    /// Audio/RF quality, normalized 0-5 across protocols (matches
+    /// `mictrace_proto::TelemetryUpdate::quality`).
+    #[serde(default)]
+    pub quality: Option<u8>,
+    /// Transmitter battery level, percent (0-100), normalized across
+    /// protocols.
+    #[serde(default)]
+    pub battery: Option<u8>,
     pub carrier: bool,
 }
 
@@ -216,14 +246,14 @@ mod tests {
 
     const SPEC_EXAMPLE: &str = r#"
     {
-      "schema_ver": 1,
+      "schema_ver": 2,
       "class": "solder-intermittent",
       "regions": [
         { "start_s": 4.2, "end_s": 4.95 },
         { "start_s": 12.1, "end_s": 13.4 }
       ],
       "telemetry": [
-        { "t_s": 12.0, "rf_a_dbm": -95, "carrier": true }
+        { "t_s": 12.0, "rf_a_dbm": -95, "rf_b_dbm": -92, "quality": 3, "battery": 68, "carrier": true }
       ],
       "mic": "DPA 4061",
       "method": "flexed known-broken TA4F at strain relief",
@@ -241,7 +271,7 @@ mod tests {
 
         let fixture = Fixture::load(tmp.path()).unwrap();
 
-        assert_eq!(fixture.schema_ver, 1);
+        assert_eq!(fixture.schema_ver, SCHEMA_VER);
         assert_eq!(fixture.class, "solder-intermittent");
         assert_eq!(
             fixture.regions,
@@ -260,7 +290,10 @@ mod tests {
             fixture.telemetry,
             vec![TelemetrySample {
                 t_s: 12.0,
-                rf_a_dbm: -95.0,
+                rf_a_dbm: Some(-95.0),
+                rf_b_dbm: Some(-92.0),
+                quality: Some(3),
+                battery: Some(68),
                 carrier: true,
             }]
         );
@@ -276,7 +309,7 @@ mod tests {
         fs::write(
             tmp.path(),
             r#"{
-                "schema_ver": 1,
+                "schema_ver": 2,
                 "class": "applause",
                 "mic": "DPA 4061",
                 "method": "n/a -- clean gauntlet recording",
@@ -294,13 +327,64 @@ mod tests {
         assert!(fixture.telemetry.is_empty());
     }
 
+    /// Schema v2's whole point: a reading that carries quality/battery but
+    /// no RF figure survives instead of being dropped, and `None` stays
+    /// distinguishable from a real zero (a fusion rule must not read an
+    /// absent RF value as a full-scale dropout).
+    #[test]
+    fn telemetry_readings_omit_individual_axes_without_dropping_the_sample() {
+        let tmp = TempPath::new("partial-telemetry");
+        fs::write(
+            tmp.path(),
+            r#"{
+                "schema_ver": 2,
+                "class": "squelch-mute",
+                "telemetry": [
+                    { "t_s": 3.0, "quality": 0, "carrier": false },
+                    { "t_s": 4.0, "rf_a_dbm": 0, "carrier": true }
+                ],
+                "mic": "DPA 4061",
+                "method": "x",
+                "chain": "x",
+                "rate": 48000,
+                "source": "bench",
+                "license": "CC0"
+            }"#,
+        )
+        .unwrap();
+
+        let fixture = Fixture::load(tmp.path()).unwrap();
+
+        assert_eq!(
+            fixture.telemetry,
+            vec![
+                TelemetrySample {
+                    t_s: 3.0,
+                    rf_a_dbm: None,
+                    rf_b_dbm: None,
+                    quality: Some(0),
+                    battery: None,
+                    carrier: false,
+                },
+                TelemetrySample {
+                    t_s: 4.0,
+                    rf_a_dbm: Some(0.0),
+                    rf_b_dbm: None,
+                    quality: None,
+                    battery: None,
+                    carrier: true,
+                },
+            ]
+        );
+    }
+
     #[test]
     fn rejects_unsupported_schema_ver() {
         let tmp = TempPath::new("bad-schema-ver");
         fs::write(
             tmp.path(),
             r#"{
-                "schema_ver": 2,
+                "schema_ver": 99,
                 "class": "solder-intermittent",
                 "mic": "DPA 4061",
                 "method": "x",
@@ -315,7 +399,7 @@ mod tests {
         let err = Fixture::load(tmp.path()).unwrap_err();
         assert!(matches!(
             err,
-            FixtureError::UnsupportedSchemaVer { found: 2, .. }
+            FixtureError::UnsupportedSchemaVer { found: 99, .. }
         ));
     }
 
@@ -325,7 +409,7 @@ mod tests {
         fs::write(
             tmp.path(),
             r#"{
-                "schema_ver": 1,
+                "schema_ver": 2,
                 "class": "solder-intermittent",
                 "regions": [{ "start_s": 5.0, "end_s": 5.0 }],
                 "mic": "DPA 4061",

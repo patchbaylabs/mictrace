@@ -400,19 +400,115 @@ pub fn switch<'a>(checked: &'a mut bool, label: impl Into<egui::WidgetText>) -> 
     egui::Checkbox::new(checked, label)
 }
 
-/// A dropdown selection field — MD3's "Select" over a bare `ComboBox`:
-/// wider than egui's 100px default (`Style::combo_width`), since MD3
-/// select fields are sized for a sentence, not a single word, and
-/// `settings.rs`'s device names run long. Returns the `ComboBox` builder
-/// so callers keep using `show_ui` for the option list exactly as before —
-/// this only changes what gets constructed, not how it's populated.
+/// The width every select field is laid out at: wider than egui's 100px
+/// default (`Style::combo_width`), since MD3 select fields are sized for a
+/// sentence, not a single word, and `settings.rs`'s device names run long.
+const SELECT_WIDTH: f32 = 280.0;
+
+/// A dropdown selection field — MD3's "Select" over a bare `ComboBox`,
+/// [`SELECT_WIDTH`] wide with an arrow that points at the side the menu
+/// will actually open on. Returns the `ComboBox` builder so callers keep
+/// using `show_ui` for the option list exactly as before — this only
+/// changes what gets constructed, not how it's populated.
+///
+/// **Takes `ui` only to predict the popup direction**, and it must be the
+/// same `ui` the returned builder's `show_ui` is handed — that's what makes
+/// [`select_opens_above`]'s id match the one `ComboBox::show_ui` derives
+/// internally (`ui.make_persistent_id(egui::IdSalt::new(id_salt))`, hence the `Copy` bound so
+/// the salt can be spent twice).
+///
+/// **This is the one place in this module that paints.** egui 0.35 draws an
+/// unconditional down-triangle: it used to flip when the popup opened
+/// upwards and the feature was removed as looking odd in edge cases
+/// (emilk/egui#5713). Our selects sit at the bottom of the Patch Editor's
+/// LTC strip, where the menu opens upwards essentially always, so a
+/// permanent down-arrow points away from the menu every single time — the
+/// edge case is the normal case here. [`select_opens_above`] replicates
+/// egui's own placement decision rather than guessing, so the arrow can't
+/// disagree with the popup.
 pub fn select(
-    id_salt: impl egui::AsIdSalt,
+    ui: &egui::Ui,
+    id_salt: impl egui::AsIdSalt + Copy,
     selected_text: impl Into<egui::WidgetText>,
 ) -> egui::ComboBox {
+    let opens_above = select_opens_above(ui, select_button_id(ui, id_salt));
     egui::ComboBox::from_id_salt(id_salt)
         .selected_text(selected_text)
-        .width(280.0)
+        .width(SELECT_WIDTH)
+        .icon(
+            move |ui: &egui::Ui, rect, visuals: &egui::style::WidgetVisuals, _open| {
+                // egui's own icon geometry (`paint_default_icon`), mirrored
+                // vertically when the menu is above.
+                let rect = egui::Rect::from_center_size(
+                    rect.center(),
+                    Vec2::new(rect.width() * 0.7, rect.height() * 0.45),
+                );
+                let points = if opens_above {
+                    vec![rect.left_bottom(), rect.right_bottom(), rect.center_top()]
+                } else {
+                    vec![rect.left_top(), rect.right_top(), rect.center_bottom()]
+                };
+                ui.painter().add(egui::Shape::convex_polygon(
+                    points,
+                    visuals.fg_stroke.color,
+                    Stroke::NONE,
+                ));
+            },
+        )
+}
+
+/// The `Id` `ComboBox` will give this select's *button* — the one its
+/// popup's own id and last frame's laid-out rect both hang off.
+///
+/// The `IdSalt::new` wrapper is load-bearing, not decoration:
+/// `ComboBox::from_id_salt` stores `IdSalt::new(salt)` and *then* derives
+/// the button id with `ui.make_persistent_id(that_salt)`, so the salt gets
+/// hashed twice. Deriving it here with one hash (`make_persistent_id(salt)`)
+/// yields a different id, every lookup misses, and the arrow silently never
+/// flips — which is exactly the bug this went out with the first time.
+fn select_button_id(ui: &egui::Ui, id_salt: impl egui::AsIdSalt) -> egui::Id {
+    ui.make_persistent_id(egui::IdSalt::new(id_salt))
+}
+
+/// Will this select's popup open above the field rather than below it?
+///
+/// Re-runs the placement search `Popup::menu` will run when the menu opens,
+/// on the same inputs: last frame's button rect as the anchor, the popup
+/// `Area`'s last known size, zero gap, and `BOTTOM_START` first with its
+/// symmetries and then `MENU_ALIGNS` as fallbacks. Same inputs, same
+/// answer — so this can't drift out of sync with where the menu lands.
+///
+/// Returns `false` (arrow down) on the first frame a select is laid out, or
+/// before its menu has ever been opened — which is exactly what egui does
+/// too, since it falls back to a zero-height popup that always "fits" below.
+fn select_opens_above(ui: &egui::Ui, button_id: egui::Id) -> bool {
+    let ctx = ui.ctx();
+    let Some(anchor) = ctx.read_response(button_id).map(|r| r.rect) else {
+        return false;
+    };
+    let popup_size = egui::AreaState::load(ctx, button_id.with("popup"))
+        .and_then(|area| area.size)
+        .unwrap_or_else(|| Vec2::new(SELECT_WIDTH, 0.0));
+    popup_lands_above(ctx.content_rect(), anchor, popup_size)
+}
+
+/// The geometry half of [`select_opens_above`], split out so it can be
+/// tested without driving a real popup open across frames.
+fn popup_lands_above(content_rect: egui::Rect, anchor: egui::Rect, popup_size: Vec2) -> bool {
+    let align = egui::RectAlign::find_best_align(
+        std::iter::once(egui::RectAlign::BOTTOM_START)
+            .chain(egui::RectAlign::BOTTOM_START.symmetries())
+            .chain(egui::RectAlign::MENU_ALIGNS),
+        content_rect,
+        anchor,
+        0.0,
+        popup_size,
+    )
+    .unwrap_or_default();
+    // The menu is above iff its *bottom* edge is pinned to the field —
+    // which is what distinguishes `TOP_*` from both `BOTTOM_*` and the
+    // sideways fallbacks.
+    align.child.y() == egui::Align::Max
 }
 
 /// A continuous-value control. Stock `egui::Slider` — the MD3 look (filled
@@ -464,20 +560,16 @@ pub fn list_item<R>(
         })
 }
 
-/// A modal dialog — `egui::Window` with MD3-appropriate defaults
-/// (non-collapsible, non-resizable; a dialog's size is its content's
-/// size, not something the operator drags). Already picks up
-/// `theme::apply`'s window fill/stroke/corner-radius globally. No stage
-/// 1-3 call site — Settings itself is a plain deferred viewport, not a
-/// dialog. `contribute_dialog.rs` (stage 4) is the first real caller: a
-/// genuine `egui::Window` opened inline in the Main Window, unlike
-/// `about_window.rs`/`connect_window.rs`, which render into their own
-/// deferred OS viewports (`app.rs`'s `ctx.show_viewport_deferred`) and so
-/// have no `egui::Window` for this constructor to wrap — see those two
-/// modules' own doc comments.
-pub fn dialog(title: impl Into<egui::WidgetText>) -> egui::Window<'static> {
-    egui::Window::new(title).collapsible(false).resizable(false)
-}
+// A `dialog()` constructor (`egui::Window` with non-collapsible/
+// non-resizable MD3 defaults) lived here through stage 4, when
+// `contribute_dialog.rs` was its only caller. That dialog moved into its own
+// deferred OS viewport once the Timeline — itself a separate window — grew a
+// `[Contribute…]` entry point, which left this with no call sites at all:
+// every other window in the app (`about_window.rs`, `connect_window.rs`,
+// Settings, Patch Editor, …) is already a deferred viewport with no
+// `egui::Window` for such a constructor to wrap. Removed rather than kept as
+// speculative API; `git log` has it if an inline modal ever earns its place
+// back.
 
 /// A row of mutually-exclusive selectable labels with the clicked index
 /// returned, if any — `ui.selectable_label` in a loop, the same pattern
@@ -744,7 +836,6 @@ mod tests {
             });
         });
         snackbar(&ctx, "test-snackbar", "Denied");
-        let _ = dialog("Test dialog");
     }
 
     #[test]
@@ -769,10 +860,84 @@ mod tests {
         let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
                 ui.add(slider(&mut value, 0..=10));
-                select("test-select", "Choice").show_ui(ui, |ui| {
+                select(ui, "test-select", "Choice").show_ui(ui, |ui| {
                     ui.label("Option");
                 });
             });
         });
+    }
+
+    /// [`select_opens_above`] can only see the popup it's predicting if
+    /// [`select_button_id`] derives the same `Id` `ComboBox` does — and
+    /// that derivation is a double hash of the salt, which is easy to get
+    /// wrong in a way nothing else notices: a mismatched id just makes
+    /// every lookup miss and the arrow point down forever (X.50).
+    ///
+    /// So this drives a real select open with a real click and asks *egui*
+    /// whether the popup behind our id is the one that opened.
+    #[test]
+    fn our_select_id_is_the_one_egui_gives_the_combo_box() {
+        let ctx = ctx();
+        let mut button_id = None;
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(400.0, 300.0));
+        let mut frame = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    button_id = Some(select_button_id(ui, "test-select"));
+                    select(ui, "test-select", "Choice").show_ui(ui, |ui| {
+                        ui.label("Option");
+                    });
+                });
+            });
+        };
+        frame(vec![]);
+        // The select is the panel's first widget, so its button is under
+        // the panel's top-left corner.
+        let pos = screen.min + Vec2::new(30.0, 20.0);
+        let click = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        frame(vec![egui::Event::PointerMoved(pos), click(true)]);
+        frame(vec![click(false)]);
+
+        let button_id = button_id.expect("the select was laid out");
+        assert!(
+            egui::ComboBox::is_open(&ctx, button_id),
+            "clicking the select opened a popup egui doesn't file under the id \
+             we predict its placement with"
+        );
+    }
+
+    /// The arrow has to agree with the popup: a select low enough that its
+    /// menu can't fit below gets an up-arrow, and one with room below keeps
+    /// the down-arrow (X.50).
+    #[test]
+    fn select_arrow_follows_the_popup() {
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(480.0, 560.0));
+        let field = |top: f32| {
+            egui::Rect::from_min_size(egui::pos2(20.0, top), Vec2::new(SELECT_WIDTH, 32.0))
+        };
+        let menu = Vec2::new(SELECT_WIDTH, 160.0);
+
+        // Bottom of the window (where the LTC strip's selects live): no
+        // room for 160px of menu below 500, so it opens upwards.
+        assert!(popup_lands_above(screen, field(500.0), menu));
+        // Top of the window: fits below, arrow stays down.
+        assert!(!popup_lands_above(screen, field(40.0), menu));
+        // Never-opened menu — egui assumes zero height, which always fits
+        // below, so we must not pre-emptively flip the arrow.
+        assert!(!popup_lands_above(
+            screen,
+            field(500.0),
+            Vec2::new(SELECT_WIDTH, 0.0)
+        ));
     }
 }

@@ -126,6 +126,32 @@ pub struct Manifest {
     /// dialog itself — not read from any session/identity state, so
     /// there's nothing to strip here.
     pub contributor: Option<String>,
+    /// Where the fault actually manifests *inside* the exported clip, in
+    /// seconds from the clip's own start — spec/08 §8.9's `regions`, carried
+    /// through so `cargo xtask fixture import` can write a real annotation
+    /// instead of falling back to "the whole clip is the fault".
+    ///
+    /// Sourced from the `MarkedEvent`s the exporting tech already dropped on
+    /// the range (spec/04 §4.8), which is what makes the clip's generous
+    /// clean lead-in/lead-out meaningful: §8.9 wants the negative context
+    /// *inside* a positive file, and that only works if the positive part is
+    /// bounded. Empty is legal and means exactly "unannotated" — bundles
+    /// written before this field existed deserialize that way
+    /// (`serde(default)`, so no `SCHEMA_VER` bump: an older bundle still
+    /// imports, it just imports as unannotated the way it always did).
+    #[serde(default)]
+    pub regions: Vec<FaultRegion>,
+}
+
+/// One labeled fault span inside an exported clip, in seconds from the start
+/// of that clip — the bundle-side mirror of `mictrace_engine::fixture::
+/// Region` (which this crate can't depend on: `mictrace-core` sits above
+/// `mictrace-engine`, but the bundle format is `mictrace-proto`-adjacent
+/// wire data, not engine data, and `xtask` is where the two meet).
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct FaultRegion {
+    pub start_s: f64,
+    pub end_s: f64,
 }
 
 /// One RF/telemetry sample in `telemetry.json` — "RF A/B, quality, battery,
@@ -256,6 +282,9 @@ pub struct BuildParams {
     pub app_ver: String,
     pub features: Vec<FeatureSample>,
     pub telemetry: Vec<TelemetryEntry>,
+    /// See [`Manifest::regions`] — clip-relative seconds, empty for an
+    /// unannotated clip.
+    pub regions: Vec<FaultRegion>,
     /// Raw `i16` PCM for Stream A; must be `None` for Stream B and
     /// non-empty `Some` for Stream A — [`Bundle::build`] enforces this
     /// rather than silently reinterpreting a mismatch.
@@ -285,6 +314,7 @@ impl Bundle {
                 sample_rate: params.sample_rate,
                 license: params.license,
                 contributor: params.contributor,
+                regions: params.regions,
             },
             features: params.features,
             telemetry: params.telemetry,
@@ -486,6 +516,7 @@ mod tests {
             app_ver: "0.1.0".to_string(),
             features: vec![sample(0, 12.0), sample(48_000, 45.0)],
             telemetry: Vec::new(),
+            regions: Vec::new(),
             audio_i16,
         }
     }
@@ -674,6 +705,7 @@ mod tests {
             sample_rate: 48_000,
             license: "CC0".into(),
             contributor: None,
+            regions: Vec::new(),
         })
         .unwrap();
         let bytes = crate::zip_store::pack(&[("manifest.json", &manifest)]);
@@ -693,6 +725,7 @@ mod tests {
             sample_rate: 48_000,
             license: "CC0".into(),
             contributor: None,
+            regions: Vec::new(),
         })
         .unwrap();
         let bytes =

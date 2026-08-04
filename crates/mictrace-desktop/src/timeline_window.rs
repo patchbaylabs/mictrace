@@ -21,18 +21,20 @@
 //!   scope, not a cut made unilaterally here.
 //! - `FeatureSample`'s FD-derived fields (`fd_score`, `moisture`,
 //!   `click_rate`, `hf_ratio`, `dropout`, `dc_offset`, `mute_stuck`,
-//!   `lf_thump`, `click_low`, `rattle`, `env_ceiling`) still sample as
-//!   neutral placeholders (`0.0`/`false`) in [`feature_samples_from_pcm`] —
-//!   a live 1 Hz score series exists now (see above), but that function
-//!   builds a mark's embedded slice from an arbitrary drag-selected range of
-//!   *raw replay PCM*, which doesn't line up with the decimator's own
-//!   absolute 1-second point boundaries unless the range happens to start
-//!   exactly on one; joining the two is a distinct alignment problem this
-//!   task's own scope ("the 1 Hz timeline series + card FD sparkline")
-//!   doesn't cover, so it stays cut. Only `rms_db`/`peak_db` (spec/02 §2.7's
-//!   decimator-owned level series) are real, computed straight from the
-//!   replay ring's own samples with the identical RMS/peak math
-//!   `mictrace_engine::decimate::ChannelDecimator` uses.
+//!   `lf_thump`, `click_low`, `rattle`, `env_ceiling`) sampled as neutral
+//!   placeholders (`0.0`/`false`) through M3.15 — a live 1 Hz score series
+//!   existed, but [`feature_samples_from_pcm`] builds its slice from an
+//!   arbitrary drag-selected range of *raw replay PCM*, which doesn't line
+//!   up with the decimator's absolute 1-second point boundaries unless the
+//!   range happens to start exactly on one. That cut is **closed** (X.56):
+//!   rather than joining the misaligned live series, `fd_aggregates_from_pcm`
+//!   re-runs the real detector over the exported buffer itself, which is
+//!   both alignment-free and reproducible by whoever receives the bundle.
+//!   `mute_stuck` is the one field still structurally unfirable here (it
+//!   needs a telemetry carrier join) — see that function's doc comment.
+//!   `rms_db`/`peak_db` (spec/02 §2.7's decimator-owned level series) stay
+//!   computed straight from the replay ring's own samples with the identical
+//!   RMS/peak math `mictrace_engine::decimate::ChannelDecimator` uses.
 //! - The Timeline window's header (spec/05 §5.3: actor photo, role, mic-asset
 //!   chip, notebook note) needs `ActorProfile`/`Notebook` entities that still
 //!   don't exist in this codebase (M5.11) — the window keeps M1/M2's plain
@@ -40,13 +42,17 @@
 //!   itself now lands (M5.8, `crate::mic_asset_view`) since `MicAsset`
 //!   landed in M5.7 — see that module's own doc comment for the chip/history
 //!   view and why it's server-mode only.
-//! - A marker pin's own [Contribute…] action (spec/05 §5.3's last sentence)
-//!   is out of scope for the same reason `alerts_panel.rs` already cut it:
-//!   the fixture-export dialog it opens is M5.14.
+//! - No [Contribute…] anywhere in this window — not on a marker pin, not on
+//!   the drag-select toolbar (spec/05 §5.3, spec/08 §8.6). Contribution is an
+//!   alerts-panel action; a fault FD never fired on is marked here first and
+//!   contributed from that mark's row over there.
 
 use std::ops::Range;
 
 use mictrace_core::marked_events::{FaultClass, FeatureSample};
+use mictrace_engine::fd::{FdChannel, FdFeatures, FdFusion, FdScore};
+use mictrace_engine::fixture_gate::DEFAULT_BLOCK_LEN;
+use mictrace_engine::meters::ChannelMeter;
 use mictrace_engine::replay::i16_to_f32;
 
 use crate::mic_asset_view::MicLinkForm;
@@ -167,19 +173,19 @@ pub fn fault_class_options() -> impl Iterator<Item = Option<FaultClass>> {
 /// time — the caller's job to reject before offering "Create mark", but this
 /// stays total rather than panicking either way).
 ///
-/// FD-derived fields sample as neutral placeholders — see this module's doc
-/// comment for why (a live 1 Hz score series exists as of TODO M3.15, but
-/// this function samples raw replay PCM, not that series, and joining the
-/// two is a distinct alignment problem left uncut here).
+/// FD-derived fields are re-detected from `pcm` itself by
+/// [`fd_aggregates_from_pcm`] — see that function for the pipeline and the
+/// one field (`mute_stuck`) that structurally cannot fire here.
 pub fn feature_samples_from_pcm(
     pcm: &[i16],
     range_start: u64,
     sample_rate: u32,
 ) -> Vec<FeatureSample> {
     let samples_per_point = usize::try_from(sample_rate).unwrap_or(1).max(1);
+    let fd = fd_aggregates_from_pcm(pcm, sample_rate, samples_per_point);
     let mut out = Vec::with_capacity(pcm.len() / samples_per_point + 1);
     let mut chunk_start = range_start;
-    for chunk in pcm.chunks(samples_per_point) {
+    for (i, chunk) in pcm.chunks(samples_per_point).enumerate() {
         let mut sum_sq = 0.0f64;
         let mut peak = 0.0f32;
         for &raw in chunk {
@@ -188,23 +194,185 @@ pub fn feature_samples_from_pcm(
             peak = peak.max(s.abs());
         }
         let rms = (sum_sq / chunk.len().max(1) as f64).sqrt() as f32;
+        let fd = fd.get(i).copied().unwrap_or_default();
         out.push(FeatureSample {
             at: chunk_start,
             rms_db: amplitude_to_db(rms),
             peak_db: amplitude_to_db(peak),
-            fd_score: 0.0,
-            moisture: false,
-            click_rate: 0.0,
-            hf_ratio: 0.0,
-            dropout: false,
-            dc_offset: 0.0,
-            mute_stuck: false,
-            lf_thump: 0.0,
-            click_low: 0.0,
-            rattle: 0.0,
-            env_ceiling: false,
+            fd_score: fd.fd_score,
+            moisture: fd.moisture,
+            click_rate: fd.click_rate,
+            hf_ratio: fd.hf_ratio,
+            dropout: fd.dropout,
+            dc_offset: fd.dc_offset,
+            mute_stuck: fd.mute_stuck,
+            lf_thump: fd.lf_thump,
+            click_low: fd.click_low,
+            rattle: fd.rattle,
+            env_ceiling: fd.env_ceiling,
         });
         chunk_start += chunk.len() as u64;
+    }
+    out
+}
+
+/// One 1-second point's worth of FD output, reduced from the per-block
+/// [`FdFeatures`]/[`FdScore`] pairs whose blocks started inside that second.
+#[derive(Debug, Clone, Copy, Default)]
+struct FdAggregate {
+    fd_score: f32,
+    moisture: bool,
+    click_rate: f32,
+    hf_ratio: f32,
+    dropout: bool,
+    dc_offset: f32,
+    mute_stuck: bool,
+    lf_thump: f32,
+    click_low: f32,
+    rattle: f32,
+    env_ceiling: bool,
+    /// `hf_ratio`'s sample-weighted running sum and weight — see [`Self::fold`]
+    /// for why that one feature averages instead of taking a max. Resolved
+    /// into `hf_ratio` by [`Self::finish`].
+    hf_sum: f64,
+    hf_weight: f64,
+}
+
+impl FdAggregate {
+    /// Folds one block's detector output in.
+    ///
+    /// **Event-shaped features take the max over the second** — `fd_score`,
+    /// `click_rate`, `click_low`, `rattle`, `lf_thump` — and booleans take
+    /// "any block in this second". That's the same reduction
+    /// `mictrace_engine::decimate::ChannelDecimator` already applies to
+    /// `fd_score` when it builds a timeline point (`point_fd_max`), so a
+    /// `features.json` point and the FD lane's point for the same second
+    /// agree instead of disagreeing by choice of reducer. A crackle is an
+    /// event *inside* the second, and averaging it against the ~199 quiet
+    /// blocks around it would bury exactly what the corpus is being handed
+    /// the clip for.
+    ///
+    /// Two features are reduced differently, because a max would misreport
+    /// what they mean:
+    /// - **`dc_offset` keeps the largest magnitude, sign intact.** It's
+    ///   signed (spec/02 §2.5's "slow-averaged block mean, signed"), so a
+    ///   plain max reports `0.0` for a channel sitting at a steady
+    ///   *negative* offset — dropping the whole fault.
+    /// - **`hf_ratio` takes a sample-weighted mean.** It's a proportion, not
+    ///   an event, and the detector that consumes it
+    ///   (`fd::MoistureDetector`) reduces it the same way — a time-weighted
+    ///   bucket mean. A max would also invert the feature's own meaning:
+    ///   moisture is `hf_ratio` *falling*, which the maximum over a second
+    ///   structurally cannot show.
+    ///
+    ///   A mean is only safe here because `FdFeatures::hf_ratio` is now
+    ///   range-guaranteed at the source (X.57). It wasn't: the first
+    ///   near-silent block after a loud one used to divide the split
+    ///   filter's ringing state by an all-but-zero denominator and emit
+    ///   values like `3.4e9`, and one such block swamps any mean. This
+    ///   deliberately does *not* re-clamp — a second enforcement point here
+    ///   would quietly mask a regression in that guarantee, which
+    ///   `hf_ratio_stays_inside_its_documented_range_across_a_signal_to_silence_edge`
+    ///   exists to catch.
+    fn fold(&mut self, features: &FdFeatures, score: &FdScore, block_len: usize) {
+        self.fd_score = self.fd_score.max(score.score);
+        self.moisture |= score.moisture;
+        self.click_rate = self.click_rate.max(features.click_rate);
+        self.hf_sum += f64::from(features.hf_ratio) * block_len as f64;
+        self.hf_weight += block_len as f64;
+        self.dropout |= features.dropout;
+        if features.dc_offset.abs() > self.dc_offset.abs() {
+            self.dc_offset = features.dc_offset;
+        }
+        self.mute_stuck |= features.mute_stuck;
+        self.lf_thump = self.lf_thump.max(features.lf_thump);
+        self.click_low = self.click_low.max(features.click_low);
+        self.rattle = self.rattle.max(features.rattle);
+        self.env_ceiling |= features.env_ceiling;
+    }
+
+    /// Resolves the running `hf_ratio` mean once the second's blocks are all
+    /// folded in. A second nothing landed in (only reachable if a block
+    /// length ever exceeded a point) keeps `0.0`.
+    fn finish(&mut self) {
+        if self.hf_weight > 0.0 {
+            self.hf_ratio = (self.hf_sum / self.hf_weight) as f32;
+        }
+    }
+}
+
+/// Re-runs fault detection over `pcm` offline and reduces it to one
+/// [`FdAggregate`] per `samples_per_point`-sized second.
+///
+/// This is the same three-stage pipeline the live tick loop runs
+/// (`ChannelMeter` → [`FdChannel::process_block`] → [`FdFusion::process`],
+/// see `mictrace_server::engine_thread`) at the same
+/// [`DEFAULT_BLOCK_LEN`] block size production uses, and the same one
+/// `mictrace_engine::calibrate::detector_for` drives offline over corpus
+/// WAVs — so a contributed bundle's `features.json` is scored by the
+/// detector that would have seen the audio live, not by a second
+/// approximation of it.
+///
+/// **Why re-detect instead of joining the live series**: the live 1 Hz
+/// series (TODO M3.15) is indexed on the decimator's own absolute
+/// second boundaries, and `pcm` here is an arbitrary drag-selected /
+/// alert-widened range that only lands on one of those boundaries by
+/// accident. Re-running the detector over the exported buffer sidesteps
+/// that alignment problem entirely — the features are computed from the
+/// very samples the bundle ships, which is also the property that makes
+/// them reproducible by anyone who receives the bundle.
+///
+/// Blocks run continuously across the whole buffer (only the final one is
+/// short) rather than restarting at each second, matching live block
+/// boundaries; each block folds into the second its *first* sample falls
+/// in.
+///
+/// Two honest limits, both consequences of this being an offline pass over
+/// a finite buffer rather than a live channel:
+/// - **`mute_stuck` never fires.** It's defined as "RMS at/below the noise
+///   floor *while telemetry reports a carrier*" (spec/02 §2.5), and no
+///   telemetry is joined here — `carrier_present` is `None`, the same
+///   choice `calibrate::detector_for` makes. A `false` in the exported
+///   series therefore means "not evaluated", not "evaluated and clear".
+///   Joining the bundle's own `telemetry.json` carrier track is a separate
+///   piece of work (its readings are wall-clock stamped and need the same
+///   approximate rebasing `telemetry_series_for_clip` documents).
+/// - **The detector starts cold.** `FdChannel`'s envelope/noise-floor/
+///   loud-reference EWMAs and `FdFusion`'s attack/release hysteresis all
+///   seed from the first block, so the opening moments of a clip read
+///   slightly differently than they did live with minutes of history
+///   behind them. spec/08 §8.9's 5 s of clean lead-in exists partly for
+///   this: on an export that has it, the warm-up lands in lead-in rather
+///   than on the fault.
+fn fd_aggregates_from_pcm(
+    pcm: &[i16],
+    sample_rate: u32,
+    samples_per_point: usize,
+) -> Vec<FdAggregate> {
+    if pcm.is_empty() || sample_rate == 0 {
+        return Vec::new();
+    }
+    let mut meter = ChannelMeter::new(0, sample_rate);
+    let mut channel = FdChannel::new(0, sample_rate);
+    let mut fusion = FdFusion::new(0);
+    let block_len = DEFAULT_BLOCK_LEN.min(pcm.len()).max(1);
+
+    let mut out = vec![FdAggregate::default(); pcm.len().div_ceil(samples_per_point)];
+    let mut block = Vec::with_capacity(block_len);
+    for (index, raw) in pcm.chunks(block_len).enumerate() {
+        block.clear();
+        block.extend(raw.iter().copied().map(i16_to_f32));
+        let rms_db = meter.process_block(&block).rms_db;
+        let features = channel.process_block(&block, None);
+        let dt_s = block.len() as f32 / sample_rate as f32;
+        let score = fusion.process(&features, rms_db, dt_s);
+        let point = index * block_len / samples_per_point;
+        if let Some(agg) = out.get_mut(point) {
+            agg.fold(&features, &score, block.len());
+        }
+    }
+    for agg in &mut out {
+        agg.finish();
     }
     out
 }
@@ -265,15 +433,140 @@ mod tests {
         assert_eq!(out[0].peak_db, amplitude_to_db(0.0));
     }
 
+    // --- FD re-detection over the exported buffer (X.56) -----------------
+    //
+    // 48 kHz throughout: every FD constant is tuned in Hz against a real
+    // rate (spec/02 §2.5's band splits, the click envelope's 0.5 s tau),
+    // so unlike the RMS/peak tests above these can't use a tiny readable
+    // "sample rate" without testing a detector nobody ships.
+
+    const SR: u32 = 48_000;
+
+    /// `secs` seconds of `value`, as raw i16 replay samples.
+    fn steady(value: f32, secs: usize) -> Vec<i16> {
+        samples(&vec![value; secs * SR as usize])
+    }
+
     #[test]
-    fn feature_samples_from_pcm_defaults_fd_fields_as_neutral_placeholders() {
-        let pcm = samples(&[0.5; 4]);
-        let out = feature_samples_from_pcm(&pcm, 0, 4);
-        assert_eq!(out[0].fd_score, 0.0);
-        assert!(!out[0].moisture);
-        assert!(!out[0].dropout);
-        assert!(!out[0].mute_stuck);
-        assert!(!out[0].env_ceiling);
+    fn silence_re_detects_as_no_fault_at_all() {
+        let out = feature_samples_from_pcm(&steady(0.0, 2), 0, SR);
+        assert_eq!(out.len(), 2);
+        for point in &out {
+            assert_eq!(point.fd_score, 0.0, "silence must not score");
+            assert_eq!(point.click_rate, 0.0);
+            assert_eq!(point.click_low, 0.0);
+            assert_eq!(point.rattle, 0.0);
+            assert!(!point.moisture);
+            assert!(!point.dropout);
+            assert!(!point.env_ceiling);
+        }
+    }
+
+    #[test]
+    fn a_click_burst_lands_in_the_second_it_actually_happened() {
+        // Quiet-but-not-silent background across 3 s, with full-scale
+        // impulses only in the middle second. This is the property the
+        // whole per-second attribution exists for: a corpus consumer reads
+        // `at` to know *when*, so a click in second 1 must not smear into
+        // seconds 0 and 2.
+        let mut pcm = vec![0.01f32; 3 * SR as usize];
+        for i in 0..20 {
+            pcm[SR as usize + i * 2_000] = 0.9;
+        }
+        let out = feature_samples_from_pcm(&samples(&pcm), 0, SR);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].click_rate, 0.0, "no clicks before the burst");
+        assert!(
+            out[1].click_rate > 0.0,
+            "the burst second must report clicks, got {}",
+            out[1].click_rate
+        );
+        assert_eq!(out[2].click_rate, 0.0, "no clicks after the burst");
+        assert!(
+            out[1].fd_score > out[0].fd_score,
+            "the fused score must rise on the burst second: {} vs {}",
+            out[1].fd_score,
+            out[0].fd_score
+        );
+    }
+
+    #[test]
+    fn dc_offset_keeps_its_sign_rather_than_maxing_to_zero() {
+        // A steady negative bias: the aggregate keeps the largest
+        // *magnitude* seen, so a plain `max` reducer would report 0.0 here
+        // and silently drop the whole fault.
+        let out = feature_samples_from_pcm(&steady(-0.25, 2), 0, SR);
+        assert!(
+            out[1].dc_offset < 0.0,
+            "a negative bias must survive the reducer, got {}",
+            out[1].dc_offset
+        );
+    }
+
+    #[test]
+    fn hf_ratio_separates_a_bright_signal_from_a_dark_one() {
+        // Nyquist-rate alternation is all HF; a 100 Hz sine is all LF.
+        let bright: Vec<f32> = (0..2 * SR as usize)
+            .map(|i| if i % 2 == 0 { 0.3 } else { -0.3 })
+            .collect();
+        let dark: Vec<f32> = (0..2 * SR as usize)
+            .map(|i| (i as f32 * 100.0 * std::f32::consts::TAU / SR as f32).sin() * 0.3)
+            .collect();
+        let bright = feature_samples_from_pcm(&samples(&bright), 0, SR);
+        let dark = feature_samples_from_pcm(&samples(&dark), 0, SR);
+        assert!(
+            bright[1].hf_ratio > dark[1].hf_ratio,
+            "bright {} should out-read dark {}",
+            bright[1].hf_ratio,
+            dark[1].hf_ratio
+        );
+    }
+
+    #[test]
+    fn hf_ratio_stays_inside_its_documented_range_across_a_signal_to_silence_edge() {
+        // The regression this pins: `FdChannel` divides its still-ringing
+        // HF filter state by an all-but-zero total energy on the first
+        // digitally-silent block after a loud one, emitting values in the
+        // billions (see `FdAggregate::fold`). Without the per-block clamp
+        // one such block swamps the whole second's mean, and the exported
+        // series carries a number no consumer can interpret.
+        let mut pcm: Vec<f32> = (0..SR as usize)
+            .map(|i| (i as f32 * 1_000.0 * std::f32::consts::TAU / SR as f32).sin() * 0.5)
+            .collect();
+        pcm.extend(std::iter::repeat_n(0.0, SR as usize));
+        let out = feature_samples_from_pcm(&samples(&pcm), 0, SR);
+        for point in &out {
+            assert!(
+                (0.0..=1.0).contains(&point.hf_ratio),
+                "hf_ratio {} escaped 0.0..=1.0",
+                point.hf_ratio
+            );
+        }
+    }
+
+    #[test]
+    fn mute_stuck_stays_false_because_no_telemetry_is_joined() {
+        // Not a placeholder: `mute_stuck` is defined jointly over audio and
+        // a telemetry carrier (spec/02 §2.5), and this offline pass has no
+        // carrier track to join — so `false` here means "not evaluated".
+        // Pinned so that joining telemetry later has to come back and
+        // rewrite this test deliberately.
+        let out = feature_samples_from_pcm(&steady(0.0, 2), 0, SR);
+        assert!(out.iter().all(|p| !p.mute_stuck));
+    }
+
+    #[test]
+    fn fd_aggregates_cover_every_point_including_a_partial_trailing_second() {
+        let pcm = steady(0.1, 1);
+        let half = &pcm[..pcm.len() / 2];
+        let out = feature_samples_from_pcm(half, 0, SR);
+        assert_eq!(out.len(), 1, "a half-second still yields its own point");
+    }
+
+    #[test]
+    fn fd_aggregates_are_empty_for_an_unusable_buffer() {
+        assert!(fd_aggregates_from_pcm(&[], SR, SR as usize).is_empty());
+        assert!(fd_aggregates_from_pcm(&[0; 16], 0, 1).is_empty());
     }
 
     #[test]

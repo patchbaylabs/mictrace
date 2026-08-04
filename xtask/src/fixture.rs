@@ -422,24 +422,67 @@ fn import_bundle(
     std::fs::write(fixture_dir.join("audio.wav"), audio)
         .map_err(|e| anyhow::anyhow!("writing audio.wav: {e}"))?;
 
-    // The whole exported clip *is* the fault occurrence (an alert's replay
-    // range or a mark's drag-selected range, spec/08 §8.6) -- there's no
-    // finer per-event annotation in the bundle to rebase, so the region is
-    // the clip's full span. A maintainer reviewing the PR can tighten this
-    // before merge if the clip has generous lead-in/lead-out.
-    let regions = vec![Region {
-        start_s: 0.0,
-        end_s: duration_s,
-    }];
+    // The tech's own annotation, when the bundle carries one: `[Contribute…]`
+    // widens a mark/drag-selection's range by clean lead-in/lead-out and
+    // records the fault span itself as a clip-relative region (spec/08 §8.9,
+    // `mtfixture::Manifest::regions`), which is exactly the ground truth the
+    // fixture gate scores against.
+    //
+    // Falling back to the clip's full span keeps the old behavior for the
+    // cases that genuinely have no annotation: an alert nobody marked (FD
+    // fires on a rising edge, so it bounds no span of its own) and bundles
+    // written before the field existed. A maintainer reviewing the PR can
+    // tighten those by hand -- which is what the summary below asks for.
+    let annotated = !manifest.regions.is_empty();
+    let regions = if annotated {
+        manifest
+            .regions
+            .iter()
+            // Clamped defensively: a hand-edited bundle claiming a region
+            // past the end of its own audio would otherwise write a
+            // `fixture.json` the corpus loader accepts and the gate then
+            // scores against a span that doesn't exist.
+            .filter_map(|r| {
+                let start_s = r.start_s.max(0.0);
+                let end_s = r.end_s.min(duration_s);
+                (end_s > start_s).then_some(Region { start_s, end_s })
+            })
+            .collect()
+    } else {
+        vec![Region {
+            start_s: 0.0,
+            end_s: duration_s,
+        }]
+    };
+    // Every region could have been clamped away by a bundle whose regions
+    // all sit outside its audio -- treat that as unannotated rather than
+    // writing a `fixture.json` with no ground truth at all.
+    let regions = if regions.is_empty() {
+        vec![Region {
+            start_s: 0.0,
+            end_s: duration_s,
+        }]
+    } else {
+        regions
+    };
+    // Straight through, all axes: `fixture.json` schema v2 carries the same
+    // "RF A/B, quality, battery, carrier" set a bundle's `telemetry.json`
+    // does (spec/08 §8.6), so nothing has to be dropped here any more. The
+    // v1 schema had only `rf_a_dbm`/`carrier` and made the former
+    // mandatory, which meant this both discarded three axes and silently
+    // filtered out every reading whose receiver reported no RF figure at
+    // all -- exactly the `carrier: false` dropout samples an `rf-hits` or
+    // `squelch-mute` fusion test is looking for.
     let telemetry: Vec<TelemetrySample> = bundle
         .telemetry
         .iter()
-        .filter_map(|t| {
-            t.rf_a_dbm.map(|rf_a_dbm| TelemetrySample {
-                t_s: t.t_s,
-                rf_a_dbm: f64::from(rf_a_dbm),
-                carrier: t.carrier,
-            })
+        .map(|t| TelemetrySample {
+            t_s: t.t_s,
+            rf_a_dbm: t.rf_a_dbm.map(f64::from),
+            rf_b_dbm: t.rf_b_dbm.map(f64::from),
+            quality: t.quality,
+            battery: t.battery,
+            carrier: t.carrier,
         })
         .collect();
 
@@ -460,10 +503,20 @@ fn import_bundle(
         .save(&fixture_json)
         .map_err(|e| anyhow::anyhow!("writing {}: {e}", fixture_json.display()))?;
 
+    let regions_note = if annotated {
+        format!(
+            "{} region(s) from the contributor's own marks",
+            fixture.regions.len()
+        )
+    } else {
+        "the whole clip (bundle carried no marks -- tighten by hand before \
+         submitting, spec/08 §8.9 wants clean lead-in/lead-out around the fault)"
+            .to_string()
+    };
     Ok(format!(
         "imported {source_name} -> {}\n  class: {class}\n  duration: {duration_s:.2}s\n  \
-         license: {}\n  fill in `chain` in fixture.json before submitting -- a contributed \
-         bundle carries no signal-chain metadata",
+         regions: {regions_note}\n  license: {}\n  fill in `chain` in fixture.json before \
+         submitting -- a contributed bundle carries no signal-chain metadata",
         fixture_dir.display(),
         fixture.license,
     ))
@@ -708,6 +761,7 @@ mod tests {
             app_ver: "0.1.0".to_string(),
             features: vec![sample_feature()],
             telemetry: Vec::new(),
+            regions: Vec::new(),
             audio_i16: audio,
         })
         .expect("well-formed test bundle")
@@ -748,6 +802,62 @@ mod tests {
         assert_eq!(corpus[0].fixture.class, "loose-housing");
         assert_eq!(corpus[0].sample_rate, 48_000);
         assert_eq!(corpus[0].samples.len(), samples.len());
+    }
+
+    /// Schema v2's payoff at the import end: every telemetry axis reaches
+    /// `fixture.json`, and a reading whose receiver reported no RF figure —
+    /// the `carrier: false` dropout an `rf-hits`/`squelch-mute` fusion test
+    /// is built around — is no longer silently filtered out.
+    #[test]
+    fn import_bundle_carries_every_telemetry_axis_into_the_fixture() {
+        let root = temp_dir("import-telemetry");
+        let samples: Vec<i16> = (0..48_000).map(|i| ((i % 2000) - 1000) as i16).collect();
+        let bundle = Bundle::build(mictrace_core::mtfixture::BuildParams {
+            stream: Stream::A,
+            source: mictrace_core::mtfixture::source_from_mark(),
+            fault_class: Some("rf-hits".to_string()),
+            mic: "DPA 4061".to_string(),
+            sample_rate: 48_000,
+            license: "CC0".to_string(),
+            contributor: None,
+            app_ver: "0.1.0".to_string(),
+            features: vec![sample_feature()],
+            telemetry: vec![
+                mictrace_core::mtfixture::TelemetryEntry {
+                    t_s: 0.25,
+                    rf_a_dbm: Some(-45),
+                    rf_b_dbm: Some(-48),
+                    quality: Some(4),
+                    battery: Some(72),
+                    carrier: true,
+                },
+                mictrace_core::mtfixture::TelemetryEntry {
+                    t_s: 0.75,
+                    rf_a_dbm: None,
+                    rf_b_dbm: None,
+                    quality: Some(0),
+                    battery: Some(71),
+                    carrier: false,
+                },
+            ],
+            regions: Vec::new(),
+            audio_i16: Some(samples),
+        })
+        .expect("well-formed test bundle");
+
+        import_bundle(&root, &bundle, "test.mtfixture").unwrap();
+
+        let fixture =
+            Fixture::load(&root.join("faults/rf-hits/001-contributed-mark/fixture.json")).unwrap();
+        assert_eq!(fixture.telemetry.len(), 2, "neither reading may be dropped");
+        assert_eq!(fixture.telemetry[0].rf_a_dbm, Some(-45.0));
+        assert_eq!(fixture.telemetry[0].rf_b_dbm, Some(-48.0));
+        assert_eq!(fixture.telemetry[0].quality, Some(4));
+        assert_eq!(fixture.telemetry[0].battery, Some(72));
+        assert!(fixture.telemetry[0].carrier);
+        assert_eq!(fixture.telemetry[1].rf_a_dbm, None);
+        assert_eq!(fixture.telemetry[1].quality, Some(0));
+        assert!(!fixture.telemetry[1].carrier);
     }
 
     #[test]

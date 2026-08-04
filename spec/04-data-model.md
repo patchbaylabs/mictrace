@@ -9,12 +9,15 @@ are plain serde structs, persisted as JSON in the `*.mictrace` project file.
 Project
  ├─ Patch            physical input → logical channel mapping
  ├─ OutputPatch      monitor mix → physical device output routing
+ ├─ Ltc              { source_input: u16?, fps_override: Fps? } — which raw device
+ │                   input carries LTC + manual rate (rev. 2026-07-30: was a
+ │                   per-channel `ltc_source: bool`; device-level so timecode
+ │                   never spends a monitored channel slot, 02 §2.6)
  ├─ Channel[≤128]
  │    ├─ id, index, name ("Lav 12"), color-inherit-from-group
  │    ├─ actor_link: ActorId?      (which ActorLibrary entry is on this channel)
  │    ├─ receiver_link: ReceiverRef?  (telemetry source binding)
  │    ├─ mic_link: MicAssetId?      (physical mic on this channel; see 4.7)
- │    ├─ ltc_source: bool          (this channel carries LTC)
  │    ├─ mic_check: Unchecked | Checked { by, at } | Attention
  │    └─ alert_overrides: AlertThresholds?   (else group/global)
  ├─ ActorLibrary      the show's cast — each person held once (see below)
