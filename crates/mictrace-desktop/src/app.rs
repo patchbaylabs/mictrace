@@ -35,7 +35,9 @@ use mictrace_server::engine_thread::{
     SharedSelection, TickLoad, TransportControl, TransportSnapshot, CARD_WAVEFORM_COLUMNS,
 };
 use mictrace_server::latency::{self, LatencyResult};
-use mictrace_server::net::telemetry_poller::{LatestTelemetry, TelemetryPollerHandle};
+use mictrace_server::net::telemetry_poller::{
+    self, LatestTelemetry, StandalonePollerRuntime, TelemetryPollerHandle,
+};
 
 use crate::actor_library_view;
 use crate::actor_photo;
@@ -354,15 +356,26 @@ struct AudioSession {
     /// (feeding a freshly-`Welcome`d client) runs every frame regardless.
     last_hash_broadcast: Instant,
     /// The T3 telemetry-polling task's config handle (spec/04 §4.5, TODO
-    /// M5.4) — `None` when `network` itself is `None` (the poller rides the
-    /// QUIC server's own tokio runtime, `NetworkServer::spawn_telemetry_
-    /// poller`'s own doc comment; no networking means no runtime to run it
-    /// on). `dispatch_command`'s `UpsertTelemetrySource`/
+    /// M5.4). Rides the QUIC server's tokio runtime when `network` is
+    /// `Some`, and a standalone runtime (`telemetry_runtime` below) when it
+    /// isn't — receiver telemetry never depends on client networking
+    /// (X.60; it used to die with a failed bind or `--no-network`). `None`
+    /// only when even the standalone runtime failed to build.
+    /// `dispatch_command`'s `UpsertTelemetrySource`/
     /// `RemoveTelemetrySource` handlers push a fresh source list here —
     /// never for `SetReceiverBinding`, which the poller resolves live
     /// through the shared `bindings` table instead (design note in
     /// `MictraceApp::dispatch_set_receiver_binding`'s doc comment).
     telemetry_poller: Option<TelemetryPollerHandle>,
+    /// The standalone runtime the poller runs on when there's no
+    /// `NetworkServer` to ride (`telemetry_poller`'s doc comment just
+    /// above) — held only so it lives as long as the session; dropping it
+    /// with the session stops the poll task without blocking the UI thread
+    /// (`StandalonePollerRuntime`'s own `Drop`). `None` whenever the
+    /// poller rides the server's runtime instead. Never read — it exists
+    /// only to be dropped at the right time.
+    #[allow(dead_code)]
+    telemetry_runtime: Option<StandalonePollerRuntime>,
     /// Latest-wins resolved telemetry (spec/04 §4.5, TODO M5.4) — the
     /// server-mode desktop UI's own source for card RF/battery rows, the
     /// Timeline RF lane's history ring, and Settings→Telemetry's live probe.
@@ -5686,7 +5699,7 @@ impl MictraceApp {
         }
 
         self.network_error = None;
-        let (network, telemetry_poller, latest_telemetry) = if self.network_enabled {
+        let network = if self.network_enabled {
             match &self.network_identity {
                 Some(identity) => {
                     // Settings→Network's "Listen on" picker
@@ -5762,35 +5775,59 @@ impl MictraceApp {
                                 waveforms.clone(),
                                 latest_ltc.clone(),
                             );
-                            // Telemetry poller (spec/04 §4.5, TODO M5.4):
-                            // same "separate call, own runtime" shape as
-                            // the broadcast above — `spawn_telemetry_poller`'s
-                            // own doc comment. Fed the project's *current*
-                            // configured sources; bindings are the same
-                            // shared `self.bindings` handle `dispatch_
-                            // set_receiver_binding` edits live, so a
-                            // binding change never needs to reach the
-                            // poller through this handle at all.
-                            let initial_sources = self
-                                .telemetry_sources
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .clone();
-                            let (poller_handle, latest) = server
-                                .spawn_telemetry_poller(initial_sources, self.bindings.clone());
-                            (Some(server), Some(poller_handle), latest)
+                            Some(server)
                         }
                         Err(err) => {
                             tracing::warn!(error = %err, "QUIC server failed to start; session continues without networking");
                             self.network_error = Some(err.to_string());
-                            (None, None, LatestTelemetry::default())
+                            None
                         }
                     }
                 }
-                None => (None, None, LatestTelemetry::default()),
+                None => None,
             }
         } else {
-            (None, None, LatestTelemetry::default())
+            None
+        };
+        // Telemetry poller (spec/04 §4.5, TODO M5.4): rides the QUIC
+        // server's runtime when there is one, so connected clients get
+        // their `Event::Telemetry` broadcasts — otherwise its own
+        // standalone runtime (`spawn_standalone`'s doc comment). Receiver
+        // telemetry is this machine polling receivers over its own TCP/UDP
+        // and owes nothing to whether clients can connect; it used to live
+        // inside the `Ok(server)` arm above, so a failed bind or
+        // `--no-network` silently killed receiver telemetry with it. Fed
+        // the project's *current* configured sources either way; bindings
+        // are the same shared `self.bindings` handle
+        // `dispatch_set_receiver_binding` edits live, so a binding change
+        // never needs to reach the poller through this handle at all.
+        let initial_sources = self
+            .telemetry_sources
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let (telemetry_poller, latest_telemetry, telemetry_runtime) = match &network {
+            Some(server) => {
+                let (poller_handle, latest) =
+                    server.spawn_telemetry_poller(initial_sources, self.bindings.clone());
+                (Some(poller_handle), latest, None)
+            }
+            None => {
+                match telemetry_poller::spawn_standalone(initial_sources, self.bindings.clone()) {
+                    Ok((poller_handle, latest, runtime)) => {
+                        (Some(poller_handle), latest, Some(runtime))
+                    }
+                    Err(err) => {
+                        // Building a one-worker runtime only fails when the OS
+                        // can't spawn a thread — at which point telemetry is
+                        // the least of this session's problems. Degrade to the
+                        // old no-poller behavior rather than failing the
+                        // session.
+                        tracing::warn!(error = %err, "standalone telemetry runtime failed to build; session continues without receiver telemetry");
+                        (None, LatestTelemetry::default(), None)
+                    }
+                }
+            }
         };
 
         self.audio = Some(AudioSession {
@@ -5822,6 +5859,7 @@ impl MictraceApp {
             network,
             last_hash_broadcast: Instant::now(),
             telemetry_poller,
+            telemetry_runtime,
             latest_telemetry,
         });
     }

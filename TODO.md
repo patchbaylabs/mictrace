@@ -4714,6 +4714,28 @@ running `make dev` against real hardware.
       finalizes would shred fingerprint accumulation into per-2 s confetti;
       explicit Save remains the spec/04 §4.7 trigger). Manual saves move the
       baseline and disarm any pending debounce.)_
+- [x] (2026-08-03) **X.60** Receiver telemetry no longer dies with the QUIC
+      server: the poller spawns on its own standalone runtime whenever there's
+      no `NetworkServer` to ride.
+
+      _(The T3 telemetry poller only existed inside `NetworkServer::spawn`'s
+      `Ok` arm, so a failed bind (port in use), a missing server identity, or
+      `--no-network` silently killed receiver telemetry for the whole session —
+      even though telemetry is this machine polling receivers over its own
+      TCP/UDP (spec/04 §4.5) and owes nothing to whether clients can connect.
+      New `telemetry_poller::spawn_standalone` builds a single-worker tokio
+      runtime and runs the exact same poll task against an empty
+      `ClientRegistry` (broadcasts were already guarded by
+      `registry.is_empty()`, and with no server no client can ever register);
+      `poll_audio_start` now spawns the poller unconditionally, riding the
+      server's runtime when there is one and the standalone runtime otherwise.
+      The session holds the runtime in a keep-alive `AudioSession` field whose
+      `Drop` uses `shutdown_background` — a plain runtime drop blocks until
+      the blocking pool drains, and source teardown parks there precisely
+      because it can sit in a no-timeout TCP connect join for tens of seconds,
+      a wait the UI thread ending a session must never inherit. Regression
+      test polls a `MockDemo` source through `spawn_standalone` to a published
+      `LatestTelemetry` tick with no server anywhere.)_
 
 ### Embedded chat: sidestage (no spec section yet — X.39)
 
