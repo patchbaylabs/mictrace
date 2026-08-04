@@ -8809,11 +8809,14 @@ impl MictraceApp {
     /// / Notebook", spec/05 §5.8) when open, and always returns this frame's
     /// alert events regardless of whether the panel is showing — the grid's
     /// card tinting (spec/05 §5.2) needs them whether or not the sidebar is
-    /// open. Mostly `AlertEngine::open_events()` (non-`Cleared`), plus any
-    /// `Cleared` FD event that still has an open capture (spec/08 §8.10:
-    /// "the technician hasn't necessarily looked at it yet") — otherwise a
-    /// frozen capture's row would vanish the instant its alert clears,
-    /// leaving it with no Export/Discard surface at all. The join is against
+    /// open. Mostly `AlertEngine::open_events()` (non-`Cleared`) minus
+    /// `Dismissed` (spec/05 §5.8 rev. 2026-08-03: dismiss = "acked and
+    /// gone", `alerts_panel::listed_in_panel`'s own doc comment), plus any
+    /// filtered-out FD event — `Cleared` (spec/08 §8.10: "the technician
+    /// hasn't necessarily looked at it yet") or `Dismissed` alike — that
+    /// still has an open capture; otherwise a frozen capture's row would
+    /// vanish the instant its alert resolves, leaving it with no
+    /// Export/Discard surface at all. The join is against
     /// `fd_captures.info()`, capped at `FdCaptureStore::FD_CAPTURE_MAX_EVENTS`
     /// (16), rather than `AlertEngine::all_events()` — cheap regardless of
     /// how many alerts a long show has raised. `card_tints`/`badge_count`
@@ -8826,8 +8829,12 @@ impl MictraceApp {
             .audio
             .as_ref()
             .map(|session| {
-                let mut events: Vec<AlertEvent> =
-                    session.alert_engine.open_events().cloned().collect();
+                let mut events: Vec<AlertEvent> = session
+                    .alert_engine
+                    .open_events()
+                    .filter(|e| alerts_panel::listed_in_panel(e))
+                    .cloned()
+                    .collect();
                 for (id, ..) in session.fd_captures.info() {
                     if !events.iter().any(|e| e.id == id) {
                         if let Some(event) = session.alert_engine.event(id) {

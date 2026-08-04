@@ -4763,6 +4763,27 @@ running `make dev` against real hardware.
       X.59 missed (it fixed save/Open/New; a saved monitor routing still
       reverted to stereo-front on every app relaunch). The reopen now restores
       it field-for-field like `apply_show_file`.)_
+- [x] (2026-08-03) **X.62** Dismiss = "acked and gone": a dismissed alert's row
+      leaves the alert pane immediately; Ack keeps the row listed until the
+      condition clears (spec/04 §4.3 + spec/05 §5.8, both rev. 2026-08-03).
+
+      _(Operator request: dismiss should acknowledge the alert *and* clear it
+      from the pane in one press, instead of the row lingering with a
+      "Dismissed" label until hysteresis eventually cleared it — which for a
+      false positive on a spare/muted channel could be the rest of the show.
+      Implemented as a view rule (`alerts_panel::listed_in_panel`), applied by
+      both panel paths — the server's `render_alerts_panel` collection and the
+      client's `build_network_alert_rows` — NOT as an engine status change:
+      the event keeps its `Dismissed { by }` status, so the labeling loop
+      (spec/08 §8.5), the dismissal tallies behind threshold suggestions
+      (M5.13), and the engine-side "condition still open, don't re-fire every
+      tick" hysteresis behavior are all untouched, and the wire keeps carrying
+      the true status to clients. The one deliberate exception: an FD event
+      with a still-open capture buffer keeps its row even when dismissed —
+      the existing `Cleared`-with-capture re-add join (spec/08 §8.10) covers
+      it with zero new code, so a capture never loses its Export/Discard
+      surface. Card tints and the badge already counted `Active` only, so
+      neither changes.)_
 
 ### Embedded chat: sidestage (no spec section yet — X.39)
 

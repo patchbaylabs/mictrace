@@ -348,7 +348,10 @@ style, distinguishable from human notes. Search box filters live.
 ## 5.8 Alerts panel
 
 Sidebar tab with badge count. Rows: kind icon, channel, age, peak value,
-`likely_cause` badge, [▶ replay] [ack]. "Ack all" with confirm. Alert sound
+`likely_cause` badge, [▶ replay] [ack] [dismiss]. Ack keeps the row listed (labeled
+Acked) until the condition clears; Dismiss acknowledges and removes the row from the
+pane immediately (rev. 2026-08-03, 04 §4.3's lifecycle note — the `Dismissed` event
+itself persists for the labeling loop). "Ack all" with confirm. Alert sound
 configurable per kind (off / soft / loud) — sounds play locally on each location so
 the booth can be loud while the mix position stays silent — is set from
 Settings→Alerts (§5.9), not from this panel.

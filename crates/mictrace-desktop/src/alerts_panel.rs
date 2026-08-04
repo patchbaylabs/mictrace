@@ -322,6 +322,25 @@ pub fn badge_count<'a>(open_events: impl Iterator<Item = &'a AlertEvent>) -> usi
         .count()
 }
 
+/// Whether an event belongs in the alerts panel's list at all (spec/05
+/// §5.8 rev. 2026-08-03): Dismiss means "acked *and* gone" — the row
+/// leaves the pane the moment the button lands, while Ack keeps the row
+/// listed with its Acked label. The event itself keeps its `Dismissed`
+/// status in the engine untouched: the labeling loop (spec/08 §8.5) and
+/// the per-`(channel, kind)` dismissal tallies behind threshold
+/// suggestions both depend on it, and the underlying condition staying
+/// "open" engine-side is what stops the same false positive re-firing
+/// every tick until hysteresis clears it.
+///
+/// Both panel paths apply this — the server's `render_alerts_panel`
+/// collection and [`build_network_alert_rows`] below. The server side then
+/// re-adds any FD event that still has an open capture (Dismissed
+/// included, same as the `Cleared`-with-capture join spec/05 §5.8 already
+/// mandates) so a capture never loses its Export/Discard surface.
+pub fn listed_in_panel(event: &AlertEvent) -> bool {
+    !matches!(event.status, AlertStatus::Dismissed { .. })
+}
+
 pub fn kind_label(kind: AlertKind) -> &'static str {
     match kind {
         AlertKind::Peak => "PEAK",
@@ -528,6 +547,12 @@ pub fn build_network_alert_rows(
     let core_events: Vec<mictrace_core::alerts::AlertEvent> = alerts
         .iter()
         .filter_map(mictrace_core::wire::alert_event_from_proto)
+        // Same dismissed-rows-leave-immediately rule as the server panel
+        // ([`listed_in_panel`]) — the mirror keeps carrying a dismissed
+        // event until it physically clears server-side, but the pane must
+        // not show it. No capture re-add here: client mode has no FD
+        // capture store (the scope cut documented above).
+        .filter(listed_in_panel)
         .collect();
     let core_channels: Vec<ChannelEntry> = channels
         .iter()
@@ -1365,8 +1390,12 @@ mod tests {
         assert_eq!(rows[1].id, 1);
     }
 
+    /// spec/05 §5.8 rev. 2026-08-03: dismiss = "acked and gone" — a
+    /// dismissed row leaves the client pane entirely, while a cleared one
+    /// (fed here directly, as the capture re-add does server-side) is
+    /// listed but not ackable.
     #[test]
-    fn build_network_alert_rows_dismissed_and_cleared_are_not_ackable() {
+    fn build_network_alert_rows_drops_dismissed_and_keeps_cleared_unackable() {
         let wire = vec![
             wire_alert(
                 1,
@@ -1380,9 +1409,43 @@ mod tests {
                 2,
                 mictrace_proto::AlertStatus::Cleared,
             ),
+            wire_alert(
+                3,
+                mictrace_proto::AlertKind::Peak,
+                2,
+                mictrace_proto::AlertStatus::Active,
+            ),
         ];
         let rows = build_network_alert_rows(&wire, &wire_channels(), 0, 48_000, true);
-        assert!(rows.iter().all(|r| !r.ackable));
+        let ids: Vec<u64> = rows.iter().map(|r| r.id).collect();
+        assert_eq!(
+            ids,
+            [3, 2],
+            "the dismissed row (id 1) is gone, newest first"
+        );
+        assert!(rows.iter().all(|r| r.id != 1));
+        assert!(!rows.iter().find(|r| r.id == 2).unwrap().ackable);
+        assert!(rows.iter().find(|r| r.id == 3).unwrap().ackable);
+    }
+
+    /// The rule both panel paths share (spec/05 §5.8 rev. 2026-08-03):
+    /// Ack keeps the row, Dismiss removes it.
+    #[test]
+    fn listed_in_panel_keeps_active_and_acked_drops_dismissed() {
+        let active = event(0, AlertKind::Peak, 1, 0, -0.5);
+        let mut acked = event(1, AlertKind::Peak, 1, 0, -0.5);
+        acked.status = AlertStatus::Acked { by: "Cole".into() };
+        let mut dismissed = event(2, AlertKind::Peak, 1, 0, -0.5);
+        dismissed.status = AlertStatus::Dismissed { by: "Cole".into() };
+        assert!(listed_in_panel(&active));
+        assert!(
+            listed_in_panel(&acked),
+            "an acked alert stays in the list until the condition clears"
+        );
+        assert!(
+            !listed_in_panel(&dismissed),
+            "a dismissed alert leaves the pane the moment the button lands"
+        );
     }
 
     /// TODO M4.9: `mark_allowed = false` (this connection has already seen
