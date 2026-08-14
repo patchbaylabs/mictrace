@@ -23,8 +23,8 @@ anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 cpal = "0.18"
-eframe = "0.35"
-egui = "0.35"
+eframe = "0.36"
+egui = "0.36"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp"] }
 rfd = "0.17"
 crossbeam-utils = "0.8"
