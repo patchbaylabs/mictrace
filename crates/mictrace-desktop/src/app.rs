@@ -35,7 +35,9 @@ use mictrace_server::engine_thread::{
     SharedSelection, TickLoad, TransportControl, TransportSnapshot, CARD_WAVEFORM_COLUMNS,
 };
 use mictrace_server::latency::{self, LatencyResult};
-use mictrace_server::net::telemetry_poller::{LatestTelemetry, TelemetryPollerHandle};
+use mictrace_server::net::telemetry_poller::{
+    self, LatestTelemetry, StandalonePollerRuntime, TelemetryPollerHandle,
+};
 
 use crate::actor_library_view;
 use crate::actor_photo;
@@ -118,6 +120,12 @@ const DIAGNOSTICS_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
 /// frame", the right choice (unlike the snapshot publish itself, which
 /// *does* run every frame).
 const HASH_BROADCAST_INTERVAL: Duration = Duration::from_secs(5);
+/// How often `poll_autosave_at` rebuilds the `ShowFile` snapshot for its
+/// dirty compare. Coarser than the 2 s debounce itself would tolerate is
+/// pointless (a change could wait a whole extra interval before even
+/// arming the debounce); finer just burns clones — 1 s keeps worst-case
+/// change-to-disk latency at ~3 s for work that only has to beat a crash.
+const AUTOSAVE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Which side of the identical command path (spec/04 §4.6, TODO M4.5)
 /// originated a `Command` passed to [`MictraceApp::dispatch_command`] — the
@@ -348,15 +356,26 @@ struct AudioSession {
     /// (feeding a freshly-`Welcome`d client) runs every frame regardless.
     last_hash_broadcast: Instant,
     /// The T3 telemetry-polling task's config handle (spec/04 §4.5, TODO
-    /// M5.4) — `None` when `network` itself is `None` (the poller rides the
-    /// QUIC server's own tokio runtime, `NetworkServer::spawn_telemetry_
-    /// poller`'s own doc comment; no networking means no runtime to run it
-    /// on). `dispatch_command`'s `UpsertTelemetrySource`/
+    /// M5.4). Rides the QUIC server's tokio runtime when `network` is
+    /// `Some`, and a standalone runtime (`telemetry_runtime` below) when it
+    /// isn't — receiver telemetry never depends on client networking
+    /// (X.60; it used to die with a failed bind or `--no-network`). `None`
+    /// only when even the standalone runtime failed to build.
+    /// `dispatch_command`'s `UpsertTelemetrySource`/
     /// `RemoveTelemetrySource` handlers push a fresh source list here —
     /// never for `SetReceiverBinding`, which the poller resolves live
     /// through the shared `bindings` table instead (design note in
     /// `MictraceApp::dispatch_set_receiver_binding`'s doc comment).
     telemetry_poller: Option<TelemetryPollerHandle>,
+    /// The standalone runtime the poller runs on when there's no
+    /// `NetworkServer` to ride (`telemetry_poller`'s doc comment just
+    /// above) — held only so it lives as long as the session; dropping it
+    /// with the session stops the poll task without blocking the UI thread
+    /// (`StandalonePollerRuntime`'s own `Drop`). `None` whenever the
+    /// poller rides the server's runtime instead. Never read — it exists
+    /// only to be dropped at the right time.
+    #[allow(dead_code)]
+    telemetry_runtime: Option<StandalonePollerRuntime>,
     /// Latest-wins resolved telemetry (spec/04 §4.5, TODO M5.4) — the
     /// server-mode desktop UI's own source for card RF/battery rows, the
     /// Timeline RF lane's history ring, and Settings→Telemetry's live probe.
@@ -2300,6 +2319,20 @@ pub struct MictraceApp {
     /// this path instead of prompting again.
     current_show_path: Option<PathBuf>,
     show_file_error: Option<String>,
+    /// Autosave (spec/01 §Persistence: "autosaves the project on change
+    /// (debounced 2 s)"): the core debounce tracker plus the last-saved
+    /// `ShowFile` it compares against. Dirty detection is a whole-snapshot
+    /// compare in `poll_autosave_at` rather than mark-dirty calls sprinkled
+    /// through every dispatch/viewport edit path — one place to be right,
+    /// and a reverted edit correctly reads as "nothing to save". `None`
+    /// baseline means "seed from current state on the next poll" (fresh
+    /// load, path change) — never "everything is dirty".
+    autosave: mictrace_core::project::Autosave,
+    autosave_baseline: Option<ShowFile>,
+    /// Throttles the snapshot compare to `AUTOSAVE_CHECK_INTERVAL` — a
+    /// full `build_show_file` clone every frame would be wasted work,
+    /// same internal-throttle shape as `refresh_occupancy_stats`.
+    autosave_last_check: Instant,
     /// macOS-native menu bar — App/File/Show/Window (see `native_menu.rs`)
     /// — other platforms use the in-window egui menu instead (`ui()`'s menu
     /// bar code). `None` in unit test builds: `muda` can only create menu
@@ -2551,22 +2584,32 @@ pub struct MictraceApp {
     /// (`settings::show_alerts`). `Arc<Mutex<>>` for the same reason
     /// `audio_settings` is: the Settings deferred viewport's closure can't
     /// call `&mut self` methods, so it mutates through this lock instead.
-    /// Process-scoped only, same caveat as `audio_settings` — no project/
-    /// settings file to persist it in yet.
+    /// Persisted in the show file (`ShowFile::alert_sound_settings`).
     alert_sound_settings: Arc<Mutex<AlertSoundSettings>>,
-    /// Global alert threshold overrides (spec/04 §4.3's `AlertThresholds`),
-    /// edited from Settings→Alerts (`settings::show_alerts`) -- today just
-    /// `fd_score` and the `Silence` pair (`silence_dbfs`/`silence_hold_s`);
-    /// `peak_dbfs`/`battery_min`/`rf_min_dbm` stay at
-    /// `AlertThresholds::default()` (no UI for those yet). `fd_score`'s
-    /// default (60) is a placeholder pending real calibration (M3.7,
-    /// spec/08 §8.8) -- with the shipped placeholder fusion weights, no
-    /// single isolated fault can cross 60 alone, so a session never sees a
-    /// live FD alert unless an operator lowers this. Synced into
+    /// Global alert thresholds (spec/04 §4.3's `AlertThresholds`), all six
+    /// fields edited from Settings→Alerts (`settings::show_alerts`).
+    /// `fd_score`'s default (60) is a placeholder pending real calibration
+    /// (M3.7, spec/08 §8.8) -- with the shipped placeholder fusion weights,
+    /// no single isolated fault can cross 60 alone, so a session never sees
+    /// a live FD alert unless an operator lowers this. Synced into
     /// `session.alert_engine`'s live `AlertConfig` every `evaluate_alerts()`
     /// call, same `Arc<Mutex<>>` cross-closure relay as
-    /// `alert_sound_settings`, same process-scoped-only caveat.
+    /// `alert_sound_settings`; persisted in the show file
+    /// (`ShowFile::alert_thresholds`).
     alert_thresholds: Arc<Mutex<AlertThresholds>>,
+    /// Per-group threshold overrides (spec/04 §4.1's group leg of
+    /// `alert_overrides`, spec/05 §5.9's "per-group override matrix"),
+    /// edited from Settings→Alerts (`settings::show_group_overrides`). A
+    /// group absent from the map uses the globals; resolution order is
+    /// core's `AlertConfig::thresholds_for` (channel override > group >
+    /// global). Synced into the live engine each `evaluate_alerts()`
+    /// alongside `alert_thresholds` — deliberately *only* the group map:
+    /// `channel_overrides` stays engine-owned (alert-row threshold
+    /// suggestions and snapshot recall both write it there) and a sync
+    /// here would clobber it. Entries are pruned when their group is
+    /// removed (`dispatch_remove_group`); persisted in the show file
+    /// (`ShowFile::alert_group_overrides`).
+    alert_group_overrides: Arc<Mutex<HashMap<GroupId, AlertThresholds>>>,
     /// Whether the panel's "Ack all" confirm ("Ack all open alerts?") is
     /// currently showing.
     alert_ack_all_confirm: bool,
@@ -3188,9 +3231,11 @@ fn paint_rf_lane(
 impl MictraceApp {
     pub fn new(devices: Vec<DeviceInfo>, log_ring: LogRing, options: CliOptions) -> Self {
         let (mut channels, mut patch) = default_channels_and_patch(&devices);
+        let mut output_patch = OutputPatch::stereo_front();
         let mut ltc_config = LtcConfig::default();
         let mut audio_settings = AudioSettings::default();
         let mut alert_thresholds = AlertThresholds::default();
+        let mut alert_group_overrides: HashMap<GroupId, AlertThresholds> = HashMap::new();
         let mut alert_sound_settings = AlertSoundSettings::default();
         let mut network_listen = ListenSettings::default();
         let mut appearance_settings = AppearanceSettings::default();
@@ -3212,10 +3257,17 @@ impl MictraceApp {
                 match ShowFile::load(&last_path) {
                     Ok(show) => {
                         patch = show.project.patch;
+                        // The launch reopen restores field-for-field what
+                        // `apply_show_file` does — output_patch included
+                        // (missed when X.59 fixed the other three legs:
+                        // a saved monitor routing reverted to stereo-front
+                        // on every relaunch).
+                        output_patch = show.project.output_patch;
                         ltc_config = show.project.ltc;
                         channels = show.project.channels;
                         audio_settings = show.audio_settings;
                         alert_thresholds = show.alert_thresholds;
+                        alert_group_overrides = show.alert_group_overrides;
                         alert_sound_settings = show.alert_sound_settings;
                         network_listen = show.network_listen;
                         appearance_settings = show.appearance_settings;
@@ -3282,7 +3334,7 @@ impl MictraceApp {
             };
 
         Self {
-            output_patch: Arc::new(Mutex::new(OutputPatch::stereo_front())),
+            output_patch: Arc::new(Mutex::new(output_patch)),
             ltc_config: Arc::new(Mutex::new(ltc_config)),
             patch_tab: Arc::new(Mutex::new(patch_editor::PatchTab::default())),
             pending_channel_resize: Arc::new(Mutex::new(None)),
@@ -3357,6 +3409,9 @@ impl MictraceApp {
             telemetry_now: Vec::new(),
             current_show_path,
             show_file_error,
+            autosave: mictrace_core::project::Autosave::new(),
+            autosave_baseline: None,
+            autosave_last_check: Instant::now(),
             #[cfg(target_os = "macos")]
             native_menu: install_native_menu(),
             selection: ListenSelection::None,
@@ -3402,6 +3457,7 @@ impl MictraceApp {
             pending_contribute_actions: Arc::new(Mutex::new(Vec::new())),
             alert_sound_settings: Arc::new(Mutex::new(alert_sound_settings)),
             alert_thresholds: Arc::new(Mutex::new(alert_thresholds)),
+            alert_group_overrides: Arc::new(Mutex::new(alert_group_overrides)),
             alert_ack_all_confirm: false,
             show_big_ltc: false,
             big_ltc_always_on_top: Arc::new(AtomicBool::new(false)),
@@ -3793,8 +3849,9 @@ impl MictraceApp {
             // library (and copies headshots — possible now that the write
             // above set `current_show_path`) but never writes the show
             // file itself, so without the second write the file saved a
-            // moment ago would be missing the entire cast until some later
-            // manual Save — and autosave isn't wired up to paper over that.
+            // moment ago would be missing the entire cast until autosave's
+            // debounce caught up — a window where a crash loses the cast
+            // the operator just watched get "saved".
             self.save_actor_library();
             self.write_show_to(&path);
             if let Some(err) = self.show_file_error.clone() {
@@ -4883,7 +4940,11 @@ impl MictraceApp {
     fn build_show_file(&self) -> ShowFile {
         ShowFile {
             project: Project {
-                output_patch: OutputPatch::stereo_front(),
+                output_patch: self
+                    .output_patch
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone(),
                 ltc: *self.ltc_config.lock().unwrap_or_else(|p| p.into_inner()),
                 patch: self.patch.lock().unwrap_or_else(|p| p.into_inner()).clone(),
                 channels: self
@@ -4937,6 +4998,11 @@ impl MictraceApp {
                 .alert_thresholds
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()),
+            alert_group_overrides: self
+                .alert_group_overrides
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone(),
             alert_sound_settings: *self
                 .alert_sound_settings
                 .lock()
@@ -4961,6 +5027,17 @@ impl MictraceApp {
     /// documents).
     fn apply_show_file(&mut self, show: ShowFile) {
         *self.patch.lock().unwrap_or_else(|p| p.into_inner()) = show.project.patch;
+        {
+            let mut output_patch = self.output_patch.lock().unwrap_or_else(|p| p.into_inner());
+            *output_patch = show.project.output_patch;
+            // A running session's callback must route per the just-loaded
+            // show, not the previous one's — same live-resync rationale as
+            // the LTC/telemetry pushes below, same `apply` the Patch
+            // Editor's own output edits use.
+            if let Some(audio) = self.audio.as_ref() {
+                audio.capture.routing().apply(&output_patch);
+            }
+        }
         *self.ltc_config.lock().unwrap_or_else(|p| p.into_inner()) = show.project.ltc;
         // A running session's decoder must follow the just-loaded show's
         // designation, not the previous one's — same live-resync rationale
@@ -4984,6 +5061,10 @@ impl MictraceApp {
             .alert_thresholds
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = show.alert_thresholds;
+        *self
+            .alert_group_overrides
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = show.alert_group_overrides;
         *self
             .alert_sound_settings
             .lock()
@@ -5040,6 +5121,11 @@ impl MictraceApp {
         // A Timeline window from the old session must not restore its
         // parked selection into the new one (spec/05 §5.3).
         self.timeline_prior_selection = None;
+        // The autosave baseline belonged to the *previous* show; `None`
+        // makes the next `poll_autosave_at` seed from the state just
+        // applied instead of seeing every field as an unsaved edit.
+        self.autosave_baseline = None;
+        self.autosave.clear();
     }
 
     /// File menu "New": discards the current show in memory (back to a
@@ -5052,6 +5138,15 @@ impl MictraceApp {
         let (channels, patch) = default_channels_and_patch(&self.devices);
         *self.channels.lock().unwrap_or_else(|p| p.into_inner()) = channels;
         *self.patch.lock().unwrap_or_else(|p| p.into_inner()) = patch;
+        {
+            let mut output_patch = self.output_patch.lock().unwrap_or_else(|p| p.into_inner());
+            *output_patch = OutputPatch::stereo_front();
+            // Same live-resync as `apply_show_file`'s: back to the default
+            // monitor routing, reaching a running callback immediately.
+            if let Some(audio) = self.audio.as_ref() {
+                audio.capture.routing().apply(&output_patch);
+            }
+        }
         *self.ltc_config.lock().unwrap_or_else(|p| p.into_inner()) = LtcConfig::default();
         if let Some(session) = self.audio.as_ref() {
             session.ltc_control.set(None, None);
@@ -5065,6 +5160,10 @@ impl MictraceApp {
             .alert_thresholds
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = AlertThresholds::default();
+        self.alert_group_overrides
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
         *self
             .alert_sound_settings
             .lock()
@@ -5108,6 +5207,12 @@ impl MictraceApp {
         self.timeline_prior_selection = None;
         self.current_show_path = None;
         self.show_file_error = None;
+        // Same baseline reset as `apply_show_file` — with no
+        // `current_show_path` autosave is disarmed anyway, but a stale
+        // baseline must not survive into whatever show is saved/opened
+        // next.
+        self.autosave_baseline = None;
+        self.autosave.clear();
     }
 
     /// File menu "Save": reuses `current_show_path` once set, otherwise
@@ -5159,15 +5264,93 @@ impl MictraceApp {
                 show_file::remember_recent_show_path(path);
                 self.current_show_path = Some(path.to_path_buf());
                 self.show_file_error = None;
+                // A manual save just persisted everything: the autosave
+                // baseline moves here, and any debounce still pending is
+                // moot.
+                self.autosave_baseline = Some(show);
+                self.autosave.clear();
             }
             Err(e) => self.show_file_error = Some(format!("Failed to save show: {e}")),
         }
     }
 
+    /// Autosave (spec/01 §Persistence: "autosaves the project on change
+    /// (debounced 2 s)"). Called every frame from `ui()`; internally
+    /// throttled to [`AUTOSAVE_CHECK_INTERVAL`], at which point it rebuilds
+    /// the `ShowFile` snapshot and compares against `autosave_baseline` —
+    /// any difference arms the core debounce, and once that elapses the
+    /// snapshot is written to `current_show_path` silently. Returns whether
+    /// a change is still waiting out the debounce, so the caller can keep
+    /// requesting frames — egui sleeps between input events, and a save
+    /// must fire even with the operator's hands off the controls.
+    ///
+    /// Takes `now` explicitly so tests drive the debounce without sleeping,
+    /// same rationale as `Autosave::should_save_at` itself.
+    ///
+    /// Deliberately *not* `write_show_to`: that path runs
+    /// `finalize_mic_fingerprints` first, and finalizing every couple of
+    /// seconds would shred a show's fingerprint accumulation into confetti
+    /// (its own doc comment warns about fragmentation from mere repeated
+    /// manual saves). Fingerprints keep accumulating in memory and finalize
+    /// on the next explicit Save — autosave's job is only that an operator
+    /// edit survives a crash.
+    ///
+    /// No-ops without a `current_show_path` (autosave must never pop a
+    /// Save dialog; the wizard forces a first save before audio starts) and
+    /// in client mode — a client's grid mirrors the *server's* show over
+    /// the wire, and autosaving that into a locally-opened file would
+    /// overwrite the local show with someone else's state.
+    fn poll_autosave_at(&mut self, now: Instant) -> bool {
+        if self.client_mode_active() {
+            return false;
+        }
+        let Some(path) = self.current_show_path.clone() else {
+            return false;
+        };
+        if now.duration_since(self.autosave_last_check) >= AUTOSAVE_CHECK_INTERVAL {
+            self.autosave_last_check = now;
+            let snapshot = self.build_show_file();
+            match self.autosave_baseline.as_ref() {
+                // First poll since a load/path change: seed from current
+                // state. Nothing is dirty yet by definition.
+                None => self.autosave_baseline = Some(snapshot),
+                Some(baseline) if *baseline != snapshot => {
+                    self.autosave.mark_dirty_at(now);
+                    if self.autosave.should_save_at(now) {
+                        match snapshot.save(&path) {
+                            Ok(()) => {
+                                self.autosave_baseline = Some(snapshot);
+                                self.show_file_error = None;
+                            }
+                            Err(e) => {
+                                tracing::warn!(error = %e, path = %path.display(), "autosave failed");
+                                self.show_file_error = Some(format!("Autosave failed: {e}"));
+                                // Re-arm so the retry cadence (and the
+                                // caller's keep-awake frames) continue
+                                // until a save lands or the operator
+                                // intervenes.
+                                self.autosave.mark_dirty_at(now);
+                            }
+                        }
+                    }
+                }
+                // Snapshot matches the baseline again — either nothing
+                // changed, or an edit was reverted inside the debounce
+                // window. Either way there's nothing worth writing, and a
+                // stale pending flag must not keep the event loop awake
+                // forever.
+                Some(_) => self.autosave.clear(),
+            }
+        }
+        self.autosave.is_pending()
+    }
+
     /// spec/04 §4.7: "Drift detection ... runs on the server at show end /
-    /// project save". This desktop build has no autosave wired up yet
-    /// (TODO M5.4's own note on the app-wide gap) and no separate "show
-    /// ended" signal either, so — in this v1 wiring — every explicit
+    /// project save". "Project save" here means the *explicit* kind only:
+    /// autosave (`poll_autosave_at`) deliberately never calls this —
+    /// finalizing on every debounced background write would shred a show
+    /// into confetti-sized `ShowFingerprint` entries. With no separate
+    /// "show ended" signal either, in this v1 wiring every explicit
     /// Save/Save As is treated as that trigger: a technician saving several
     /// times during one long show fragments it into several smaller
     /// `ShowFingerprint` entries rather than one. That's a known
@@ -5549,7 +5732,7 @@ impl MictraceApp {
         }
 
         self.network_error = None;
-        let (network, telemetry_poller, latest_telemetry) = if self.network_enabled {
+        let network = if self.network_enabled {
             match &self.network_identity {
                 Some(identity) => {
                     // Settings→Network's "Listen on" picker
@@ -5625,35 +5808,59 @@ impl MictraceApp {
                                 waveforms.clone(),
                                 latest_ltc.clone(),
                             );
-                            // Telemetry poller (spec/04 §4.5, TODO M5.4):
-                            // same "separate call, own runtime" shape as
-                            // the broadcast above — `spawn_telemetry_poller`'s
-                            // own doc comment. Fed the project's *current*
-                            // configured sources; bindings are the same
-                            // shared `self.bindings` handle `dispatch_
-                            // set_receiver_binding` edits live, so a
-                            // binding change never needs to reach the
-                            // poller through this handle at all.
-                            let initial_sources = self
-                                .telemetry_sources
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .clone();
-                            let (poller_handle, latest) = server
-                                .spawn_telemetry_poller(initial_sources, self.bindings.clone());
-                            (Some(server), Some(poller_handle), latest)
+                            Some(server)
                         }
                         Err(err) => {
                             tracing::warn!(error = %err, "QUIC server failed to start; session continues without networking");
                             self.network_error = Some(err.to_string());
-                            (None, None, LatestTelemetry::default())
+                            None
                         }
                     }
                 }
-                None => (None, None, LatestTelemetry::default()),
+                None => None,
             }
         } else {
-            (None, None, LatestTelemetry::default())
+            None
+        };
+        // Telemetry poller (spec/04 §4.5, TODO M5.4): rides the QUIC
+        // server's runtime when there is one, so connected clients get
+        // their `Event::Telemetry` broadcasts — otherwise its own
+        // standalone runtime (`spawn_standalone`'s doc comment). Receiver
+        // telemetry is this machine polling receivers over its own TCP/UDP
+        // and owes nothing to whether clients can connect; it used to live
+        // inside the `Ok(server)` arm above, so a failed bind or
+        // `--no-network` silently killed receiver telemetry with it. Fed
+        // the project's *current* configured sources either way; bindings
+        // are the same shared `self.bindings` handle
+        // `dispatch_set_receiver_binding` edits live, so a binding change
+        // never needs to reach the poller through this handle at all.
+        let initial_sources = self
+            .telemetry_sources
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let (telemetry_poller, latest_telemetry, telemetry_runtime) = match &network {
+            Some(server) => {
+                let (poller_handle, latest) =
+                    server.spawn_telemetry_poller(initial_sources, self.bindings.clone());
+                (Some(poller_handle), latest, None)
+            }
+            None => {
+                match telemetry_poller::spawn_standalone(initial_sources, self.bindings.clone()) {
+                    Ok((poller_handle, latest, runtime)) => {
+                        (Some(poller_handle), latest, Some(runtime))
+                    }
+                    Err(err) => {
+                        // Building a one-worker runtime only fails when the OS
+                        // can't spawn a thread — at which point telemetry is
+                        // the least of this session's problems. Degrade to the
+                        // old no-poller behavior rather than failing the
+                        // session.
+                        tracing::warn!(error = %err, "standalone telemetry runtime failed to build; session continues without receiver telemetry");
+                        (None, LatestTelemetry::default(), None)
+                    }
+                }
+            }
         };
 
         self.audio = Some(AudioSession {
@@ -5685,6 +5892,7 @@ impl MictraceApp {
             network,
             last_hash_broadcast: Instant::now(),
             telemetry_poller,
+            telemetry_runtime,
             latest_telemetry,
         });
     }
@@ -7048,7 +7256,9 @@ impl MictraceApp {
 
     /// `Command::RemoveGroup` (spec/03 §3.3, spec/04 §4.1): deletes the group
     /// and every snapshot scoped to it (`mictrace_core::groups::remove_group`'s
-    /// own doc comment).
+    /// own doc comment), plus its alert-threshold override — a recreated
+    /// group with a recycled id must not silently inherit a dead group's
+    /// thresholds.
     fn dispatch_remove_group(&mut self, origin: CommandOrigin, group: GroupId) {
         let delta = {
             let mut groups = self.groups.lock().unwrap_or_else(|p| p.into_inner());
@@ -7059,6 +7269,10 @@ impl MictraceApp {
                 group,
             )
         };
+        self.alert_group_overrides
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&group);
         tracing::debug!(?origin, group, "RemoveGroup applied");
         let network = self.audio.as_ref().and_then(|s| s.network.as_ref());
         broadcast_delta_via_network(network, delta);
@@ -7602,15 +7816,29 @@ impl MictraceApp {
         let Some(session) = &mut self.audio else {
             return;
         };
-        // Re-synced every call (cheap: one struct copy) rather than only on
-        // change, matching `sound_settings`'s snapshot-read-each-time
-        // pattern below -- the settings viewport's closure can't call back
-        // into `session.alert_engine.config_mut()` directly, so this is the
-        // one place that relay actually lands.
+        // Re-synced every call (cheap: one struct copy plus a
+        // few-entries-at-most map clone) rather than only on change,
+        // matching `sound_settings`'s snapshot-read-each-time pattern below
+        // -- the settings viewport's closure can't call back into
+        // `session.alert_engine.config_mut()` directly, so this is the one
+        // place that relay actually lands. Global and the group map only:
+        // `channel_overrides` stays engine-owned (alert-row threshold
+        // suggestions + snapshot recall write it there) and must not be
+        // clobbered from here.
         session.alert_engine.config_mut().global = *self
             .alert_thresholds
             .lock()
             .unwrap_or_else(|p| p.into_inner());
+        session
+            .alert_engine
+            .config_mut()
+            .group_overrides
+            .clone_from(
+                &self
+                    .alert_group_overrides
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()),
+            );
         let now = Instant::now();
         let dt_s = now.duration_since(session.alert_last_eval).as_secs_f32();
         session.alert_last_eval = now;
@@ -8215,13 +8443,12 @@ impl MictraceApp {
 
         self.rebuild_actor_library_draft();
 
-        // This desktop build has no autosave (`finalize_mic_fingerprints`'s
-        // own note on that app-wide gap), so committing to in-memory project
-        // state alone would leave "Save" meaning something weaker than it
-        // says — the cast would be gone on the next launch. With a show file
-        // open, persist it here; without one, the edits are live and File→
-        // Save As will write them, which is the same deal every other
-        // project edit in the app already has.
+        // Autosave would persist this commit within a few seconds, but the
+        // operator just clicked something called "Save" — write immediately
+        // so the click means what it says rather than "durable soonish".
+        // With a show file open, persist it here; without one, the edits
+        // are live and File→Save As will write them, which is the same
+        // deal every other project edit in the app already has.
         if let Some(path) = self.current_show_path.clone() {
             self.write_show_to(&path);
         }
@@ -8582,11 +8809,14 @@ impl MictraceApp {
     /// / Notebook", spec/05 §5.8) when open, and always returns this frame's
     /// alert events regardless of whether the panel is showing — the grid's
     /// card tinting (spec/05 §5.2) needs them whether or not the sidebar is
-    /// open. Mostly `AlertEngine::open_events()` (non-`Cleared`), plus any
-    /// `Cleared` FD event that still has an open capture (spec/08 §8.10:
-    /// "the technician hasn't necessarily looked at it yet") — otherwise a
-    /// frozen capture's row would vanish the instant its alert clears,
-    /// leaving it with no Export/Discard surface at all. The join is against
+    /// open. Mostly `AlertEngine::open_events()` (non-`Cleared`) minus
+    /// `Dismissed` (spec/05 §5.8 rev. 2026-08-03: dismiss = "acked and
+    /// gone", `alerts_panel::listed_in_panel`'s own doc comment), plus any
+    /// filtered-out FD event — `Cleared` (spec/08 §8.10: "the technician
+    /// hasn't necessarily looked at it yet") or `Dismissed` alike — that
+    /// still has an open capture; otherwise a frozen capture's row would
+    /// vanish the instant its alert resolves, leaving it with no
+    /// Export/Discard surface at all. The join is against
     /// `fd_captures.info()`, capped at `FdCaptureStore::FD_CAPTURE_MAX_EVENTS`
     /// (16), rather than `AlertEngine::all_events()` — cheap regardless of
     /// how many alerts a long show has raised. `card_tints`/`badge_count`
@@ -8599,8 +8829,12 @@ impl MictraceApp {
             .audio
             .as_ref()
             .map(|session| {
-                let mut events: Vec<AlertEvent> =
-                    session.alert_engine.open_events().cloned().collect();
+                let mut events: Vec<AlertEvent> = session
+                    .alert_engine
+                    .open_events()
+                    .filter(|e| alerts_panel::listed_in_panel(e))
+                    .cloned()
+                    .collect();
                 for (id, ..) in session.fd_captures.info() {
                     if !events.iter().any(|e| e.id == id) {
                         if let Some(event) = session.alert_engine.event(id) {
@@ -13154,6 +13388,14 @@ impl MictraceApp {
         // on its own cadence, the state-hash desync check (spec/03, TODO
         // M4.5).
         self.publish_network_state();
+        // Autosave (spec/01 §Persistence): internally throttled like
+        // `refresh_occupancy_stats` above. While a change is waiting out
+        // the 2 s debounce, keep frames coming — with no session running
+        // egui otherwise sleeps after the last input event, and the save
+        // would sit unfired until the operator next touched something.
+        if self.poll_autosave_at(Instant::now()) {
+            ui.ctx().request_repaint_after(AUTOSAVE_CHECK_INTERVAL / 2);
+        }
 
         // TODO M4.8: client mode ("driven by whether an active
         // `ClientSession` exists," `client_mode_active`'s doc comment)
@@ -13929,6 +14171,11 @@ impl MictraceApp {
             let audio_settings = self.audio_settings.clone();
             let alert_sound_settings = self.alert_sound_settings.clone();
             let alert_thresholds = self.alert_thresholds.clone();
+            // Read for the Alerts section's per-group override matrix
+            // (rows come from the live group list) and its override map —
+            // same shared-`Arc` relay as `alert_thresholds` just above.
+            let settings_groups = self.groups.clone();
+            let alert_group_overrides = self.alert_group_overrides.clone();
             let appearance_settings = self.appearance_settings.clone();
             let audio_running = self.audio.is_some();
             let pending = self.pending_ui_commands.clone();
@@ -14126,10 +14373,18 @@ impl MictraceApp {
                                         let mut thresholds_guard = alert_thresholds
                                             .lock()
                                             .unwrap_or_else(|p| p.into_inner());
+                                        let groups_guard = settings_groups
+                                            .lock()
+                                            .unwrap_or_else(|p| p.into_inner());
+                                        let mut overrides_guard = alert_group_overrides
+                                            .lock()
+                                            .unwrap_or_else(|p| p.into_inner());
                                         settings::show_alerts(
                                             ui,
                                             &mut sound_guard,
                                             &mut thresholds_guard,
+                                            &groups_guard,
+                                            &mut overrides_guard,
                                         );
                                     }
                                     settings::SettingsSection::Network => {
@@ -15751,6 +16006,166 @@ mod tests {
             app.telemetry_history.is_empty(),
             "File > Open must not let the previously-loaded show's RF history bleed into the \
              newly-opened one"
+        );
+    }
+
+    // --- show-file durability: output patch + autosave ---------------------
+
+    fn custom_output_patch() -> OutputPatch {
+        use mictrace_core::patch::MonitorBus;
+        let mut patch = OutputPatch::new();
+        patch.set(6, MonitorBus::Left);
+        patch.set(7, MonitorBus::Right);
+        patch
+    }
+
+    #[test]
+    fn show_file_round_trips_the_output_patch() {
+        let app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        *app.output_patch.lock().unwrap() = custom_output_patch();
+        let show = app.build_show_file();
+        assert_eq!(
+            show.project.output_patch,
+            custom_output_patch(),
+            "Save must write the operator's actual monitor routing, not the stereo-front default"
+        );
+
+        let mut other = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        other.apply_show_file(show);
+        assert_eq!(
+            *other.output_patch.lock().unwrap(),
+            custom_output_patch(),
+            "File > Open must restore the saved monitor routing"
+        );
+
+        other.new_show();
+        assert_eq!(
+            *other.output_patch.lock().unwrap(),
+            OutputPatch::stereo_front(),
+            "File > New must drop back to the default monitor routing"
+        );
+    }
+
+    #[test]
+    fn show_file_round_trips_the_group_alert_overrides() {
+        let app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let tuned = AlertThresholds {
+            rf_min_dbm: -70,
+            ..AlertThresholds::default()
+        };
+        app.alert_group_overrides.lock().unwrap().insert(5, tuned);
+        let show = app.build_show_file();
+        assert_eq!(show.alert_group_overrides.get(&5), Some(&tuned));
+
+        // Through actual JSON, not just the struct: the map is keyed by
+        // `GroupId` (u32), and serde_json stringifies integer keys — this
+        // is the assertion that they come back.
+        let json = serde_json::to_string(&show).expect("show file serializes");
+        let loaded: ShowFile =
+            serde_json::from_str(&json).expect("integer-keyed override map survives JSON");
+        assert_eq!(loaded.alert_group_overrides.get(&5), Some(&tuned));
+
+        let mut other = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        other.apply_show_file(loaded);
+        assert_eq!(
+            other.alert_group_overrides.lock().unwrap().get(&5),
+            Some(&tuned),
+            "File > Open must restore the saved group overrides"
+        );
+
+        other.new_show();
+        assert!(
+            other.alert_group_overrides.lock().unwrap().is_empty(),
+            "File > New must drop the previous show's group overrides"
+        );
+    }
+
+    #[test]
+    fn removing_a_group_drops_its_alert_override() {
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        app.alert_group_overrides
+            .lock()
+            .unwrap()
+            .insert(9, AlertThresholds::default());
+        app.dispatch_remove_group(CommandOrigin::Server, 9);
+        assert!(
+            app.alert_group_overrides.lock().unwrap().is_empty(),
+            "a recreated group with a recycled id must not inherit a dead group's thresholds"
+        );
+    }
+
+    fn autosave_temp_show_path(name: &str) -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "mictrace-autosave-test-{}-{}-{name}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir.join("show.mictrace")
+    }
+
+    #[test]
+    fn autosave_writes_the_show_after_the_debounce_without_a_manual_save() {
+        let path = autosave_temp_show_path("debounce");
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        app.current_show_path = Some(path.clone());
+
+        // The constructor stamps `autosave_last_check` at real "now", so the
+        // first past-the-throttle poll is one interval later.
+        let t0 = Instant::now() + AUTOSAVE_CHECK_INTERVAL;
+        assert!(
+            !app.poll_autosave_at(t0),
+            "first poll only seeds the baseline"
+        );
+        assert!(
+            !path.exists(),
+            "seeding the baseline must not write anything"
+        );
+
+        app.channels.lock().unwrap()[0].name = "Lead Vox".to_string();
+        let t1 = t0 + AUTOSAVE_CHECK_INTERVAL;
+        assert!(app.poll_autosave_at(t1), "a change arms the debounce");
+        assert!(
+            !path.exists(),
+            "nothing is written before the debounce elapses"
+        );
+
+        let t2 = t1 + Duration::from_secs(3);
+        assert!(
+            !app.poll_autosave_at(t2),
+            "once the debounce elapses the save fires and the pending flag clears"
+        );
+        let saved = ShowFile::load(&path).expect("the autosaved show loads back");
+        assert_eq!(
+            saved.project.channels[0].name, "Lead Vox",
+            "the autosaved file carries the unsaved edit"
+        );
+    }
+
+    #[test]
+    fn autosave_ignores_an_edit_reverted_inside_the_debounce_window() {
+        let path = autosave_temp_show_path("reverted");
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        app.current_show_path = Some(path.clone());
+
+        let t0 = Instant::now() + AUTOSAVE_CHECK_INTERVAL;
+        assert!(!app.poll_autosave_at(t0));
+        let original = app.channels.lock().unwrap()[0].name.clone();
+
+        app.channels.lock().unwrap()[0].name = "Oops".to_string();
+        let t1 = t0 + AUTOSAVE_CHECK_INTERVAL;
+        assert!(app.poll_autosave_at(t1), "the edit arms the debounce");
+
+        app.channels.lock().unwrap()[0].name = original;
+        let t2 = t1 + AUTOSAVE_CHECK_INTERVAL;
+        assert!(
+            !app.poll_autosave_at(t2),
+            "a reverted edit disarms the debounce instead of keeping the event loop awake"
+        );
+        assert!(
+            !path.exists(),
+            "nothing to save means nothing written — no churned .bak either"
         );
     }
 

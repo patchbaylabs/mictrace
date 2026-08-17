@@ -1588,7 +1588,8 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       have force-reconnected every client on any telemetry edit).
       Follow-up flagged: desktop has no autosave-dirty subsystem for ANY
       dispatch handler (manual Save captures everything; spec 04 §4.6's 2 s
-      debounced autosave remains unimplemented app-wide, predating M5.4).)_
+      debounced autosave remained unimplemented app-wide, predating M5.4 —
+      closed by X.59's snapshot-compare autosave).)_
 - [x] (2026-07-24) **M5.5** Battery/LowRf alerts with thresholds (04 §4.3)
       _(Evaluated in `core::alerts::AlertEngine` via the same Schmitt-trigger
       + clear-dwell machinery Peak/Fd/Silence use — no parallel path; fed
@@ -4013,8 +4014,9 @@ running `make dev` against real hardware.
       editor. It edits a draft buffer rather than writing through, so
       half-typed names never broadcast and a picked headshot is copied into
       the project dir only on Save — a Revert can't orphan a file. Save also
-      persists the show when one is open, since this build still has no
-      autosave (see `finalize_mic_fingerprints`' note on that gap).
+      persists the show when one is open — originally because this build had
+      no autosave; kept after X.59 so a click on "Save" means saved *now*,
+      not saved-after-the-debounce.
 
      Follow-up in the same task (operator feedback on the first build): the
       card header now leads with the actor's **name** instead of the channel
@@ -4485,9 +4487,11 @@ running `make dev` against real hardware.
       output step's codec/stream-buffer/monitor-level/solo-routing pickers (none
       configurable — `mictrace-server/src/client_output.rs` is a fixed pipeline,
       narrowed to an output-device picker only), CSV cast import, and autosave
-      controls (`mictrace_core::project::Autosave` isn't wired into this desktop
-      build). The mock's fake data (interface list, receiver pool, shows list,
-      hosts) is all real enumeration.
+      controls (`mictrace_core::project::Autosave` wasn't wired into this desktop
+      build at the time; X.59 wired it always-on with the spec's fixed 2 s
+      debounce, so there are still no knobs for the wizard to show). The mock's
+      fake data (interface list, receiver pool, shows list, hosts) is all real
+      enumeration.
 
       Renders in the **main** viewport (`app.rs::render_root`'s early-return seam,
       right after `let ctx = …`), not a deferred OS viewport like Settings/Patch
@@ -4680,6 +4684,106 @@ running `make dev` against real hardware.
       left out: feeding a remembered position back through `ViewportBuilder::
       with_position` risks re-commanding the window mid-drag and re-pinning it,
       which is the bug this task just removed, so it wants its own careful pass.
+- [x] (2026-08-03) **X.59** Two show-file data-loss fixes: the output patch
+      survives Save/Open/New, and autosave (spec/01 §Persistence's "on change,
+      debounced 2 s") is finally wired into the desktop.
+
+      _(Output patch: `build_show_file` wrote `OutputPatch::stereo_front()`
+      instead of the live `self.output_patch` — every save silently discarded
+      the operator's monitor routing — and `apply_show_file`/`new_show` never
+      touched the field either, so Open couldn't have restored it anyway. Now
+      all three legs handle it, and Open/New push the loaded/default routing
+      into a running session's callback via the same `capture.routing().apply`
+      the Patch Editor's own output edits use.
+
+      Autosave: `mictrace_core::project::Autosave` existed (M1.6) but nothing
+      desktop-side ever instantiated it — the gap flagged in M5.4's follow-up
+      note. Rather than sprinkling mark-dirty calls through every dispatch
+      handler and viewport edit path, `MictraceApp::poll_autosave_at` (per
+      frame, internally throttled to 1 s) rebuilds the `ShowFile` snapshot and
+      compares it against the last-saved baseline — one place to be right, and
+      a reverted edit correctly reads as "nothing to save" (`Autosave` gained
+      `is_pending`/`clear` for that disarm). On debounce expiry the snapshot is
+      written to `current_show_path` silently; while pending, the caller keeps
+      `request_repaint_after` frames coming so the save fires even with egui
+      otherwise asleep between input events. Deliberately skipped: no-path
+      sessions (autosave never pops a Save dialog; the wizard forces a first
+      save before audio starts), client mode (the grid mirrors the *server's*
+      show — autosaving it would overwrite a locally-opened file with someone
+      else's state), and `finalize_mic_fingerprints` (debounced background
+      finalizes would shred fingerprint accumulation into per-2 s confetti;
+      explicit Save remains the spec/04 §4.7 trigger). Manual saves move the
+      baseline and disarm any pending debounce.)_
+- [x] (2026-08-03) **X.60** Receiver telemetry no longer dies with the QUIC
+      server: the poller spawns on its own standalone runtime whenever there's
+      no `NetworkServer` to ride.
+
+      _(The T3 telemetry poller only existed inside `NetworkServer::spawn`'s
+      `Ok` arm, so a failed bind (port in use), a missing server identity, or
+      `--no-network` silently killed receiver telemetry for the whole session —
+      even though telemetry is this machine polling receivers over its own
+      TCP/UDP (spec/04 §4.5) and owes nothing to whether clients can connect.
+      New `telemetry_poller::spawn_standalone` builds a single-worker tokio
+      runtime and runs the exact same poll task against an empty
+      `ClientRegistry` (broadcasts were already guarded by
+      `registry.is_empty()`, and with no server no client can ever register);
+      `poll_audio_start` now spawns the poller unconditionally, riding the
+      server's runtime when there is one and the standalone runtime otherwise.
+      The session holds the runtime in a keep-alive `AudioSession` field whose
+      `Drop` uses `shutdown_background` — a plain runtime drop blocks until
+      the blocking pool drains, and source teardown parks there precisely
+      because it can sit in a no-timeout TCP connect join for tens of seconds,
+      a wait the UI thread ending a session must never inherit. Regression
+      test polls a `MockDemo` source through `spawn_standalone` to a published
+      `LatestTelemetry` tick with no server anywhere.)_
+- [x] (2026-08-03) **X.61** Settings→Alerts grows the three missing threshold
+      sliders (peak/battery/RF) and spec/05 §5.9's per-group override matrix.
+
+      _(`peak_dbfs`/`battery_min`/`rf_min_dbm` were stuck at
+      `AlertThresholds::default()` forever — the Peak group was sound-only and
+      the battery/RF alert levels M5.5 wired couldn't be tuned at all. All six
+      thresholds now have sliders, each with a plain-language line on what
+      firing means. Battery/RF get no sound row on purpose: `AlertSoundSettings`
+      carries only the three original kinds and the chime table hardcodes them
+      Off — they move at telemetry pace, not audio-emergency pace.
+
+      Group overrides: a new shared `alert_group_overrides` map (desktop-side,
+      `HashMap<GroupId, AlertThresholds>`) renders as one row per group with an
+      Override checkbox — enabling seeds from the *current* globals, disabling
+      falls the group back to global — and syncs into the live engine each
+      `evaluate_alerts` alongside the global struct. Only the group map syncs:
+      `channel_overrides` stays engine-owned (alert-row threshold suggestions +
+      snapshot recall write there) and must not be clobbered. Resolution stays
+      core's `thresholds_for` (channel > group > global). Persisted in the show
+      file (`serde_json` stringifies the integer keys — round-trip asserted
+      through actual JSON), pruned on `RemoveGroup` so a recycled group id
+      can't inherit a dead group's thresholds.
+
+      Also: the launch reopen never restored `output_patch` — the fourth leg
+      X.59 missed (it fixed save/Open/New; a saved monitor routing still
+      reverted to stereo-front on every app relaunch). The reopen now restores
+      it field-for-field like `apply_show_file`.)_
+- [x] (2026-08-03) **X.62** Dismiss = "acked and gone": a dismissed alert's row
+      leaves the alert pane immediately; Ack keeps the row listed until the
+      condition clears (spec/04 §4.3 + spec/05 §5.8, both rev. 2026-08-03).
+
+      _(Operator request: dismiss should acknowledge the alert *and* clear it
+      from the pane in one press, instead of the row lingering with a
+      "Dismissed" label until hysteresis eventually cleared it — which for a
+      false positive on a spare/muted channel could be the rest of the show.
+      Implemented as a view rule (`alerts_panel::listed_in_panel`), applied by
+      both panel paths — the server's `render_alerts_panel` collection and the
+      client's `build_network_alert_rows` — NOT as an engine status change:
+      the event keeps its `Dismissed { by }` status, so the labeling loop
+      (spec/08 §8.5), the dismissal tallies behind threshold suggestions
+      (M5.13), and the engine-side "condition still open, don't re-fire every
+      tick" hysteresis behavior are all untouched, and the wire keeps carrying
+      the true status to clients. The one deliberate exception: an FD event
+      with a still-open capture buffer keeps its row even when dismissed —
+      the existing `Cleared`-with-capture re-add join (spec/08 §8.10) covers
+      it with zero new code, so a capture never loses its Export/Discard
+      surface. Card tints and the badge already counted `Active` only, so
+      neither changes.)_
 
 ### Embedded chat: sidestage (no spec section yet — X.39)
 

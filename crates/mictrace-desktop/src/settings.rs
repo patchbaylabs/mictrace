@@ -20,7 +20,10 @@
 //! devices with the reason, rather than letting the operator hit
 //! `CaptureError::SampleRateMismatch` after clicking Start.
 
+use std::collections::HashMap;
+
 use mictrace_core::alerts::{AlertKind, AlertThresholds};
+use mictrace_core::groups::{Group, GroupId};
 use mictrace_server::device::{DeviceInfo, DeviceKind};
 use serde::{Deserialize, Serialize};
 
@@ -121,6 +124,19 @@ const SILENCE_DBFS_RANGE: std::ops::RangeInclusive<f32> = -120.0..=0.0;
 /// A minute is already a very patient silence hold for a live show; 0
 /// (fire immediately once under the trigger level) is the permissive end.
 const SILENCE_HOLD_RANGE: std::ops::RangeInclusive<u16> = 0..=60;
+/// 0 dBFS (fire only on actual full-scale) down to a -20 dBFS hair
+/// trigger; the default (-1.0) sits at the hot end where a peak alert
+/// still means "about to clip", not "sang loudly".
+const PEAK_DBFS_RANGE: std::ops::RangeInclusive<f32> = -20.0..=0.0;
+/// `AlertThresholds::battery_min` is a normalized percentage (spec/04
+/// §4.3's "default 20 % (or bars, per receiver scale)") — the full 0-100
+/// is meaningful: 0 disables the kind in practice, 100 fires on anything
+/// short of a fresh battery.
+const BATTERY_MIN_RANGE: std::ops::RangeInclusive<u8> = 0..=100;
+/// Around the range receiver RF actually reads: -110 dBm is below any
+/// usable signal, -50 dBm is a transmitter next to the antenna. Default
+/// -85 (spec/04 §4.3).
+const RF_MIN_DBM_RANGE: std::ops::RangeInclusive<i16> = -110..=-50;
 
 /// Persisted across sessions only for as long as the app process lives (M1
 /// has no project file yet — see `crate::app`'s FALLBACK_CHANNEL_COUNT doc
@@ -349,25 +365,39 @@ pub fn show(
 }
 
 /// Renders the Settings→Alerts body into `ui`, grouped by [`AlertKind`]
-/// (Peak / FD / Silence) rather than by control type -- each kind's sound
-/// preference (spec/05 §5.8's "Alert sound configurable per kind (off /
-/// soft / loud)") sits next to its own threshold sliders, so tuning one
-/// kind's behavior stays in one place instead of split across a "Sound"
-/// section and a separate thresholds section. `peak_dbfs`/`battery_min`/
-/// `rf_min_dbm` have no UI control yet -- they stay at
-/// `AlertThresholds::default()`, so Peak's group is sound-only for now.
+/// (Peak / FD / Silence / Battery / RF) rather than by control type --
+/// each kind's sound preference (spec/05 §5.8's "Alert sound configurable
+/// per kind (off / soft / loud)") sits next to its own threshold sliders,
+/// so tuning one kind's behavior stays in one place instead of split
+/// across a "Sound" section and a separate thresholds section. Battery/RF
+/// have threshold sliders but no sound row: `AlertSoundSettings` only
+/// carries the three original kinds and `alerts_panel`'s chime table
+/// hardcodes them `Off` -- they're telemetry-paced (2 Hz), not
+/// audio-emergency-paced, so they surface on cards and in the panel
+/// without a chime.
 /// This used to live as a "Sound" collapsible section inside the Alerts
 /// sidebar panel itself (`alerts_panel::show`, landed with M3.12) but moved
 /// here so every settings screen lives in one window (spec/05 §5.9 groups
 /// "Alerts" alongside Audio/Patch editor/Network/Telemetry) — the sidebar
 /// panel is left showing only live alert rows/ack/dismiss.
+///
+/// `groups`/`group_overrides` feed spec/05 §5.9's "global thresholds with
+/// per-group override matrix" at the bottom — see [`show_group_overrides`].
 pub fn show_alerts(
     ui: &mut egui::Ui,
     sound_settings: &mut AlertSoundSettings,
     thresholds: &mut AlertThresholds,
+    groups: &[Group],
+    group_overrides: &mut HashMap<GroupId, AlertThresholds>,
 ) {
     md3::section_heading(ui, "Peak");
     sound_row(ui, sound_settings, AlertKind::Peak);
+    ui.add(md3::slider(&mut thresholds.peak_dbfs, PEAK_DBFS_RANGE).text("threshold (dBFS)"));
+    ui.label(
+        "A channel fires Peak the moment a block's true peak reaches this level. The \
+         default (-1.0 dBFS) means \"about to clip\"; pull it down for an earlier warning \
+         at the cost of firing on hot-but-fine performances.",
+    );
 
     ui.separator();
     md3::section_heading(ui, "FD");
@@ -397,6 +427,119 @@ pub fn show_alerts(
          full hold duration; it clears once RMS climbs back above the trigger level with \
          some headroom, sustained.",
     );
+
+    ui.separator();
+    md3::section_heading(ui, "Battery");
+    ui.add(md3::slider(&mut thresholds.battery_min, BATTERY_MIN_RANGE).text("minimum (%)"));
+    ui.label(
+        "Fires when a channel's bound receiver reports battery at or below this. Only \
+         channels with a receiver binding (Settings\u{2192}Telemetry) evaluate it. \
+         Battery and RF alerts surface on cards and in the alerts panel without a sound \
+         cue \u{2014} they move at telemetry pace, not audio-emergency pace.",
+    );
+
+    ui.separator();
+    md3::section_heading(ui, "RF");
+    ui.add(md3::slider(&mut thresholds.rf_min_dbm, RF_MIN_DBM_RANGE).text("minimum (dBm)"));
+    ui.label(
+        "Fires when the bound receiver's RF level sits at or below this \u{2014} the \
+         walked-out-of-range/dead-antenna warning. Raise it to get told earlier; the \
+         default (-85 dBm) is conservative.",
+    );
+
+    ui.separator();
+    md3::section_heading(ui, "Group overrides");
+    show_group_overrides(ui, groups, group_overrides, *thresholds);
+}
+
+/// spec/05 §5.9's "global thresholds with per-group override matrix": one
+/// row per group, an Override checkbox, and — while enabled — that group's
+/// own full set of threshold sliders. Enabling seeds from the *current*
+/// globals (the operator tweaks from where they are, not from factory
+/// defaults); disabling discards the override entirely so the group falls
+/// back to global live.
+///
+/// Resolution order is core's (`AlertConfig::thresholds_for`, spec/04
+/// §4.1): channel override (alert-row threshold suggestions) beats group,
+/// group beats global. This edits the desktop's shared map — relayed into
+/// the running engine once per frame by `evaluate_alerts`, exactly like
+/// the global thresholds above.
+fn show_group_overrides(
+    ui: &mut egui::Ui,
+    groups: &[Group],
+    overrides: &mut HashMap<GroupId, AlertThresholds>,
+    global: AlertThresholds,
+) {
+    ui.label(
+        "A group with an override uses its own thresholds in place of the globals above \
+         for every member channel. A per-channel override (applied from an alert row's \
+         suggestion) still beats both.",
+    );
+    if groups.is_empty() {
+        ui.label("No groups yet \u{2014} create one in the Groups panel and it appears here.");
+        return;
+    }
+    for group in groups {
+        let mut enabled = overrides.contains_key(&group.id);
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+            ui.painter().rect_filled(
+                rect,
+                2.0,
+                egui::Color32::from_rgba_unmultiplied(
+                    group.color.r,
+                    group.color.g,
+                    group.color.b,
+                    group.color.a,
+                ),
+            );
+            if ui
+                .add(md3::checkbox(&mut enabled, group.name.as_str()))
+                .changed()
+            {
+                set_group_override(overrides, group.id, enabled, global);
+            }
+        });
+        if let Some(thresholds) = overrides.get_mut(&group.id) {
+            ui.indent(("group-override", group.id), |ui| {
+                ui.add(md3::slider(&mut thresholds.peak_dbfs, PEAK_DBFS_RANGE).text("peak (dBFS)"));
+                ui.add(md3::slider(&mut thresholds.fd_score, 0..=100).text("FD threshold (score)"));
+                ui.add(
+                    md3::slider(&mut thresholds.silence_dbfs, SILENCE_DBFS_RANGE)
+                        .text("silence trigger (dBFS)"),
+                );
+                ui.add(
+                    md3::slider(&mut thresholds.silence_hold_s, SILENCE_HOLD_RANGE)
+                        .text("silence hold (s)"),
+                );
+                ui.add(
+                    md3::slider(&mut thresholds.battery_min, BATTERY_MIN_RANGE)
+                        .text("battery minimum (%)"),
+                );
+                ui.add(
+                    md3::slider(&mut thresholds.rf_min_dbm, RF_MIN_DBM_RANGE)
+                        .text("RF minimum (dBm)"),
+                );
+            });
+        }
+    }
+}
+
+/// The Override checkbox's state change, split out pure for its tests:
+/// enabling seeds the group's thresholds from `global` (only if absent —
+/// a redundant enable never resets a tuned override), disabling removes
+/// the entry so the group falls back to global.
+fn set_group_override(
+    overrides: &mut HashMap<GroupId, AlertThresholds>,
+    group: GroupId,
+    enabled: bool,
+    global: AlertThresholds,
+) {
+    if enabled {
+        overrides.entry(group).or_insert(global);
+    } else {
+        overrides.remove(&group);
+    }
 }
 
 /// One kind's Sound row (label + cycling Off/Soft/Loud button) -- shared by
@@ -554,5 +697,37 @@ mod tests {
         let mismatched = outputs.iter().find(|d| d.name == "Dante Out").unwrap();
         assert!(input_rate.is_none_or(|rate| rate == matching.sample_rate));
         assert!(input_rate.is_some_and(|rate| rate != mismatched.sample_rate));
+    }
+
+    #[test]
+    fn enabling_a_group_override_seeds_from_the_current_globals() {
+        let mut overrides = HashMap::new();
+        let global = AlertThresholds {
+            peak_dbfs: -6.0,
+            ..AlertThresholds::default()
+        };
+        set_group_override(&mut overrides, 3, true, global);
+        assert_eq!(
+            overrides.get(&3),
+            Some(&global),
+            "the override starts from what the operator is looking at, not factory defaults"
+        );
+    }
+
+    #[test]
+    fn re_enabling_never_resets_a_tuned_override_and_disabling_removes_it() {
+        let mut overrides = HashMap::new();
+        set_group_override(&mut overrides, 7, true, AlertThresholds::default());
+        overrides.get_mut(&7).unwrap().rf_min_dbm = -70;
+
+        // A redundant enable (checkbox already on) must not clobber the tune.
+        set_group_override(&mut overrides, 7, true, AlertThresholds::default());
+        assert_eq!(overrides.get(&7).unwrap().rf_min_dbm, -70);
+
+        set_group_override(&mut overrides, 7, false, AlertThresholds::default());
+        assert!(
+            !overrides.contains_key(&7),
+            "disabling falls the group back to global"
+        );
     }
 }
