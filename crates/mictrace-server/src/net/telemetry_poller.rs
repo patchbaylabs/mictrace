@@ -331,6 +331,67 @@ pub fn spawn(
     (TelemetryPollerHandle { config_tx }, latest)
 }
 
+/// The dedicated runtime owned by a poller from [`spawn_standalone`] —
+/// keep it alive as long as the session; letting it drop stops the poll
+/// task.
+pub struct StandalonePollerRuntime {
+    runtime: Option<tokio::runtime::Runtime>,
+}
+
+impl Drop for StandalonePollerRuntime {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.runtime.take() {
+            // `shutdown_background`, not a plain drop: dropping a runtime
+            // blocks the calling thread until its blocking pool drains, and
+            // this poller parks source drops there precisely because they
+            // can sit in a no-timeout TCP connect join for tens of seconds
+            // (`spawn`'s own "never block this async worker" comment). A
+            // session ending on the UI thread must never inherit that wait.
+            runtime.shutdown_background();
+        }
+    }
+}
+
+/// [`spawn`] for a session with no [`crate::net::NetworkServer`] to ride —
+/// QUIC bind failed, `--no-network`, or no server identity. Receiver
+/// telemetry is the server talking to *receivers* over its own TCP/UDP
+/// (spec/04 §4.5); whether remote clients can connect has nothing to do
+/// with it, so losing the poller with the QUIC server was a bug, not a
+/// dependency.
+///
+/// The poller runs on its own single-worker runtime (returned — dropping
+/// it stops the task) against an empty [`ClientRegistry`]: broadcasts are
+/// already guarded by `registry.is_empty()`, and with no server no client
+/// can ever register, so the only consumer left is [`LatestTelemetry`] —
+/// exactly what the local desktop UI reads.
+pub fn spawn_standalone(
+    initial_sources: Vec<TelemetrySourceConfig>,
+    bindings: SharedBindingTable,
+) -> std::io::Result<(
+    TelemetryPollerHandle,
+    LatestTelemetry,
+    StandalonePollerRuntime,
+)> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .thread_name("mictrace-telemetry")
+        .enable_all()
+        .build()?;
+    let (handle, latest) = spawn(
+        &runtime,
+        initial_sources,
+        bindings,
+        ClientRegistry::default(),
+    );
+    Ok((
+        handle,
+        latest,
+        StandalonePollerRuntime {
+            runtime: Some(runtime),
+        },
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -657,5 +718,37 @@ mod tests {
         let telemetry =
             telemetry_reading_at(&mut source, &bindings, Duration::from_secs(6), &clock);
         assert_eq!(fd_event_likely_cause(telemetry, 6), LikelyCause::Hardware);
+    }
+
+    /// The bug this guards against: the poller only existed inside
+    /// `NetworkServer::spawn`'s `Ok` arm, so a failed QUIC bind (or
+    /// `--no-network`) silently killed receiver telemetry — which never
+    /// depended on client networking at all.
+    #[test]
+    fn spawn_standalone_polls_without_any_network_server() {
+        let bindings: SharedBindingTable = Arc::new(StdMutex::new(BindingTable::new()));
+        let config = TelemetrySourceConfig {
+            source_id: "mock:demo".into(),
+            label: "Demo receiver".into(),
+            kind: TelemetrySourceKind::MockDemo { channels: 2 },
+        };
+        let (_handle, latest, _runtime) =
+            spawn_standalone(vec![config], bindings).expect("standalone runtime builds");
+
+        // First tick lands within one POLL_INTERVAL; give it a generous
+        // multiple before declaring the poller dead.
+        let deadline = std::time::Instant::now() + POLL_INTERVAL * 10;
+        loop {
+            let snapshot = latest.snapshot();
+            if !snapshot.is_empty() {
+                assert_eq!(snapshot[0].source_id, "mock:demo");
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "standalone poller never published a tick"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }

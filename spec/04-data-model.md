@@ -117,8 +117,12 @@ struct AlertThresholds {
   and gain (`env_ceiling`, TX limiter riding its ceiling) — never tints strips or
   plays sounds: it lands in the alerts panel and as an auto Notebook entry only.
 - Lifecycle: `Active → Acked { by } | Dismissed { by } → Cleared`. **Ack** means "real,
-  handled"; **Dismiss** means "not a real fault". Both outcomes persist as labeled
-  events for the labeling loop ([08-fault-detection.md](08-fault-detection.md) §8.5).
+  handled" — the row stays in the alert list with its Acked label until the condition
+  clears. **Dismiss** means "not a real fault" — it acknowledges *and removes*: the row
+  leaves the alert list immediately (rev. 2026-08-03; previously a dismissed row
+  lingered until hysteresis cleared it). Both outcomes persist as labeled events for
+  the labeling loop ([08-fault-detection.md](08-fault-detection.md) §8.5) — removal is
+  a view rule, not a status change.
   Active alerts tint the channel strip; the alert list is a shared, synced view.
   Optional sound + iOS local notification.
 

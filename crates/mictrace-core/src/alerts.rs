@@ -470,8 +470,13 @@ impl AlertEngine {
         &self.events
     }
 
-    /// Events not yet `Cleared` (`Active`, `Acked`, or `Dismissed`) — what
-    /// an alerts panel shows (spec/05 §5.8).
+    /// Events not yet `Cleared` (`Active`, `Acked`, or `Dismissed`). The
+    /// alerts panel shows these *minus* `Dismissed` (spec/05 §5.8 rev.
+    /// 2026-08-03: dismiss = acked and gone — a view rule applied by the
+    /// desktop, `alerts_panel::listed_in_panel`, not a status change here);
+    /// `Dismissed` stays in this iterator because it is still open
+    /// engine-side — the condition hasn't physically cleared, which is
+    /// what stops the same `(channel, kind)` re-firing every tick.
     pub fn open_events(&self) -> impl Iterator<Item = &AlertEvent> {
         self.events
             .iter()
