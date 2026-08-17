@@ -4784,6 +4784,39 @@ running `make dev` against real hardware.
       it with zero new code, so a capture never loses its Export/Discard
       surface. Card tints and the badge already counted `Active` only, so
       neither changes.)_
+- [x] (2026-08-17) **X.63** Timeline RF lane redesign: quality moves out from
+      behind the traces into a bottom ribbon, and stops crawling sideways
+      (spec/05 §5.3 lane 3, rev. 2026-08-17).
+
+      _(Three faults in one lane. (1) The quality heat strip filled the whole
+      lane height, so the A/B traces it was meant to sit behind — and the axis
+      label painted on top of it — were washed out. (2) Its ramp ran dark →
+      bright green as quality *improved*, putting maximum brightness on the
+      everything-is-fine case and making the dropout the dim part. (3) It drew
+      one 2 px vertical tick per sample at a sub-pixel x, so as `now` advanced
+      the ticks beat against the pixel grid and the strip visibly crawled
+      sideways under data that wasn't moving that way.
+
+      Quality is now a 7 px ribbon along the bottom edge, painted as
+      contiguous spans (each sample fills to the next, runs of equal quality
+      merged, edges rounded to whole pixels) — a steady reading is a single
+      rect, so there is nothing left to shimmer, and a sample with no quality
+      stays a visible gap rather than becoming the dark end of a ramp.
+      `theme::rf_quality_color` is stepped and problem-forward: 5/5 quiet
+      green, 3 amber, ≤1 red.
+
+      The plot above it gained a −70 dBm gridline, a dashed rule at the
+      channel's resolved `rf_min_dbm` (drawn exactly the way the FD lane draws
+      its own threshold, so "will this dip alert?" is answerable by looking),
+      and a top-right readout chip — colour-keyed A/B swatches plus what they
+      currently read, amber when below threshold, "no telemetry" when the lane
+      is empty. That replaces the old "RF A/B (dBm) -120..-20" label, which
+      said what the axis was but never what it said. Client mode passes no
+      threshold: it has no resolved `AlertThresholds`, and drawing the local
+      defaults would misstate the server's alert boundary — the FD lane in
+      that same window already omits its line for the same reason.
+      spec/05 §5.3 amended in this PR, since the lane no longer matches its
+      original "background heat strip" wording.)_
 
 ### Embedded chat: sidestage (no spec section yet — X.39)
 
