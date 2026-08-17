@@ -824,9 +824,13 @@ pub const TIMELINE_CROSSHAIR_LINE: Color32 = Color32::from_gray(160);
 /// The crosshair readout's label background (text itself is
 /// [`TIMELINE_ON_DARK`]).
 pub const TIMELINE_CROSSHAIR_LABEL_BG: Color32 = Color32::from_black_alpha(200);
-/// Repeated-every-lane axis labels: "RF A/B (dBm) -120..-20", the FD lane's
-/// "100"/"0" scale ends.
+/// Repeated-every-lane axis labels: the RF lane's "-20"/"-120" and the FD
+/// lane's "100"/"0" scale ends.
 pub const TIMELINE_LANE_LABEL: Color32 = Color32::from_gray(150);
+/// A lane's internal scale gridline (the RF lane's -70 dBm mid-scale rule) —
+/// deliberately barely above [`TIMELINE_SUBLANE_BG`]: it exists to let the
+/// eye judge a trace's height, not to be read itself.
+pub const TIMELINE_LANE_GRID: Color32 = Color32::from_gray(38);
 /// The "Mark as fault" form's warning when the drag-selected range has aged
 /// out of the replay ring and can no longer embed audio.
 pub const TIMELINE_STALE_SELECTION_WARNING: Color32 = Color32::from_rgb(220, 80, 80);
@@ -834,22 +838,31 @@ pub const TIMELINE_STALE_SELECTION_WARNING: Color32 = Color32::from_rgb(220, 80,
 /// The RF lane's antenna-A trace.
 pub const RF_TRACE_A: Color32 = Color32::from_rgb(120, 200, 255);
 /// Antenna B: same hue as [`RF_TRACE_A`], dimmer (design note: "B same hue
-/// dimmer").
-pub const RF_TRACE_B: Color32 = Color32::from_rgb(70, 110, 150);
+/// dimmer") — but only dim enough to still read as a line on
+/// [`TIMELINE_SUBLANE_BG`], since B is the one that usually dips first.
+pub const RF_TRACE_B: Color32 = Color32::from_rgb(86, 138, 186);
 
-/// The RF lane's quality heat-strip: a background tick per sample, dark at
-/// `quality == 0` up to a bright green at `quality >= 5`. `quality` is the
-/// receiver's raw 0..=5 reading (`TelemetrySample::quality`); out-of-range
-/// values clamp rather than panic, same "never a fake reading, but never a
-/// crash either" contract this lane's own caller documents.
+/// The RF lane's quality ribbon: a solid band along the bottom of the lane,
+/// stepped by the receiver's raw 0..=5 quality reading
+/// (`TelemetrySample::quality`).
+///
+/// Deliberately *problem-forward* rather than the plain dark→bright-green
+/// ramp this used to be: a healthy 5/5 now reads as a quiet band and only
+/// degradation gains visual weight. The old ramp put maximum brightness on
+/// the everything-is-fine case, so a lane full of good telemetry was a wall
+/// of green that both buried the A/B traces drawn over it and trained the
+/// eye to ignore the one colour that should mean "look here".
+///
+/// Out-of-range values clamp rather than panic, same "never a fake reading,
+/// but never a crash either" contract this lane's own caller documents.
 pub fn rf_quality_color(quality: u8) -> Color32 {
-    let t = (f32::from(quality) / 5.0).clamp(0.0, 1.0);
-    Color32::from_rgba_unmultiplied(
-        (30.0 + t * 40.0) as u8,
-        (30.0 + t * 150.0) as u8,
-        (30.0 + t * 40.0) as u8,
-        150,
-    )
+    match quality.min(5) {
+        5 => mix(TIMELINE_SUBLANE_BG, OK, 35),
+        4 => mix(TIMELINE_SUBLANE_BG, OK, 65),
+        3 => mix(TIMELINE_SUBLANE_BG, WARN, 65),
+        2 => mix(TIMELINE_SUBLANE_BG, ACCENT, 85),
+        _ => DANGER,
+    }
 }
 
 /// The Big LTC Window's own background (spec/05 §5.5) — plain black, not

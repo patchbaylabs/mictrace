@@ -3159,6 +3159,55 @@ fn paint_alert_markers(
     }
 }
 
+/// Height of the RF lane's quality ribbon, and the gap between it and the
+/// dBm plot above it — see [`paint_rf_lane`] for why quality was moved out
+/// from behind the traces into a strip of its own.
+const RF_QUALITY_RIBBON_H: f32 = 7.0;
+const RF_QUALITY_RIBBON_GAP: f32 = 3.0;
+
+/// The RF lane's quality ribbon as contiguous `(x0, x1, quality)` spans,
+/// each sample filling the horizontal span up to the next one and runs of
+/// equal quality merged into a single span. The pure half of the ribbon,
+/// split out for the same reason [`rf_samples_in_window`] is (unit-testable
+/// without an `egui::Painter`).
+///
+/// Contiguity is the whole point, not an optimisation: the ribbon used to
+/// be one 2 px vertical tick per sample at a sub-pixel x, so as `now`
+/// advanced the ticks beat against the pixel grid and the strip visibly
+/// crawled sideways under a lane whose data wasn't moving that way at all.
+/// A merged span is a solid band that simply slides.
+///
+/// Samples with no quality reading contribute no span — the lane background
+/// shows through as a gap, which reads as "no reading" rather than as the
+/// dark end of a colour ramp (`theme::rf_quality_color`'s own doc comment).
+fn rf_quality_spans(
+    visible: &[TelemetrySample],
+    x_for: impl Fn(Instant) -> f32,
+    right: f32,
+) -> Vec<(f32, f32, u8)> {
+    let mut spans: Vec<(f32, f32, u8)> = Vec::new();
+    for (i, sample) in visible.iter().enumerate() {
+        let Some(quality) = sample.quality else {
+            continue;
+        };
+        let x0 = x_for(sample.at);
+        // The newest sample runs out to the live edge: it's the current
+        // reading until the next poll says otherwise.
+        let x1 = visible.get(i + 1).map_or(right, |next| x_for(next.at));
+        if x1 <= x0 {
+            continue;
+        }
+        match spans.last_mut() {
+            // Extend only across an exact seam: a gap left by a sample with
+            // no quality has to stay a gap even if the readings either side
+            // of it agree.
+            Some(last) if last.2 == quality && (last.1 - x0).abs() < 0.01 => last.1 = x1,
+            _ => spans.push((x0, x1, quality)),
+        }
+    }
+    spans
+}
+
 /// The Timeline window's RF lane (spec/05 §5.3 item 3: "RF A / RF B — two
 /// overlaid lines (dBm) + quality as a background heat strip", TODO M5.4),
 /// shared between `show_waveform_windows` (server mode) and
@@ -3172,14 +3221,59 @@ fn paint_alert_markers(
 /// (spec/05 §5.3): this lane positions every sample as "elapsed behind now",
 /// so a live clock would walk a held history leftward off the lane even
 /// though the samples themselves never change.
+///
+/// The lane is split into a dBm plot and a quality ribbon along its bottom
+/// edge, rather than §5.3's literal "quality as a background heat strip"
+/// behind the traces. The spec's phrasing assumes quality is quiet
+/// background; in practice a healthy channel painted the *entire* lane a
+/// bright green and the two traces it was supposed to sit behind became
+/// unreadable, so the two data series now get disjoint space. Everything
+/// §5.3 asks the lane to show is still shown, in the same lane — this is a
+/// layout choice within it, not a scope change.
+///
+/// `rf_min_dbm` is the channel's resolved `AlertThresholds::rf_min_dbm`,
+/// drawn as a labelled rule exactly the way the FD lane draws its own
+/// threshold, so "is this dip actually going to alert?" is answerable by
+/// looking rather than by remembering the setting. `None` (client mode,
+/// which has no resolved thresholds) simply omits the rule.
 fn paint_rf_lane(
     painter: &egui::Painter,
     rect: egui::Rect,
     rf_history: &[TelemetrySample],
     window_secs: u64,
     now: Instant,
+    rf_min_dbm: Option<i16>,
 ) {
     painter.rect_filled(rect, 2.0, theme::TIMELINE_SUBLANE_BG);
+    // Quality ribbon pinned to the bottom edge, dBm plot above it. Clamped
+    // so a lane squeezed shorter than the ribbon still paints something
+    // sane instead of an inverted rect.
+    let ribbon = egui::Rect::from_min_max(
+        egui::pos2(
+            rect.left(),
+            (rect.bottom() - RF_QUALITY_RIBBON_H).max(rect.top()),
+        ),
+        rect.max,
+    );
+    let plot = egui::Rect::from_min_max(
+        rect.min,
+        egui::pos2(
+            rect.right(),
+            (ribbon.top() - RF_QUALITY_RIBBON_GAP).max(rect.top() + 1.0),
+        ),
+    );
+    // -120..-20 dBm scale, matching the card RF row's own bar scaling
+    // (`theme::rf_fraction`).
+    let dbm_to_y = |dbm: i16| -> f32 { plot.bottom() - theme::rf_fraction(dbm) * plot.height() };
+    // Mid-scale rule, so a trace's height is readable without counting
+    // pixels off the lane edges.
+    painter.line_segment(
+        [
+            egui::pos2(plot.left(), dbm_to_y(-70)),
+            egui::pos2(plot.right(), dbm_to_y(-70)),
+        ],
+        egui::Stroke::new(1.0, theme::TIMELINE_LANE_GRID),
+    );
     let window = Duration::from_secs(window_secs.max(1));
     let visible = rf_samples_in_window(rf_history, now, window);
     if !visible.is_empty() {
@@ -3188,44 +3282,139 @@ fn paint_rf_lane(
             let frac = 1.0 - (behind.as_secs_f32() / window.as_secs_f32()).clamp(0.0, 1.0);
             rect.left() + frac * rect.width()
         };
-        // Quality heat strip background (0..5 mapped dark->bright green),
-        // painted first so the A/B lines draw on top of it.
-        for sample in visible {
-            if let Some(quality) = sample.quality {
-                let x = x_for(sample.at);
-                let color = theme::rf_quality_color(quality);
-                painter.line_segment(
-                    [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
-                    egui::Stroke::new(2.0, color),
-                );
-            }
+        for (x0, x1, quality) in rf_quality_spans(visible, x_for, rect.right()) {
+            // Whole-pixel edges: adjacent spans still tile exactly (each
+            // one starts where the last ended), and the band stops
+            // shimmering as it slides.
+            let (x0, x1) = (x0.round(), x1.round());
+            painter.rect_filled(
+                egui::Rect::from_min_max(
+                    egui::pos2(x0, ribbon.top()),
+                    egui::pos2(x1.max(x0 + 1.0), ribbon.bottom()),
+                ),
+                0.0,
+                theme::rf_quality_color(quality),
+            );
         }
-        // -120..-20 dBm scale, matching the card RF row's own bar scaling.
-        let dbm_to_y = |dbm: i16| -> f32 {
-            let frac = ((f32::from(dbm) + 120.0) / 100.0).clamp(0.0, 1.0);
-            rect.bottom() - frac * rect.height()
-        };
-        for segment in rf_line_segments(visible, |s| s.rf_a_dbm, x_for, dbm_to_y) {
-            painter.add(egui::Shape::line(
-                segment,
-                egui::Stroke::new(1.5, theme::RF_TRACE_A),
-            ));
-        }
-        // B drawn dimmer, same hue as A (design note: "B same hue dimmer").
+        // B first and thinner, so A stays on top where the two cross.
         for segment in rf_line_segments(visible, |s| s.rf_b_dbm, x_for, dbm_to_y) {
             painter.add(egui::Shape::line(
                 segment,
-                egui::Stroke::new(1.5, theme::RF_TRACE_B),
+                egui::Stroke::new(1.2, theme::RF_TRACE_B),
+            ));
+        }
+        for segment in rf_line_segments(visible, |s| s.rf_a_dbm, x_for, dbm_to_y) {
+            painter.add(egui::Shape::line(
+                segment,
+                egui::Stroke::new(1.6, theme::RF_TRACE_A),
             ));
         }
     }
+    if let Some(min_dbm) = rf_min_dbm {
+        let y = dbm_to_y(min_dbm);
+        painter.extend(egui::Shape::dashed_line(
+            &[egui::pos2(plot.left(), y), egui::pos2(plot.right(), y)],
+            egui::Stroke::new(1.0, theme::AMBER_ADVISORY),
+            4.0,
+            4.0,
+        ));
+    }
+    // Scale ends in the left gutter, matching the FD lane's "100"/"0".
     painter.text(
-        egui::pos2(rect.left() + 3.0, rect.top() + 2.0),
+        egui::pos2(plot.left() + 3.0, plot.top() + 1.0),
         egui::Align2::LEFT_TOP,
-        "RF A/B (dBm) -120..-20",
+        "-20",
         theme::mono(9.0),
         theme::TIMELINE_LANE_LABEL,
     );
+    painter.text(
+        egui::pos2(plot.left() + 3.0, plot.bottom() - 1.0),
+        egui::Align2::LEFT_BOTTOM,
+        "-120",
+        theme::mono(9.0),
+        theme::TIMELINE_LANE_LABEL,
+    );
+    paint_rf_legend(painter, plot, visible.last(), rf_min_dbm);
+}
+
+/// The RF lane's top-right legend: what the two traces are, and what the
+/// newest visible sample actually reads. Split out of [`paint_rf_lane`]
+/// purely to keep that function's paint order readable.
+///
+/// This is the readability half of the lane's redesign: the old lane
+/// labelled itself "RF A/B (dBm) -120..-20" — a string that says what the
+/// axis *is* but never what it currently *says*, so reading a value off it
+/// meant eyeballing a polyline against an unmarked scale. Colour-keyed A/B
+/// swatches carry the "which line is which" half of that string, and the
+/// numbers carry the half the operator actually wants.
+///
+/// Painted over a translucent chip because the live edge is the right-hand
+/// end of the lane: the newest trace samples run underneath this text, and
+/// on a booth screen legibility of the number wins over an unobstructed
+/// last few pixels of line.
+fn paint_rf_legend(
+    painter: &egui::Painter,
+    plot: egui::Rect,
+    latest: Option<&TelemetrySample>,
+    rf_min_dbm: Option<i16>,
+) {
+    let font = theme::mono(9.0);
+    // "--" rather than a number for an axis this receiver doesn't report,
+    // same "never a fake reading" contract as the traces themselves.
+    let dbm_text = |dbm: Option<i16>| dbm.map_or_else(|| "--".to_string(), |d| d.to_string());
+    let mut chips: Vec<(String, egui::Color32)> = vec![("RF".to_string(), theme::TEXT_DIM)];
+    match latest {
+        Some(sample) => {
+            // Below the alert threshold reads in the threshold's own amber,
+            // so the number and the dashed rule agree at a glance.
+            let dbm_color = |dbm: Option<i16>, base: egui::Color32| match (dbm, rf_min_dbm) {
+                (Some(d), Some(min)) if d < min => theme::AMBER_ADVISORY,
+                _ => base,
+            };
+            chips.push((
+                format!("A {}", dbm_text(sample.rf_a_dbm)),
+                dbm_color(sample.rf_a_dbm, theme::RF_TRACE_A),
+            ));
+            chips.push((
+                format!("B {}", dbm_text(sample.rf_b_dbm)),
+                dbm_color(sample.rf_b_dbm, theme::RF_TRACE_B),
+            ));
+            if let Some(quality) = sample.quality {
+                chips.push((
+                    format!("Q {}/5", quality.min(5)),
+                    theme::rf_quality_color(quality.min(5)),
+                ));
+            }
+            chips.push(("dBm".to_string(), theme::TEXT_FAINT));
+        }
+        // An empty lane says so, rather than leaving the operator to decide
+        // whether "no line" means no signal or no telemetry.
+        None => chips.push(("no telemetry".to_string(), theme::TEXT_FAINT)),
+    }
+    let galleys: Vec<_> = chips
+        .into_iter()
+        .map(|(text, color)| painter.layout_no_wrap(text, font.clone(), color))
+        .collect();
+    let gap = 6.0;
+    let width: f32 =
+        galleys.iter().map(|g| g.size().x).sum::<f32>() + gap * (galleys.len() - 1) as f32;
+    let height = galleys.iter().fold(0.0_f32, |h, g| h.max(g.size().y));
+    let top = plot.top() + 1.0;
+    let left = (plot.right() - 4.0 - width).max(plot.left());
+    painter.rect_filled(
+        egui::Rect::from_min_size(
+            egui::pos2(left - 3.0, top - 1.0),
+            egui::vec2(width + 6.0, height + 2.0),
+        ),
+        2.0,
+        theme::TIMELINE_CROSSHAIR_LABEL_BG,
+    );
+    let mut x = left;
+    for galley in galleys {
+        let w = galley.size().x;
+        painter.galley(egui::pos2(x, top), galley, theme::TEXT);
+        x += w + gap;
+    }
 }
 
 impl MictraceApp {
@@ -11163,11 +11352,15 @@ impl MictraceApp {
             // this codebase's established convention (e.g.
             // `viewmodel::build_channel_cards`'s meter join) rather than a
             // narrowing cast the other way.
-            let fd_threshold = session
+            // One resolve for both lanes' threshold rules — `thresholds_for`
+            // returns the whole `AlertThresholds` by value, so splitting it
+            // into two lookups would only re-run the override walk.
+            let thresholds = session
                 .alert_engine
                 .config()
-                .thresholds_for(channel_id, None)
-                .fd_score;
+                .thresholds_for(channel_id, None);
+            let fd_threshold = thresholds.fd_score;
+            let rf_min_dbm = thresholds.rf_min_dbm;
             // spec/08 §8.3, TODO M5.6: paired with each mark's fused
             // `likely_cause` so the Timeline window's marker can color/label
             // it (`paint_alert_markers`).
@@ -12045,7 +12238,14 @@ impl MictraceApp {
                             egui::vec2(total_size.x, rf_lane_height),
                             egui::Sense::hover(),
                         );
-                        paint_rf_lane(ui.painter(), rf_rect, &rf_history, window_secs, rf_now);
+                        paint_rf_lane(
+                            ui.painter(),
+                            rf_rect,
+                            &rf_history,
+                            window_secs,
+                            rf_now,
+                            Some(rf_min_dbm),
+                        );
 
                         // Write this frame's state back — a brief re-lock,
                         // not held across everything above (see this fn's
@@ -12761,12 +12961,19 @@ impl MictraceApp {
                     // Live clock: "pause the ring" is server-mode only (it
                     // needs the local `ReplayStore`), so a client's RF lane
                     // never has a frozen history to pin.
+                    //
+                    // No threshold rule: a client has no resolved
+                    // `AlertThresholds` (the FD lane in this same window
+                    // omits its own threshold line for the same reason), and
+                    // drawing the local defaults would state the *server's*
+                    // alert boundary wrongly.
                     paint_rf_lane(
                         ui.painter(),
                         rf_rect,
                         &rf_history,
                         window_secs,
                         Instant::now(),
+                        None,
                     );
 
                     timeline_drag
@@ -15930,6 +16137,79 @@ mod tests {
             segments.is_empty(),
             "a single isolated point has nothing to draw a line between"
         );
+    }
+
+    // --- paint_rf_lane's quality ribbon spans -------------------------------
+
+    fn quality_sample_at(at: Instant, quality: Option<u8>) -> TelemetrySample {
+        TelemetrySample {
+            quality,
+            ..sample_at(at, Some(-60))
+        }
+    }
+
+    /// Each sample's span runs to the *next* sample's x, one span per
+    /// distinct quality value — the contiguity that keeps the ribbon from
+    /// crawling (see [`rf_quality_spans`]).
+    #[test]
+    fn rf_quality_spans_fill_the_gap_to_the_next_sample() {
+        let t0 = Instant::now();
+        let history = vec![
+            quality_sample_at(t0, Some(5)),
+            quality_sample_at(t0 + Duration::from_secs(1), Some(3)),
+        ];
+        // x = 10 px per elapsed second, live edge at 100.
+        let spans = rf_quality_spans(
+            &history,
+            |at| at.saturating_duration_since(t0).as_secs_f32() * 10.0,
+            100.0,
+        );
+        assert_eq!(spans, vec![(0.0, 10.0, 5), (10.0, 100.0, 3)]);
+    }
+
+    #[test]
+    fn rf_quality_spans_merge_a_run_of_equal_readings_into_one() {
+        let t0 = Instant::now();
+        let history: Vec<_> = (0..4)
+            .map(|i| quality_sample_at(t0 + Duration::from_secs(i), Some(5)))
+            .collect();
+        let spans = rf_quality_spans(
+            &history,
+            |at| at.saturating_duration_since(t0).as_secs_f32() * 10.0,
+            100.0,
+        );
+        assert_eq!(
+            spans,
+            vec![(0.0, 100.0, 5)],
+            "an unchanging reading is one band, not one tick per poll"
+        );
+    }
+
+    #[test]
+    fn rf_quality_spans_leave_a_hole_where_a_sample_has_no_quality() {
+        let t0 = Instant::now();
+        let history = vec![
+            quality_sample_at(t0, Some(5)),
+            quality_sample_at(t0 + Duration::from_secs(1), None),
+            quality_sample_at(t0 + Duration::from_secs(2), Some(5)),
+        ];
+        let spans = rf_quality_spans(
+            &history,
+            |at| at.saturating_duration_since(t0).as_secs_f32() * 10.0,
+            100.0,
+        );
+        assert_eq!(
+            spans,
+            vec![(0.0, 10.0, 5), (20.0, 100.0, 5)],
+            "a missing reading stays a gap rather than being merged across"
+        );
+    }
+
+    #[test]
+    fn rf_quality_spans_are_empty_without_any_quality_readings() {
+        let t0 = Instant::now();
+        let history = vec![quality_sample_at(t0, None)];
+        assert!(rf_quality_spans(&history, |_| 0.0, 100.0).is_empty());
     }
 
     // --- telemetry_reading_for_channel (evaluate_alerts' telemetry join,
