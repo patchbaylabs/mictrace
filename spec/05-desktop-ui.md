@@ -217,10 +217,21 @@ Body: stacked, time-aligned lanes over the last **5 minutes**, right edge = now:
 
 1. **Audio level** — min/max waveform from decimated series, alert markers pinned.
 2. **FD score** — 0–100 area chart with the threshold line.
-3. **RF A / RF B** — two overlaid lines (dBm) + quality as a background heat strip.
-   (The *card* strip drops the quality dots — see the note below — but the timeline
-   lane keeps quality, where a background heat strip against two dBm lines reads as
-   correlation rather than as the same number twice.)
+3. **RF A / RF B** — two overlaid lines (dBm) over a −120..−20 scale, with the
+   channel's `rf_min_dbm` drawn as a threshold rule (same treatment as lane 2's),
+   plus quality as a **heat ribbon along the lane's bottom edge**. (The *card* strip
+   drops the quality dots — see the note below — but the timeline lane keeps quality,
+   where reading it against two dBm lines reads as correlation rather than as the
+   same number twice.)
+
+   Quality is a ribbon rather than the full-lane background this section originally
+   specified: a background heat strip assumes quality is quiet, and it isn't — a
+   healthy channel washed the entire lane in the strip's brightest colour and buried
+   the two dBm lines it was supposed to sit behind. The ribbon keeps the correlation
+   reading (same lane, same time axis, directly under the traces) while giving the
+   two series disjoint space. Its colour ramp is **problem-forward**: a full-quality
+   reading is quiet and only degradation gains visual weight, so the operator's eye
+   is drawn to dropouts rather than to health.
 
 Interactions: hover = crosshair with values at that instant; click = set replay cursor
 and start replaying that channel from that moment (transport strip shows replay state);
