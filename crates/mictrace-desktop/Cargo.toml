@@ -26,7 +26,7 @@ mdns-sd.workspace = true
 # can't verify cross-platform here yet, so they keep the in-window egui menu
 # (see `app.rs`'s menu bar code).
 [target.'cfg(target_os = "macos")'.dependencies]
-muda = "0.19"
+muda = "0.20"
 
 [[bin]]
 name = "mictrace"
