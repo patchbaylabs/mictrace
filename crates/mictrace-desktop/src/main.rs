@@ -14,6 +14,7 @@ mod channel_card;
 mod cli;
 mod connect_window;
 mod contribute_dialog;
+mod cue_readout;
 mod deny_toast;
 mod fd_capture_store;
 mod groups_panel;

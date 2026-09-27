@@ -30,8 +30,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::ProtoError;
 use crate::types::{
-    AlertEvent, ChannelSnapshot, GroupEntry, GroupId, MarkedEvent, NotebookEntry, PatchEntry,
-    ReceiverBindingEntry, TelemetrySourceEntry,
+    AlertEvent, ChannelId, ChannelSnapshot, GroupEntry, GroupId, MarkedEvent, NotebookEntry,
+    PatchEntry, ReceiverBindingEntry, TelemetrySourceEntry,
 };
 
 /// Stable numeric tags for [`DeltaPayload`] variants. Never renumber an
@@ -74,6 +74,19 @@ pub mod delta_kind {
     /// edited or removed once created. Purely additive, same reasoning as
     /// every constant above — no `PROTO_VER` bump needed.
     pub const NOTEBOOK_ENTRY_ADDED: u16 = 9;
+    /// spec/03 §3.8's OSC bridge, TODO M5.15: an inbound `/mictrace/focus`
+    /// broadcast to every client (server UI included), stamped with the
+    /// sending peer's optional `source` string. Not mirrored state — never
+    /// joins `StateSnapshot` or affects `state_hash` ([`STATE_HASH`]'s own
+    /// doc comment already established that a delta need not be state —
+    /// this is consumed for display only. Purely additive, no `PROTO_VER`
+    /// bump, same reasoning as every constant above.
+    pub const FOCUS_CHANNEL: u16 = 10;
+    /// spec/03 §3.8's OSC bridge, TODO M5.15: an inbound `/mictrace/cue`'s
+    /// broadcast for the live-cue readout (spec/05 §5.4) — same "not
+    /// mirrored state" shape as [`FOCUS_CHANNEL`]. Purely additive, no
+    /// `PROTO_VER` bump.
+    pub const CUE_FIRED: u16 = 11;
 }
 
 /// spec/04 §4.2: "Start mic check" resets channels to `Unchecked`, scoped
@@ -136,6 +149,15 @@ pub enum DeltaPayload {
     /// append, matching [`MARKED_EVENT_ADDED`](delta_kind::MARKED_EVENT_ADDED)'s
     /// own "entries are never edited or removed once created" shape.
     NotebookEntryAdded(NotebookEntry),
+    /// spec/03 §3.8's OSC bridge, TODO M5.15: a show-control tool's "look at
+    /// this channel now" gesture (`/mictrace/focus`), stamped at receipt.
+    /// Display-only (spec/05 §5.2's focus pin) — never joins `StateSnapshot`,
+    /// see [`delta_kind::FOCUS_CHANNEL`]'s doc comment.
+    FocusChannel { channel: ChannelId, source: String },
+    /// spec/03 §3.8's OSC bridge, TODO M5.15: an inbound `/mictrace/cue`,
+    /// for the transport strip's live-cue readout (spec/05 §5.4). Display-only,
+    /// same non-state shape as [`FocusChannel`].
+    CueFired { name: String, source: String },
     /// A delta kind this build doesn't recognize — skippable, see this
     /// module's doc comment.
     Unknown { kind: u16, payload: Vec<u8> },
@@ -178,6 +200,14 @@ impl StateDelta {
                 delta_kind::NOTEBOOK_ENTRY_ADDED,
                 postcard::to_allocvec(entry)?,
             ),
+            DeltaPayload::FocusChannel { channel, source } => (
+                delta_kind::FOCUS_CHANNEL,
+                postcard::to_allocvec(&(channel, source))?,
+            ),
+            DeltaPayload::CueFired { name, source } => (
+                delta_kind::CUE_FIRED,
+                postcard::to_allocvec(&(name, source))?,
+            ),
             DeltaPayload::Unknown { kind, payload } => (*kind, payload.clone()),
         };
         Ok(Self {
@@ -218,6 +248,14 @@ impl StateDelta {
             }
             delta_kind::NOTEBOOK_ENTRY_ADDED => {
                 DeltaPayload::NotebookEntryAdded(postcard::from_bytes(&self.payload)?)
+            }
+            delta_kind::FOCUS_CHANNEL => {
+                let (channel, source): (ChannelId, String) = postcard::from_bytes(&self.payload)?;
+                DeltaPayload::FocusChannel { channel, source }
+            }
+            delta_kind::CUE_FIRED => {
+                let (name, source): (String, String) = postcard::from_bytes(&self.payload)?;
+                DeltaPayload::CueFired { name, source }
             }
             kind => DeltaPayload::Unknown {
                 kind,
@@ -376,6 +414,38 @@ mod tests {
             None,
         ));
         let envelope = StateDelta::encode(&payload).expect("encode");
+        assert_eq!(envelope.decode().expect("decode"), payload);
+    }
+
+    #[test]
+    fn focus_channel_round_trips() {
+        let payload = DeltaPayload::FocusChannel {
+            channel: 4,
+            source: "console".into(),
+        };
+        let envelope = StateDelta::encode(&payload).expect("encode");
+        assert_eq!(envelope.kind, delta_kind::FOCUS_CHANNEL);
+        assert_eq!(envelope.decode().expect("decode"), payload);
+    }
+
+    #[test]
+    fn focus_channel_round_trips_with_no_source() {
+        let payload = DeltaPayload::FocusChannel {
+            channel: 0,
+            source: String::new(),
+        };
+        let envelope = StateDelta::encode(&payload).expect("encode");
+        assert_eq!(envelope.decode().expect("decode"), payload);
+    }
+
+    #[test]
+    fn cue_fired_round_trips() {
+        let payload = DeltaPayload::CueFired {
+            name: "12".into(),
+            source: "osc".into(),
+        };
+        let envelope = StateDelta::encode(&payload).expect("encode");
+        assert_eq!(envelope.kind, delta_kind::CUE_FIRED);
         assert_eq!(envelope.decode().expect("decode"), payload);
     }
 

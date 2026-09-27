@@ -44,6 +44,11 @@ mictrace is built for exactly that job.
   Sennheiser wireless receivers (pluggable)
 - **Alerts** — peak, FD, silence, low battery, low RF, with adjustable thresholds per
   channel or group
+- **OSC bridge** — third-party show-control tools (a cue engine, QLab/SCS, a Stream
+  Deck) can focus a channel and drop cue/note annotations over UDP, no pairing
+  required; fired alerts tap back out as `/mictrace/alert/<kind>`. Off by default; see
+  [`spec/03-network-protocol.md` §3.8](spec/03-network-protocol.md#38-osc-bridge-external-integrations)
+  for the exact message addresses, or Settings→Network's "Messages" reference in-app
 - **Mic Check mode, Notebook, channel groups, snapshots, input patch** — the rest of
   the day-to-day A2 toolkit
 

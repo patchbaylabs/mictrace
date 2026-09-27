@@ -11,12 +11,11 @@
 //! this codebase's `engine ← core ← desktop` dependency direction
 //! (AGENTS.md) — this wrapper is what keeps them in one file without that.
 //!
-//! One JSON file, same atomic-write-plus-`.bak`-rotation discipline as
-//! `Project::save` (spec/01 §persistence) — just a superset of its fields,
-//! via `#[serde(flatten)]` so `Project`'s own fields still land at the JSON
-//! top level rather than nested under a `project` key (a `.mictrace` file
-//! saved by an earlier build without desktop settings is just `Project`'s
-//! JSON, and still loads here since every added field defaults).
+//! One SQLite database, same atomic-write-plus-`.bak`-rotation discipline as
+//! `Project::save` (spec/01 §persistence) — `Project` owns its own tables
+//! (`mictrace_core::project::ensure_schema`/`write_to`/`read_from`) and this
+//! module layers its own desktop-only tables into the same file/transaction,
+//! the SQL-level equivalent of the old JSON wrapper's `#[serde(flatten)]`.
 
 use std::collections::HashMap;
 use std::fs;
@@ -25,11 +24,13 @@ use std::path::{Path, PathBuf};
 use mictrace_core::alerts::AlertThresholds;
 use mictrace_core::groups::GroupId;
 use mictrace_core::project::{Project, ProjectError};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
-use crate::alerts_panel::AlertSoundSettings;
-use crate::card_photo::AppearanceSettings;
-use crate::network_settings::ListenSettings;
+use crate::alerts_panel::{AlertSoundSettings, SoundLevel};
+use crate::card_photo::{AppearanceSettings, CardLabel, PhotoStyle};
+use crate::channel_card::CardZoom;
+use crate::network_settings::{ListenSettings, OscBridgeSettings};
 use crate::settings::AudioSettings;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -55,6 +56,11 @@ pub struct ShowFile {
     /// `audio_settings`).
     #[serde(default)]
     pub network_listen: ListenSettings,
+    /// Settings→Network's OSC bridge sub-section (spec/03 §3.8, TODO
+    /// M5.15) — `OscBridgeSettings`'s own doc comment covers why this is
+    /// persisted here alongside `network_listen`.
+    #[serde(default)]
+    pub osc_bridge: OscBridgeSettings,
     /// Settings→Appearance's card photo style + global opacity (spec/05
     /// §5.2/§5.9, TODO M5.12) -- `AppearanceSettings`'s own doc comment
     /// covers why a "global" setting still persists per-show rather than
@@ -71,6 +77,476 @@ fn backup_path(path: &Path) -> PathBuf {
         .to_string();
     name.push_str(".bak");
     path.with_file_name(name)
+}
+
+// --- Desktop-owned schema ----------------------------------------------------
+
+const DESKTOP_SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS audio_settings (
+    id INTEGER PRIMARY KEY CHECK (id = 0),
+    input_device TEXT,
+    output_device TEXT,
+    buffer_frames INTEGER,
+    active_input_channels INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS alert_thresholds (
+    id INTEGER PRIMARY KEY CHECK (id = 0),
+    peak_dbfs REAL NOT NULL,
+    fd_score INTEGER NOT NULL,
+    silence_dbfs REAL NOT NULL,
+    silence_hold_s INTEGER NOT NULL,
+    battery_min INTEGER NOT NULL,
+    rf_min_dbm INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS alert_group_overrides (
+    group_id INTEGER PRIMARY KEY,
+    peak_dbfs REAL NOT NULL,
+    fd_score INTEGER NOT NULL,
+    silence_dbfs REAL NOT NULL,
+    silence_hold_s INTEGER NOT NULL,
+    battery_min INTEGER NOT NULL,
+    rf_min_dbm INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS alert_sound_settings (
+    id INTEGER PRIMARY KEY CHECK (id = 0),
+    peak TEXT NOT NULL,
+    fd TEXT NOT NULL,
+    silence TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS network_listen (
+    id INTEGER PRIMARY KEY CHECK (id = 0),
+    all_interfaces INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS network_listen_addrs (
+    position INTEGER PRIMARY KEY,
+    addr TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS osc_bridge (
+    id INTEGER PRIMARY KEY CHECK (id = 0),
+    enabled INTEGER NOT NULL,
+    port INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS osc_bridge_allowlist (
+    position INTEGER PRIMARY KEY,
+    addr TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS osc_bridge_alert_targets (
+    position INTEGER PRIMARY KEY,
+    target TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS appearance_settings (
+    id INTEGER PRIMARY KEY CHECK (id = 0),
+    photo_style TEXT NOT NULL,
+    photo_opacity REAL NOT NULL,
+    card_label TEXT NOT NULL,
+    card_zoom TEXT NOT NULL
+);
+"#;
+
+fn ensure_desktop_schema(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(DESKTOP_SCHEMA_SQL)
+}
+
+fn unknown_variant(context: &str, value: &str) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(
+        0,
+        rusqlite::types::Type::Text,
+        format!("unrecognized {context}: {value:?}").into(),
+    )
+}
+
+fn sound_level_text(level: SoundLevel) -> &'static str {
+    match level {
+        SoundLevel::Off => "Off",
+        SoundLevel::Soft => "Soft",
+        SoundLevel::Loud => "Loud",
+    }
+}
+
+fn sound_level_from_text(s: &str) -> rusqlite::Result<SoundLevel> {
+    Ok(match s {
+        "Off" => SoundLevel::Off,
+        "Soft" => SoundLevel::Soft,
+        "Loud" => SoundLevel::Loud,
+        other => return Err(unknown_variant("sound level", other)),
+    })
+}
+
+fn photo_style_text(style: PhotoStyle) -> &'static str {
+    match style {
+        PhotoStyle::Thumbnail => "Thumbnail",
+        PhotoStyle::FullBleed => "FullBleed",
+    }
+}
+
+fn photo_style_from_text(s: &str) -> rusqlite::Result<PhotoStyle> {
+    Ok(match s {
+        "Thumbnail" => PhotoStyle::Thumbnail,
+        "FullBleed" => PhotoStyle::FullBleed,
+        other => return Err(unknown_variant("photo_style", other)),
+    })
+}
+
+fn card_label_text(label: CardLabel) -> &'static str {
+    match label {
+        CardLabel::ActorName => "ActorName",
+        CardLabel::ActorRole => "ActorRole",
+    }
+}
+
+fn card_label_from_text(s: &str) -> rusqlite::Result<CardLabel> {
+    Ok(match s {
+        "ActorName" => CardLabel::ActorName,
+        "ActorRole" => CardLabel::ActorRole,
+        other => return Err(unknown_variant("card_label", other)),
+    })
+}
+
+fn card_zoom_text(zoom: CardZoom) -> &'static str {
+    match zoom {
+        CardZoom::Micro => "Micro",
+        CardZoom::Small => "Small",
+        CardZoom::Normal => "Normal",
+        CardZoom::Large => "Large",
+    }
+}
+
+fn card_zoom_from_text(s: &str) -> rusqlite::Result<CardZoom> {
+    Ok(match s {
+        "Micro" => CardZoom::Micro,
+        "Small" => CardZoom::Small,
+        "Normal" => CardZoom::Normal,
+        "Large" => CardZoom::Large,
+        other => return Err(unknown_variant("card_zoom", other)),
+    })
+}
+
+fn write_alert_thresholds_singleton(
+    conn: &Connection,
+    thresholds: &AlertThresholds,
+) -> rusqlite::Result<()> {
+    let (peak_dbfs, fd_score, silence_dbfs, silence_hold_s, battery_min, rf_min_dbm) =
+        thresholds.to_columns();
+    conn.execute(
+        "INSERT OR REPLACE INTO alert_thresholds
+            (id, peak_dbfs, fd_score, silence_dbfs, silence_hold_s, battery_min, rf_min_dbm)
+         VALUES (0, ?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            peak_dbfs as f64,
+            fd_score as i64,
+            silence_dbfs as f64,
+            silence_hold_s as i64,
+            battery_min as i64,
+            rf_min_dbm as i64,
+        ],
+    )?;
+    Ok(())
+}
+
+fn write_alert_group_override(
+    conn: &Connection,
+    group_id: GroupId,
+    thresholds: &AlertThresholds,
+) -> rusqlite::Result<()> {
+    let (peak_dbfs, fd_score, silence_dbfs, silence_hold_s, battery_min, rf_min_dbm) =
+        thresholds.to_columns();
+    conn.execute(
+        "INSERT INTO alert_group_overrides
+            (group_id, peak_dbfs, fd_score, silence_dbfs, silence_hold_s, battery_min, rf_min_dbm)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            group_id as i64,
+            peak_dbfs as f64,
+            fd_score as i64,
+            silence_dbfs as f64,
+            silence_hold_s as i64,
+            battery_min as i64,
+            rf_min_dbm as i64,
+        ],
+    )?;
+    Ok(())
+}
+
+fn read_alert_thresholds_row(row: &rusqlite::Row) -> rusqlite::Result<AlertThresholds> {
+    Ok(AlertThresholds::from_columns(
+        row.get::<_, f64>(0)? as f32,
+        row.get::<_, i64>(1)? as u8,
+        row.get::<_, f64>(2)? as f32,
+        row.get::<_, i64>(3)? as u16,
+        row.get::<_, i64>(4)? as u8,
+        row.get::<_, i64>(5)? as i16,
+    ))
+}
+
+fn write_desktop_settings(show: &ShowFile, conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO audio_settings
+            (id, input_device, output_device, buffer_frames, active_input_channels)
+         VALUES (0, ?1, ?2, ?3, ?4)",
+        params![
+            show.audio_settings.input_device,
+            show.audio_settings.output_device,
+            show.audio_settings.buffer_frames.map(|v| v as i64),
+            show.audio_settings.active_input_channels.map(|v| v as i64),
+        ],
+    )?;
+
+    write_alert_thresholds_singleton(conn, &show.alert_thresholds)?;
+
+    conn.execute("DELETE FROM alert_group_overrides", [])?;
+    for (group_id, thresholds) in &show.alert_group_overrides {
+        write_alert_group_override(conn, *group_id, thresholds)?;
+    }
+
+    conn.execute(
+        "INSERT OR REPLACE INTO alert_sound_settings (id, peak, fd, silence) VALUES (0, ?1, ?2, ?3)",
+        params![
+            sound_level_text(show.alert_sound_settings.peak),
+            sound_level_text(show.alert_sound_settings.fd),
+            sound_level_text(show.alert_sound_settings.silence),
+        ],
+    )?;
+
+    conn.execute(
+        "INSERT OR REPLACE INTO network_listen (id, all_interfaces) VALUES (0, ?1)",
+        params![show.network_listen.all_interfaces],
+    )?;
+    conn.execute("DELETE FROM network_listen_addrs", [])?;
+    for (position, addr) in show.network_listen.selected.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO network_listen_addrs (position, addr) VALUES (?1, ?2)",
+            params![position as i64, addr.to_string()],
+        )?;
+    }
+
+    conn.execute(
+        "INSERT OR REPLACE INTO osc_bridge (id, enabled, port) VALUES (0, ?1, ?2)",
+        params![show.osc_bridge.enabled, show.osc_bridge.port as i64],
+    )?;
+    conn.execute("DELETE FROM osc_bridge_allowlist", [])?;
+    for (position, addr) in show.osc_bridge.allowlist.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO osc_bridge_allowlist (position, addr) VALUES (?1, ?2)",
+            params![position as i64, addr.to_string()],
+        )?;
+    }
+    conn.execute("DELETE FROM osc_bridge_alert_targets", [])?;
+    for (position, target) in show.osc_bridge.alert_targets.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO osc_bridge_alert_targets (position, target) VALUES (?1, ?2)",
+            params![position as i64, target.to_string()],
+        )?;
+    }
+
+    conn.execute(
+        "INSERT OR REPLACE INTO appearance_settings
+            (id, photo_style, photo_opacity, card_label, card_zoom)
+         VALUES (0, ?1, ?2, ?3, ?4)",
+        params![
+            photo_style_text(show.appearance_settings.photo_style),
+            show.appearance_settings.photo_opacity as f64,
+            card_label_text(show.appearance_settings.card_label),
+            card_zoom_text(show.appearance_settings.card_zoom),
+        ],
+    )?;
+
+    Ok(())
+}
+
+fn read_desktop_settings(conn: &Connection) -> rusqlite::Result<ShowFileSettings> {
+    let audio_settings = conn
+        .query_row(
+            "SELECT input_device, output_device, buffer_frames, active_input_channels
+             FROM audio_settings WHERE id = 0",
+            [],
+            |row| {
+                Ok(AudioSettings {
+                    input_device: row.get(0)?,
+                    output_device: row.get(1)?,
+                    buffer_frames: row.get::<_, Option<i64>>(2)?.map(|v| v as u32),
+                    active_input_channels: row.get::<_, Option<i64>>(3)?.map(|v| v as u16),
+                })
+            },
+        )
+        .optional()?
+        .unwrap_or_default();
+
+    let alert_thresholds = conn
+        .query_row(
+            "SELECT peak_dbfs, fd_score, silence_dbfs, silence_hold_s, battery_min, rf_min_dbm
+             FROM alert_thresholds WHERE id = 0",
+            [],
+            read_alert_thresholds_row,
+        )
+        .optional()?
+        .unwrap_or_default();
+
+    let mut stmt = conn.prepare(
+        "SELECT peak_dbfs, fd_score, silence_dbfs, silence_hold_s, battery_min, rf_min_dbm, group_id
+         FROM alert_group_overrides",
+    )?;
+    let mut alert_group_overrides = HashMap::new();
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            read_alert_thresholds_row(row)?,
+            row.get::<_, i64>(6)? as GroupId,
+        ))
+    })?;
+    for row in rows {
+        let (thresholds, group_id) = row?;
+        alert_group_overrides.insert(group_id, thresholds);
+    }
+
+    let alert_sound_settings = conn
+        .query_row(
+            "SELECT peak, fd, silence FROM alert_sound_settings WHERE id = 0",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    let alert_sound_settings = match alert_sound_settings {
+        Some((peak, fd, silence)) => AlertSoundSettings {
+            peak: sound_level_from_text(&peak)?,
+            fd: sound_level_from_text(&fd)?,
+            silence: sound_level_from_text(&silence)?,
+        },
+        None => AlertSoundSettings::default(),
+    };
+
+    let all_interfaces = conn
+        .query_row(
+            "SELECT all_interfaces FROM network_listen WHERE id = 0",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .optional()?
+        .unwrap_or(true);
+    let mut stmt = conn.prepare("SELECT addr FROM network_listen_addrs ORDER BY position")?;
+    let selected = stmt
+        .query_map([], |row| row.get::<_, String>(0))?
+        .map(|s| {
+            s.and_then(|s| {
+                s.parse().map_err(|_| {
+                    rusqlite::Error::InvalidColumnType(
+                        0,
+                        "addr".into(),
+                        rusqlite::types::Type::Text,
+                    )
+                })
+            })
+        })
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let network_listen = ListenSettings {
+        all_interfaces,
+        selected,
+    };
+
+    let osc_bridge_row = conn
+        .query_row(
+            "SELECT enabled, port FROM osc_bridge WHERE id = 0",
+            [],
+            |row| Ok((row.get::<_, bool>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .optional()?;
+    let mut stmt = conn.prepare("SELECT addr FROM osc_bridge_allowlist ORDER BY position")?;
+    let osc_allowlist = stmt
+        .query_map([], |row| row.get::<_, String>(0))?
+        .map(|s| {
+            s.and_then(|s| {
+                s.parse().map_err(|_| {
+                    rusqlite::Error::InvalidColumnType(
+                        0,
+                        "addr".into(),
+                        rusqlite::types::Type::Text,
+                    )
+                })
+            })
+        })
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut stmt = conn.prepare("SELECT target FROM osc_bridge_alert_targets ORDER BY position")?;
+    let osc_alert_targets = stmt
+        .query_map([], |row| row.get::<_, String>(0))?
+        .map(|s| {
+            s.and_then(|s| {
+                s.parse().map_err(|_| {
+                    rusqlite::Error::InvalidColumnType(
+                        0,
+                        "target".into(),
+                        rusqlite::types::Type::Text,
+                    )
+                })
+            })
+        })
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let osc_bridge = match osc_bridge_row {
+        Some((enabled, port)) => OscBridgeSettings {
+            enabled,
+            port: port as u16,
+            allowlist: osc_allowlist,
+            alert_targets: osc_alert_targets,
+        },
+        None => OscBridgeSettings::default(),
+    };
+
+    let appearance_settings = conn
+        .query_row(
+            "SELECT photo_style, photo_opacity, card_label, card_zoom
+             FROM appearance_settings WHERE id = 0",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, f64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            },
+        )
+        .optional()?;
+    let appearance_settings = match appearance_settings {
+        Some((photo_style, photo_opacity, card_label, card_zoom)) => AppearanceSettings {
+            photo_style: photo_style_from_text(&photo_style)?,
+            photo_opacity: photo_opacity as f32,
+            card_label: card_label_from_text(&card_label)?,
+            card_zoom: card_zoom_from_text(&card_zoom)?,
+        },
+        None => AppearanceSettings::default(),
+    };
+
+    Ok(ShowFileSettings {
+        audio_settings,
+        alert_thresholds,
+        alert_group_overrides,
+        alert_sound_settings,
+        network_listen,
+        osc_bridge,
+        appearance_settings,
+    })
+}
+
+struct ShowFileSettings {
+    audio_settings: AudioSettings,
+    alert_thresholds: AlertThresholds,
+    alert_group_overrides: HashMap<GroupId, AlertThresholds>,
+    alert_sound_settings: AlertSoundSettings,
+    network_listen: ListenSettings,
+    osc_bridge: OscBridgeSettings,
+    appearance_settings: AppearanceSettings,
 }
 
 /// Where the "last opened show" pointer lives: a plain-text file (not a
@@ -293,20 +769,42 @@ pub fn create_bundle_dirs(show_path: &Path) -> std::io::Result<()> {
 
 impl ShowFile {
     pub fn load(path: &Path) -> Result<Self, ProjectError> {
-        let data = fs::read_to_string(path)?;
-        Ok(serde_json::from_str(&data)?)
+        let conn = Connection::open(path)?;
+        mictrace_core::project::ensure_schema(&conn)?;
+        ensure_desktop_schema(&conn)?;
+        let project = Project::read_from(&conn)?;
+        let settings = read_desktop_settings(&conn)?;
+        Ok(ShowFile {
+            project,
+            audio_settings: settings.audio_settings,
+            alert_thresholds: settings.alert_thresholds,
+            alert_group_overrides: settings.alert_group_overrides,
+            alert_sound_settings: settings.alert_sound_settings,
+            network_listen: settings.network_listen,
+            osc_bridge: settings.osc_bridge,
+            appearance_settings: settings.appearance_settings,
+        })
     }
 
     /// Temp-file + rename (atomic on the same filesystem), rotating any
     /// existing file to `<name>.bak` first — same crash-safety rationale as
-    /// `Project::save`.
+    /// `Project::save`. `Project`'s tables and this crate's own desktop
+    /// tables are written in one transaction, so a crash mid-save can never
+    /// leave the two halves out of sync with each other.
     pub fn save(&self, path: &Path) -> Result<(), ProjectError> {
         if path.exists() {
             fs::copy(path, backup_path(path))?;
         }
-        let json = serde_json::to_string_pretty(self)?;
         let tmp = path.with_extension("mictrace.tmp");
-        fs::write(&tmp, json)?;
+        {
+            let mut conn = Connection::open(&tmp)?;
+            mictrace_core::project::ensure_schema(&conn)?;
+            ensure_desktop_schema(&conn)?;
+            let tx = conn.transaction()?;
+            self.project.write_to(&tx)?;
+            write_desktop_settings(self, &tx)?;
+            tx.commit()?;
+        }
         fs::rename(&tmp, path)?;
         Ok(())
     }
@@ -571,99 +1069,29 @@ mod tests {
             mic_link: None,
             mic_check: Default::default(),
             actor_link: None,
-            legacy_actor: None,
         });
         show.audio_settings.input_device = Some("Scarlett 18i20".into());
         show.alert_thresholds.fd_score = 42;
+        show.alert_group_overrides.insert(
+            0,
+            AlertThresholds {
+                fd_score: 80,
+                ..AlertThresholds::default()
+            },
+        );
         show.alert_sound_settings.peak = crate::alerts_panel::SoundLevel::Off;
+        show.network_listen.all_interfaces = false;
+        show.network_listen.selected = vec!["192.168.1.5".parse().unwrap()];
+        show.osc_bridge.enabled = true;
+        show.osc_bridge.port = 48622;
+        show.osc_bridge.allowlist = vec!["10.0.0.5".parse().unwrap()];
+        show.osc_bridge.alert_targets = vec!["10.0.0.9:9000".parse().unwrap()];
         show.appearance_settings.photo_style = crate::card_photo::PhotoStyle::FullBleed;
         show.appearance_settings.photo_opacity = 0.75;
 
         show.save(&path).expect("save");
         let loaded = ShowFile::load(&path).expect("load");
         assert_eq!(show, loaded);
-        let _ = fs::remove_file(&path);
-    }
-
-    /// A `.mictrace` file saved by an earlier build (just `Project`'s
-    /// fields, no desktop settings) must still load, with the new fields
-    /// defaulting.
-    #[test]
-    fn legacy_project_only_file_loads_with_default_desktop_settings() {
-        let path = temp_path("legacy-project-only.mictrace");
-        fs::write(&path, r#"{"patch":{"entries":[]},"channels":[]}"#).expect("write legacy json");
-        let loaded = ShowFile::load(&path).expect("load");
-        assert_eq!(loaded.audio_settings, AudioSettings::default());
-        assert_eq!(loaded.alert_thresholds, AlertThresholds::default());
-        assert_eq!(loaded.alert_sound_settings, AlertSoundSettings::default());
-        assert_eq!(loaded.appearance_settings, AppearanceSettings::default());
-        let _ = fs::remove_file(&path);
-    }
-
-    /// End-to-end back-compat: a full show file written by a pre-rename
-    /// build, exercising the old `scp`/`scp_score` names across every field
-    /// and struct in the object graph at once (`AlertThresholds.scp_score`,
-    /// `AlertSoundSettings.scp`, and a `marked_events` entry's embedded
-    /// `FeatureSample.scp_score`) — the individual per-struct alias tests in
-    /// `mictrace_core::alerts`/`marked_events` each cover one struct in
-    /// isolation and would not have caught the `AlertSoundSettings.scp` gap
-    /// this test was added to guard against, since a real show file nests
-    /// all of these together.
-    #[test]
-    fn full_pre_rename_show_file_loads_with_old_names_mapped() {
-        let path = temp_path("full-pre-rename.mictrace");
-        let json = r#"{
-            "patch": {"entries": []},
-            "channels": [{"id": 1, "name": "Lav 12"}],
-            "marked_events": [{
-                "id": 1,
-                "channel": 1,
-                "mic": null,
-                "range": {"start": 0, "end": 100},
-                "class": null,
-                "features": {"samples": [{
-                    "at": 50,
-                    "rms_db": -20.0,
-                    "peak_db": -12.0,
-                    "scp_score": 42.5,
-                    "moisture": false,
-                    "click_rate": 0.0,
-                    "hf_ratio": 0.5,
-                    "dropout": false,
-                    "dc_offset": 0.0,
-                    "mute_stuck": false,
-                    "lf_thump": 0.0,
-                    "click_low": 0.0,
-                    "rattle": 0.0,
-                    "env_ceiling": false
-                }]},
-                "author": "tech1",
-                "at": 50,
-                "note": null
-            }],
-            "alert_thresholds": {
-                "peak_dbfs": -1.0,
-                "scp_score": 42,
-                "silence_dbfs": -60.0,
-                "silence_hold_s": 10,
-                "battery_min": 20,
-                "rf_min_dbm": -85
-            },
-            "alert_sound_settings": {"peak": "Loud", "scp": "Soft", "silence": "Soft"}
-        }"#;
-        fs::write(&path, json).expect("write pre-rename json");
-
-        let loaded = ShowFile::load(&path).expect("a full pre-rename show file must still load");
-        assert_eq!(loaded.alert_thresholds.fd_score, 42);
-        assert_eq!(
-            loaded.alert_sound_settings.fd,
-            crate::alerts_panel::SoundLevel::Soft
-        );
-        assert_eq!(
-            loaded.project.marked_events[0].features.samples[0].fd_score,
-            42.5
-        );
-
         let _ = fs::remove_file(&path);
     }
 }

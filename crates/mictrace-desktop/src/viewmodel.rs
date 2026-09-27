@@ -26,6 +26,16 @@ pub enum ListenState {
     Multi,
 }
 
+/// An OSC focus pin (spec/03 §3.8, spec/05 §5.2, TODO M5.15) — `MictraceApp::
+/// focus_pin`'s value half, painted by `channel_card::paint_focus_pin`.
+/// Display-only, never touches `ListenState`/the listen selection.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FocusPinState {
+    /// The OSC `source` argument that requested this focus, or empty when
+    /// none was given (spec/03 §3.8's `/mictrace/focus` args).
+    pub source: String,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChannelCardVm {
     pub channel: u32,
@@ -1158,7 +1168,6 @@ mod tests {
                 mic_link: None,
                 mic_check: Default::default(),
                 actor_link: None,
-                legacy_actor: None,
             },
             ChannelEntry {
                 id: 2,
@@ -1166,7 +1175,6 @@ mod tests {
                 mic_link: None,
                 mic_check: Default::default(),
                 actor_link: None,
-                legacy_actor: None,
             },
         ]
     }

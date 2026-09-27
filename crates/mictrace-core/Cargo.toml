@@ -17,5 +17,6 @@ serde_json.workspace = true
 thiserror.workspace = true
 postcard.workspace = true
 sha2.workspace = true
+rusqlite.workspace = true
 
 [dev-dependencies]

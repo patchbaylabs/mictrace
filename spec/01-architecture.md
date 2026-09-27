@@ -131,8 +131,9 @@ Replay is the big consumer. Store int16 at native sample rate, **resident in RAM
 
 ## Configuration & persistence
 
-- **Project file** (`*.mictrace`, JSON): patch, channels, groups, colors, actor
-  profiles, alert thresholds, snapshots, notebook. Human-diffable, git-friendly.
+- **Project file** (`*.mictrace`, SQLite): patch, channels, groups, colors, actor
+  profiles, alert thresholds, snapshots, notebook — a relational schema, one table per
+  domain entity, rather than a single opaque blob.
 - **App settings** (per machine): audio device, buffer size, network port, replay
   window length. Stored in the platform config dir (`directories` crate).
 - Server autosaves the project on change (debounced 2 s) and keeps `.bak` rotations.

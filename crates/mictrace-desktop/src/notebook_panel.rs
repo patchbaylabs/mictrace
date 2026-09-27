@@ -215,7 +215,14 @@ mod tests {
             NoteTarget::Channel(4),
             vec!["rf".into()],
         );
-        n.add_auto(200, "Mic check complete 1/1", NoteTarget::Show, None);
+        n.add_auto(
+            200,
+            mictrace_core::notebook::AUTO_AUTHOR,
+            "Mic check complete 1/1",
+            Vec::new(),
+            NoteTarget::Show,
+            None,
+        );
         n.add_manual(50, "Dana", "tired capsule", NoteTarget::Channel(7), vec![]);
         n
     }

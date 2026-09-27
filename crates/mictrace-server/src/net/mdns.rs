@@ -42,6 +42,9 @@ const TXT_VER: &str = "ver";
 const TXT_NAME: &str = "name";
 const TXT_CHN: &str = "chn";
 const TXT_CERT: &str = "cert";
+/// spec/03 §3.8: "present only while the OSC bridge is enabled — `osc` (its
+/// UDP port)."
+const TXT_OSC: &str = "osc";
 
 #[derive(Debug, Error)]
 #[non_exhaustive]
@@ -68,16 +71,23 @@ pub enum MdnsStatus {
 
 /// Builds the TXT record map spec/03 §3.1 lists — a pure function so its
 /// exact key/value shape is unit-testable without a real mDNS daemon.
+/// `osc_port` is `Some` only while the OSC bridge (spec/03 §3.8, TODO M5.15)
+/// is enabled and bound — `None` omits the `osc` key entirely, rather than
+/// announcing a disabled/unbound bridge.
 pub fn build_txt_properties(
     name: &str,
     channel_count: u16,
     cert_fingerprint_hex: &str,
+    osc_port: Option<u16>,
 ) -> HashMap<String, String> {
     let mut props = HashMap::new();
     props.insert(TXT_VER.to_string(), mictrace_proto::PROTO_VER.to_string());
     props.insert(TXT_NAME.to_string(), name.to_string());
     props.insert(TXT_CHN.to_string(), channel_count.to_string());
     props.insert(TXT_CERT.to_string(), cert_fingerprint_hex.to_string());
+    if let Some(port) = osc_port {
+        props.insert(TXT_OSC.to_string(), port.to_string());
+    }
     props
 }
 
@@ -91,6 +101,9 @@ pub struct DiscoveredTxt {
     pub name: Option<String>,
     pub channel_count: Option<u16>,
     pub cert_fingerprint_hex: Option<String>,
+    /// Present only when the announcing server has its OSC bridge enabled
+    /// (spec/03 §3.8, TODO M5.15) — see [`build_txt_properties`]'s `osc_port`.
+    pub osc_port: Option<u16>,
 }
 
 /// Parses a discovered service's TXT record — the reading side of
@@ -106,6 +119,9 @@ pub fn parse_txt(props: &TxtProperties) -> DiscoveredTxt {
             .get_property_val_str(TXT_CHN)
             .and_then(|v| v.parse().ok()),
         cert_fingerprint_hex: props.get_property_val_str(TXT_CERT).map(str::to_string),
+        osc_port: props
+            .get_property_val_str(TXT_OSC)
+            .and_then(|v| v.parse().ok()),
     }
 }
 
@@ -176,11 +192,12 @@ impl MdnsAnnounce {
         port: u16,
         channel_count: u16,
         cert_fingerprint_hex: &str,
+        osc_port: Option<u16>,
     ) -> Result<Self, MdnsAnnounceError> {
         let daemon =
             ServiceDaemon::new().map_err(|err| MdnsAnnounceError::Daemon(err.to_string()))?;
         let host_name = format!("{}.local.", sanitize_host_label(name));
-        let props = build_txt_properties(name, channel_count, cert_fingerprint_hex);
+        let props = build_txt_properties(name, channel_count, cert_fingerprint_hex, osc_port);
         let service_info = ServiceInfo::new(SERVICE_TYPE, name, &host_name, "", port, props)
             .map_err(|err| MdnsAnnounceError::ServiceInfo(err.to_string()))?
             .enable_addr_auto();
@@ -225,7 +242,7 @@ mod tests {
 
     #[test]
     fn build_txt_properties_carries_every_spec_03_field() {
-        let props = build_txt_properties("FOH Server", 32, "abc123");
+        let props = build_txt_properties("FOH Server", 32, "abc123", None);
         assert_eq!(
             props.get(TXT_VER),
             Some(&mictrace_proto::PROTO_VER.to_string())
@@ -233,6 +250,13 @@ mod tests {
         assert_eq!(props.get(TXT_NAME), Some(&"FOH Server".to_string()));
         assert_eq!(props.get(TXT_CHN), Some(&"32".to_string()));
         assert_eq!(props.get(TXT_CERT), Some(&"abc123".to_string()));
+        assert_eq!(props.get(TXT_OSC), None);
+    }
+
+    #[test]
+    fn build_txt_properties_includes_osc_port_only_when_the_bridge_is_enabled() {
+        let props = build_txt_properties("FOH Server", 32, "abc123", Some(48621));
+        assert_eq!(props.get(TXT_OSC), Some(&"48621".to_string()));
     }
 
     fn txt_properties_from(pairs: &[(&str, &str)]) -> TxtProperties {
@@ -263,6 +287,13 @@ mod tests {
         assert_eq!(parsed.name, Some("FOH Server".to_string()));
         assert_eq!(parsed.channel_count, Some(32));
         assert_eq!(parsed.cert_fingerprint_hex, Some("abc123".to_string()));
+        assert_eq!(parsed.osc_port, None);
+    }
+
+    #[test]
+    fn parse_txt_reads_the_osc_port_when_present() {
+        let txt = txt_properties_from(&[("name", "FOH Server"), ("osc", "48621")]);
+        assert_eq!(parse_txt(&txt).osc_port, Some(48621));
     }
 
     #[test]
@@ -273,6 +304,7 @@ mod tests {
         assert_eq!(parsed.name, Some("Bare Server".to_string()));
         assert_eq!(parsed.channel_count, None);
         assert_eq!(parsed.cert_fingerprint_hex, None);
+        assert_eq!(parsed.osc_port, None);
     }
 
     #[test]

@@ -63,7 +63,9 @@ battery/RF alerts, groups + colors, snapshots, mic check mode, notebook,
 actor profiles. With telemetry in hand, fault detection deepens: RF-correlation
 fusion (`likely_cause` on FD alerts) and the mic inventory + longitudinal
 fingerprints with maintenance advisories
-([08-fault-detection.md](08-fault-detection.md) §8.3–8.4).
+([08-fault-detection.md](08-fault-detection.md) §8.3–8.4). The OSC bridge
+(03 §3.8) lands here too: focus/cue/note annotations in from show-control tools
+(e.g. RCPMix on the console), alert taps out — the fault ↔ cue correlation layer.
 
 **Accept:** live receiver (or protocol simulator) drives RF lanes end-to-end; mic
 check by two clients simultaneously stays consistent; snapshot recall round-trips;
@@ -87,7 +89,10 @@ background listening, notifications, TestFlight.
   volume from v1 in the field
 - LLM-backed incident summarizer ("what happened to ch 12 tonight?") — local/opt-in
   only, never a detection dependency
-- OSC / Stream Deck control surface (the `UiCommand` path is already unified)
+- OSC *control* beyond the v1 bridge — 03 §3.8 (M5.15) lands the annotation/focus
+  bridge plus alert taps; direct control (mic check, thresholds, transport, Stream
+  Deck surfaces) stays parked — the `UiCommand` path is already unified when it
+  comes up
 - Per-channel pan + headphone EQ in the monitor mix
 - Output-side adaptive resampler (stereo monitor mix only — never the input path):
   lifts the input/output same-rate requirement _and_ replaces watermark sample-slip

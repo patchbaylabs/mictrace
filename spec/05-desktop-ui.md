@@ -180,7 +180,9 @@ tracing every flip.
     sum. A selection that is down to one channel at unity gain is a solo and
     must paint amber — whether the operator arrived there by a first armed
     click, by the keyboard, from an alert jump, or by whittling a multi-listen
-    mix back down one card at a time. Identical audio may not paint two
+    mix back down one card at   a time. An **OSC bridge** sub-section (03 §3.8, server mode only — hidden in
+  client mode): enable toggle, port, optional source-IP allowlist, and the outbound
+  alert-target list; the bridge is off until explicitly enabled. Identical audio may not paint two
     different rings; a lone member at a *non-unity* trim is not unity-gain
     listen and keeps the sum colour.
   - **Solo mode off**: a single click on a card opens that channel's **Timeline
@@ -200,6 +202,13 @@ tracing every flip.
   - Armed state must be unmistakable (toggle lit amber, cursor/grid affordance):
     in a live-show context, an armed mode changes what a stray click does to the
     operator's ears.
+- **OSC focus pin** (03 §3.8): an incoming `FocusChannel` delta — a show-control
+  tool's "look at this channel" gesture, e.g. the A1 flagging a channel from
+  the console side — flashes that card and holds a pin until
+  superseded by the next focus or dismissed by clicking it. The pin uses a distinct
+  color family from solo's amber accent ring so "attention" is never confusable
+  with "audible": it is display-only, never touching the listen selection or what
+  the operator hears.
 - Drag to reorder within a group; layout persists in the project.
 
 ## 5.3 Timeline Window (per channel)
@@ -330,6 +339,9 @@ the active-solo count. Replay applies to the current listen selection; hitting
 LIVE snaps back.
 While in replay, the grid keeps showing _live_ meters (you must never lose sight of
 now) — only the audio you hear is historical, and the strip is prominently amber.
+A live-cue readout (03 §3.8): the most recent `/mictrace/cue` name, rendered mini
+beside the LTC readout, dimmed once stale (> 2 min since the last `CueFired`) — the
+A2 always knows what cue is live without looking at the A1's desk.
 
 ## 5.5 Big LTC Window
 
@@ -353,7 +365,8 @@ stage and check in parallel.
 
 Own window (§5.1), not a docked sidebar tab. Reverse-chronological entries, each tagged to Show, Channel,
 or Actor; filter chips by tag. Entry composer: target picker + text, ⌘↵ saves.
-Auto-entries (mic-check sessions, snapshot recalls, alert acks) render in a muted
+Auto-entries (mic-check sessions, snapshot recalls, alert acks, OSC cue/note
+annotations from show-control tools — 03 §3.8) render in a muted
 style, distinguishable from human notes. Search box filters live.
 
 ## 5.8 Alerts panel

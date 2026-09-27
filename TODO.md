@@ -1745,6 +1745,21 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       maintainer-PR guidance (the WAV corpus layout has no audio-less
       slot). telemetry.json carried a single current reading at first — see
       X.53, which replaced it with a real series.)_
+- [x] (2026-09-27) **M5.15** OSC bridge (03 §3.8): `mictrace-server::osc` — inbound
+      `/mictrace/focus|cue|note` (focus/cue broadcast via additive
+      `FOCUS_CHANNEL=10`/`CUE_FIRED=11` deltas, no `PROTO_VER` bump; cue/note
+      applied through `dispatch_command` as `AddNote` under `CommandOrigin::Osc`),
+      outbound `/mictrace/alert/*` on Active transitions, Settings→Network section
+      + `osc` mDNS TXT, per-peer rate/caps guards, desktop focus pin (05 §5.2) +
+      transport-strip live-cue readout (05 §5.4)
+      _(Landed without a literal `CommandOrigin::Osc` variant: OSC's author/tag
+      can't ride `Command::AddNote`'s wire shape without a protocol change, so
+      `dispatch_osc_focus`/`dispatch_osc_annotation` (`mictrace-desktop::app`)
+      take the resolved peer/source directly and share `add_auto_note`'s
+      existing notebook-mutation-plus-broadcast path with every other
+      auto-entry call site instead — one write path, per spec's actual intent,
+      just not literally through `dispatch_command`'s `Command::AddNote` match
+      arm. `rosc` added as a `mictrace-server`-only dependency.)_
 - [x] (2026-07-31) **X.53** `*.mtfixture` contribution, three gaps closed (08 §8.6/§8.9,
       05 §5.3): telemetry.json becomes a real series; fixtures schema v2; a
       third [Contribute…] entry point on a Timeline drag-selection

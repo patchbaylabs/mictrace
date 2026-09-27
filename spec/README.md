@@ -13,7 +13,7 @@ or jump to the document you need:
 | [00-overview.md](00-overview.md)                 | Vision, feature list, goals/non-goals, glossary                                                              |
 | [01-architecture.md](01-architecture.md)         | Tech stack, workspace layout, threading model, latency budget                                                |
 | [02-audio-engine.md](02-audio-engine.md)         | Capture, ring buffers, instant replay, meters, FD detector, LTC decode                                      |
-| [03-network-protocol.md](03-network-protocol.md) | Server/client model, discovery, control protocol, audio streaming                                            |
+| [03-network-protocol.md](03-network-protocol.md) | Server/client model, discovery, control protocol, audio streaming, OSC bridge      |
 | [04-data-model.md](04-data-model.md)             | Channels, groups, snapshots, actor profiles, notebook, alerts, persistence                                   |
 | [05-desktop-ui.md](05-desktop-ui.md)             | Windows and views: channel grid, timeline, LTC window, mic check, notebook                                   |
 | [06-ios-remote.md](06-ios-remote.md)             | iOS remote app: SwiftUI shell, shared Rust core, audio playback                                              |
@@ -39,6 +39,7 @@ or jump to the document you need:
 - [ ] Alerts: peak, FD, silence, receiver battery, low RF — adjustable thresholds
 - [ ] Snapshots for channel-group members
 - [ ] Channel groups with adjustable colors
+- [ ] OSC bridge: focus/cue/note in from show-control tools, alert taps out (03 §3.8)
 
 ## License
 

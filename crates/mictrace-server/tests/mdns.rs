@@ -15,7 +15,7 @@ use mictrace_server::net::mdns::{self, MdnsAnnounce};
 #[test]
 #[ignore = "depends on real multicast working on this machine — manual verification only, see module doc comment"]
 fn announced_service_is_discoverable_with_the_right_txt_records() {
-    let announce = MdnsAnnounce::start("Integration Test Server", 48_621, 16, "deadbeef")
+    let announce = MdnsAnnounce::start("Integration Test Server", 48_621, 16, "deadbeef", None)
         .expect("register a real mDNS announce");
 
     let browser = ServiceDaemon::new().expect("start a real mDNS browse daemon");

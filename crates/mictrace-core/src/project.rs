@@ -1,24 +1,26 @@
 //! Project file persistence (spec/01-architecture.md §Configuration &
-//! persistence, spec/04-data-model.md §4.6): human-diffable JSON, autosaved on
-//! a 2 s debounce with `.bak` rotation so a crash mid-write never leaves a
-//! half-written file as the only copy.
+//! persistence, spec/04-data-model.md §4.6): a relational SQLite database,
+//! autosaved on a 2 s debounce with `.bak` rotation so a crash mid-write
+//! never leaves a half-written file as the only copy.
 
 use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use mictrace_engine::ltc::Fps;
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
-use crate::groups::{Group, Snapshot};
-use crate::marked_events::MarkedEvent;
+use crate::actor::{ActorEntry, ActorLibrary, ActorProfile};
+use crate::groups::{Group, GroupColor, MemberState, MicCheckResetPolicy, Snapshot};
+use crate::marked_events::{FaultClass, FeatureSample, FeatureSlice, MarkedEvent};
 use crate::mic_check::CheckState;
-use crate::mic_inventory::{MicAssetId, MicInventory};
-use crate::notebook::Notebook;
-use crate::patch::OutputPatch;
-use crate::patch::Patch;
-use crate::telemetry_cfg::{BindingTable, TelemetrySourceConfig};
+use crate::mic_inventory::{Date, MicAsset, MicAssetId, MicInventory, ShowFingerprint};
+use crate::notebook::{NoteTarget, Notebook, NotebookEntry};
+use crate::patch::{MonitorBus, OutputPatch, Patch};
+use crate::telemetry_cfg::{
+    BindingTable, SennheiserSscFamily, ShureSlpFamily, TelemetrySourceConfig, TelemetrySourceKind,
+};
 
 /// Full `Channel` entity (actor, receiver/mic links, alert overrides, ...)
 /// lands with M3-M5; M1 only needs enough to patch and label a channel.
@@ -28,41 +30,17 @@ pub struct ChannelEntry {
     pub name: String,
     /// The physical mic asset patched to this channel tonight (spec/04
     /// §4.1/§4.7), or `None` if unlinked — an unlinked channel simply
-    /// accrues no fingerprint (spec/04 §4.7). `#[serde(default)]` so
-    /// projects saved before M5.7 (no `mic_link` key at all) still load.
-    /// A mid-show mic swap (spec/04 §4.7: "one-field edit") is exactly a
-    /// plain assignment to this field — see
-    /// `crate::mic_inventory::mic_swap_note_text` for the (not yet wired to
-    /// a real Notebook) auto-note hook.
-    #[serde(default)]
+    /// accrues no fingerprint (spec/04 §4.7). A mid-show mic swap (spec/04
+    /// §4.7: "one-field edit") is exactly a plain assignment to this field
+    /// — see `crate::mic_inventory::mic_swap_note_text` for the (not yet
+    /// wired to a real Notebook) auto-note hook.
     pub mic_link: Option<MicAssetId>,
-    /// spec/04 §4.1/§4.2's tri-state mic-check mark (spec/05 §5.6, TODO
-    /// M5.10) -- `#[serde(default)]` so projects saved before this task (no
-    /// `mic_check` key at all) still load, every channel defaulting to
-    /// `CheckState::Unchecked` (that type's own `#[default]`), same
-    /// "legacy save loads as if the field had always held its default"
-    /// convention `mic_link` above already established at M5.7.
-    #[serde(default)]
+    /// spec/04 §4.1/§4.2's tri-state mic-check mark (spec/05 §5.6).
     pub mic_check: CheckState,
     /// spec/04 §4.1's `actor_link: ActorId?` — which
     /// `crate::actor::ActorLibrary` entry is bound to this channel (spec/05
-    /// §5.11, TODO X.31), resolved for display by
-    /// `ActorLibrary::profile_for`. Exactly the shape `mic_link` above
-    /// already uses for the mic inventory. `#[serde(default)]` so projects
-    /// saved before X.31 still load; [`Project::migrate`] then fills it in
-    /// from [`Self::legacy_actor`].
-    #[serde(default)]
+    /// §5.11), resolved for display by `ActorLibrary::profile_for`.
     pub actor_link: Option<crate::actor::ActorId>,
-    /// M5.11's per-channel embedded `actor: ActorProfile?`, kept **only**
-    /// so projects saved before X.31 still carry their actors into
-    /// [`Project::migrate`], which folds each one into the library and
-    /// clears this. `skip_serializing_if` means the key disappears from the
-    /// file on the first save after migrating rather than lingering as a
-    /// second, silently-diverging copy of what the library now owns — so
-    /// this is a read-once upgrade path, not a live field. Nothing outside
-    /// `migrate` should ever read it.
-    #[serde(default, rename = "actor", skip_serializing_if = "Option::is_none")]
-    pub legacy_actor: Option<crate::actor::ActorProfile>,
 }
 
 /// Which raw device input carries SMPTE LTC timecode, if any (spec/02 §2.6,
@@ -88,75 +66,57 @@ pub struct LtcConfig {
 pub struct Project {
     pub patch: Patch,
     /// Where the stereo monitor mix lands on the output device (spec/05
-    /// §5.9's Patch editor → Output tab). `#[serde(default)]` so projects
-    /// saved before this existed still load — they get an empty patch, which
-    /// `app.rs` fills in with `OutputPatch::stereo_front()`, i.e. exactly the
-    /// output-1/output-2 routing the callback used to hardcode.
+    /// §5.9's Patch editor → Output tab).
     #[serde(default)]
     pub output_patch: OutputPatch,
     /// LTC source designation (spec/02 §2.6) — device-scoped like `patch`,
-    /// so it lives in the project alongside it. `#[serde(default)]`: shows
-    /// saved before this existed load with no LTC source, matching their
-    /// behavior at the time they were saved.
+    /// so it lives in the project alongside it.
     #[serde(default)]
     pub ltc: LtcConfig,
     pub channels: Vec<ChannelEntry>,
-    /// Manual fault labels (spec/04 §4.8) — persisted like everything else
-    /// in the project file (M3.10).
+    /// Manual fault labels (spec/04 §4.8).
     #[serde(default)]
     pub marked_events: Vec<MarkedEvent>,
-    /// Configured wireless-receiver telemetry sources (spec/04 §4.5/§4.6,
-    /// TODO M5.4) — persisted like everything else in the project file.
+    /// Configured wireless-receiver telemetry sources (spec/04 §4.5/§4.6).
     #[serde(default)]
     pub telemetry_sources: Vec<TelemetrySourceConfig>,
-    /// The channel <-> receiver-channel binding table (spec/04 §4.5, TODO
-    /// M5.4).
+    /// The channel <-> receiver-channel binding table (spec/04 §4.5).
     #[serde(default)]
     pub bindings: BindingTable,
-    /// Physical mic assets + health fingerprints (spec/04 §4.1/§4.7, TODO
-    /// M5.7) — persisted like everything else in the project file.
+    /// Physical mic assets + health fingerprints (spec/04 §4.1/§4.7).
     #[serde(default)]
     pub mic_inventory: MicInventory,
-    /// Groups (spec/04 §4.1, TODO M5.9) — persisted like everything else in
-    /// the project file; wire-synced to clients (`crate::wire::
+    /// Groups (spec/04 §4.1); wire-synced to clients (`crate::wire::
     /// build_state_snapshot`) since group colors/membership affect what
     /// every connected card grid renders.
     #[serde(default)]
     pub groups: Vec<Group>,
-    /// Per-group saved member state (spec/04 §4.4, TODO M5.9) — project-only:
-    /// unlike `groups` itself, the saved presets aren't wire-synced (a
-    /// recall's *effects* still broadcast through the ordinary per-field
-    /// delta paths, `crate::groups::apply_snapshot`'s own doc comment), so
-    /// Snapshot save/recall is a server-mode-only surface today, same scope
-    /// cut `mic_asset_view`'s M5.8 doc comment already established for the
-    /// mic inventory's own UI.
+    /// Per-group saved member state (spec/04 §4.4) — project-only: unlike
+    /// `groups` itself, the saved presets aren't wire-synced (a recall's
+    /// *effects* still broadcast through the ordinary per-field delta
+    /// paths, `crate::groups::apply_snapshot`'s own doc comment).
     #[serde(default)]
     pub snapshots: Vec<Snapshot>,
     /// Entries: tagged to Show/Channel/Actor, auto vs. manual (spec/04
-    /// §4.1, spec/05 §5.7, TODO M5.11) — persisted like everything else in
-    /// the project file; wire-synced to clients (`crate::wire::
-    /// build_state_snapshot`) per spec/03 §3.3's `Command::AddNote` and
-    /// TODO.md's M6 note that "iOS mic check + notebook + alert list" ride
-    /// the same command path.
+    /// §4.1, spec/05 §5.7); wire-synced to clients (`crate::wire::
+    /// build_state_snapshot`) per spec/03 §3.3's `Command::AddNote`.
     #[serde(default)]
     pub notebook: Notebook,
-    /// spec/04 §4.1's `ActorLibrary` (TODO X.31) — the show's cast, each
-    /// person held once, pointed at by `ChannelEntry::actor_link`.
-    /// Project-only, like `mic_inventory`/`snapshots`: clients receive
-    /// each channel's *resolved* profile in its `ChannelSnapshot`
-    /// (`crate::wire::channel_snapshot`), never the library itself, so
-    /// nothing on the wire had to change for X.31 (spec/05 §5.11's
-    /// server-mode-only scope).
+    /// spec/04 §4.1's `ActorLibrary` — the show's cast, each person held
+    /// once, pointed at by `ChannelEntry::actor_link`. Project-only, like
+    /// `mic_inventory`/`snapshots`: clients receive each channel's
+    /// *resolved* profile in its `ChannelSnapshot`
+    /// (`crate::wire::channel_snapshot`), never the library itself.
     #[serde(default)]
-    pub actor_library: crate::actor::ActorLibrary,
+    pub actor_library: ActorLibrary,
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProjectError {
     #[error("io error: {0}")]
-    Io(#[from] io::Error),
-    #[error("json error: {0}")]
-    Json(#[from] serde_json::Error),
+    Io(#[from] std::io::Error),
+    #[error("database error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
 }
 
 fn backup_path(path: &Path) -> PathBuf {
@@ -169,58 +129,1252 @@ fn backup_path(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
+// ---------------------------------------------------------------------------
+// Schema
+// ---------------------------------------------------------------------------
+
+/// Every table `Project` owns. `mictrace-desktop::show_file` layers its own
+/// tables into the same file alongside these (mirroring the old JSON
+/// wrapper's `#[serde(flatten)]` relationship, just at the SQL level) — see
+/// that crate's `ensure_desktop_schema`.
+///
+/// Enums persist as `TEXT` holding the Rust variant name; booleans as
+/// `INTEGER` 0/1. A `Vec<T>` field whose element order isn't otherwise
+/// reconstructible (no natural sort, ids not guaranteed monotonic with
+/// insertion) gets an explicit `position` column, since SQL rows carry no
+/// inherent order of their own but these structs' `PartialEq` is order
+/// sensitive.
+const SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS patch_entries (
+    position INTEGER PRIMARY KEY,
+    device_input INTEGER NOT NULL,
+    channel INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS output_patch_entries (
+    device_output INTEGER PRIMARY KEY,
+    bus TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ltc_config (
+    id INTEGER PRIMARY KEY CHECK (id = 0),
+    source_input INTEGER,
+    fps_override TEXT
+);
+
+CREATE TABLE IF NOT EXISTS channels (
+    id INTEGER PRIMARY KEY,
+    position INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    mic_link INTEGER,
+    mic_check_state TEXT NOT NULL,
+    mic_check_by TEXT,
+    mic_check_at INTEGER,
+    actor_link INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS marked_events (
+    id INTEGER PRIMARY KEY,
+    position INTEGER NOT NULL,
+    channel INTEGER NOT NULL,
+    mic INTEGER,
+    range_start INTEGER NOT NULL,
+    range_end INTEGER NOT NULL,
+    class TEXT,
+    author TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    note INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS marked_event_features (
+    event_id INTEGER NOT NULL,
+    seq INTEGER NOT NULL,
+    at INTEGER NOT NULL,
+    rms_db REAL NOT NULL,
+    peak_db REAL NOT NULL,
+    fd_score REAL NOT NULL,
+    moisture INTEGER NOT NULL,
+    click_rate REAL NOT NULL,
+    hf_ratio REAL NOT NULL,
+    dropout INTEGER NOT NULL,
+    dc_offset REAL NOT NULL,
+    mute_stuck INTEGER NOT NULL,
+    lf_thump REAL NOT NULL,
+    click_low REAL NOT NULL,
+    rattle REAL NOT NULL,
+    env_ceiling INTEGER NOT NULL,
+    PRIMARY KEY (event_id, seq)
+);
+
+CREATE TABLE IF NOT EXISTS telemetry_sources (
+    source_id TEXT PRIMARY KEY,
+    position INTEGER NOT NULL,
+    label TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    channels INTEGER NOT NULL,
+    host TEXT,
+    port INTEGER,
+    family TEXT
+);
+
+CREATE TABLE IF NOT EXISTS bindings (
+    channel INTEGER PRIMARY KEY,
+    position INTEGER NOT NULL,
+    source_id TEXT NOT NULL,
+    rx_channel INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS mic_assets (
+    id INTEGER PRIMARY KEY,
+    position INTEGER NOT NULL,
+    label TEXT NOT NULL,
+    kind TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS mic_asset_notes (
+    asset_id INTEGER NOT NULL,
+    position INTEGER NOT NULL,
+    note_id INTEGER NOT NULL,
+    PRIMARY KEY (asset_id, position)
+);
+
+CREATE TABLE IF NOT EXISTS mic_fingerprints (
+    asset_id INTEGER NOT NULL,
+    seq INTEGER NOT NULL,
+    date INTEGER NOT NULL,
+    spectral_tilt REAL NOT NULL,
+    hf_ratio REAL NOT NULL,
+    noise_floor_dbfs REAL NOT NULL,
+    rel_sensitivity_db REAL NOT NULL,
+    clicks_per_hour REAL NOT NULL,
+    qualified_secs INTEGER NOT NULL,
+    PRIMARY KEY (asset_id, seq)
+);
+
+CREATE TABLE IF NOT EXISTS groups (
+    id INTEGER PRIMARY KEY,
+    position INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    color_r INTEGER NOT NULL,
+    color_g INTEGER NOT NULL,
+    color_b INTEGER NOT NULL,
+    color_a INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS group_members (
+    group_id INTEGER NOT NULL,
+    position INTEGER NOT NULL,
+    channel INTEGER NOT NULL,
+    PRIMARY KEY (group_id, position)
+);
+
+CREATE TABLE IF NOT EXISTS snapshots (
+    id INTEGER PRIMARY KEY,
+    position INTEGER NOT NULL,
+    group_id INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    color_r INTEGER NOT NULL,
+    color_g INTEGER NOT NULL,
+    color_b INTEGER NOT NULL,
+    color_a INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS snapshot_members (
+    snapshot_id INTEGER NOT NULL,
+    position INTEGER NOT NULL,
+    channel INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    mic_check_reset_policy TEXT NOT NULL,
+    PRIMARY KEY (snapshot_id, position)
+);
+
+-- Row present = Some(AlertThresholds) for that member; absent = None.
+CREATE TABLE IF NOT EXISTS snapshot_member_alert_overrides (
+    snapshot_id INTEGER NOT NULL,
+    position INTEGER NOT NULL,
+    peak_dbfs REAL NOT NULL,
+    fd_score INTEGER NOT NULL,
+    silence_dbfs REAL NOT NULL,
+    silence_hold_s INTEGER NOT NULL,
+    battery_min INTEGER NOT NULL,
+    rf_min_dbm INTEGER NOT NULL,
+    PRIMARY KEY (snapshot_id, position)
+);
+
+-- No `next_id` counter table: `Notebook` has no remove method, so entries
+-- are append-only and the counter is always one past the highest persisted
+-- id (`Notebook::from_entries`).
+CREATE TABLE IF NOT EXISTS notebook_entries (
+    id INTEGER PRIMARY KEY,
+    at INTEGER NOT NULL,
+    author TEXT NOT NULL,
+    text TEXT NOT NULL,
+    auto INTEGER NOT NULL,
+    target_kind TEXT NOT NULL,
+    target_channel INTEGER,
+    target_actor INTEGER,
+    mic_asset INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS notebook_tags (
+    entry_id INTEGER NOT NULL,
+    position INTEGER NOT NULL,
+    tag TEXT NOT NULL,
+    PRIMARY KEY (entry_id, position)
+);
+
+CREATE TABLE IF NOT EXISTS actors (
+    id INTEGER PRIMARY KEY,
+    position INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    role TEXT NOT NULL,
+    photo TEXT,
+    pronouns TEXT
+);
+
+CREATE TABLE IF NOT EXISTS actor_notes (
+    actor_id INTEGER NOT NULL,
+    position INTEGER NOT NULL,
+    note_id INTEGER NOT NULL,
+    PRIMARY KEY (actor_id, position)
+);
+"#;
+
+/// Creates every table `Project` owns if they don't already exist, and sets
+/// the schema version. Idempotent — safe to call on every open.
+/// `mictrace-desktop::show_file` calls this too before layering its own
+/// tables into the same connection.
+pub fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(SCHEMA_SQL)?;
+    conn.pragma_update(None, "user_version", 1i64)?;
+    Ok(())
+}
+
+fn unknown_variant(context: &str, value: &str) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(
+        0,
+        rusqlite::types::Type::Text,
+        format!("unrecognized {context}: {value:?}").into(),
+    )
+}
+
+// --- Small enum <-> TEXT column mappings ------------------------------------
+
+fn check_state_columns(state: &CheckState) -> (&'static str, Option<String>, Option<i64>) {
+    match state {
+        CheckState::Unchecked => ("Unchecked", None, None),
+        CheckState::Checked { by, at } => ("Checked", Some(by.clone()), Some(*at as i64)),
+        CheckState::Attention => ("Attention", None, None),
+    }
+}
+
+fn check_state_from_columns(
+    state: &str,
+    by: Option<String>,
+    at: Option<i64>,
+) -> rusqlite::Result<CheckState> {
+    Ok(match state {
+        "Unchecked" => CheckState::Unchecked,
+        "Checked" => CheckState::Checked {
+            by: by.unwrap_or_default(),
+            at: at.unwrap_or_default() as u64,
+        },
+        "Attention" => CheckState::Attention,
+        other => return Err(unknown_variant("mic_check_state", other)),
+    })
+}
+
+fn monitor_bus_text(bus: MonitorBus) -> &'static str {
+    match bus {
+        MonitorBus::Left => "Left",
+        MonitorBus::Right => "Right",
+    }
+}
+
+fn monitor_bus_from_text(s: &str) -> rusqlite::Result<MonitorBus> {
+    Ok(match s {
+        "Left" => MonitorBus::Left,
+        "Right" => MonitorBus::Right,
+        other => return Err(unknown_variant("bus", other)),
+    })
+}
+
+fn fps_text(fps: Fps) -> &'static str {
+    match fps {
+        Fps::Fps24 => "Fps24",
+        Fps::Fps25 => "Fps25",
+        Fps::Fps2997Df => "Fps2997Df",
+        Fps::Fps30 => "Fps30",
+    }
+}
+
+fn fps_from_text(s: &str) -> rusqlite::Result<Fps> {
+    Ok(match s {
+        "Fps24" => Fps::Fps24,
+        "Fps25" => Fps::Fps25,
+        "Fps2997Df" => Fps::Fps2997Df,
+        "Fps30" => Fps::Fps30,
+        other => return Err(unknown_variant("fps_override", other)),
+    })
+}
+
+fn reset_policy_text(policy: MicCheckResetPolicy) -> &'static str {
+    match policy {
+        MicCheckResetPolicy::Preserve => "Preserve",
+        MicCheckResetPolicy::ResetToUnchecked => "ResetToUnchecked",
+    }
+}
+
+fn reset_policy_from_text(s: &str) -> rusqlite::Result<MicCheckResetPolicy> {
+    Ok(match s {
+        "Preserve" => MicCheckResetPolicy::Preserve,
+        "ResetToUnchecked" => MicCheckResetPolicy::ResetToUnchecked,
+        other => return Err(unknown_variant("mic_check_reset_policy", other)),
+    })
+}
+
+fn note_target_columns(target: &NoteTarget) -> (&'static str, Option<i64>, Option<i64>) {
+    match target {
+        NoteTarget::Show => ("Show", None, None),
+        NoteTarget::Channel(c) => ("Channel", Some(*c as i64), None),
+        NoteTarget::Actor(a) => ("Actor", None, Some(*a as i64)),
+    }
+}
+
+fn note_target_from_columns(
+    kind: &str,
+    channel: Option<i64>,
+    actor: Option<i64>,
+) -> rusqlite::Result<NoteTarget> {
+    Ok(match kind {
+        "Show" => NoteTarget::Show,
+        "Channel" => NoteTarget::Channel(channel.unwrap_or_default() as u16),
+        "Actor" => NoteTarget::Actor(actor.unwrap_or_default() as u16),
+        other => return Err(unknown_variant("target_kind", other)),
+    })
+}
+
+fn shure_family_text(family: ShureSlpFamily) -> &'static str {
+    match family {
+        ShureSlpFamily::UlxQlx => "UlxQlx",
+        ShureSlpFamily::Ad => "Ad",
+        ShureSlpFamily::Slx => "Slx",
+    }
+}
+
+fn shure_family_from_text(s: &str) -> rusqlite::Result<ShureSlpFamily> {
+    Ok(match s {
+        "UlxQlx" => ShureSlpFamily::UlxQlx,
+        "Ad" => ShureSlpFamily::Ad,
+        "Slx" => ShureSlpFamily::Slx,
+        other => return Err(unknown_variant("shure family", other)),
+    })
+}
+
+fn sennheiser_family_text(family: SennheiserSscFamily) -> &'static str {
+    match family {
+        SennheiserSscFamily::EwDx => "EwDx",
+        SennheiserSscFamily::Digital6000 => "Digital6000",
+    }
+}
+
+fn sennheiser_family_from_text(s: &str) -> rusqlite::Result<SennheiserSscFamily> {
+    Ok(match s {
+        "EwDx" => SennheiserSscFamily::EwDx,
+        "Digital6000" => SennheiserSscFamily::Digital6000,
+        other => return Err(unknown_variant("sennheiser family", other)),
+    })
+}
+
+#[allow(clippy::type_complexity)]
+fn telemetry_kind_columns(
+    kind: &TelemetrySourceKind,
+) -> (
+    &'static str,
+    i64,
+    Option<String>,
+    Option<i64>,
+    Option<&'static str>,
+) {
+    match kind {
+        TelemetrySourceKind::MockDemo { channels } => {
+            ("MockDemo", *channels as i64, None, None, None)
+        }
+        TelemetrySourceKind::ShureSlp {
+            host,
+            port,
+            family,
+            channels,
+        } => (
+            "ShureSlp",
+            *channels as i64,
+            Some(host.clone()),
+            Some(*port as i64),
+            Some(shure_family_text(*family)),
+        ),
+        TelemetrySourceKind::SennheiserSsc {
+            host,
+            port,
+            family,
+            channels,
+        } => (
+            "SennheiserSsc",
+            *channels as i64,
+            Some(host.clone()),
+            Some(*port as i64),
+            Some(sennheiser_family_text(*family)),
+        ),
+    }
+}
+
+fn telemetry_kind_from_columns(
+    kind: &str,
+    channels: i64,
+    host: Option<String>,
+    port: Option<i64>,
+    family: Option<String>,
+) -> rusqlite::Result<TelemetrySourceKind> {
+    Ok(match kind {
+        "MockDemo" => TelemetrySourceKind::MockDemo {
+            channels: channels as u16,
+        },
+        "ShureSlp" => TelemetrySourceKind::ShureSlp {
+            host: host.unwrap_or_default(),
+            port: port.unwrap_or_default() as u16,
+            family: shure_family_from_text(family.as_deref().unwrap_or_default())?,
+            channels: channels as u16,
+        },
+        "SennheiserSsc" => TelemetrySourceKind::SennheiserSsc {
+            host: host.unwrap_or_default(),
+            port: port.unwrap_or_default() as u16,
+            family: sennheiser_family_from_text(family.as_deref().unwrap_or_default())?,
+            channels: channels as u16,
+        },
+        other => return Err(unknown_variant("telemetry kind", other)),
+    })
+}
+
+// --- Table read/write ------------------------------------------------------
+
+fn write_patch(conn: &Connection, patch: &Patch) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM patch_entries", [])?;
+    for (position, entry) in patch.entries().iter().enumerate() {
+        conn.execute(
+            "INSERT INTO patch_entries (position, device_input, channel) VALUES (?1, ?2, ?3)",
+            params![
+                position as i64,
+                entry.device_input as i64,
+                entry.channel as i64
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+fn read_patch(conn: &Connection) -> rusqlite::Result<Patch> {
+    let mut stmt =
+        conn.prepare("SELECT device_input, channel FROM patch_entries ORDER BY position")?;
+    let rows = stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?;
+    let mut patch = Patch::new();
+    for row in rows {
+        let (device_input, channel) = row?;
+        patch.set(device_input as u16, channel as u16);
+    }
+    Ok(patch)
+}
+
+fn write_output_patch(conn: &Connection, output_patch: &OutputPatch) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM output_patch_entries", [])?;
+    for entry in output_patch.entries() {
+        conn.execute(
+            "INSERT INTO output_patch_entries (device_output, bus) VALUES (?1, ?2)",
+            params![entry.device_output as i64, monitor_bus_text(entry.bus)],
+        )?;
+    }
+    Ok(())
+}
+
+fn read_output_patch(conn: &Connection) -> rusqlite::Result<OutputPatch> {
+    let mut stmt =
+        conn.prepare("SELECT device_output, bus FROM output_patch_entries ORDER BY device_output")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut output_patch = OutputPatch::new();
+    for row in rows {
+        let (device_output, bus) = row?;
+        output_patch.set(device_output as u16, monitor_bus_from_text(&bus)?);
+    }
+    Ok(output_patch)
+}
+
+fn write_ltc(conn: &Connection, ltc: &LtcConfig) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO ltc_config (id, source_input, fps_override) VALUES (0, ?1, ?2)",
+        params![
+            ltc.source_input.map(|v| v as i64),
+            ltc.fps_override.map(fps_text)
+        ],
+    )?;
+    Ok(())
+}
+
+fn read_ltc(conn: &Connection) -> rusqlite::Result<LtcConfig> {
+    conn.query_row(
+        "SELECT source_input, fps_override FROM ltc_config WHERE id = 0",
+        [],
+        |row| {
+            let source_input: Option<i64> = row.get(0)?;
+            let fps_override: Option<String> = row.get(1)?;
+            Ok((source_input, fps_override))
+        },
+    )
+    .optional()?
+    .map_or(Ok(LtcConfig::default()), |(source_input, fps_override)| {
+        Ok(LtcConfig {
+            source_input: source_input.map(|v| v as u16),
+            fps_override: fps_override.as_deref().map(fps_from_text).transpose()?,
+        })
+    })
+}
+
+fn write_channels(conn: &Connection, channels: &[ChannelEntry]) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM channels", [])?;
+    for (position, channel) in channels.iter().enumerate() {
+        let (state, by, at) = check_state_columns(&channel.mic_check);
+        conn.execute(
+            "INSERT INTO channels
+                (id, position, name, mic_link, mic_check_state, mic_check_by, mic_check_at, actor_link)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                channel.id as i64,
+                position as i64,
+                channel.name,
+                channel.mic_link.map(|v| v as i64),
+                state,
+                by,
+                at,
+                channel.actor_link.map(|v| v as i64),
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+fn read_channels(conn: &Connection) -> rusqlite::Result<Vec<ChannelEntry>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, name, mic_link, mic_check_state, mic_check_by, mic_check_at, actor_link
+         FROM channels ORDER BY position",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok(ChannelEntry {
+            id: row.get::<_, i64>(0)? as u16,
+            name: row.get(1)?,
+            mic_link: row.get::<_, Option<i64>>(2)?.map(|v| v as u32),
+            mic_check: check_state_from_columns(
+                &row.get::<_, String>(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            )?,
+            actor_link: row.get::<_, Option<i64>>(6)?.map(|v| v as u32),
+        })
+    })?;
+    rows.collect()
+}
+
+fn write_marked_events(conn: &Connection, events: &[MarkedEvent]) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM marked_events", [])?;
+    conn.execute("DELETE FROM marked_event_features", [])?;
+    for (position, event) in events.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO marked_events
+                (id, position, channel, mic, range_start, range_end, class, author, at, note)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                event.id as i64,
+                position as i64,
+                event.channel as i64,
+                event.mic.map(|v| v as i64),
+                event.range.start as i64,
+                event.range.end as i64,
+                event.class.map(FaultClass::slug),
+                event.author,
+                event.at as i64,
+                event.note.map(|v| v as i64),
+            ],
+        )?;
+        for (seq, sample) in event.features.samples.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO marked_event_features
+                    (event_id, seq, at, rms_db, peak_db, fd_score, moisture, click_rate, hf_ratio,
+                     dropout, dc_offset, mute_stuck, lf_thump, click_low, rattle, env_ceiling)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                params![
+                    event.id as i64,
+                    seq as i64,
+                    sample.at as i64,
+                    sample.rms_db as f64,
+                    sample.peak_db as f64,
+                    sample.fd_score as f64,
+                    sample.moisture,
+                    sample.click_rate as f64,
+                    sample.hf_ratio as f64,
+                    sample.dropout,
+                    sample.dc_offset as f64,
+                    sample.mute_stuck,
+                    sample.lf_thump as f64,
+                    sample.click_low as f64,
+                    sample.rattle as f64,
+                    sample.env_ceiling,
+                ],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn read_marked_events(conn: &Connection) -> rusqlite::Result<Vec<MarkedEvent>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, channel, mic, range_start, range_end, class, author, at, note
+         FROM marked_events ORDER BY position",
+    )?;
+    let mut feature_stmt = conn.prepare(
+        "SELECT at, rms_db, peak_db, fd_score, moisture, click_rate, hf_ratio, dropout,
+                dc_offset, mute_stuck, lf_thump, click_low, rattle, env_ceiling
+         FROM marked_event_features WHERE event_id = ?1 ORDER BY seq",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, Option<i64>>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, i64>(4)?,
+            row.get::<_, Option<String>>(5)?,
+            row.get::<_, String>(6)?,
+            row.get::<_, i64>(7)?,
+            row.get::<_, Option<i64>>(8)?,
+        ))
+    })?;
+    let mut events = Vec::new();
+    for row in rows {
+        let (id, channel, mic, range_start, range_end, class, author, at, note) = row?;
+        let class = class.as_deref().map(fault_class_from_text).transpose()?;
+        let samples = feature_stmt
+            .query_map(params![id], |row| {
+                Ok(FeatureSample {
+                    at: row.get::<_, i64>(0)? as u64,
+                    rms_db: row.get::<_, f64>(1)? as f32,
+                    peak_db: row.get::<_, f64>(2)? as f32,
+                    fd_score: row.get::<_, f64>(3)? as f32,
+                    moisture: row.get(4)?,
+                    click_rate: row.get::<_, f64>(5)? as f32,
+                    hf_ratio: row.get::<_, f64>(6)? as f32,
+                    dropout: row.get(7)?,
+                    dc_offset: row.get::<_, f64>(8)? as f32,
+                    mute_stuck: row.get(9)?,
+                    lf_thump: row.get::<_, f64>(10)? as f32,
+                    click_low: row.get::<_, f64>(11)? as f32,
+                    rattle: row.get::<_, f64>(12)? as f32,
+                    env_ceiling: row.get(13)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        events.push(MarkedEvent {
+            id: id as u64,
+            channel: channel as u16,
+            mic: mic.map(|v| v as u32),
+            range: (range_start as u64)..(range_end as u64),
+            class,
+            features: FeatureSlice { samples },
+            author,
+            at: at as u64,
+            note: note.map(|v| v as u64),
+        });
+    }
+    Ok(events)
+}
+
+fn fault_class_from_text(s: &str) -> rusqlite::Result<FaultClass> {
+    FaultClass::ALL
+        .into_iter()
+        .find(|class| class.slug() == s)
+        .ok_or_else(|| unknown_variant("class", s))
+}
+
+fn write_telemetry_sources(
+    conn: &Connection,
+    sources: &[TelemetrySourceConfig],
+) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM telemetry_sources", [])?;
+    for (position, source) in sources.iter().enumerate() {
+        let (kind, channels, host, port, family) = telemetry_kind_columns(&source.kind);
+        conn.execute(
+            "INSERT INTO telemetry_sources
+                (source_id, position, label, kind, channels, host, port, family)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                source.source_id,
+                position as i64,
+                source.label,
+                kind,
+                channels,
+                host,
+                port,
+                family
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+fn read_telemetry_sources(conn: &Connection) -> rusqlite::Result<Vec<TelemetrySourceConfig>> {
+    let mut stmt = conn.prepare(
+        "SELECT source_id, label, kind, channels, host, port, family
+         FROM telemetry_sources ORDER BY position",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, Option<String>>(4)?,
+            row.get::<_, Option<i64>>(5)?,
+            row.get::<_, Option<String>>(6)?,
+        ))
+    })?;
+    let mut sources = Vec::new();
+    for row in rows {
+        let (source_id, label, kind, channels, host, port, family) = row?;
+        sources.push(TelemetrySourceConfig {
+            source_id,
+            label,
+            kind: telemetry_kind_from_columns(&kind, channels, host, port, family)?,
+        });
+    }
+    Ok(sources)
+}
+
+fn write_bindings(conn: &Connection, bindings: &BindingTable) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM bindings", [])?;
+    for (position, entry) in bindings.entries().iter().enumerate() {
+        conn.execute(
+            "INSERT INTO bindings (channel, position, source_id, rx_channel) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                entry.channel as i64,
+                position as i64,
+                entry.source_id,
+                entry.rx_channel as i64
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+fn read_bindings(conn: &Connection) -> rusqlite::Result<BindingTable> {
+    let mut stmt =
+        conn.prepare("SELECT channel, source_id, rx_channel FROM bindings ORDER BY position")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)?,
+        ))
+    })?;
+    let mut bindings = BindingTable::new();
+    for row in rows {
+        let (channel, source_id, rx_channel) = row?;
+        bindings.set(channel as u16, source_id, rx_channel as u16);
+    }
+    Ok(bindings)
+}
+
+fn write_mic_inventory(conn: &Connection, inventory: &MicInventory) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM mic_assets", [])?;
+    conn.execute("DELETE FROM mic_asset_notes", [])?;
+    conn.execute("DELETE FROM mic_fingerprints", [])?;
+    for (position, asset) in inventory.assets.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO mic_assets (id, position, label, kind) VALUES (?1, ?2, ?3, ?4)",
+            params![asset.id as i64, position as i64, asset.label, asset.kind],
+        )?;
+        for (note_position, note_id) in asset.notes.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO mic_asset_notes (asset_id, position, note_id) VALUES (?1, ?2, ?3)",
+                params![asset.id as i64, note_position as i64, *note_id as i64],
+            )?;
+        }
+        for (seq, fp) in asset.fingerprint.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO mic_fingerprints
+                    (asset_id, seq, date, spectral_tilt, hf_ratio, noise_floor_dbfs,
+                     rel_sensitivity_db, clicks_per_hour, qualified_secs)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    asset.id as i64,
+                    seq as i64,
+                    fp.date.0 as i64,
+                    fp.spectral_tilt as f64,
+                    fp.hf_ratio as f64,
+                    fp.noise_floor_dbfs as f64,
+                    fp.rel_sensitivity_db as f64,
+                    fp.clicks_per_hour as f64,
+                    fp.qualified_secs as i64,
+                ],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn read_mic_inventory(conn: &Connection) -> rusqlite::Result<MicInventory> {
+    let mut stmt = conn.prepare("SELECT id, label, kind FROM mic_assets ORDER BY position")?;
+    let mut notes_stmt =
+        conn.prepare("SELECT note_id FROM mic_asset_notes WHERE asset_id = ?1 ORDER BY position")?;
+    let mut fp_stmt = conn.prepare(
+        "SELECT date, spectral_tilt, hf_ratio, noise_floor_dbfs, rel_sensitivity_db,
+                clicks_per_hour, qualified_secs
+         FROM mic_fingerprints WHERE asset_id = ?1 ORDER BY seq",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+        ))
+    })?;
+    let mut assets = Vec::new();
+    for row in rows {
+        let (id, label, kind) = row?;
+        let notes = notes_stmt
+            .query_map(params![id], |row| Ok(row.get::<_, i64>(0)? as u64))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let fingerprint = fp_stmt
+            .query_map(params![id], |row| {
+                Ok(ShowFingerprint {
+                    date: Date(row.get::<_, i64>(0)? as i32),
+                    spectral_tilt: row.get::<_, f64>(1)? as f32,
+                    hf_ratio: row.get::<_, f64>(2)? as f32,
+                    noise_floor_dbfs: row.get::<_, f64>(3)? as f32,
+                    rel_sensitivity_db: row.get::<_, f64>(4)? as f32,
+                    clicks_per_hour: row.get::<_, f64>(5)? as f32,
+                    qualified_secs: row.get::<_, i64>(6)? as u32,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assets.push(MicAsset {
+            id: id as u32,
+            label,
+            kind,
+            notes,
+            fingerprint,
+        });
+    }
+    Ok(MicInventory { assets })
+}
+
+fn write_groups(conn: &Connection, groups: &[Group]) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM groups", [])?;
+    conn.execute("DELETE FROM group_members", [])?;
+    for (position, group) in groups.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO groups (id, position, name, color_r, color_g, color_b, color_a)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                group.id as i64,
+                position as i64,
+                group.name,
+                group.color.r as i64,
+                group.color.g as i64,
+                group.color.b as i64,
+                group.color.a as i64,
+            ],
+        )?;
+        for (member_position, channel) in group.members.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO group_members (group_id, position, channel) VALUES (?1, ?2, ?3)",
+                params![group.id as i64, member_position as i64, *channel as i64],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn read_groups(conn: &Connection) -> rusqlite::Result<Vec<Group>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, name, color_r, color_g, color_b, color_a FROM groups ORDER BY position",
+    )?;
+    let mut member_stmt =
+        conn.prepare("SELECT channel FROM group_members WHERE group_id = ?1 ORDER BY position")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, i64>(4)?,
+            row.get::<_, i64>(5)?,
+        ))
+    })?;
+    let mut groups = Vec::new();
+    for row in rows {
+        let (id, name, r, g, b, a) = row?;
+        let members = member_stmt
+            .query_map(params![id], |row| Ok(row.get::<_, i64>(0)? as u16))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        groups.push(Group {
+            id: id as u32,
+            name,
+            color: GroupColor::new(r as u8, g as u8, b as u8, a as u8),
+            members,
+        });
+    }
+    Ok(groups)
+}
+
+fn write_snapshots(conn: &Connection, snapshots: &[Snapshot]) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM snapshots", [])?;
+    conn.execute("DELETE FROM snapshot_members", [])?;
+    conn.execute("DELETE FROM snapshot_member_alert_overrides", [])?;
+    for (position, snapshot) in snapshots.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO snapshots (id, position, group_id, name, color_r, color_g, color_b, color_a)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                snapshot.id as i64,
+                position as i64,
+                snapshot.group as i64,
+                snapshot.name,
+                snapshot.color.r as i64,
+                snapshot.color.g as i64,
+                snapshot.color.b as i64,
+                snapshot.color.a as i64,
+            ],
+        )?;
+        for (member_position, member) in snapshot.members.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO snapshot_members
+                    (snapshot_id, position, channel, name, mic_check_reset_policy)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    snapshot.id as i64,
+                    member_position as i64,
+                    member.channel as i64,
+                    member.name,
+                    reset_policy_text(member.mic_check_reset_policy),
+                ],
+            )?;
+            if let Some(overrides) = member.alert_overrides {
+                let (peak_dbfs, fd_score, silence_dbfs, silence_hold_s, battery_min, rf_min_dbm) =
+                    overrides.to_columns();
+                conn.execute(
+                    "INSERT INTO snapshot_member_alert_overrides
+                        (snapshot_id, position, peak_dbfs, fd_score, silence_dbfs,
+                         silence_hold_s, battery_min, rf_min_dbm)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![
+                        snapshot.id as i64,
+                        member_position as i64,
+                        peak_dbfs as f64,
+                        fd_score as i64,
+                        silence_dbfs as f64,
+                        silence_hold_s as i64,
+                        battery_min as i64,
+                        rf_min_dbm as i64,
+                    ],
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_snapshots(conn: &Connection) -> rusqlite::Result<Vec<Snapshot>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, group_id, name, color_r, color_g, color_b, color_a
+         FROM snapshots ORDER BY position",
+    )?;
+    let mut member_stmt = conn.prepare(
+        "SELECT position, channel, name, mic_check_reset_policy
+         FROM snapshot_members WHERE snapshot_id = ?1 ORDER BY position",
+    )?;
+    let mut override_stmt = conn.prepare(
+        "SELECT peak_dbfs, fd_score, silence_dbfs, silence_hold_s, battery_min, rf_min_dbm
+         FROM snapshot_member_alert_overrides WHERE snapshot_id = ?1 AND position = ?2",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, i64>(4)?,
+            row.get::<_, i64>(5)?,
+            row.get::<_, i64>(6)?,
+        ))
+    })?;
+    let mut snapshots = Vec::new();
+    for row in rows {
+        let (id, group_id, name, r, g, b, a) = row?;
+        let member_rows = member_stmt
+            .query_map(params![id], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut members = Vec::with_capacity(member_rows.len());
+        for (position, channel, name, reset_policy) in member_rows {
+            let alert_overrides = override_stmt
+                .query_row(params![id, position], |row| {
+                    Ok(AlertThresholdsColumns {
+                        peak_dbfs: row.get::<_, f64>(0)? as f32,
+                        fd_score: row.get::<_, i64>(1)? as u8,
+                        silence_dbfs: row.get::<_, f64>(2)? as f32,
+                        silence_hold_s: row.get::<_, i64>(3)? as u16,
+                        battery_min: row.get::<_, i64>(4)? as u8,
+                        rf_min_dbm: row.get::<_, i64>(5)? as i16,
+                    })
+                })
+                .optional()?
+                .map(|c| {
+                    crate::alerts::AlertThresholds::from_columns(
+                        c.peak_dbfs,
+                        c.fd_score,
+                        c.silence_dbfs,
+                        c.silence_hold_s,
+                        c.battery_min,
+                        c.rf_min_dbm,
+                    )
+                });
+            members.push(MemberState {
+                channel: channel as u16,
+                name,
+                alert_overrides,
+                mic_check_reset_policy: reset_policy_from_text(&reset_policy)?,
+            });
+        }
+        snapshots.push(Snapshot {
+            id: id as u32,
+            group: group_id as u32,
+            name,
+            color: GroupColor::new(r as u8, g as u8, b as u8, a as u8),
+            members,
+        });
+    }
+    Ok(snapshots)
+}
+
+/// Plain field bag for a `query_row` closure — `AlertThresholds::from_columns`
+/// takes its arguments positionally, so this just holds them until the
+/// closure returns.
+struct AlertThresholdsColumns {
+    peak_dbfs: f32,
+    fd_score: u8,
+    silence_dbfs: f32,
+    silence_hold_s: u16,
+    battery_min: u8,
+    rf_min_dbm: i16,
+}
+
+fn write_notebook(conn: &Connection, notebook: &Notebook) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM notebook_entries", [])?;
+    conn.execute("DELETE FROM notebook_tags", [])?;
+    for entry in notebook.entries() {
+        let (target_kind, target_channel, target_actor) = note_target_columns(&entry.target);
+        conn.execute(
+            "INSERT INTO notebook_entries
+                (id, at, author, text, auto, target_kind, target_channel, target_actor, mic_asset)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                entry.id as i64,
+                entry.at as i64,
+                entry.author,
+                entry.text,
+                entry.auto,
+                target_kind,
+                target_channel,
+                target_actor,
+                entry.mic_asset.map(|v| v as i64),
+            ],
+        )?;
+        for (position, tag) in entry.tags.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO notebook_tags (entry_id, position, tag) VALUES (?1, ?2, ?3)",
+                params![entry.id as i64, position as i64, tag],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn read_notebook(conn: &Connection) -> rusqlite::Result<Notebook> {
+    let mut stmt = conn.prepare(
+        "SELECT id, at, author, text, auto, target_kind, target_channel, target_actor, mic_asset
+         FROM notebook_entries ORDER BY id",
+    )?;
+    let mut tag_stmt =
+        conn.prepare("SELECT tag FROM notebook_tags WHERE entry_id = ?1 ORDER BY position")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, bool>(4)?,
+            row.get::<_, String>(5)?,
+            row.get::<_, Option<i64>>(6)?,
+            row.get::<_, Option<i64>>(7)?,
+            row.get::<_, Option<i64>>(8)?,
+        ))
+    })?;
+    let mut entries = Vec::new();
+    for row in rows {
+        let (id, at, author, text, auto, target_kind, target_channel, target_actor, mic_asset) =
+            row?;
+        let tags = tag_stmt
+            .query_map(params![id], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        entries.push(NotebookEntry {
+            id: id as u64,
+            at: at as u64,
+            author,
+            text,
+            tags,
+            auto,
+            target: note_target_from_columns(&target_kind, target_channel, target_actor)?,
+            mic_asset: mic_asset.map(|v| v as u32),
+        });
+    }
+    Ok(Notebook::from_entries(entries))
+}
+
+fn write_actor_library(conn: &Connection, library: &ActorLibrary) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM actors", [])?;
+    conn.execute("DELETE FROM actor_notes", [])?;
+    for (position, entry) in library.actors.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO actors (id, position, name, role, photo, pronouns)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                entry.id as i64,
+                position as i64,
+                entry.profile.name,
+                entry.profile.role,
+                entry.profile.photo,
+                entry.profile.pronouns,
+            ],
+        )?;
+        for (note_position, note_id) in entry.profile.notes.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO actor_notes (actor_id, position, note_id) VALUES (?1, ?2, ?3)",
+                params![entry.id as i64, note_position as i64, *note_id as i64],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn read_actor_library(conn: &Connection) -> rusqlite::Result<ActorLibrary> {
+    let mut stmt =
+        conn.prepare("SELECT id, name, role, photo, pronouns FROM actors ORDER BY position")?;
+    let mut notes_stmt =
+        conn.prepare("SELECT note_id FROM actor_notes WHERE actor_id = ?1 ORDER BY position")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, Option<String>>(3)?,
+            row.get::<_, Option<String>>(4)?,
+        ))
+    })?;
+    let mut actors = Vec::new();
+    for row in rows {
+        let (id, name, role, photo, pronouns) = row?;
+        let notes = notes_stmt
+            .query_map(params![id], |row| Ok(row.get::<_, i64>(0)? as u64))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        actors.push(ActorEntry {
+            id: id as u32,
+            profile: ActorProfile {
+                name,
+                role,
+                photo,
+                pronouns,
+                notes,
+            },
+        });
+    }
+    Ok(ActorLibrary { actors })
+}
+
 impl Project {
     pub fn load(path: &Path) -> Result<Self, ProjectError> {
-        let data = fs::read_to_string(path)?;
-        let mut project: Self = serde_json::from_str(&data)?;
-        project.migrate();
-        Ok(project)
+        let conn = Connection::open(path)?;
+        ensure_schema(&conn)?;
+        Self::read_from(&conn)
     }
 
-    /// Brings a just-deserialized project up to the current data model.
-    /// Idempotent — safe to call on an already-migrated project, and safe
-    /// to call twice.
-    ///
-    /// Today that means exactly one thing (TODO X.31): folding M5.11's
-    /// per-channel `ChannelEntry::legacy_actor` profiles into
-    /// `actor_library` and replacing them with an `actor_link`. Two
-    /// channels carrying the same person's name collapse to one library
-    /// entry (a name is how an operator identifies a performer, and the
-    /// M5.11 UI gave no way to express "same actor, two packs" other than
-    /// typing the name twice) — but a profile with a **blank** name always
-    /// gets its own entry, since "" is not evidence that two role- or
-    /// photo-only cards describe the same person.
-    ///
-    /// The first matching library entry wins; a second channel's
-    /// same-named profile is dropped rather than merged field-by-field,
-    /// so a de-duplicated actor keeps whichever role/pronouns/headshot the
-    /// lowest-numbered channel carried. Merging non-empty fields across
-    /// copies was considered and rejected: it would silently manufacture a
-    /// profile that never existed on any card.
-    ///
-    /// Must be called on **every** load path. `Self::load` does it, and so
-    /// does the desktop crate's `show_file::ShowFile::load`, which
-    /// deserializes its own wrapper struct and therefore never goes
-    /// through `Self::load`.
-    pub fn migrate(&mut self) {
-        for index in 0..self.channels.len() {
-            let Some(profile) = self.channels[index].legacy_actor.take() else {
-                continue;
-            };
-            // An all-default profile left behind by clearing every field in
-            // M5.11's edit modal carries no identity to preserve
-            // (`ActorProfile::is_empty`'s own doc comment) — drop it rather
-            // than seeding the library with a blank row the operator would
-            // have to notice and delete.
-            if profile.is_empty() {
-                continue;
-            }
-            let id = match self.actor_library.find_by_name(&profile.name) {
-                Some(existing) => existing.id,
-                None => self.actor_library.add(profile),
-            };
-            self.channels[index].actor_link = Some(id);
+    /// Writes every table this type owns via `conn` — callers already
+    /// inside a transaction (`ShowFile::save`) pass it a `Transaction`,
+    /// which derefs to `Connection`.
+    pub fn write_to(&self, conn: &Connection) -> Result<(), ProjectError> {
+        write_patch(conn, &self.patch)?;
+        write_output_patch(conn, &self.output_patch)?;
+        write_ltc(conn, &self.ltc)?;
+        write_channels(conn, &self.channels)?;
+        write_marked_events(conn, &self.marked_events)?;
+        write_telemetry_sources(conn, &self.telemetry_sources)?;
+        write_bindings(conn, &self.bindings)?;
+        write_mic_inventory(conn, &self.mic_inventory)?;
+        write_groups(conn, &self.groups)?;
+        write_snapshots(conn, &self.snapshots)?;
+        write_notebook(conn, &self.notebook)?;
+        write_actor_library(conn, &self.actor_library)?;
+        Ok(())
+    }
+
+    pub fn read_from(conn: &Connection) -> Result<Self, ProjectError> {
+        Ok(Project {
+            patch: read_patch(conn)?,
+            output_patch: read_output_patch(conn)?,
+            ltc: read_ltc(conn)?,
+            channels: read_channels(conn)?,
+            marked_events: read_marked_events(conn)?,
+            telemetry_sources: read_telemetry_sources(conn)?,
+            bindings: read_bindings(conn)?,
+            mic_inventory: read_mic_inventory(conn)?,
+            groups: read_groups(conn)?,
+            snapshots: read_snapshots(conn)?,
+            notebook: read_notebook(conn)?,
+            actor_library: read_actor_library(conn)?,
+        })
+    }
+
+    /// Writes the project to a fresh SQLite database at a temp path next to
+    /// `path`, rotating any existing file to `<name>.bak` first, then
+    /// renames the temp file into place — a crash mid-write can never even
+    /// touch the file `path` currently points at, on top of SQLite's own
+    /// transactional durability.
+    pub fn save(&self, path: &Path) -> Result<(), ProjectError> {
+        if path.exists() {
+            fs::copy(path, backup_path(path))?;
         }
+        let tmp = path.with_extension("mictrace.tmp");
+        {
+            let mut conn = Connection::open(&tmp)?;
+            ensure_schema(&conn)?;
+            let tx = conn.transaction()?;
+            self.write_to(&tx)?;
+            tx.commit()?;
+        }
+        fs::rename(&tmp, path)?;
+        Ok(())
     }
 
     /// Removes a library actor and clears every channel link pointing at
@@ -229,20 +1383,6 @@ impl Project {
     pub fn remove_actor(&mut self, id: crate::actor::ActorId) {
         self.actor_library.remove(id);
         crate::actor::unlink_actor(&mut self.channels, id);
-    }
-
-    /// Writes the project as pretty JSON via a temp-file + rename (atomic on
-    /// the same filesystem), rotating any existing file to `<name>.bak`
-    /// first — a crash mid-write leaves the previous good save recoverable.
-    pub fn save(&self, path: &Path) -> Result<(), ProjectError> {
-        if path.exists() {
-            fs::copy(path, backup_path(path))?;
-        }
-        let json = serde_json::to_string_pretty(self)?;
-        let tmp = path.with_extension("mictrace.tmp");
-        fs::write(&tmp, json)?;
-        fs::rename(&tmp, path)?;
-        Ok(())
     }
 }
 
@@ -335,7 +1475,6 @@ mod tests {
             mic_link: None,
             mic_check: Default::default(),
             actor_link: None,
-            legacy_actor: None,
         });
         project.save(&path).expect("save");
         let loaded = Project::load(&path).expect("load");
@@ -358,21 +1497,13 @@ mod tests {
         assert_eq!(loaded.ltc, project.ltc);
         let _ = fs::remove_file(&path);
 
-        // A pre-LTC project file (no `ltc` key at all) loads as "no source,
-        // auto fps" — and a default config serializes to an empty object,
-        // keeping untouched shows' JSON diff-clean.
-        let mut value = serde_json::to_value(Project::default()).expect("to_value");
-        value
-            .as_object_mut()
-            .expect("project serializes to an object")
-            .remove("ltc");
-        let bare: Project = serde_json::from_value(value).expect("pre-LTC project parses");
+        // An empty project (no LTC ever configured) loads as "no source,
+        // auto fps".
+        let empty_path = temp_path("ltc-default.mictrace");
+        Project::default().save(&empty_path).expect("save default");
+        let bare = Project::load(&empty_path).expect("load default");
         assert_eq!(bare.ltc, LtcConfig::default());
-        let json = serde_json::to_string(&Project::default()).expect("serialize");
-        assert!(
-            json.contains(r#""ltc":{}"#),
-            "default LtcConfig should hold no keys: {json}"
-        );
+        let _ = fs::remove_file(&empty_path);
     }
 
     #[test]
@@ -391,7 +1522,6 @@ mod tests {
             mic_link: None,
             mic_check: Default::default(),
             actor_link: None,
-            legacy_actor: None,
         });
         project.marked_events.push(MarkedEvent::create(
             1,
@@ -428,37 +1558,8 @@ mod tests {
         let _ = fs::remove_file(backup_path(&path));
     }
 
-    /// A project file saved before M3.10 (no `marked_events` key) — and, as
-    /// of M5.4, before `telemetry_sources`/`bindings` existed either, as of
-    /// M5.7, before `mic_inventory` existed either, as of M5.9, before
-    /// `groups`/`snapshots` existed either, and as of M5.11, before
-    /// `notebook` existed either — must still load: every field added since
-    /// v1's original JSON shape is `#[serde(default)]`, so an old save with
-    /// none of them present still loads with empty/default values rather
-    /// than failing to parse.
-    #[test]
-    fn project_file_without_marked_events_field_loads_with_empty_vec() {
-        let path = temp_path("legacy-no-marked-events.mictrace");
-        fs::write(&path, r#"{"patch":{"entries":[]},"channels":[]}"#).expect("write legacy json");
-        let loaded = Project::load(&path).expect("load");
-        assert_eq!(loaded.marked_events, Vec::new());
-        assert_eq!(loaded.telemetry_sources, Vec::new());
-        assert_eq!(
-            loaded.bindings,
-            crate::telemetry_cfg::BindingTable::default()
-        );
-        assert_eq!(
-            loaded.mic_inventory,
-            crate::mic_inventory::MicInventory::default()
-        );
-        assert_eq!(loaded.groups, Vec::new());
-        assert_eq!(loaded.snapshots, Vec::new());
-        assert_eq!(loaded.notebook, Notebook::default());
-        let _ = fs::remove_file(&path);
-    }
-
-    /// Notebook entries (spec/04 §4.1, TODO M5.11) round-trip through
-    /// save/load exactly like every other project field.
+    /// Notebook entries (spec/04 §4.1) round-trip through save/load exactly
+    /// like every other project field.
     #[test]
     fn notebook_persists_in_project_file() {
         use crate::notebook::NoteTarget;
@@ -471,7 +1572,6 @@ mod tests {
             mic_link: None,
             mic_check: Default::default(),
             actor_link: None,
-            legacy_actor: None,
         });
         project.notebook.add_manual(
             480_000,
@@ -480,9 +1580,14 @@ mod tests {
             NoteTarget::Channel(1),
             vec!["rf".into()],
         );
-        project
-            .notebook
-            .add_auto(500_000, "Mic check complete 1/1", NoteTarget::Show, None);
+        project.notebook.add_auto(
+            500_000,
+            crate::notebook::AUTO_AUTHOR,
+            "Mic check complete 1/1",
+            Vec::new(),
+            NoteTarget::Show,
+            None,
+        );
 
         project.save(&path).expect("save");
         let loaded = Project::load(&path).expect("load");
@@ -494,9 +1599,9 @@ mod tests {
         let _ = fs::remove_file(backup_path(&path));
     }
 
-    /// The actor library (spec/04 §4.1, TODO X.31) and each channel's
-    /// `actor_link` into it round-trip through save/load exactly like every
-    /// other project field.
+    /// The actor library (spec/04 §4.1) and each channel's `actor_link` into
+    /// it round-trip through save/load exactly like every other project
+    /// field.
     #[test]
     fn actor_library_and_link_persist_in_project_file() {
         use crate::actor::ActorProfile;
@@ -516,7 +1621,6 @@ mod tests {
             mic_link: None,
             mic_check: Default::default(),
             actor_link: Some(id),
-            legacy_actor: None,
         });
 
         project.save(&path).expect("save");
@@ -532,151 +1636,6 @@ mod tests {
         );
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(backup_path(&path));
-    }
-
-    /// A channel entry saved before M5.11 (no `actor` key at all) must
-    /// still load, defaulting to unbound — same legacy-load convention as
-    /// [`channel_entry_without_mic_link_field_loads_as_unlinked`].
-    #[test]
-    fn channel_entry_without_actor_field_loads_as_unbound() {
-        let path = temp_path("legacy-no-actor.mictrace");
-        fs::write(
-            &path,
-            r#"{"patch":{"entries":[]},"channels":[{"id":1,"name":"Lav 12"}]}"#,
-        )
-        .expect("write legacy json");
-        let loaded = Project::load(&path).expect("load");
-        assert_eq!(loaded.channels[0].actor_link, None);
-        assert!(loaded.actor_library.actors.is_empty());
-        let _ = fs::remove_file(&path);
-    }
-
-    /// An M5.11-era project whose channels carry embedded `actor` profiles
-    /// loads with those folded into the library and replaced by links
-    /// (TODO X.31) — nothing an operator already typed is lost.
-    #[test]
-    fn a_pre_x24_project_migrates_inline_actors_into_the_library_on_load() {
-        let path = temp_path("legacy-inline-actor.mictrace");
-        fs::write(
-            &path,
-            r#"{"patch":{"entries":[]},"channels":[
-                {"id":1,"name":"Lav 12","actor":{"name":"Anna","role":"Lead",
-                 "photo":"actors/anna.jpg","pronouns":"she/her"}},
-                {"id":2,"name":"Lav 13","actor":{"name":"Bo","role":"Ensemble"}}
-            ]}"#,
-        )
-        .expect("write legacy json");
-
-        let loaded = Project::load(&path).expect("load");
-        assert_eq!(loaded.actor_library.actors.len(), 2);
-        let anna = loaded
-            .actor_library
-            .profile_for(loaded.channels[0].actor_link)
-            .expect("channel 1 linked");
-        assert_eq!(anna.name, "Anna");
-        assert_eq!(anna.photo.as_deref(), Some("actors/anna.jpg"));
-        assert_eq!(anna.pronouns.as_deref(), Some("she/her"));
-        assert_eq!(
-            loaded
-                .actor_library
-                .profile_for(loaded.channels[1].actor_link)
-                .map(|p| p.name.as_str()),
-            Some("Bo")
-        );
-        // Drained, so the next save writes the library as the single source
-        // of truth rather than leaving a second diverging copy behind.
-        assert!(loaded.channels.iter().all(|c| c.legacy_actor.is_none()));
-        let _ = fs::remove_file(&path);
-    }
-
-    /// Two channels carrying the same performer's name collapse to one
-    /// library entry, both linking to it ([`Project::migrate`]'s own doc
-    /// comment) — the M5.11 UI had no way to say "same actor, two packs"
-    /// other than typing the name twice.
-    #[test]
-    fn migrate_de_duplicates_inline_actors_sharing_a_name() {
-        use crate::actor::ActorProfile;
-
-        let mut project = Project::default();
-        for (id, name) in [(1u16, "Lav 12"), (2, "Lav 13")] {
-            project.channels.push(ChannelEntry {
-                id,
-                name: name.into(),
-                legacy_actor: Some(ActorProfile::new("anna  ", "Lead")),
-                ..Default::default()
-            });
-        }
-
-        project.migrate();
-
-        assert_eq!(project.actor_library.actors.len(), 1);
-        let linked: Vec<_> = project.channels.iter().map(|c| c.actor_link).collect();
-        assert_eq!(linked, vec![Some(0), Some(0)]);
-    }
-
-    /// ...but a *blank*-named profile always gets its own entry: "" is no
-    /// evidence that two role- or photo-only cards describe one person.
-    #[test]
-    fn migrate_keeps_nameless_inline_actors_distinct() {
-        use crate::actor::ActorProfile;
-
-        let mut project = Project::default();
-        project.channels.push(ChannelEntry {
-            id: 1,
-            legacy_actor: Some(ActorProfile::new("", "Swing")),
-            ..Default::default()
-        });
-        project.channels.push(ChannelEntry {
-            id: 2,
-            legacy_actor: Some(ActorProfile::new("", "Understudy")),
-            ..Default::default()
-        });
-
-        project.migrate();
-
-        assert_eq!(project.actor_library.actors.len(), 2);
-        assert_eq!(project.channels[0].actor_link, Some(0));
-        assert_eq!(project.channels[1].actor_link, Some(1));
-    }
-
-    /// An all-default inline profile (every field cleared from M5.11's edit
-    /// modal without removing the actor outright) carries no identity worth
-    /// migrating — it must not seed a blank library row.
-    #[test]
-    fn migrate_drops_an_all_default_inline_actor() {
-        let mut project = Project::default();
-        project.channels.push(ChannelEntry {
-            id: 1,
-            legacy_actor: Some(crate::actor::ActorProfile::default()),
-            ..Default::default()
-        });
-
-        project.migrate();
-
-        assert!(project.actor_library.actors.is_empty());
-        assert_eq!(project.channels[0].actor_link, None);
-    }
-
-    /// [`Project::migrate`] is idempotent — a second call (a re-save, or a
-    /// load path that ends up invoking it twice) must not duplicate the
-    /// library or re-point any link.
-    #[test]
-    fn migrate_is_idempotent() {
-        use crate::actor::ActorProfile;
-
-        let mut project = Project::default();
-        project.channels.push(ChannelEntry {
-            id: 1,
-            legacy_actor: Some(ActorProfile::new("Anna", "Lead")),
-            ..Default::default()
-        });
-
-        project.migrate();
-        let once = project.clone();
-        project.migrate();
-
-        assert_eq!(project, once);
-        assert_eq!(project.actor_library.actors.len(), 1);
     }
 
     /// Removing an actor clears every link pointing at it, so a removal can
@@ -721,7 +1680,6 @@ mod tests {
             mic_link: None,
             mic_check: Default::default(),
             actor_link: None,
-            legacy_actor: None,
         });
         project.groups.push(Group {
             id: 0,
@@ -751,41 +1709,61 @@ mod tests {
         let _ = fs::remove_file(backup_path(&path));
     }
 
-    /// A project file saved before M5.7 whose `channels` entries predate
-    /// `mic_link` entirely (just `id`/`name`, spec/04 §4.1's M1-era shape)
-    /// must still load, with every channel defaulting to unlinked.
+    /// A snapshot member's alert-threshold override round-trips as
+    /// `Some(...)`, distinct from a member with no override at all.
     #[test]
-    fn channel_entry_without_mic_link_field_loads_as_unlinked() {
-        let path = temp_path("legacy-no-mic-link.mictrace");
-        fs::write(
-            &path,
-            r#"{"patch":{"entries":[]},"channels":[{"id":1,"name":"Lav 12"}]}"#,
-        )
-        .expect("write legacy json");
+    fn snapshot_member_alert_override_persists() {
+        use crate::alerts::AlertThresholds;
+        use crate::groups::{Group, GroupColor, MemberState, Snapshot};
+
+        let path = temp_path("snapshot-override-round-trip.mictrace");
+        let mut project = Project::default();
+        project.groups.push(Group {
+            id: 0,
+            name: "Act 1".into(),
+            color: GroupColor::opaque(200, 0, 0),
+            members: vec![1, 2],
+        });
+        project.snapshots.push(Snapshot {
+            id: 0,
+            group: 0,
+            name: "Act 1 cast".into(),
+            color: GroupColor::opaque(200, 0, 0),
+            members: vec![
+                MemberState {
+                    channel: 1,
+                    name: "Lav 12".into(),
+                    alert_overrides: Some(AlertThresholds {
+                        fd_score: 80,
+                        ..AlertThresholds::default()
+                    }),
+                    mic_check_reset_policy: crate::groups::MicCheckResetPolicy::Preserve,
+                },
+                MemberState {
+                    channel: 2,
+                    name: "Lav 13".into(),
+                    alert_overrides: None,
+                    mic_check_reset_policy: crate::groups::MicCheckResetPolicy::default(),
+                },
+            ],
+        });
+
+        project.save(&path).expect("save");
         let loaded = Project::load(&path).expect("load");
-        assert_eq!(loaded.channels[0].mic_link, None);
+        assert_eq!(project, loaded);
+        assert_eq!(
+            loaded.snapshots[0].members[0]
+                .alert_overrides
+                .map(|t| t.fd_score),
+            Some(80)
+        );
+        assert_eq!(loaded.snapshots[0].members[1].alert_overrides, None);
         let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(backup_path(&path));
     }
 
-    /// A project file saved before this task (M5.10) whose `channels`
-    /// entries predate `mic_check` entirely must still load, with every
-    /// channel defaulting to `Unchecked` -- same legacy-load convention as
-    /// [`channel_entry_without_mic_link_field_loads_as_unlinked`] above.
-    #[test]
-    fn channel_entry_without_mic_check_field_loads_as_unchecked() {
-        let path = temp_path("legacy-no-mic-check.mictrace");
-        fs::write(
-            &path,
-            r#"{"patch":{"entries":[]},"channels":[{"id":1,"name":"Lav 12"}]}"#,
-        )
-        .expect("write legacy json");
-        let loaded = Project::load(&path).expect("load");
-        assert_eq!(loaded.channels[0].mic_check, CheckState::Unchecked);
-        let _ = fs::remove_file(&path);
-    }
-
-    /// Per-channel `mic_check` (spec/04 §4.2, TODO M5.10) round-trips through
-    /// save/load exactly like every other project field.
+    /// Per-channel `mic_check` (spec/04 §4.2) round-trips through save/load
+    /// exactly like every other project field.
     #[test]
     fn mic_check_persists_in_project_file() {
         let path = temp_path("mic-check-round-trip.mictrace");
@@ -799,7 +1777,6 @@ mod tests {
                 at: 480_000,
             },
             actor_link: None,
-            legacy_actor: None,
         });
         project.save(&path).expect("save");
         let loaded = Project::load(&path).expect("load");
@@ -843,7 +1820,6 @@ mod tests {
             mic_link: Some(mic_id),
             mic_check: Default::default(),
             actor_link: None,
-            legacy_actor: None,
         });
 
         project.save(&path).expect("save");
@@ -852,6 +1828,47 @@ mod tests {
         assert_eq!(loaded.channels[0].mic_link, Some(mic_id));
         assert_eq!(loaded.mic_inventory.assets.len(), 1);
         assert_eq!(loaded.mic_inventory.assets[0].fingerprint.len(), 1);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(backup_path(&path));
+    }
+
+    /// Telemetry sources (spec/04 §4.5/§4.6) round-trip through save/load,
+    /// across all three `TelemetrySourceKind` variants.
+    #[test]
+    fn telemetry_sources_and_bindings_persist_in_project_file() {
+        let path = temp_path("telemetry-round-trip.mictrace");
+        let mut project = Project::default();
+        project.telemetry_sources.push(TelemetrySourceConfig {
+            source_id: "mock:demo".into(),
+            label: "Demo".into(),
+            kind: TelemetrySourceKind::MockDemo { channels: 8 },
+        });
+        project.telemetry_sources.push(TelemetrySourceConfig {
+            source_id: "shure:1".into(),
+            label: "Shure ULX-D".into(),
+            kind: TelemetrySourceKind::ShureSlp {
+                host: "10.0.0.5".into(),
+                port: 2202,
+                family: ShureSlpFamily::UlxQlx,
+                channels: 4,
+            },
+        });
+        project.telemetry_sources.push(TelemetrySourceConfig {
+            source_id: "senn:1".into(),
+            label: "Sennheiser EW-DX".into(),
+            kind: TelemetrySourceKind::SennheiserSsc {
+                host: "10.0.0.6".into(),
+                port: 45,
+                family: SennheiserSscFamily::EwDx,
+                channels: 2,
+            },
+        });
+        project.bindings.set(1, "mock:demo", 0);
+
+        project.save(&path).expect("save");
+        let loaded = Project::load(&path).expect("load");
+        assert_eq!(project, loaded);
+        assert_eq!(loaded.bindings.channel_for("mock:demo", 0), Some(1));
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(backup_path(&path));
     }
@@ -866,7 +1883,6 @@ mod tests {
             mic_link: None,
             mic_check: Default::default(),
             actor_link: None,
-            legacy_actor: None,
         });
         first.save(&path).expect("first save");
 

@@ -23,7 +23,7 @@
 //! **Permission checkboxes only edit the stored bits.** Enforcement (M4.9)
 //! isn't wired to anything here — see `net::pairing`'s module doc comment.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use mictrace_proto::ClientKind;
 use mictrace_server::net::interfaces::InterfaceInfo;
@@ -75,6 +75,180 @@ impl Default for ListenSettings {
             selected: Vec::new(),
         }
     }
+}
+
+/// Settings→Network's OSC bridge sub-section (spec/03 §3.8, spec/05 §5.9
+/// line 183-185, TODO M5.15): "enable toggle, port, optional source-IP
+/// allowlist, and the outbound alert-target list; the bridge is off until
+/// explicitly enabled." Persisted in the show file
+/// (`show_file::ShowFile::osc_bridge`) alongside [`ListenSettings`] — per-show,
+/// same "machine-specific but still shown-file-scoped" reasoning spec/05
+/// §5.9 gives that setting, since the bridge binds "per the same 'Listen on'
+/// interface selection as the QUIC server" (spec/03 §3.8) at session start.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OscBridgeSettings {
+    pub enabled: bool,
+    pub port: u16,
+    /// Empty = accept a peer on any bound interface (spec/03 §3.8).
+    pub allowlist: Vec<IpAddr>,
+    /// Outbound `/mictrace/alert/<kind>` targets, default empty (spec/03
+    /// §3.8: "Best-effort UDP: a dead target logs periodically").
+    pub alert_targets: Vec<SocketAddr>,
+}
+
+impl Default for OscBridgeSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: mictrace_server::net::osc::DEFAULT_PORT,
+            allowlist: Vec::new(),
+            alert_targets: Vec::new(),
+        }
+    }
+}
+
+/// The OSC bridge's message reference (spec/03 §3.8) — collapsed by default
+/// (`telemetry_scan.rs`'s "Chargers and other devices" disclosure is the
+/// precedent for this shape), so an operator deciding whether to enable the
+/// bridge can see exactly what it listens for/emits without leaving the app
+/// or reading `spec/03-network-protocol.md` — mictrace owns this address
+/// namespace, so any sender must emit these exact strings.
+fn show_osc_message_reference(ui: &mut egui::Ui) {
+    egui::CollapsingHeader::new("Messages")
+        .default_open(false)
+        .show(ui, |ui| {
+            ui.small(
+                "Channel numbers are mictrace's own 1-based channels — a \
+                 console-channel mapping is the sender's job.",
+            );
+            egui::Grid::new("osc-bridge-message-reference")
+                .num_columns(3)
+                .striped(true)
+                .show(ui, |ui| {
+                    ui.strong("Address");
+                    ui.strong("Args");
+                    ui.strong("Meaning");
+                    ui.end_row();
+
+                    ui.monospace("/mictrace/focus");
+                    ui.monospace("i32 ch, [string source]");
+                    ui.label("\"Look at this channel now\" — flashes/pins the card.");
+                    ui.end_row();
+
+                    ui.monospace("/mictrace/cue");
+                    ui.monospace("string name, [string source]");
+                    ui.label("Active cue changed — Notebook entry (tag \"cue\") + live-cue readout.");
+                    ui.end_row();
+
+                    ui.monospace("/mictrace/note");
+                    ui.monospace("string text, [string source]");
+                    ui.label("Free-form note — Notebook entry.");
+                    ui.end_row();
+
+                    ui.monospace("/mictrace/alert/<kind>");
+                    ui.monospace("i32 ch, f32 at, string id");
+                    ui.label("Outbound only — sent to every alert target on each alert's Active transition.");
+                    ui.end_row();
+                });
+            ui.small(
+                "kind ∈ peak | fd | silence | battery | low_rf. [source], where given, \
+                 becomes the Notebook entry's author (falls back to \"osc\").",
+            );
+        });
+}
+
+/// The OSC bridge sub-section — enable toggle, port, and the two add/remove
+/// list editors (allowlist IPs, `host:port` alert targets). `allowlist_input`/
+/// `alert_target_input` are transient per-frame text-entry scratch (not
+/// persisted, unlike `osc` itself) — `app.rs` holds them alongside the
+/// Settings window's other deferred-viewport scratch state and passes them
+/// in by `&mut`, same "settings value edited in place" convention
+/// [`show_listen_settings`] already uses, rather than routing a keystroke
+/// through a queued `Vec<NetworkAction>`. An entry that fails to parse on
+/// "Add" is left in the input box rather than silently discarded, so the
+/// operator can see and fix it.
+pub(crate) fn show_osc_bridge_settings(
+    ui: &mut egui::Ui,
+    osc: &mut OscBridgeSettings,
+    allowlist_input: &mut String,
+    alert_target_input: &mut String,
+    session_running: bool,
+) {
+    md3::section_heading(ui, "OSC bridge");
+    ui.small(
+        "Third-party show-control tools (a cue engine, QLab/SCS, a Stream \
+         Deck) can focus a channel and drop cue/note annotations without \
+         pairing. Unauthenticated convenience tier — off by default.",
+    );
+    if session_running {
+        ui.colored_label(
+            theme::WARN,
+            "Changes here apply the next time the session is started \
+             (Stop, then Start again).",
+        );
+    }
+    ui.add(md3::switch(&mut osc.enabled, "Enable OSC bridge"));
+    show_osc_message_reference(ui);
+    if !osc.enabled {
+        return;
+    }
+
+    ui.horizontal(|ui| {
+        ui.label("Port");
+        ui.add(egui::DragValue::new(&mut osc.port).range(1..=65535));
+    });
+
+    ui.add_space(4.0);
+    ui.label("Source-IP allowlist (empty = accept any peer)");
+    let mut remove_allowlist: Option<usize> = None;
+    for (i, addr) in osc.allowlist.iter().enumerate() {
+        ui.horizontal(|ui| {
+            ui.monospace(addr.to_string());
+            if md3::outlined_button(ui, "Remove").clicked() {
+                remove_allowlist = Some(i);
+            }
+        });
+    }
+    if let Some(i) = remove_allowlist {
+        osc.allowlist.remove(i);
+    }
+    ui.horizontal(|ui| {
+        ui.add(md3::text_field(allowlist_input));
+        if md3::outlined_button(ui, "Add").clicked() {
+            if let Ok(addr) = allowlist_input.trim().parse::<IpAddr>() {
+                if !osc.allowlist.contains(&addr) {
+                    osc.allowlist.push(addr);
+                }
+                allowlist_input.clear();
+            }
+        }
+    });
+
+    ui.add_space(4.0);
+    ui.label("Outbound alert targets (host:port)");
+    let mut remove_target: Option<usize> = None;
+    for (i, target) in osc.alert_targets.iter().enumerate() {
+        ui.horizontal(|ui| {
+            ui.monospace(target.to_string());
+            if md3::outlined_button(ui, "Remove").clicked() {
+                remove_target = Some(i);
+            }
+        });
+    }
+    if let Some(i) = remove_target {
+        osc.alert_targets.remove(i);
+    }
+    ui.horizontal(|ui| {
+        ui.add(md3::text_field(alert_target_input));
+        if md3::outlined_button(ui, "Add").clicked() {
+            if let Ok(target) = alert_target_input.trim().parse::<SocketAddr>() {
+                if !osc.alert_targets.contains(&target) {
+                    osc.alert_targets.push(target);
+                }
+                alert_target_input.clear();
+            }
+        }
+    });
 }
 
 /// The first 8 hex characters of a SPKI fingerprint — spec/05 §5.9's
@@ -204,10 +378,22 @@ pub fn show(
     listen: &mut ListenSettings,
     interfaces: &[InterfaceInfo],
     session_running: bool,
+    osc: &mut OscBridgeSettings,
+    osc_allowlist_input: &mut String,
+    osc_alert_target_input: &mut String,
 ) -> Vec<NetworkAction> {
     let mut actions = Vec::new();
 
     show_listen_settings(ui, listen, interfaces, session_running);
+    ui.separator();
+
+    show_osc_bridge_settings(
+        ui,
+        osc,
+        osc_allowlist_input,
+        osc_alert_target_input,
+        session_running,
+    );
     ui.separator();
 
     md3::section_heading(ui, "Server fingerprint");

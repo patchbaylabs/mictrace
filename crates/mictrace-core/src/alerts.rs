@@ -105,6 +105,41 @@ impl Default for AlertThresholds {
     }
 }
 
+impl AlertThresholds {
+    /// Plain-tuple view of every field, in declaration order — lets the
+    /// SQLite persistence code (`mictrace-core::project`,
+    /// `mictrace-desktop::show_file`) bind/read this type's columns without
+    /// this crate depending on `rusqlite` itself.
+    pub fn to_columns(self) -> (f32, u8, f32, u16, u8, i16) {
+        (
+            self.peak_dbfs,
+            self.fd_score,
+            self.silence_dbfs,
+            self.silence_hold_s,
+            self.battery_min,
+            self.rf_min_dbm,
+        )
+    }
+
+    pub fn from_columns(
+        peak_dbfs: f32,
+        fd_score: u8,
+        silence_dbfs: f32,
+        silence_hold_s: u16,
+        battery_min: u8,
+        rf_min_dbm: i16,
+    ) -> Self {
+        Self {
+            peak_dbfs,
+            fd_score,
+            silence_dbfs,
+            silence_hold_s,
+            battery_min,
+            rf_min_dbm,
+        }
+    }
+}
+
 /// spec/04 §4.3 / spec/08 §8.3.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum LikelyCause {
