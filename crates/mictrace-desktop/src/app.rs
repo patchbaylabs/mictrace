@@ -4667,14 +4667,14 @@ impl MictraceApp {
                 .show(ui, |ui| {
                     ui.label("File name");
                     ui.horizontal(|ui| {
-                        ui.text_edit_singleline(&mut wiz.file_name);
+                        ui.add(md3::text_field(&mut wiz.file_name));
                         ui.label(egui::RichText::new(".mictrace").color(theme::TEXT_FAINT));
                     });
                     ui.end_row();
 
                     ui.label("Folder");
                     ui.horizontal(|ui| {
-                        ui.add(egui::TextEdit::singleline(&mut wiz.folder).desired_width(280.0));
+                        ui.add(md3::text_field(&mut wiz.folder).desired_width(280.0));
                         if md3::outlined_button(ui, "Browse…").clicked() {
                             if let Some(folder) = rfd::FileDialog::new()
                                 .set_title("Choose a folder")
@@ -4795,7 +4795,7 @@ impl MictraceApp {
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 ui.label("Manual host:port");
-                ui.add(egui::TextEdit::singleline(&mut wiz.manual_host).desired_width(220.0));
+                ui.add(md3::text_field(&mut wiz.manual_host).desired_width(220.0));
             });
             ui.small(
                 "First-time connections show a six-digit code prompt to confirm on the booth.",
@@ -8721,13 +8721,13 @@ impl MictraceApp {
                     .num_columns(2)
                     .show(ui, |ui| {
                         ui.label("Name");
-                        ui.text_edit_singleline(&mut self.actor_edit_form.name);
+                        ui.add(md3::text_field(&mut self.actor_edit_form.name));
                         ui.end_row();
                         ui.label("Role");
-                        ui.text_edit_singleline(&mut self.actor_edit_form.role);
+                        ui.add(md3::text_field(&mut self.actor_edit_form.role));
                         ui.end_row();
                         ui.label("Pronouns");
-                        ui.text_edit_singleline(&mut self.actor_edit_form.pronouns);
+                        ui.add(md3::text_field(&mut self.actor_edit_form.pronouns));
                         ui.end_row();
                         ui.label("Headshot");
                         ui.horizontal(|ui| {
@@ -11546,7 +11546,7 @@ impl MictraceApp {
                             };
                         });
                         ui.horizontal(|ui| {
-                            ui.text_edit_singleline(&mut state.note_draft);
+                            ui.add(md3::text_field(&mut state.note_draft));
                             if ui.button("Add note").clicked()
                                 && !state.note_draft.trim().is_empty()
                             {

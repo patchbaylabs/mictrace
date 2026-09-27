@@ -216,7 +216,7 @@ pub fn show(
     ui.separator();
     ui.label("Manual entry (host:port) — for networks that block mDNS (spec/03 §3.1)");
     ui.horizontal(|ui| {
-        ui.text_edit_singleline(manual_text);
+        ui.add(md3::text_field(manual_text));
         // Same reasoning as the per-row Connect buttons above -- outlined,
         // not the one filled action, since this is just another way to
         // reach the same "connect" outcome (X.39).
@@ -232,7 +232,7 @@ pub fn show(
         Some(ClientSessionState::PairingRequired) => {
             ui.label("Enter the 6-digit code shown on the server's screen:");
             ui.horizontal(|ui| {
-                ui.text_edit_singleline(pairing_code_input);
+                ui.add(md3::text_field(pairing_code_input));
                 // The one recommended action while this state is showing --
                 // nothing else on screen competes with it, so Filled (X.39).
                 if md3::filled_button(ui, "Submit").clicked() {

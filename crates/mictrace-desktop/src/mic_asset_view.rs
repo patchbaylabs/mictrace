@@ -223,11 +223,11 @@ pub fn show_chip(
             ui.label("New asset");
             ui.horizontal(|ui| {
                 ui.label("Label");
-                ui.text_edit_singleline(&mut form.label);
+                ui.add(md3::text_field(&mut form.label));
             });
             ui.horizontal(|ui| {
                 ui.label("Kind");
-                ui.text_edit_singleline(&mut form.kind);
+                ui.add(md3::text_field(&mut form.kind));
             });
             // The sub-form's one recommended action -- Filled (X.39).
             let mut create_clicked = false;

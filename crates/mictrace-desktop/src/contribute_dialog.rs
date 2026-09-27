@@ -273,7 +273,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut ContributeDialogState) -> Vec<Contrib
             });
             ui.horizontal(|ui| {
                 ui.label("Contributor handle (optional):");
-                ui.text_edit_singleline(&mut state.contributor);
+                ui.add(md3::text_field(&mut state.contributor));
             });
             ui.separator();
             ui.small(

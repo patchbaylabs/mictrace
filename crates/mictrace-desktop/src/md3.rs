@@ -525,6 +525,40 @@ pub fn slider<Num: egui::emath::Numeric>(
     egui::Slider::new(value, range)
 }
 
+/// The inner padding [`text_field`]/[`text_area`] give their text.
+///
+/// egui's stock `TextEdit` uses `Margin::symmetric(4, 2)` — 4px of vertical
+/// padding in total, which leaves a single-line field noticeably shorter
+/// than the [`MIN_TOUCH_TARGET`] button standing beside it in the same
+/// Settings/Patch Editor row. A field is as much a hit target as a button
+/// (you click it to focus it), and spec/05's "hit targets ≥ 32 px — techs
+/// wear gloves, use touchscreens" doesn't stop applying because the widget
+/// happens to contain text.
+///
+/// The value is chosen so a one-row field lands on [`theme::HIT_TARGET`],
+/// not picked by eye — [`tests::a_text_field_is_as_tall_as_the_button_beside_it`]
+/// measures a real one against a real [`filled_button`] and fails if the
+/// type scale, DejaVu's metrics or this constant drift apart.
+pub const FIELD_MARGIN: egui::Margin = egui::Margin::symmetric(8, 8);
+
+/// A single-line text input at [`FIELD_MARGIN`].
+///
+/// Every text input in the app should come from here rather than
+/// `ui.text_edit_singleline` / `egui::TextEdit::singleline`, which is the
+/// only way to get a consistent field height: `TextEdit`'s margin is a
+/// per-widget builder option with no `Style` hook behind it, so unlike the
+/// rest of the theme it can't be installed once in `theme::apply` and
+/// inherited by everything downstream.
+pub fn text_field(text: &mut String) -> egui::TextEdit<'_> {
+    egui::TextEdit::singleline(text).margin(FIELD_MARGIN)
+}
+
+/// [`text_field`]'s multi-line counterpart, same padding.
+#[allow(dead_code)]
+pub fn text_area(text: &mut String) -> egui::TextEdit<'_> {
+    egui::TextEdit::multiline(text).margin(FIELD_MARGIN)
+}
+
 // ---------------------------------------------------------------------------
 // Surfaces
 // ---------------------------------------------------------------------------
@@ -640,6 +674,39 @@ mod tests {
         let ctx = egui::Context::default();
         theme::apply(&ctx);
         ctx
+    }
+
+    /// A field and the button beside it are both hit targets and both sit in
+    /// the same row, so a field visibly shorter than its neighbour reads as a
+    /// mistake — and at egui's stock `Margin::symmetric(4, 2)` it also misses
+    /// spec/05's 32px floor outright. This is what [`FIELD_MARGIN`] is tuned
+    /// against, so a move in the type scale or in DejaVu's metrics fails here
+    /// rather than quietly going lopsided in a screen nobody screenshots.
+    #[test]
+    fn a_text_field_is_as_tall_as_the_button_beside_it() {
+        let ctx = ctx();
+        let mut text = String::new();
+        let (mut field, mut button) = (0.0, 0.0);
+        for _ in 0..2 {
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        field = ui.add(text_field(&mut text)).rect.height();
+                        button = filled_button(ui, "Apply").rect.height();
+                    });
+                });
+            });
+        }
+        assert!(
+            field >= theme::HIT_TARGET,
+            "a text field is {field}px, below spec/05's {}px hit-target floor",
+            theme::HIT_TARGET
+        );
+        assert!(
+            (field - button).abs() <= 2.0,
+            "a text field ({field}px) and the button beside it ({button}px) \
+             are more than 2px apart"
+        );
     }
 
     /// The stroke/fill trap this module's header comment walks through:

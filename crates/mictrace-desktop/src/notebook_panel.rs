@@ -93,7 +93,7 @@ pub fn show(
 
     ui.horizontal(|ui| {
         ui.label("Search:");
-        ui.text_edit_singleline(&mut state.search_text);
+        ui.add(md3::text_field(&mut state.search_text));
     });
 
     // A fixed set of mutually-exclusive choices -- md3::tabs, same as
@@ -175,7 +175,7 @@ pub fn show(
     // saves") / spec/05 §5.3's Timeline `[Add note]` — this panel's own
     // composer always targets `Show` (this module's own doc comment).
     ui.horizontal(|ui| {
-        let response = ui.text_edit_singleline(&mut state.draft_text);
+        let response = ui.add(md3::text_field(&mut state.draft_text));
         let enter_pressed = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         let cmd_enter = ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter));
         // The panel's one recommended action -- Filled (X.39).
