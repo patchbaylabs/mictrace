@@ -1,7 +1,8 @@
 # 04 — Data Model (`mictrace-core`)
 
 The server owns one `Project`; clients hold a replicated read model of it. All types
-are plain serde structs, persisted as JSON in the `*.mictrace` project file.
+are plain serde structs, persisted relationally (one table per entity below) in the
+`*.mictrace` SQLite project file.
 
 ## 4.1 Entities
 
@@ -198,8 +199,8 @@ Scanning is server-mode only. It is not exposed over the client protocol in v1.
 
 ## 4.6 Persistence & sync rules
 
-- **Server**: project JSON autosaved (2 s debounce) + `.bak` rotation; actor photos
-  live beside it in the project directory. Replay rings are RAM-only and never
+- **Server**: project autosaved to SQLite (2 s debounce) + `.bak` rotation; actor
+  photos live beside it in the project directory. Replay rings are RAM-only and never
   persisted (02 §2.3).
 - A saved show is a **folder**, not a loose file — named for whatever the operator
   typed into the save dialog, and holding the `.mictrace`, its `.bak`, and `actors/`:

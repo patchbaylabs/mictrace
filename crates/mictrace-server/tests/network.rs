@@ -3432,7 +3432,6 @@ async fn mic_check_by_two_clients_simultaneously_stays_consistent() {
             mic_link: None,
             mic_check: Default::default(),
             actor_link: None,
-            legacy_actor: None,
         })
         .collect();
     let groups = vec![Group {

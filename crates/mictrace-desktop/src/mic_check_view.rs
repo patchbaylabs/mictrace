@@ -246,7 +246,6 @@ mod tests {
             mic_link: None,
             mic_check: state,
             actor_link: None,
-            legacy_actor: None,
         }
     }
 

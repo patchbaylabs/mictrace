@@ -386,7 +386,6 @@ mod tests {
             mic_link: None,
             mic_check: Default::default(),
             actor_link: None,
-            legacy_actor: None,
         }
     }
 

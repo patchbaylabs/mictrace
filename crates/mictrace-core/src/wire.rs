@@ -345,7 +345,6 @@ pub fn channel_entry_from_proto(snapshot: &proto::ChannelSnapshot) -> project::C
         mic_link: None,
         mic_check: mic_check_state_from_proto(&snapshot.mic_check),
         actor_link: None,
-        legacy_actor: None,
     }
 }
 
@@ -734,7 +733,6 @@ mod tests {
             mic_link: None,
             mic_check: Default::default(),
             actor_link: None,
-            legacy_actor: None,
         }
     }
 
@@ -1100,7 +1098,9 @@ mod tests {
         );
         notebook.add_auto(
             0,
+            crate::notebook::AUTO_AUTHOR,
             "Mic check complete 1/1",
+            Vec::new(),
             crate::notebook::NoteTarget::Show,
             None,
         );
@@ -1294,7 +1294,6 @@ mod tests {
         let wire = channel_snapshot(&entry, library.profile_for(entry.actor_link));
         let back = channel_entry_from_proto(&wire);
         assert_eq!(back.actor_link, None);
-        assert_eq!(back.legacy_actor, None);
         assert_eq!(wire.actor.as_ref().unwrap().name, "Anna");
     }
 

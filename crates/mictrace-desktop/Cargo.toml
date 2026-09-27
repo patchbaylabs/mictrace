@@ -19,6 +19,7 @@ serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 mdns-sd.workspace = true
+rusqlite.workspace = true
 
 # Native macOS menu bar (File: New/Open/Save/Save As/Quit) — macOS-only for
 # now since `muda`'s no-window-handle `init_for_nsapp()` path only exists on

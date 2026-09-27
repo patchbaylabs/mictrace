@@ -238,6 +238,11 @@ pub struct CardLayout {
     pub channel_name: Option<Rect>,
     /// Mic-check pip, top-right corner of the card.
     pub pip: Rect,
+    /// OSC focus-pin badge (spec/03 §3.8, spec/05 §5.2, TODO M5.15),
+    /// top-left corner — mirrors `pip`'s corner-badge sizing/inset on the
+    /// opposite side, offset past the group-edge strip so it never sits on
+    /// top of that color.
+    pub focus_badge: Rect,
     pub meter: Rect,
     /// dB readout, right-aligned on the meter's row (the meter is narrowed
     /// to make room). `None` at micro zoom, where the meter takes the row.
@@ -275,6 +280,13 @@ impl CardLayout {
             Vec2::splat(pip_r * 2.0),
         );
         let pip_gutter = outer.right() - (pip.left() - GAP);
+        let focus_badge = Rect::from_center_size(
+            pos2(
+                outer.left() + GROUP_EDGE_W + pip_inset,
+                outer.top() + pip_inset,
+            ),
+            Vec2::splat(pip_r * 2.0),
+        );
 
         // Where the index goes depends on whether there's a second identity
         // row to put it on. Given one, it pairs with the channel name and
@@ -360,6 +372,7 @@ impl CardLayout {
             index,
             channel_name,
             pip,
+            focus_badge,
             meter,
             readout,
             waveform,
@@ -576,6 +589,21 @@ pub fn paint_mic_check_pip(painter: &Painter, layout: &CardLayout, state: CardMi
     // headshot.
     painter.circle_filled(c, r + 1.5, theme::MIC_CHECK_PIP_HALO);
     painter.circle_filled(c, r, color);
+}
+
+/// The OSC focus pin (spec/03 §3.8, spec/05 §5.2, TODO M5.15) — painted last
+/// in `paint_channel_card`'s layering order (after
+/// [`paint_listen_ring`](paint_listen_ring)), so it sits above every alert
+/// tint/listen ring, same "survives a bright headshot" dark-halo-first shape
+/// as [`paint_mic_check_pip`]. A no-op when this channel isn't the one
+/// currently pinned (the caller checks `layout`'s owning card's channel
+/// against `MictraceApp::focus_pin` — this function only draws, it doesn't
+/// decide *which* card gets called).
+pub fn paint_focus_pin(painter: &Painter, layout: &CardLayout) {
+    let c = layout.focus_badge.center();
+    let r = layout.focus_badge.width() / 2.0;
+    painter.circle_filled(c, r + 1.5, theme::MIC_CHECK_PIP_HALO);
+    painter.circle_filled(c, r, theme::FOCUS_PIN);
 }
 
 /// The level meter (spec/05 §5.2's "live RMS bar, value, peak-hold").

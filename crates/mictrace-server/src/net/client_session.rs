@@ -358,6 +358,19 @@ pub struct ClientMirror {
     /// closing the "nothing auto-recovers a desync in place" gap spec/03
     /// §3.3's wire-details block originally left open.
     pub desynced: bool,
+    /// The most recent `DeltaPayload::FocusChannel` (spec/03 §3.8, TODO
+    /// M5.15), stamped with this mirror's own receipt time — the wire
+    /// payload itself carries no timestamp. Deliberately outside
+    /// `snapshot`: per spec, neither this nor `last_cue` is mirrored state
+    /// (never joins `StateSnapshot`, never affects `state_hash`), so
+    /// `mictrace-desktop`'s client-mode UI compares the `Instant` here
+    /// against the last one it already processed to detect a fresh event
+    /// each frame (`apply_delta`'s own doc comment explains why unknown/
+    /// non-state deltas are otherwise no-ops here).
+    pub last_focus: Option<(mictrace_proto::ChannelId, String, std::time::Instant)>,
+    /// The most recent `DeltaPayload::CueFired` — same non-state,
+    /// receipt-stamped shape as `last_focus`.
+    pub last_cue: Option<(String, String, std::time::Instant)>,
 }
 
 impl ClientMirror {
@@ -365,6 +378,8 @@ impl ClientMirror {
         Self {
             snapshot,
             desynced: false,
+            last_focus: None,
+            last_cue: None,
         }
     }
 
@@ -471,6 +486,17 @@ impl ClientMirror {
                     self.snapshot.notebook_entries.push(entry);
                     self.snapshot.notebook_entries.sort_by_key(|e| e.id);
                 }
+            }
+            // spec/03 §3.8, TODO M5.15: not mirrored state (this arm's own
+            // doc comment on `last_focus`/`last_cue` explains why) —
+            // `mictrace-desktop`'s client-mode UI polls these each frame to
+            // drive the focus pin (spec/05 §5.2) and the transport strip's
+            // live-cue readout (spec/05 §5.4).
+            DeltaPayload::FocusChannel { channel, source } => {
+                self.last_focus = Some((channel, source, std::time::Instant::now()));
+            }
+            DeltaPayload::CueFired { name, source } => {
+                self.last_cue = Some((name, source, std::time::Instant::now()));
             }
             DeltaPayload::StateHash(server_hash) => {
                 let mine = mictrace_core::wire::state_hash(&self.snapshot);
@@ -2166,6 +2192,90 @@ mod tests {
         )));
         let after = mictrace_core::wire::state_hash(&mirror.snapshot);
         assert_ne!(before, after);
+    }
+
+    /// spec/03 §3.8, TODO M5.15: `FocusChannel`/`CueFired` must land in the
+    /// mirror's new non-state fields, never in `snapshot` — a client-mode
+    /// desktop reads these to drive the focus pin/live-cue readout, but
+    /// they must never move `state_hash` (this file's own `apply_delta` doc
+    /// comment on the arm).
+    #[test]
+    fn apply_delta_focus_channel_sets_last_focus_without_touching_snapshot_or_hash() {
+        let mut mirror = ClientMirror::seed(mictrace_proto::StateSnapshot::new(
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        ));
+        let before_hash = mictrace_core::wire::state_hash(&mirror.snapshot);
+        mirror.apply_delta(DeltaPayload::FocusChannel {
+            channel: 4,
+            source: "console".into(),
+        });
+        let (channel, source, _at) = mirror.last_focus.clone().expect("last_focus set");
+        assert_eq!(channel, 4);
+        assert_eq!(source, "console");
+        assert_eq!(
+            mictrace_core::wire::state_hash(&mirror.snapshot),
+            before_hash,
+            "FocusChannel must never affect state_hash"
+        );
+    }
+
+    #[test]
+    fn apply_delta_cue_fired_sets_last_cue_without_touching_snapshot_or_hash() {
+        let mut mirror = ClientMirror::seed(mictrace_proto::StateSnapshot::new(
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        ));
+        let before_hash = mictrace_core::wire::state_hash(&mirror.snapshot);
+        mirror.apply_delta(DeltaPayload::CueFired {
+            name: "12".into(),
+            source: "osc".into(),
+        });
+        let (name, source, _at) = mirror.last_cue.clone().expect("last_cue set");
+        assert_eq!(name, "12");
+        assert_eq!(source, "osc");
+        assert_eq!(
+            mictrace_core::wire::state_hash(&mirror.snapshot),
+            before_hash,
+            "CueFired must never affect state_hash"
+        );
+    }
+
+    /// A second `FocusChannel` supersedes the first (spec/05 §5.2: "holds a
+    /// pin until superseded by the next focus") — the mirror only ever
+    /// tracks the single latest one.
+    #[test]
+    fn apply_delta_focus_channel_replaces_the_previous_one() {
+        let mut mirror = ClientMirror::seed(mictrace_proto::StateSnapshot::new(
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        ));
+        mirror.apply_delta(DeltaPayload::FocusChannel {
+            channel: 1,
+            source: "a".into(),
+        });
+        mirror.apply_delta(DeltaPayload::FocusChannel {
+            channel: 2,
+            source: "b".into(),
+        });
+        let (channel, source, _at) = mirror.last_focus.expect("last_focus set");
+        assert_eq!(channel, 2);
+        assert_eq!(source, "b");
     }
 
     #[test]

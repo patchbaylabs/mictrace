@@ -108,6 +108,12 @@ pub const INFO: Color32 = Color32::from_rgb(94, 172, 240);
 /// Fault-detection score — its own hue so an FD sparkline is findable
 /// across a full grid without reading a single label.
 pub const FD: Color32 = Color32::from_rgb(214, 138, 232);
+/// The OSC focus pin (spec/03 §3.8, spec/05 §5.2, TODO M5.15) — "attention"
+/// (a show-control tool pointing at this channel), which spec requires be
+/// visually distinct from [`ACCENT`]'s "audible" amber so the two are never
+/// confusable. A cyan roughly equidistant from [`ACCENT_MULTI`]'s teal and
+/// [`INFO`]'s blue, and clear of [`FD`]'s magenta.
+pub const FOCUS_PIN: Color32 = Color32::from_rgb(64, 208, 224);
 /// The half-waveform's audio history. Deliberately *not* [`OK`]: the
 /// waveform sits directly under the meter, and painting both the same green
 /// made a card read as one tall green mass rather than "level, then

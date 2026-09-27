@@ -13,7 +13,8 @@ pairing-code trust (see § Security).
   server then binds one QUIC endpoint per selected interface, all on the
   same port, so clients on any of them connect identically.
 - Server announces `_mictrace._udp.local` via mDNS with TXT records:
-  `ver`, `name` (show name), `chn` (channel count), `cert` (SPKI fingerprint).
+  `ver`, `name` (show name), `chn` (channel count), `cert` (SPKI fingerprint),
+  and — present only while the OSC bridge is enabled — `osc` (its UDP port, §3.8).
 - Client UI lists discovered servers; manual `host:port` entry as fallback (for VLANs
   that block mDNS — common on show networks).
 - **Pairing**: first connection shows a 6-digit code on the server; client operator
@@ -448,6 +449,10 @@ grays out for the rest of that connection (optimistic-until-first-denial; a
 mid-session permission grant is only picked back up on reconnect, not automatically —
 documented v1 tradeoff, not a bug).
 
+The OSC bridge (§3.8) is deliberately **outside** this model — it has no client
+identity and no permissions, and its entire surface (focus, cue/note annotations) is
+strictly smaller than what any paired client, even a listen-only one, can observe.
+
 ## 3.7 Failure behavior
 
 - Heartbeat: control-stream ping every 2 s; 3 misses ⇒ client shows "reconnecting" and
@@ -457,3 +462,81 @@ documented v1 tradeoff, not a bug).
   (epoch id in `Welcome` guards this).
 - A slow client only hurts itself: datagrams drop, its Opus stream pauses (per-client
   send queues are bounded).
+- OSC peers can never degrade the QUIC clients: bridge sockets are logged-and-dropped
+  on every error path (§3.8).
+
+## 3.8 OSC bridge (external integrations)
+
+Third-party show-control tools on the LAN — a cue engine driving the console (e.g.
+RCPMix), a QLab/SCS bridge, a Stream Deck panel — annotate mictrace's timeline and
+request the A2's attention on a channel without QUIC pairing ceremony, and mictrace
+taps alerts back out to them. OSC 1.0 over UDP; a deliberately tiny, unauthenticated
+**convenience tier**: it can focus and annotate, never control.
+
+- **Transport**: UDP; the server listens on port **48621** by default — one above the
+  QUIC port, so the bridge lives in the same number family — configurable, and bound
+  per the same "Listen on" interface selection as the QUIC server (§3.1). **Disabled
+  by default**; enabling it adds the `osc` TXT record to the mDNS announce (§3.1) so
+  senders can discover the port.
+- **Security posture**: no pairing, no auth — OSC here is a data/annotation plane,
+  never a control plane. The three inbound addresses below are the entire surface:
+  they cannot ack or dismiss alerts, edit the patch, thresholds, groups, transport,
+  or pairing — strictly less reach than any paired client (§3.6). Optional
+  source-IP allowlist (empty = accept from any peer on a bound interface — show-LAN
+  convenience, documented in Settings). Per-peer guards: sustained traffic above
+  20 msg/s is dropped + logged once; the annotation addresses are additionally
+  capped at 10 entries/min per peer (a flooded notebook is worse than a flashed
+  UI). Malformed packets and unknown addresses are dropped and logged at most
+  once per peer — forward-compat, the `DeltaPayload::Unknown` philosophy applied
+  to UDP.
+- **Server-only**: the bridge exists exclusively in the server — `mictrace-server`,
+  i.e. the desktop app running in server mode. A client-mode desktop never opens
+  an OSC socket in either direction: focus/cue reach clients as ordinary
+  control-stream deltas (below), and the alert tap is a server-side emitter. The
+  same split as telemetry (04 §4.5) — all external I/O is server-owned.
+- **Inbound** — mictrace owns the namespace, so any sender emits the same messages
+  (the OSC convention that the receiver owns its address tree):
+
+  | Address           | Args                                       | Semantics                                                                                                                                                                             |
+  | ----------------- | ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+  | `/mictrace/focus` | `i32 ch`, optional `string source`          | "Look at this channel now." Stamped with the server sample clock at receipt and broadcast to all clients (server UI included) as a `FocusChannel` delta. Zero or out-of-range `ch` → drop + log. |
+  | `/mictrace/cue`   | `string name`, optional `string source`    | Active cue changed. Persists a Notebook auto-entry (tag `cue`, author = `source` or `"osc"`, muted auto-entry style 05 §5.7) through the standard `AddNote` path, and broadcasts a `CueFired` delta for the live-cue readout (05 §5.4). |
+  | `/mictrace/note`  | `string text`, optional `string source`    | Free-form note → Notebook entry, same path.                                                                                                                                             |
+
+  Channel numbers on this wire are **mictrace's own 1-based channels**;
+  translating console channel numbers to mictrace channels is the *sender's* job
+  (v1 senders assume a straight patch: console input N = mictrace channel N; a
+  mapping table is a non-goal until a real show needs one).
+
+- **Outbound**: `/mictrace/alert/<kind>` — `kind` ∈ `peak|fd|silence|battery|low_rf`
+  (04 §4.3) — with args `i32 ch` (1-based), `f32 at` (seconds since engine start =
+  sample clock ÷ sample rate; OSC has no `u64`), `string id` (decimal `AlertId`),
+  sent on the **Active transition** of every alert to each configured target
+  (`host:port` list, Settings→Network, default empty). Best-effort UDP: a dead
+  target logs periodically, never blocks anything.
+
+- **Wire — client distribution**: focus and cue-fire ride the control stream as two
+  new additive `StateDelta` kinds — `FOCUS_CHANNEL = 10` (`DeltaPayload::
+  FocusChannel { channel: ChannelId, source: String }`) and `CUE_FIRED = 11`
+  (`DeltaPayload::CueFired { name: String, source: String }`) — purely additive
+  per the reasoning every kind since `STATE_HASH` documents (old readers skip
+  unknown kinds via `DeltaPayload::Unknown`), so no `PROTO_VER` bump and the
+  `tests/wire_compat.rs` goldens stay untouched. Neither is mirrored state: both
+  are consumed for display and never join `StateSnapshot` or affect `state_hash`
+  — `STATE_HASH` already established that a delta need not be state.
+- **Server-side application**: inbound cue/note go through the same
+  `dispatch_command` chokepoint (04 §4.6) as `Command::AddNote`, under a new
+  `CommandOrigin::Osc(peer)` — OSC annotations land in the same stores, the same
+  autosave and broadcast machinery, and the same `state_hash` every other
+  mutation uses; there is no second write path. The socket lives in
+  `mictrace-server::osc` — server-owned external I/O, the same position in the
+  crate graph as the telemetry pollers (`rosc` is a `-server`-only dependency;
+  `mictrace-engine`/`-proto` untouched, so no bench/miri implications). OSC
+  handling never touches the RT tick thread.
+- **Failure behavior** (extends §3.7): bind failure is surfaced in Diagnostics and
+  nonfatal (the mDNS/bind precedent); inbound and outbound socket errors are
+  logged-and-dropped.
+
+TODO M5.15. Presentation: the focus pin in the channel grid (05 §5.2), the live-cue
+readout in the transport strip (05 §5.4), auto-entry styling (05 §5.7), and the
+Settings section (05 §5.9).

@@ -103,6 +103,7 @@ pub mod interfaces;
 pub mod jitter;
 pub mod mdns;
 pub mod mic_check_commands;
+pub mod osc;
 pub mod pairing;
 pub(crate) mod peer_cert;
 pub mod permissions;
@@ -168,6 +169,11 @@ pub struct NetworkConfig {
     /// address then gets its own independently OS-assigned port rather
     /// than a shared one.
     pub listen_addrs: Vec<IpAddr>,
+    /// The OSC bridge (spec/03 §3.8, TODO M5.15) — `None` (the default)
+    /// disables it entirely; `Some` binds it inside [`NetworkServer::spawn`]
+    /// itself (see `osc`'s module doc comment for why it isn't a separate
+    /// `spawn_osc_bridge` call like the telemetry poller/meter broadcast).
+    pub osc: Option<osc::OscConfig>,
 }
 
 impl Default for NetworkConfig {
@@ -176,6 +182,7 @@ impl Default for NetworkConfig {
             port: DEFAULT_PORT,
             bitrate_bps: crate::audio_codec::DEFAULT_BITRATE_BPS,
             listen_addrs: Vec::new(),
+            osc: None,
         }
     }
 }
@@ -298,6 +305,11 @@ pub struct NetworkServer {
     /// `None`-until-set cell rather than a value `spawn` can construct
     /// directly.
     history_sources: HistorySources,
+    /// `None` when the bridge is disabled (`NetworkConfig::osc` was `None`)
+    /// or its bind failed — see [`osc_bridge`](Self::osc_bridge)/
+    /// [`osc_status`](Self::osc_status).
+    osc_bridge: Option<osc::OscBridge>,
+    osc_bind_error: Option<String>,
 }
 
 impl NetworkServer {
@@ -449,6 +461,28 @@ impl NetworkServer {
 
         tracing::info!(?local_addrs, "QUIC server listening");
 
+        // Best-effort OSC bridge bind (spec/03 §3.8, TODO M5.15) — resolved
+        // *before* the mDNS announce just below, since a successful bind's
+        // port needs to land in the conditional `osc` TXT key; see `osc`'s
+        // module doc comment for why binding happens here rather than a
+        // separate `spawn_osc_bridge` call. Never blocks or tears down the
+        // QUIC endpoints already listening above (same "surfaced but
+        // nonfatal" convention as a QUIC bind failure, TODO M4.2, and mDNS
+        // registration failure just below).
+        let (osc_bridge, osc_bind_error) = match &config.osc {
+            Some(osc_cfg) => {
+                let bind_ip = bind_addrs[0].ip();
+                match osc::OscBridge::bind(&runtime, bind_ip, osc_cfg.clone()) {
+                    Ok(bridge) => (Some(bridge), None),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "OSC bridge bind failed; continuing without it");
+                        (None, Some(err.to_string()))
+                    }
+                }
+            }
+            None => (None, None),
+        };
+
         // Best-effort mDNS announce (spec/03 §3.1, TODO M4.4) — a failure
         // here (no multicast on this network, a sandboxed environment)
         // never blocks or tears down the QUIC server that's already
@@ -463,6 +497,7 @@ impl NetworkServer {
             local_addrs[0].port(),
             channel_count,
             &identity.fingerprint_hex(),
+            osc_bridge.as_ref().map(osc::OscBridge::port),
         ) {
             Ok(announce) => (Some(announce), None),
             Err(err) => {
@@ -485,6 +520,8 @@ impl NetworkServer {
             clock,
             replay_readers,
             history_sources,
+            osc_bridge,
+            osc_bind_error,
         })
     }
 
@@ -642,6 +679,28 @@ impl NetworkServer {
     /// full list; most callers just want [`local_addr`](Self::local_addr).
     pub fn local_addrs(&self) -> &[SocketAddr] {
         &self.local_addrs
+    }
+
+    /// This session's OSC bridge status (spec/03 §3.8, TODO M5.15) — what
+    /// `mictrace-desktop`'s Diagnostics window shows, mirroring
+    /// [`mdns_status`](Self::mdns_status)'s three-state shape.
+    pub fn osc_status(&self) -> osc::OscBridgeStatus {
+        match &self.osc_bridge {
+            Some(bridge) => osc::OscBridgeStatus::Bound {
+                port: bridge.port(),
+            },
+            None => match &self.osc_bind_error {
+                Some(err) => osc::OscBridgeStatus::Failed(err.clone()),
+                None => osc::OscBridgeStatus::Disabled,
+            },
+        }
+    }
+
+    /// The running OSC bridge, if the bridge was configured and its bind
+    /// succeeded — `mictrace-desktop`'s per-frame `drain_inbound_osc_events`
+    /// and the alert-emit hook in `evaluate_alerts` both read this.
+    pub fn osc_bridge(&self) -> Option<&osc::OscBridge> {
+        self.osc_bridge.as_ref()
     }
 
     /// A cloneable handle to the connected-client table (join/leave

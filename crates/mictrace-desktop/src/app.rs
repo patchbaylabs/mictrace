@@ -47,6 +47,7 @@ use crate::channel_card::{self, CardZoom};
 use crate::cli::CliOptions;
 use crate::connect_window;
 use crate::contribute_dialog;
+use crate::cue_readout;
 use crate::deny_toast::DenyToast;
 use crate::groups_panel::{self, GroupAction, GroupsPanelState};
 use crate::keymap::{command_for_key, UiCommand};
@@ -72,7 +73,7 @@ use crate::viewmodel::{
     build_transport_strip, card_waveform_amplitudes, card_window, crosshair_at, drag_select_range,
     export_range, fd_amplitudes, fd_score_fraction, marker_fraction, resolve_double_click_revert,
     scrub_seek_sample, scrub_window_amplitudes, timeline_points_from_network_windowed,
-    ChannelCardVm,
+    ChannelCardVm, FocusPinState,
 };
 
 /// A Timeline window's drag-select "Export selection" Save-As dialog result
@@ -143,6 +144,22 @@ enum CommandOrigin {
     Server,
     Client(mictrace_server::net::ClientId),
 }
+
+// Note on spec/03 §3.8's OSC bridge (TODO M5.15): the spec frames inbound
+// cue/note as going "through the same `dispatch_command` chokepoint... under
+// a new `CommandOrigin::Osc(peer)`." In practice, `CommandOrigin::Client`/
+// `Server` never carry more than an identity because `dispatch_command`
+// always resolves the author itself (`command_actor_name`) from live
+// server-side state (a registry lookup, a constant) — but OSC's author is a
+// *per-message* string (`source`, or "osc") that travels with the packet,
+// not with the peer's identity, so a bare `CommandOrigin::Osc(SocketAddr)`
+// can't carry it without either losing this enum's `Copy` (ripples through
+// ~50 existing call sites) or growing a non-`Copy` field just for this one
+// caller. `dispatch_osc_focus`/`dispatch_osc_annotation` (below) take the
+// resolved peer/source directly instead, and call the exact same write path
+// `dispatch_add_note`/`add_auto_note` already use — one Notebook mutation +
+// broadcast, satisfying spec's actual intent ("no second write path")
+// without a `CommandOrigin` variant that would otherwise sit unconstructed.
 
 /// Encodes `payload` into `Event::Delta` and broadcasts it to every
 /// connected client via that connection's bounded outbound event queue
@@ -2093,6 +2110,17 @@ pub struct MictraceApp {
     /// `Arc<Mutex<>>`-for-the-deferred-viewport-closure reasoning as
     /// `audio_settings`.
     network_listen: Arc<Mutex<ListenSettings>>,
+    /// Settings→Network's OSC bridge sub-section (spec/03 §3.8, TODO
+    /// M5.15). Same `Arc<Mutex<>>`-for-the-deferred-viewport-closure
+    /// reasoning as `network_listen`, persisted alongside it
+    /// (`show_file::ShowFile::osc_bridge`).
+    network_osc: Arc<Mutex<network_settings::OscBridgeSettings>>,
+    /// Transient (not persisted) text-entry scratch for the OSC bridge's
+    /// allowlist/alert-target add rows (`network_settings::
+    /// show_osc_bridge_settings`'s own doc comment on why these live
+    /// outside `OscBridgeSettings` itself) — `(allowlist_input,
+    /// alert_target_input)`.
+    network_osc_input: Arc<Mutex<(String, String)>>,
     /// Settings→Appearance's card photo style + global opacity (spec/05
     /// §5.2/§5.9, TODO M5.12). Same `Arc<Mutex<>>`-for-the-deferred-
     /// viewport-closure reasoning as `audio_settings`; read directly (no
@@ -2456,6 +2484,32 @@ pub struct MictraceApp {
     /// done with the last one). Set by a card click; cleared either by that
     /// replacement or by `CloseWaveformWindow` (OS chrome close button).
     open_waveform_window: Option<u32>,
+    /// The OSC bridge's current focus pin (spec/03 §3.8, spec/05 §5.2, TODO
+    /// M5.15) — a show-control tool's "look at this channel now" gesture.
+    /// Global, not per-channel: spec says a focus pin "holds ... until
+    /// superseded by the next focus," i.e. there is only ever one live pin
+    /// at a time, wherever it currently points. Set by
+    /// [`apply_focus_pin`](Self::apply_focus_pin) — server mode from
+    /// [`dispatch_osc_focus`](Self::dispatch_osc_focus) directly, client
+    /// mode by diffing `ClientMirror::last_focus` each frame (`update`'s own
+    /// client-mode osc-mirror-diff step) — display-only, never touches the
+    /// listen selection. Cleared by clicking the pin badge
+    /// (`channel_card::paint_focus_pin`'s click region).
+    focus_pin: Option<(mictrace_proto::ChannelId, FocusPinState)>,
+    /// The most recent `/mictrace/cue` (spec/03 §3.8, spec/05 §5.4) — name,
+    /// resolved author (`source` or `"osc"`), and local receipt time (for
+    /// the transport strip's "dimmed once stale (> 2 min)" rule,
+    /// `cue_readout::build_cue_readout`). Same dual-producer shape as
+    /// `focus_pin`.
+    last_cue: Option<(String, String, std::time::Instant)>,
+    /// Client-mode-only: the `Instant` from the last `ClientMirror::
+    /// last_focus`/`last_cue` this app already applied to `focus_pin`/
+    /// `last_cue` above — lets the per-frame mirror diff (`update`'s
+    /// client-mode step) tell "a new delta arrived" apart from "still the
+    /// same one as last frame" without a dedicated sequence number on the
+    /// wire (`ClientMirror`'s own doc comment on why these fields carry no
+    /// wire timestamp).
+    osc_mirror_seen: (Option<std::time::Instant>, Option<std::time::Instant>),
     /// The asset with an open mic-asset history view (spec/05 §5.3, M5.8) —
     /// opened by clicking the Timeline header's chip
     /// (`crate::mic_asset_view::show_chip`), closed by `CloseMicHistory`
@@ -2805,7 +2859,6 @@ fn build_channel_entries(count: u16) -> Vec<ChannelEntry> {
             mic_link: None,
             mic_check: Default::default(),
             actor_link: None,
-            legacy_actor: None,
         })
         .collect()
 }
@@ -3427,6 +3480,7 @@ impl MictraceApp {
         let mut alert_group_overrides: HashMap<GroupId, AlertThresholds> = HashMap::new();
         let mut alert_sound_settings = AlertSoundSettings::default();
         let mut network_listen = ListenSettings::default();
+        let mut network_osc = network_settings::OscBridgeSettings::default();
         let mut appearance_settings = AppearanceSettings::default();
         let mut telemetry_sources = Vec::new();
         let mut bindings = BindingTable::default();
@@ -3459,6 +3513,7 @@ impl MictraceApp {
                         alert_group_overrides = show.alert_group_overrides;
                         alert_sound_settings = show.alert_sound_settings;
                         network_listen = show.network_listen;
+                        network_osc = show.osc_bridge;
                         appearance_settings = show.appearance_settings;
                         telemetry_sources = show.project.telemetry_sources;
                         bindings = show.project.bindings;
@@ -3563,6 +3618,8 @@ impl MictraceApp {
             settings_section: Arc::new(Mutex::new(settings::SettingsSection::default())),
             audio_settings: Arc::new(Mutex::new(audio_settings)),
             network_listen: Arc::new(Mutex::new(network_listen)),
+            network_osc: Arc::new(Mutex::new(network_osc)),
+            network_osc_input: Arc::new(Mutex::new((String::new(), String::new()))),
             appearance_settings: Arc::new(Mutex::new(appearance_settings)),
             photo_textures: PhotoTextureCache::default(),
             diagnostics_stats: None,
@@ -3626,6 +3683,9 @@ impl MictraceApp {
             timeline_points: Vec::new(),
             fd_amps: Vec::new(),
             open_waveform_window: None,
+            focus_pin: None,
+            last_cue: None,
+            osc_mirror_seen: (None, None),
             mic_history_open: None,
             export_status: Arc::new(Mutex::new(None)),
             pending_channel_export: Arc::new(Mutex::new(None)),
@@ -5201,6 +5261,11 @@ impl MictraceApp {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .clone(),
+            osc_bridge: self
+                .network_osc
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone(),
             appearance_settings: *self
                 .appearance_settings
                 .lock()
@@ -5262,6 +5327,7 @@ impl MictraceApp {
             .network_listen
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = show.network_listen;
+        *self.network_osc.lock().unwrap_or_else(|p| p.into_inner()) = show.osc_bridge;
         *self
             .appearance_settings
             .lock()
@@ -5614,7 +5680,9 @@ impl MictraceApp {
         // link (`MicAsset::notes`'s own back-reference).
         for (message, mic) in pending_advisories {
             self.add_auto_note(
+                mictrace_core::notebook::AUTO_AUTHOR,
                 message,
+                Vec::new(),
                 mictrace_core::notebook::NoteTarget::Show,
                 Some(mic),
             );
@@ -5939,9 +6007,28 @@ impl MictraceApp {
                         listen.selected.clone()
                     };
                     drop(listen);
+                    // OSC bridge (spec/03 §3.8, TODO M5.15): `None` unless
+                    // explicitly enabled in Settings→Network — `NetworkServer::
+                    // spawn` binds it (or logs+continues on failure) alongside
+                    // the QUIC endpoints above, per the same "Listen on"
+                    // interface selection (`osc`'s own module doc comment on
+                    // why it binds a single socket rather than one per
+                    // address).
+                    let osc = {
+                        let osc_settings =
+                            self.network_osc.lock().unwrap_or_else(|p| p.into_inner());
+                        osc_settings
+                            .enabled
+                            .then(|| mictrace_server::net::osc::OscConfig {
+                                port: osc_settings.port,
+                                allowlist: osc_settings.allowlist.clone(),
+                                alert_targets: osc_settings.alert_targets.clone(),
+                            })
+                    };
                     let config = mictrace_server::net::NetworkConfig {
                         port: self.network_port,
                         listen_addrs,
+                        osc,
                         ..mictrace_server::net::NetworkConfig::default()
                     };
                     // TODO M4.7: the real engine tick sample clock (spec/03
@@ -7122,7 +7209,13 @@ impl MictraceApp {
         if let Some(note) = complete_note {
             // Real auto Notebook entry (spec/04 §4.2, TODO M5.11).
             tracing::info!(?origin, "{note}");
-            self.add_auto_note(note, mictrace_core::notebook::NoteTarget::Show, None);
+            self.add_auto_note(
+                mictrace_core::notebook::AUTO_AUTHOR,
+                note,
+                Vec::new(),
+                mictrace_core::notebook::NoteTarget::Show,
+                None,
+            );
         }
     }
 
@@ -7201,11 +7294,17 @@ impl MictraceApp {
     /// Creates a real, `auto: true` Notebook entry and broadcasts it —
     /// [`dispatch_add_note`](Self::dispatch_add_note)'s auto-entry twin, the
     /// single place every auto-note call site (spec/04 §4.2's mic-check
-    /// completion, §4.4's snapshot recall, §4.7's maintenance advisories —
-    /// `mictrace_core::notebook`'s own doc comment lists the fourth,
+    /// completion, §4.4's snapshot recall, §4.7's maintenance advisories,
+    /// and TODO M5.15's OSC-bridge cue/note annotations —
+    /// `mictrace_core::notebook`'s own doc comment lists a fifth,
     /// mic-swap, which mutates `self.notebook` directly instead from inside
     /// a deferred-viewport closure, see `notebook_for_chip`'s doc comment)
-    /// funnels through. Callers must not hold a `self.audio` borrow (e.g. an
+    /// funnels through. `author`/`tags` are caller-supplied (widened for
+    /// M5.15: an OSC-originated entry is stamped with the sending peer's
+    /// `source` string, or `"osc"`, and `/mictrace/cue`'s entries carry a
+    /// `cue` tag) — every pre-existing call site simply passes
+    /// [`mictrace_core::notebook::AUTO_AUTHOR`]/`Vec::new()`, unchanged in
+    /// behavior. Callers must not hold a `self.audio` borrow (e.g. an
     /// `AudioSession` reference named `session`) or a `self.mic_inventory`
     /// lock across this call — it reads `self.audio` for the sample clock
     /// and the network broadcast, and (when `mic_asset` is `Some`) locks
@@ -7214,7 +7313,9 @@ impl MictraceApp {
     /// back-reference).
     fn add_auto_note(
         &mut self,
+        author: impl Into<String>,
         text: impl Into<String>,
+        tags: Vec<String>,
         target: mictrace_core::notebook::NoteTarget,
         mic_asset: Option<MicAssetId>,
     ) {
@@ -7225,7 +7326,7 @@ impl MictraceApp {
             .unwrap_or(0);
         let entry = {
             let mut notebook = self.notebook.lock().unwrap_or_else(|p| p.into_inner());
-            let id = notebook.add_auto(at, text, target, mic_asset);
+            let id = notebook.add_auto(at, author, text, tags, target, mic_asset);
             notebook
                 .entries()
                 .iter()
@@ -7651,7 +7752,13 @@ impl MictraceApp {
         drop(channels_guard);
         drop(library_guard);
         // Real auto Notebook entry (spec/04 §4.4, TODO M5.11).
-        self.add_auto_note(note, mictrace_core::notebook::NoteTarget::Show, None);
+        self.add_auto_note(
+            mictrace_core::notebook::AUTO_AUTHOR,
+            note,
+            Vec::new(),
+            mictrace_core::notebook::NoteTarget::Show,
+            None,
+        );
     }
 
     /// `Command::Listen` (spec/03 §3.3): stored per-client on that client's
@@ -7750,6 +7857,146 @@ impl MictraceApp {
         };
         for (client_id, command) in inbox.drain() {
             self.dispatch_command(CommandOrigin::Client(client_id), command);
+        }
+    }
+
+    /// Drains every OSC event received this frame (spec/03 §3.8, TODO
+    /// M5.15) — the OSC bridge's own analogue of
+    /// [`drain_inbound_commands`](Self::drain_inbound_commands). A no-op
+    /// when no session is running or the bridge isn't configured/bound.
+    fn drain_inbound_osc_events(&mut self) {
+        let Some(bridge) = self
+            .audio
+            .as_ref()
+            .and_then(|s| s.network.as_ref())
+            .and_then(|n| n.osc_bridge())
+        else {
+            return;
+        };
+        for event in bridge.inbox().drain() {
+            match event {
+                mictrace_server::net::osc::OscEvent::Focus {
+                    peer,
+                    channel_raw,
+                    source,
+                } => self.dispatch_osc_focus(peer, channel_raw, source),
+                mictrace_server::net::osc::OscEvent::Cue { peer, name, source } => {
+                    self.dispatch_osc_annotation(peer, source, Some("cue"), name)
+                }
+                mictrace_server::net::osc::OscEvent::Note { peer, text, source } => {
+                    self.dispatch_osc_annotation(peer, source, None, text)
+                }
+            }
+        }
+    }
+
+    /// `/mictrace/focus` (spec/03 §3.8): validates the wire's 1-based
+    /// channel (the OSC bridge's own recv loop only validates packet shape,
+    /// not domain range — see `mictrace_server::net::osc`'s module doc
+    /// comment), updates the focus-pin UI state (spec/05 §5.2) both server
+    /// and client mode share via [`apply_focus_pin`](Self::apply_focus_pin),
+    /// and broadcasts a `FocusChannel` delta to every connected client
+    /// (server UI included, per spec).
+    fn dispatch_osc_focus(
+        &mut self,
+        peer: std::net::SocketAddr,
+        channel_raw: i32,
+        source: Option<String>,
+    ) {
+        if channel_raw <= 0 {
+            tracing::warn!(%peer, channel_raw, "OSC focus: invalid channel; dropping");
+            return;
+        }
+        let Some(count) = self.audio.as_ref().map(|s| s.channel_count) else {
+            return;
+        };
+        let channel = (channel_raw - 1) as mictrace_proto::ChannelId;
+        if channel as usize >= count {
+            tracing::warn!(%peer, channel_raw, "OSC focus: channel out of range; dropping");
+            return;
+        }
+        let source = source.unwrap_or_default();
+        self.apply_focus_pin(channel, source.clone());
+        let network = self.audio.as_ref().and_then(|s| s.network.as_ref());
+        broadcast_delta_via_network(
+            network,
+            mictrace_proto::DeltaPayload::FocusChannel { channel, source },
+        );
+    }
+
+    /// `/mictrace/cue`/`/mictrace/note` (spec/03 §3.8): resolves the
+    /// Notebook author from the OSC message's own `source` argument
+    /// (falling back to `"osc"`, per spec) and, for `tag: Some("cue")`,
+    /// tags the entry — both funnel through
+    /// [`add_auto_note`](Self::add_auto_note), the identical write path
+    /// every other auto-entry (mic-check completion, snapshot recall,
+    /// maintenance advisories) already uses, so there is exactly one place
+    /// that mutates the Notebook and broadcasts, matching spec's "no second
+    /// write path."
+    fn dispatch_osc_annotation(
+        &mut self,
+        peer: std::net::SocketAddr,
+        source: Option<String>,
+        tag: Option<&str>,
+        text: String,
+    ) {
+        tracing::debug!(%peer, ?tag, "OSC annotation");
+        let author = source.unwrap_or_else(|| "osc".to_string());
+        let tags = tag.map(|t| vec![t.to_string()]).unwrap_or_default();
+        self.add_auto_note(
+            author,
+            text,
+            tags,
+            mictrace_core::notebook::NoteTarget::Show,
+            None,
+        );
+    }
+
+    /// Sets the OSC focus pin (spec/05 §5.2) — shared by both producers:
+    /// server mode calls this directly from
+    /// [`dispatch_osc_focus`](Self::dispatch_osc_focus), client mode from
+    /// the per-frame `ClientMirror::last_focus` diff in `update`. Always
+    /// replaces whatever was pinned before (spec: "holds a pin until
+    /// superseded by the next focus" — a single global pin, not
+    /// per-channel).
+    fn apply_focus_pin(&mut self, channel: mictrace_proto::ChannelId, source: String) {
+        self.focus_pin = Some((channel, FocusPinState { source }));
+    }
+
+    /// Sets the transport strip's live-cue readout (spec/05 §5.4) — same
+    /// dual-producer shape as [`apply_focus_pin`](Self::apply_focus_pin).
+    fn apply_cue(&mut self, name: String, source: String, at: std::time::Instant) {
+        self.last_cue = Some((name, source, at));
+    }
+
+    /// Client mode's half of the OSC focus-pin/live-cue dual-producer split
+    /// (spec/03 §3.8, TODO M5.15): a client-mode desktop never opens an OSC
+    /// socket (server-only, per spec), so it only ever learns of a focus/cue
+    /// event via `ClientMirror::last_focus`/`last_cue`, polled once per frame
+    /// alongside the mirror's other network-fed views. Compares each
+    /// field's `Instant` against the last one this app already applied
+    /// (`osc_mirror_seen`) to tell "a new delta arrived" apart from "still
+    /// the same one as last frame" — neither field carries a wire sequence
+    /// number (`ClientMirror`'s own doc comment on why). A no-op in server
+    /// mode (`update`'s only call site is inside its client-mode branch).
+    fn sync_osc_from_mirror(
+        &mut self,
+        mirror: Option<&mictrace_server::net::client_session::ClientMirror>,
+    ) {
+        let Some(mirror) = mirror else {
+            return;
+        };
+        if let Some((channel, source, at)) = &mirror.last_focus {
+            if self.osc_mirror_seen.0 != Some(*at) {
+                self.osc_mirror_seen.0 = Some(*at);
+                self.apply_focus_pin(*channel, source.clone());
+            }
+        }
+        if let Some((name, source, at)) = &mirror.last_cue {
+            if self.osc_mirror_seen.1 != Some(*at) {
+                self.osc_mirror_seen.1 = Some(*at);
+                self.apply_cue(name.clone(), source.clone(), *at);
+            }
         }
     }
 
@@ -8127,6 +8374,21 @@ impl MictraceApp {
                     mictrace_core::wire::alert_event_to_proto(event),
                 ),
             );
+            // OSC bridge outbound tap (spec/03 §3.8, TODO M5.15): every
+            // alert's Active transition, i.e. exactly this rising-edge
+            // `fired` list -- `AlertEngine::evaluate` only ever returns
+            // rising edges (this function's own comment above), so no
+            // separate Active-status check is needed here. Never touches
+            // the RT tick thread -- this whole function already runs on the
+            // UI thread, once per frame.
+            if let Some(bridge) = session.network.as_ref().and_then(|n| n.osc_bridge()) {
+                bridge.send_alert(mictrace_server::net::osc::OutboundAlert {
+                    kind: event.kind,
+                    channel: event.channel,
+                    at_secs: event.at as f32 / sample_rate as f32,
+                    id: event.id,
+                });
+            }
         }
         for cleared_id in open_before.difference(&open_after) {
             if let Some(event) = session.alert_engine.event(*cleared_id) {
@@ -11005,6 +11267,27 @@ impl MictraceApp {
         channel_card::paint_border(&painter, &layout);
         channel_card::paint_listen_ring(&painter, &layout, card.listen);
 
+        // OSC focus pin (spec/03 §3.8, spec/05 §5.2, TODO M5.15) — painted
+        // last so it sits above the alert tint/listen ring just painted
+        // above, per this function's own top-to-bottom layering order.
+        // Display-only: clicking it only clears the pin, never touches the
+        // listen selection `paint_listen_ring` just painted.
+        if self
+            .focus_pin
+            .as_ref()
+            .is_some_and(|(channel, _)| u32::from(*channel) == card.channel)
+        {
+            channel_card::paint_focus_pin(&painter, &layout);
+            let pin_response = ui.interact(
+                layout.focus_badge,
+                ui.id().with(("focus-pin", card.channel)),
+                egui::Sense::click(),
+            );
+            if pin_response.clicked() {
+                self.focus_pin = None;
+            }
+        }
+
         // The header's tooltip carries the card's full identity — actor and
         // channel name joined, plus the index — which is what the Micro and
         // Small zooms drop from the card face itself.
@@ -11524,7 +11807,9 @@ impl MictraceApp {
                                         .unwrap_or_else(|p| p.into_inner())
                                         .add_auto(
                                             live_edge,
+                                            mictrace_core::notebook::AUTO_AUTHOR,
                                             note,
+                                            Vec::new(),
                                             mictrace_core::notebook::NoteTarget::Channel(
                                                 channel_id,
                                             ),
@@ -13533,6 +13818,7 @@ impl MictraceApp {
         // Commands a connected client sent this frame (spec/04 §4.6, TODO
         // M4.5) — dispatched through the identical command path.
         self.drain_inbound_commands();
+        self.drain_inbound_osc_events();
         // Settings→Network's Revoke/permission-edit/Cancel-pending clicks
         // (see `pending_network_actions`'s doc comment).
         self.apply_pending_network_actions();
@@ -13650,6 +13936,7 @@ impl MictraceApp {
                 .count();
             let alert_tints = alerts_panel::network_card_tints(&network_alerts);
             let mirror = self.client_session.as_ref().and_then(|s| s.mirror());
+            self.sync_osc_from_mirror(mirror.as_ref());
             let channels = mirror
                 .as_ref()
                 .map(|m| m.snapshot.channels.clone())
@@ -13978,6 +14265,31 @@ impl MictraceApp {
                         .selectable(false),
                     )
                     .on_hover_text("LTC timecode (spec 5.5)");
+
+                    // Live-cue readout (spec/05 §5.4, spec/03 §3.8, TODO
+                    // M5.15) — beside the LTC readout, per spec. Painted
+                    // only once a cue has ever fired this session (unlike
+                    // LTC, there's no "no signal" dash state for a feature
+                    // that's simply never been used).
+                    let cue_vm =
+                        cue_readout::build_cue_readout(self.last_cue.as_ref(), Instant::now());
+                    if cue_vm.state != cue_readout::CueReadoutState::None {
+                        let cue_color = if cue_vm.state == cue_readout::CueReadoutState::Stale {
+                            theme::TEXT_FAINT
+                        } else {
+                            theme::TEXT
+                        };
+                        ui.separator();
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(format!("cue {}", cue_vm.text))
+                                    .size(13.0)
+                                    .color(cue_color),
+                            )
+                            .selectable(false),
+                        )
+                        .on_hover_text("Most recent OSC cue (spec 5.4)");
+                    }
 
                     ui.separator();
 
@@ -14404,6 +14716,8 @@ impl MictraceApp {
                 .as_ref()
                 .map(|identity| identity.fingerprint_hex());
             let network_listen = self.network_listen.clone();
+            let network_osc = self.network_osc.clone();
+            let network_osc_input = self.network_osc_input.clone();
             // Re-enumerated every frame this window is open, same
             // fresh-every-frame convention `network_paired`'s `.snapshot()`
             // just above already follows — cheap (a syscall, no
@@ -14602,6 +14916,13 @@ impl MictraceApp {
                                         let mut listen_guard = network_listen
                                             .lock()
                                             .unwrap_or_else(|p| p.into_inner());
+                                        let mut osc_guard =
+                                            network_osc.lock().unwrap_or_else(|p| p.into_inner());
+                                        let mut osc_input_guard = network_osc_input
+                                            .lock()
+                                            .unwrap_or_else(|p| p.into_inner());
+                                        let (osc_allowlist_input, osc_alert_target_input) =
+                                            &mut *osc_input_guard;
                                         let actions = network_settings::show(
                                             ui,
                                             &network_pending,
@@ -14611,8 +14932,13 @@ impl MictraceApp {
                                             &mut listen_guard,
                                             &interfaces,
                                             audio_running,
+                                            &mut osc_guard,
+                                            osc_allowlist_input,
+                                            osc_alert_target_input,
                                         );
                                         drop(listen_guard);
+                                        drop(osc_guard);
+                                        drop(osc_input_guard);
                                         if !actions.is_empty() {
                                             pending_network_actions
                                                 .lock()
@@ -17590,7 +17916,6 @@ mod tests {
                 mic_link: None,
                 mic_check: Default::default(),
                 actor_link: None,
-                legacy_actor: None,
             },
             ChannelEntry {
                 id: 2,
@@ -17598,7 +17923,6 @@ mod tests {
                 mic_link: None,
                 mic_check: Default::default(),
                 actor_link: None,
-                legacy_actor: None,
             },
         ];
         let snapshot = apply_edit_channel(
@@ -17622,7 +17946,6 @@ mod tests {
             mic_link: None,
             mic_check: Default::default(),
             actor_link: None,
-            legacy_actor: None,
         }];
         assert!(apply_edit_channel(
             &mut channels,
@@ -17641,7 +17964,6 @@ mod tests {
             mic_link: None,
             mic_check: Default::default(),
             actor_link: None,
-            legacy_actor: None,
         }];
         assert!(apply_edit_channel(
             &mut channels,
@@ -17864,7 +18186,6 @@ mod tests {
             mic_link: None,
             mic_check: Default::default(),
             actor_link: None,
-            legacy_actor: None,
         }];
         let mut inventory = MicInventory::default();
         let id = inventory.add("H-14", "DPA 4061");
@@ -17886,7 +18207,6 @@ mod tests {
             mic_link: Some(id),
             mic_check: Default::default(),
             actor_link: None,
-            legacy_actor: None,
         }];
 
         let note = apply_mic_link_action(&mut channels, &mut inventory, 1, MicLinkAction::Unlink)
@@ -17904,7 +18224,6 @@ mod tests {
             mic_link: None,
             mic_check: Default::default(),
             actor_link: None,
-            legacy_actor: None,
         }];
         let mut inventory = MicInventory::default();
 
@@ -17938,7 +18257,6 @@ mod tests {
             mic_link: Some(old_id),
             mic_check: Default::default(),
             actor_link: None,
-            legacy_actor: None,
         }];
 
         let note = apply_mic_link_action(

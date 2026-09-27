@@ -94,6 +94,16 @@ impl Notebook {
         &self.entries
     }
 
+    /// Reconstructs a notebook from its persisted entries
+    /// (`crate::project`'s SQLite read path) — `next_id` is always
+    /// re-derivable as one past the highest entry id since this type has no
+    /// remove method (entries are append-only), so there is nothing to
+    /// persist separately for the counter.
+    pub(crate) fn from_entries(entries: Vec<NotebookEntry>) -> Self {
+        let next_id = entries.iter().map(|e| e.id).max().map_or(0, |m| m + 1);
+        Self { entries, next_id }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn push(
         &mut self,
@@ -133,22 +143,28 @@ impl Notebook {
         self.push(at, author.into(), text.into(), tags, false, target, None)
     }
 
-    /// An automatic entry (this module's doc comment lists the four call
-    /// sites) — `auto: true`, rendered muted (spec/05 §5.7), authored by
-    /// [`AUTO_AUTHOR`], untagged (nothing here needs tag filtering beyond
-    /// the auto/manual split already carried by `auto` itself).
+    /// An automatic entry (this module's doc comment lists the four
+    /// original call sites, all authored by [`AUTO_AUTHOR`] with no tags) —
+    /// `auto: true`, rendered muted (spec/05 §5.7). `author`/`tags` are
+    /// caller-supplied (widened for TODO M5.15's OSC bridge, spec/03 §3.8:
+    /// an OSC-originated cue/note entry is stamped with the sending peer's
+    /// `source` string, or `"osc"`, and the `cue` address's entries carry a
+    /// `cue` tag) — every pre-existing call site simply passes
+    /// [`AUTO_AUTHOR`]`.to_string()`/`Vec::new()`, unchanged in behavior.
     pub fn add_auto(
         &mut self,
         at: u64,
+        author: impl Into<String>,
         text: impl Into<String>,
+        tags: Vec<String>,
         target: NoteTarget,
         mic_asset: Option<MicAssetId>,
     ) -> NotebookEntryId {
         self.push(
             at,
-            AUTO_AUTHOR.to_string(),
+            author.into(),
             text.into(),
-            Vec::new(),
+            tags,
             true,
             target,
             mic_asset,
@@ -241,7 +257,14 @@ mod tests {
             NoteTarget::Channel(4),
             vec![],
         );
-        let b = notebook.add_auto(200, "Mic check complete 18/18", NoteTarget::Show, None);
+        let b = notebook.add_auto(
+            200,
+            AUTO_AUTHOR,
+            "Mic check complete 18/18",
+            Vec::new(),
+            NoteTarget::Show,
+            None,
+        );
         assert!(b > a);
         assert_eq!(notebook.entries().len(), 2);
         assert!(!notebook.entries()[0].auto);
@@ -256,7 +279,9 @@ mod tests {
         let mut notebook = Notebook::default();
         notebook.add_auto(
             0,
+            AUTO_AUTHOR,
             "swapped from H-14 to H-15",
+            Vec::new(),
             NoteTarget::Channel(1),
             Some(9),
         );
@@ -272,7 +297,14 @@ mod tests {
             NoteTarget::Channel(4),
             vec!["rf".into()],
         );
-        n.add_auto(200, "Mic check complete 18/18", NoteTarget::Show, None);
+        n.add_auto(
+            200,
+            AUTO_AUTHOR,
+            "Mic check complete 18/18",
+            Vec::new(),
+            NoteTarget::Show,
+            None,
+        );
         n.add_manual(
             50,
             "Dana",
@@ -384,8 +416,22 @@ mod tests {
     #[test]
     fn sorted_reverse_chronological_breaks_equal_timestamp_ties_by_id_descending() {
         let mut notebook = Notebook::default();
-        notebook.add_auto(500, "first", NoteTarget::Show, None);
-        notebook.add_auto(500, "second", NoteTarget::Show, None);
+        notebook.add_auto(
+            500,
+            AUTO_AUTHOR,
+            "first",
+            Vec::new(),
+            NoteTarget::Show,
+            None,
+        );
+        notebook.add_auto(
+            500,
+            AUTO_AUTHOR,
+            "second",
+            Vec::new(),
+            NoteTarget::Show,
+            None,
+        );
         let sorted = sorted_reverse_chronological(notebook.entries());
         assert_eq!(sorted[0].text, "second");
         assert_eq!(sorted[1].text, "first");
