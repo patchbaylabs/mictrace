@@ -406,7 +406,7 @@ fn show_input(
 
                     for channel in channels.iter_mut() {
                         let response = ui.add(
-                            egui::TextEdit::singleline(&mut channel.name)
+                            md3::text_field(&mut channel.name)
                                 .desired_width(140.0)
                                 .id_salt(("patch-channel-name", channel.id)),
                         );

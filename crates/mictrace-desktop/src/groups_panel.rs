@@ -192,7 +192,7 @@ pub fn show(
             ui.separator();
             ui.label("New group");
             ui.horizontal(|ui| {
-                ui.text_edit_singleline(&mut state.new_group_name);
+                ui.add(md3::text_field(&mut state.new_group_name));
                 // The one recommended action in this panel -- Filled
                 // (X.39). Every per-group "Save snapshot" below is
                 // outlined instead, since several of those can be on
@@ -231,7 +231,7 @@ fn show_group_row(
 
         match &mut state.renaming {
             Some((id, draft)) if *id == group.id => {
-                ui.text_edit_singleline(draft);
+                ui.add(md3::text_field(draft));
                 if ui.small_button("Save").clicked() {
                     let name = draft.trim().to_string();
                     if !name.is_empty() {
@@ -315,7 +315,7 @@ fn show_group_row(
     }
     let draft = state.snapshot_name_drafts.entry(group.id).or_default();
     ui.horizontal(|ui| {
-        ui.text_edit_singleline(draft);
+        ui.add(md3::text_field(draft));
         // Outlined, not Filled: one of these renders per group, so none of
         // them is "the one recommended action" a Filled button marks
         // (X.39) -- that's "+ Create" above.

@@ -475,7 +475,7 @@ pub fn show(
                                 .show(ui, |ui| {
                                     ui.label("Name");
                                     if ui
-                                        .text_edit_singleline(&mut draft.actors[index].name)
+                                        .add(md3::text_field(&mut draft.actors[index].name))
                                         .changed()
                                     {
                                         draft.mark_dirty();
@@ -484,7 +484,7 @@ pub fn show(
 
                                     ui.label("Role");
                                     if ui
-                                        .text_edit_singleline(&mut draft.actors[index].role)
+                                        .add(md3::text_field(&mut draft.actors[index].role))
                                         .changed()
                                     {
                                         draft.mark_dirty();
@@ -493,7 +493,7 @@ pub fn show(
 
                                     ui.label("Pronouns");
                                     if ui
-                                        .text_edit_singleline(&mut draft.actors[index].pronouns)
+                                        .add(md3::text_field(&mut draft.actors[index].pronouns))
                                         .changed()
                                     {
                                         draft.mark_dirty();

@@ -414,12 +414,12 @@ fn show_sources_section(
             ui.end_row();
 
             ui.label("Label");
-            ui.text_edit_singleline(&mut form.label);
+            ui.add(md3::text_field(&mut form.label));
             ui.end_row();
 
             if form.kind != SourceKindChoice::MockDemo {
                 ui.label("Host / IP");
-                ui.text_edit_singleline(&mut form.host);
+                ui.add(md3::text_field(&mut form.host));
                 ui.end_row();
 
                 ui.label("Port");
