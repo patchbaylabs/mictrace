@@ -69,6 +69,18 @@ pub const STROKE_CARD: Color32 = Color32::from_rgb(52, 57, 65);
 /// Separators inside chrome.
 pub const STROKE_SUBTLE: Color32 = Color32::from_rgb(42, 46, 53);
 
+/// A plain toolbar control at rest/hover/pressed — the same three fills
+/// `apply()` writes into `visuals.widgets.{inactive,hovered,active}` below,
+/// exposed as named constants so a caller that must go through
+/// `md3::variant_button` even in its "plain" state (any toggle that also has
+/// a coloured state, so it can't switch between `ui.button()` and
+/// `variant_button` — see `app.rs`'s `solo_button`/`settings_button`, X.53)
+/// can reproduce the stock look exactly instead of hand-copying the RGB
+/// triples a second time.
+pub const BUTTON_INACTIVE: Color32 = Color32::from_rgb(38, 42, 48);
+pub const BUTTON_HOVERED: Color32 = Color32::from_rgb(52, 57, 65);
+pub const BUTTON_ACTIVE: Color32 = Color32::from_rgb(64, 70, 80);
+
 /// Values you have to be able to read: actor name, dB readout.
 pub const TEXT: Color32 = Color32::from_rgb(233, 236, 240);
 /// Supporting text: channel name, toolbar labels.
@@ -941,26 +953,26 @@ pub fn apply(ctx: &egui::Context) {
     w.noninteractive.fg_stroke = Stroke::new(1.0, TEXT_DIM);
     w.noninteractive.corner_radius = CornerRadius::same(RADIUS_CONTROL);
 
-    w.inactive.bg_fill = Color32::from_rgb(38, 42, 48);
-    w.inactive.weak_bg_fill = Color32::from_rgb(38, 42, 48);
+    w.inactive.bg_fill = BUTTON_INACTIVE;
+    w.inactive.weak_bg_fill = BUTTON_INACTIVE;
     w.inactive.bg_stroke = Stroke::NONE;
     w.inactive.fg_stroke = Stroke::new(1.0, TEXT_DIM);
     w.inactive.corner_radius = CornerRadius::same(RADIUS_CONTROL);
 
-    w.hovered.bg_fill = Color32::from_rgb(52, 57, 65);
-    w.hovered.weak_bg_fill = Color32::from_rgb(52, 57, 65);
+    w.hovered.bg_fill = BUTTON_HOVERED;
+    w.hovered.weak_bg_fill = BUTTON_HOVERED;
     w.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(72, 78, 88));
     w.hovered.fg_stroke = Stroke::new(1.0, TEXT);
     w.hovered.corner_radius = CornerRadius::same(RADIUS_CONTROL);
 
-    w.active.bg_fill = Color32::from_rgb(64, 70, 80);
-    w.active.weak_bg_fill = Color32::from_rgb(64, 70, 80);
+    w.active.bg_fill = BUTTON_ACTIVE;
+    w.active.weak_bg_fill = BUTTON_ACTIVE;
     w.active.bg_stroke = Stroke::new(1.0, Color32::from_rgb(90, 98, 110));
     w.active.fg_stroke = Stroke::new(1.0, TEXT);
     w.active.corner_radius = CornerRadius::same(RADIUS_CONTROL);
 
-    w.open.bg_fill = Color32::from_rgb(52, 57, 65);
-    w.open.weak_bg_fill = Color32::from_rgb(52, 57, 65);
+    w.open.bg_fill = BUTTON_HOVERED;
+    w.open.weak_bg_fill = BUTTON_HOVERED;
     w.open.corner_radius = CornerRadius::same(RADIUS_CONTROL);
 
     // Written into the Dark slot explicitly (not `set_visuals`, which writes

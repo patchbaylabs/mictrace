@@ -1329,6 +1329,45 @@ fn filled_toggle_colors(base: egui::Color32, label: egui::Color32) -> [egui::Col
     ]
 }
 
+/// The stock inactive/hovered/active fill triple, for a toolbar toggle's
+/// "off" state — see `plain_variant_button`'s doc comment for why this has
+/// to be reproduced through `md3::variant_button` rather than reached via a
+/// plain `ui.button()`.
+const PLAIN_BUTTON_COLORS: [egui::Color32; 3] = [
+    theme::BUTTON_INACTIVE,
+    theme::BUTTON_HOVERED,
+    theme::BUTTON_ACTIVE,
+];
+
+/// A toolbar toggle's "off" state, styled to look exactly like a stock
+/// `ui.button()` (same fills as `theme::apply`'s `visuals.widgets` block)
+/// but built through `md3::variant_button` like every other state the same
+/// button can be in.
+///
+/// This isn't cosmetic. `solo_button`/`settings_button`/`mic_check_button`/
+/// `alerts_button` used to fall back to a bare `ui.button(label)` for their
+/// "off" state and only reach for `md3::variant_button` once they had a
+/// colour to show — cheaper-looking code, since the off state doesn't need
+/// per-state fills. But `variant_button` renders its `Button` inside a
+/// `ui.scope()`, and `ui.button()` doesn't: switching between the two across
+/// a state toggle changes the *egui id* of the widget occupying that exact
+/// toolbar rect, even though nothing about its position or size moves. The
+/// central-panel comment above (`render_root`'s explicit id, X.46) and
+/// `opening_a_sidebar_does_not_renumber_widget_ids` cover the same failure
+/// mode one level up (a *sibling* count changing renumbers every widget
+/// after it); this is the single-widget version of it — one control
+/// silently changing its own id on every click, dropping whatever egui
+/// keyed on it (hover/press animation state, in-progress focus) and, in a
+/// debug build, painting the toolbar's ⚙ Settings cog with
+/// `Style::debug.warn_if_rect_changes_id`'s 2px red rect on every open *and*
+/// close (reported against this exact button). Going through
+/// `variant_button` unconditionally, for every state, keeps the widget's
+/// shape — and so its id — identical across the toggle; only the fill
+/// array changes.
+fn plain_variant_button(ui: &mut egui::Ui, label: impl Into<String>) -> egui::Response {
+    md3::variant_button(ui, label, PLAIN_BUTTON_COLORS, None, theme::TEXT)
+}
+
 /// Start/Stop audio (spec/05 §5.1's transport strip). Always shown in its
 /// "on" colour when it's shown at all — Stop is danger-red the moment
 /// audio is running, Start is OK-green the moment it isn't — so there is
@@ -1395,7 +1434,7 @@ fn solo_button(ui: &mut egui::Ui, armed: bool, solo_count: usize) -> egui::Respo
             theme::TEXT,
         )
     } else {
-        ui.button(label)
+        plain_variant_button(ui, label)
     }
 }
 
@@ -1413,7 +1452,7 @@ fn mic_check_button(ui: &mut egui::Ui, active: bool) -> egui::Response {
             theme::BG_APP,
         )
     } else {
-        ui.button("Mic check")
+        plain_variant_button(ui, "Mic check")
     }
 }
 
@@ -1440,9 +1479,7 @@ fn alerts_button(ui: &mut egui::Ui, badge: usize) -> egui::Response {
             theme::BG_APP,
         )
     } else {
-        ui.add(egui::Button::new(
-            egui::RichText::new(label).color(theme::TEXT_DIM),
-        ))
+        md3::variant_button(ui, label, PLAIN_BUTTON_COLORS, None, theme::TEXT_DIM)
     }
 }
 
@@ -1456,12 +1493,15 @@ fn alerts_button(ui: &mut egui::Ui, badge: usize) -> egui::Response {
 ///
 /// Same active/inactive shape as `mic_check_button`: lifts to a lit fill
 /// while the Settings window is open, plain at rest — through
-/// `md3::variant_button_sized`, never `Button::stroke()` (`connect_button`'s
-/// old doc comment, now only living in git history, has the footprint-
-/// jitter mechanism this still avoids). Square 28px-tall footprint
-/// (`min_size(vec2(28.0, 0.0))`), matching the density −/+ steppers this
-/// button shares its toolbar row with, rather than MD3's 48×32 floor sized
-/// for a text label.
+/// `md3::variant_button_sized` in *both* states (`plain_variant_button`'s
+/// doc comment: a bare `ui.button()` for the rest state used to change this
+/// button's egui id on every open/close, flashing the debug build's red
+/// "id changed" rect right on the cog), never `Button::stroke()`
+/// (`connect_button`'s old doc comment, now only living in git history, has
+/// the footprint-jitter mechanism this still avoids). Square 28px-tall
+/// footprint (`min_size(vec2(28.0, 0.0))`), matching the density −/+
+/// steppers this button shares its toolbar row with, rather than MD3's
+/// 48×32 floor sized for a text label.
 ///
 /// The lit fill is a neutral raised surface (`SURFACE_CONTAINER_HIGHEST`/
 /// `ON_SURFACE`), not one of the toolbar's semantic colours (`ACCENT`/`OK`/
@@ -1480,7 +1520,14 @@ fn settings_button(ui: &mut egui::Ui, open: bool) -> egui::Response {
             egui::vec2(28.0, 0.0),
         )
     } else {
-        ui.add(egui::Button::new("⚙").min_size(egui::vec2(28.0, 0.0)))
+        md3::variant_button_sized(
+            ui,
+            "⚙",
+            PLAIN_BUTTON_COLORS,
+            None,
+            theme::TEXT,
+            egui::vec2(28.0, 0.0),
+        )
     };
     // An icon-only button's AccessKit name would otherwise be the glyph
     // itself — spec/05 §5.10 wants labels added as widgets land, not
@@ -15883,6 +15930,8 @@ mod tests {
         }
         let opened = match label {
             "Alerts" => app.show_alerts_panel,
+            "Solo" => app.solo_mode_armed,
+            "⚙" => app.show_settings,
             other => panic!("unhandled toolbar button {other}"),
         };
         (opened, flagged)
@@ -16026,6 +16075,72 @@ mod tests {
                 &flagged[..flagged.len().min(3)]
             );
         }
+    }
+
+    /// Toggling Solo/Settings must not renumber either button's own id — the
+    /// single-widget version of `opening_a_sidebar_does_not_renumber_widget_ids`
+    /// (`plain_variant_button`'s doc comment). Unlike that test, the bug here
+    /// was on the *widget itself* switching between a bare `ui.button()` and
+    /// `md3::variant_button` across its own on/off toggle, so both directions
+    /// matter — open *and* close each flashed the cog independently.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn toggling_solo_or_settings_does_not_renumber_the_button_itself() {
+        let (armed, flagged) = click_toolbar_button("Solo");
+        assert!(armed, "clicking Solo did not arm it");
+        assert!(
+            flagged.is_empty(),
+            "arming Solo changed the id of {} widget(s) that stayed put, e.g. {:?}",
+            flagged.len(),
+            &flagged[..flagged.len().min(3)]
+        );
+
+        let (opened, flagged) = click_toolbar_button("⚙");
+        assert!(opened, "clicking the cog did not open Settings");
+        assert!(
+            flagged.is_empty(),
+            "opening Settings changed the id of {} widget(s) that stayed put, e.g. {:?}",
+            flagged.len(),
+            &flagged[..flagged.len().min(3)]
+        );
+
+        // Closing must be checked separately from opening: the bug was in
+        // the button switching *back* to its plain state, which
+        // `toggle_sidebar_field` can't drive since it always starts from a
+        // fresh (closed) app.
+        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        app.show_settings = true;
+        let ctx = egui::Context::default();
+        ctx.set_visuals(egui::Visuals::dark());
+        ctx.all_styles_mut(|style| style.debug.warn_if_rect_changes_id = true);
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let mut flagged = Vec::new();
+        for pass in 0..3 {
+            if pass == 1 {
+                app.show_settings = false;
+            }
+            let out = ctx.run_ui(input(), |ui| app.render_root(ui));
+            if pass >= 1 {
+                flagged.extend(out.shapes.iter().filter_map(|shape| match &shape.shape {
+                    egui::epaint::Shape::Rect(r) if r.stroke.color == egui::Color32::RED => {
+                        Some(r.rect)
+                    }
+                    _ => None,
+                }));
+            }
+        }
+        assert!(
+            flagged.is_empty(),
+            "closing Settings changed the id of {} widget(s) that stayed put, e.g. {:?}",
+            flagged.len(),
+            &flagged[..flagged.len().min(3)]
+        );
     }
 
     // --- the card's fixed square footprint -----------------------------
