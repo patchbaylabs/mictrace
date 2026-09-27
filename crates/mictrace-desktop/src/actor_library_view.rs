@@ -43,7 +43,7 @@ use mictrace_core::patch::ChannelId;
 use mictrace_core::project::ChannelEntry;
 
 use crate::card_photo::CardLabel;
-use crate::md3;
+use patchbay_ui::md3;
 use crate::theme;
 
 // --- Draft buffer ----------------------------------------------------------
@@ -465,7 +465,7 @@ pub fn show(
                 // `horizontal_top` + trailing `ui.separator()` -- md3::card
                 // reads better as "one person's record" than a hairline
                 // between otherwise-undifferentiated rows (X.39).
-                md3::card().show(ui, |ui| {
+                md3::card(ui).show(ui, |ui| {
                     ui.horizontal_top(|ui| {
                         photo_thumb(ui, &draft.actors[index]);
                         ui.vertical(|ui| {

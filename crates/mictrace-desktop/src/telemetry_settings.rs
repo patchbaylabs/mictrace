@@ -30,7 +30,7 @@ use mictrace_core::telemetry_cfg::{
 };
 use mictrace_proto::{ChannelId, TelemetrySourceEntry, TelemetrySourceKind, TelemetryUpdate};
 
-use crate::md3;
+use patchbay_ui::md3;
 
 /// One operator action from this screen — translated 1:1 into a
 /// `Command::{SetReceiverBinding,UpsertTelemetrySource,RemoveTelemetrySource}`

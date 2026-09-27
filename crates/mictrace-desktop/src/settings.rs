@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use crate::alerts_panel::AlertSoundSettings;
 use crate::card_photo::{AppearanceSettings, PhotoStyle, PHOTO_OPACITY_RANGE};
 use crate::channel_card::CardZoom;
-use crate::md3;
+use patchbay_ui::md3;
 use crate::theme;
 
 /// The Settings window's left rail: one entry per section, in the order

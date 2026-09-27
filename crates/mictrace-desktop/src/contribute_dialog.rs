@@ -36,7 +36,7 @@ use std::ops::Range;
 use mictrace_core::marked_events::{FaultClass, FeatureSample, MarkedEventId};
 use mictrace_core::mtfixture::{ConsentState, FaultRegion, Source, TelemetryEntry};
 
-use crate::md3;
+use patchbay_ui::md3;
 use crate::timeline_window::{fault_class_label, fault_class_options};
 
 /// Which live event this dialog is exporting.

@@ -12,7 +12,7 @@ use mictrace_core::notebook::{
 };
 use mictrace_core::patch::ChannelId;
 
-use crate::md3;
+use patchbay_ui::md3;
 
 /// The panel's own draft/filter state, owned by `app.rs`
 /// (`MictraceApp::notebook_panel_state`) across frames — same "plain field,

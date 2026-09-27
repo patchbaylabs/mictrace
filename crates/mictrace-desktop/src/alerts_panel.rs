@@ -35,7 +35,7 @@ use mictrace_core::marked_events::{MarkedEvent, MarkedEventId};
 use mictrace_core::project::ChannelEntry;
 use serde::{Deserialize, Serialize};
 
-use crate::md3;
+use patchbay_ui::md3;
 use crate::theme;
 
 /// Local-operator placeholder for `Acked`/`Dismissed`'s `by` field, pending
@@ -725,7 +725,7 @@ pub fn show(
         ui.separator();
         ui.label("Suggestions");
         for suggestion in suggestions {
-            md3::card().show(ui, |ui| {
+            md3::card(ui).show(ui, |ui| {
                 ui.small(suggestion.message());
                 ui.horizontal(|ui| {
                     // One of these renders per suggestion, so neither is
@@ -819,7 +819,7 @@ fn show_alert_rows(
             for row in rows {
                 // One raised card per alert -- md3::card in place of
                 // egui's default `ui.group()` frame (X.39).
-                md3::card().show(ui, |ui| {
+                md3::card(ui).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.colored_label(tint_color(row.tint), row.kind_label);
                         ui.label(&row.channel_label);
@@ -902,7 +902,7 @@ fn show_mark_rows(ui: &mut egui::Ui, mark_rows: &[MarkRowVm], actions: &mut Vec<
         .max_height(200.0)
         .show(ui, |ui| {
             for row in mark_rows {
-                md3::card().show(ui, |ui| {
+                md3::card(ui).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(&row.channel_label);
                         ui.small(&row.class_label);

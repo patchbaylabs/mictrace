@@ -38,7 +38,7 @@ use mictrace_core::mic_inventory::{
     ShowFingerprint,
 };
 
-use crate::md3;
+use patchbay_ui::md3;
 use crate::theme;
 use crate::timeline_window::fault_class_label;
 

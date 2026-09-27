@@ -19,7 +19,7 @@ use mictrace_core::groups::{Group, GroupColor, GroupId, PALETTE};
 use mictrace_core::patch::ChannelId;
 use mictrace_core::project::ChannelEntry;
 
-use crate::md3;
+use patchbay_ui::md3;
 use crate::theme;
 
 /// One group's row, everything already resolved for painting (spec/05
