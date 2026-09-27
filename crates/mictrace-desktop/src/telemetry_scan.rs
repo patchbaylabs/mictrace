@@ -32,7 +32,7 @@ use mictrace_server::telemetry_discovery::{
     ScanReport, ScanState,
 };
 
-use crate::md3;
+use patchbay_ui::md3;
 use crate::telemetry_settings::TelemetryAction;
 use crate::theme;
 

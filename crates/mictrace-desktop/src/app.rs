@@ -52,7 +52,7 @@ use crate::deny_toast::DenyToast;
 use crate::groups_panel::{self, GroupAction, GroupsPanelState};
 use crate::keymap::{command_for_key, UiCommand};
 use crate::ltc_window::{build_ltc_readout, digit_segments, LtcReadoutState, SEGMENT_ENDPOINTS};
-use crate::md3;
+use patchbay_ui::md3;
 use crate::mic_asset_view::{self, MicLinkAction};
 use crate::mic_check_view::{self, MicCheckAction};
 use crate::network_settings::{self, ListenSettings};
@@ -1333,11 +1333,15 @@ fn filled_toggle_colors(base: egui::Color32, label: egui::Color32) -> [egui::Col
 /// "off" state — see `plain_variant_button`'s doc comment for why this has
 /// to be reproduced through `md3::variant_button` rather than reached via a
 /// plain `ui.button()`.
-const PLAIN_BUTTON_COLORS: [egui::Color32; 3] = [
-    theme::BUTTON_INACTIVE,
-    theme::BUTTON_HOVERED,
-    theme::BUTTON_ACTIVE,
-];
+///
+/// Read off `ui.visuals()` rather than a fixed const: `theme::apply` writes
+/// exactly these three fills into `widgets.{inactive,hovered,active}`, and
+/// which ladder they resolve from depends on `theme::Options::extra_dark` —
+/// a compile-time literal would be wrong under extra-dark mode.
+fn plain_button_colors(ui: &egui::Ui) -> [egui::Color32; 3] {
+    let w = &ui.visuals().widgets;
+    [w.inactive.bg_fill, w.hovered.bg_fill, w.active.bg_fill]
+}
 
 /// A toolbar toggle's "off" state, styled to look exactly like a stock
 /// `ui.button()` (same fills as `theme::apply`'s `visuals.widgets` block)
@@ -1365,7 +1369,7 @@ const PLAIN_BUTTON_COLORS: [egui::Color32; 3] = [
 /// shape — and so its id — identical across the toggle; only the fill
 /// array changes.
 fn plain_variant_button(ui: &mut egui::Ui, label: impl Into<String>) -> egui::Response {
-    md3::variant_button(ui, label, PLAIN_BUTTON_COLORS, None, theme::TEXT)
+    md3::variant_button(ui, label, plain_button_colors(ui), None, theme::TEXT)
 }
 
 /// Start/Stop audio (spec/05 §5.1's transport strip). Always shown in its
@@ -1423,9 +1427,9 @@ fn solo_button(ui: &mut egui::Ui, armed: bool, solo_count: usize) -> egui::Respo
             label,
             [
                 egui::Color32::TRANSPARENT,
-                theme::mix(theme::SURFACE_CONTAINER, theme::ACCENT, theme::STATE_HOVER),
+                theme::mix(patchbay_ui::theme::surface_container(ui.visuals()), theme::ACCENT, theme::STATE_HOVER),
                 theme::mix(
-                    theme::SURFACE_CONTAINER,
+                    patchbay_ui::theme::surface_container(ui.visuals()),
                     theme::ACCENT,
                     theme::STATE_PRESSED,
                 ),
@@ -1479,7 +1483,7 @@ fn alerts_button(ui: &mut egui::Ui, badge: usize) -> egui::Response {
             theme::BG_APP,
         )
     } else {
-        md3::variant_button(ui, label, PLAIN_BUTTON_COLORS, None, theme::TEXT_DIM)
+        md3::variant_button(ui, label, plain_button_colors(ui), None, theme::TEXT_DIM)
     }
 }
 
@@ -1503,7 +1507,7 @@ fn alerts_button(ui: &mut egui::Ui, badge: usize) -> egui::Response {
 /// steppers this button shares its toolbar row with, rather than MD3's
 /// 48×32 floor sized for a text label.
 ///
-/// The lit fill is a neutral raised surface (`SURFACE_CONTAINER_HIGHEST`/
+/// The lit fill is a neutral raised surface (`patchbay_ui::theme::surface_container_high`/
 /// `ON_SURFACE`), not one of the toolbar's semantic colours (`ACCENT`/`OK`/
 /// `DANGER`) — "Settings is open" carries no urgency of its own, and
 /// `ACCENT` specifically is reserved for "this channel is in my ears"
@@ -1514,7 +1518,7 @@ fn settings_button(ui: &mut egui::Ui, open: bool) -> egui::Response {
         md3::variant_button_sized(
             ui,
             "⚙",
-            filled_toggle_colors(theme::SURFACE_CONTAINER_HIGHEST, theme::ON_SURFACE),
+            filled_toggle_colors(patchbay_ui::theme::surface_container_high(ui.visuals()), theme::ON_SURFACE),
             None,
             theme::ON_SURFACE,
             egui::vec2(28.0, 0.0),
@@ -1523,7 +1527,7 @@ fn settings_button(ui: &mut egui::Ui, open: bool) -> egui::Response {
         md3::variant_button_sized(
             ui,
             "⚙",
-            PLAIN_BUTTON_COLORS,
+            plain_button_colors(ui),
             None,
             theme::TEXT,
             egui::vec2(28.0, 0.0),
@@ -4451,7 +4455,7 @@ impl MictraceApp {
         ui.label(egui::RichText::new("Where clients reach this machine.").color(theme::TEXT_FAINT));
         ui.add_space(16.0);
 
-        md3::card().show(ui, |ui| {
+        md3::card(ui).show(ui, |ui| {
             ui.set_width(ui.available_width());
             md3::section_heading(ui, "Bind interfaces");
             ui.add_space(6.0);
@@ -4472,7 +4476,7 @@ impl MictraceApp {
         });
 
         ui.add_space(16.0);
-        md3::card().show(ui, |ui| {
+        md3::card(ui).show(ui, |ui| {
             ui.set_width(ui.available_width());
             md3::section_heading(ui, "Pairing");
             ui.add_space(4.0);
@@ -4487,7 +4491,7 @@ impl MictraceApp {
     /// (`settings::show`), whose Apply resizes the grid the same way it
     /// does there.
     fn wizard_io_devices_card(&mut self, ui: &mut egui::Ui) {
-        md3::card().show(ui, |ui| {
+        md3::card(ui).show(ui, |ui| {
             ui.set_width(ui.available_width());
             // No card heading of our own — `settings::show` paints its own
             // "Devices" section heading on its first row.
@@ -4516,7 +4520,7 @@ impl MictraceApp {
         ui: &mut egui::Ui,
         wiz: &mut setup_wizard::SetupWizardState,
     ) {
-        md3::card().show(ui, |ui| {
+        md3::card(ui).show(ui, |ui| {
             ui.set_width(ui.available_width());
             md3::section_heading(ui, "Receiver telemetry");
             let configured = self
@@ -4592,7 +4596,7 @@ impl MictraceApp {
         }
 
         ui.add_space(16.0);
-        md3::card().show(ui, |ui| {
+        md3::card(ui).show(ui, |ui| {
             ui.set_width(ui.available_width());
             let device_input_count = self.audio.as_ref().map_or_else(
                 || {
@@ -4767,7 +4771,7 @@ impl MictraceApp {
         );
         ui.add_space(16.0);
 
-        md3::card().show(ui, |ui| {
+        md3::card(ui).show(ui, |ui| {
             ui.set_width(ui.available_width());
             egui::Grid::new("wizard-save-fields")
                 .num_columns(2)
@@ -4796,7 +4800,7 @@ impl MictraceApp {
         });
 
         ui.add_space(12.0);
-        md3::card().show(ui, |ui| {
+        md3::card(ui).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(
                 egui::RichText::new("WRITTEN TO FILE")
@@ -4870,7 +4874,7 @@ impl MictraceApp {
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(500));
 
-        md3::card().show(ui, |ui| {
+        md3::card(ui).show(ui, |ui| {
             ui.set_width(ui.available_width());
             md3::section_heading(ui, "Servers on this network");
             let rows = wiz
@@ -4932,7 +4936,7 @@ impl MictraceApp {
         );
         ui.add_space(16.0);
 
-        md3::card().show(ui, |ui| {
+        md3::card(ui).show(ui, |ui| {
             ui.set_width(ui.available_width());
             md3::section_heading(ui, "Device");
             ui.add_space(6.0);
@@ -5024,7 +5028,7 @@ impl MictraceApp {
             self.wizard_server_summary(wiz).rows()
         };
         let mut edit_target = None;
-        md3::card().show(ui, |ui| {
+        md3::card(ui).show(ui, |ui| {
             ui.set_width(ui.available_width());
             for row in &rows {
                 ui.horizontal(|ui| {
@@ -14867,7 +14871,7 @@ impl MictraceApp {
                         .resizable(false)
                         .frame(
                             egui::Frame::NONE
-                                .fill(theme::SURFACE_CONTAINER)
+                                .fill(patchbay_ui::theme::surface_container(ui.visuals()))
                                 .inner_margin(egui::Margin::same(8)),
                         )
                         .show(ui, |ui| {
@@ -16003,7 +16007,7 @@ mod tests {
     #[test]
     fn dragging_the_big_ltc_clock_asks_the_window_manager_to_move_it() {
         let ctx = egui::Context::default();
-        theme::apply(&ctx);
+        theme::apply(&ctx, theme::Options::default());
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(560.0, 220.0));
         let press = egui::pos2(280.0, 150.0);
         let mut commands = Vec::new();
@@ -16191,7 +16195,7 @@ mod tests {
                 app.set_card_zoom(zoom);
                 for network in [false, true] {
                     let ctx = egui::Context::default();
-                    crate::theme::apply(&ctx);
+                    crate::theme::apply(&ctx, crate::theme::Options::default());
                     let mut rect = egui::Rect::NOTHING;
                     let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
                         egui::CentralPanel::default().show(ui, |ui| {
@@ -16239,7 +16243,7 @@ mod tests {
     fn solo_button_footprint_does_not_move_on_hover() {
         fn measure(armed: bool, solo_count: usize, hover: bool) -> (f32, bool) {
             let ctx = egui::Context::default();
-            crate::theme::apply(&ctx);
+            crate::theme::apply(&ctx, crate::theme::Options::default());
             let mut rect = egui::Rect::NOTHING;
             let mut hovered = false;
             for _ in 0..3 {

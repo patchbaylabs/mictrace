@@ -2818,6 +2818,7 @@ dependencies = [
  "mictrace-proto",
  "mictrace-server",
  "muda",
+ "patchbay-ui",
  "rfd",
  "rusqlite",
  "serde",
@@ -3634,6 +3635,14 @@ dependencies = [
  "redox_syscall 0.5.18",
  "smallvec",
  "windows-link",
+]
+
+[[package]]
+name = "patchbay-ui"
+version = "0.1.0"
+source = "git+https://github.com/patchbaylabs/patchbay-ui?tag=v0.1.0#8cdf5b0dfb1c56c19fc8d1823e796ac23ce2f597"
+dependencies = [
+ "egui",
 ]
 
 [[package]]

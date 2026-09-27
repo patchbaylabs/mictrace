@@ -20,7 +20,6 @@ mod fd_capture_store;
 mod groups_panel;
 mod keymap;
 mod ltc_window;
-mod md3;
 mod mic_asset_view;
 mod mic_check_view;
 #[cfg(target_os = "macos")]
@@ -102,7 +101,7 @@ fn main() -> eframe::Result<()> {
         "mictrace",
         options,
         Box::new(move |cc| {
-            theme::apply(&cc.egui_ctx);
+            theme::apply(&cc.egui_ctx, theme::Options::default());
             let mut app = MictraceApp::new(devices, log_ring, cli_options);
             // First-run setup wizard (spec/05 §5.13, TODO X.48): deliberately
             // NOT part of `MictraceApp::new` itself — every existing unit

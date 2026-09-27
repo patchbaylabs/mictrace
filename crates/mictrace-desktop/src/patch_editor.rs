@@ -13,7 +13,7 @@ use mictrace_core::project::{ChannelEntry, LtcConfig};
 use mictrace_engine::ltc::{Fps, LtcFrame};
 
 use crate::ltc_window::{build_ltc_readout, LtcReadoutState};
-use crate::md3;
+use patchbay_ui::md3;
 use crate::theme;
 
 /// Which half of the patch editor is showing.
@@ -458,7 +458,7 @@ mod tests {
     /// the bottom edge of everything it painted.
     fn ltc_strip_bottom(window: egui::Vec2, warned: bool) -> f32 {
         let ctx = egui::Context::default();
-        crate::theme::apply(&ctx);
+        crate::theme::apply(&ctx, crate::theme::Options::default());
         let mut tab = PatchTab::Input;
         let mut patch = Patch::new();
         let mut output_patch = OutputPatch::stereo_front();
