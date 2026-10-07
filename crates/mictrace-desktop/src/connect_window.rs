@@ -25,8 +25,8 @@ use mdns_sd::{ServiceDaemon, ServiceEvent};
 use mictrace_server::net::client_session::ClientSessionState;
 use mictrace_server::net::mdns;
 
-use patchbay_ui::md3;
 use crate::theme;
+use patchbay_ui::md3;
 
 /// One operator action from this screen — applied by `app.rs` against
 /// `MictraceApp::client_session` (and, for `Connect*`, the client identity/

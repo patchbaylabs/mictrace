@@ -13,8 +13,8 @@ use mictrace_core::project::{ChannelEntry, LtcConfig};
 use mictrace_engine::ltc::{Fps, LtcFrame};
 
 use crate::ltc_window::{build_ltc_readout, LtcReadoutState};
-use patchbay_ui::md3;
 use crate::theme;
+use patchbay_ui::md3;
 
 /// Which half of the patch editor is showing.
 ///

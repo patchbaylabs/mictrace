@@ -35,8 +35,8 @@ use mictrace_core::marked_events::{MarkedEvent, MarkedEventId};
 use mictrace_core::project::ChannelEntry;
 use serde::{Deserialize, Serialize};
 
-use patchbay_ui::md3;
 use crate::theme;
+use patchbay_ui::md3;
 
 /// Local-operator placeholder for `Acked`/`Dismissed`'s `by` field, pending
 /// M4's `ClientName` — mirrors `mictrace_core::alerts`' own documented scope

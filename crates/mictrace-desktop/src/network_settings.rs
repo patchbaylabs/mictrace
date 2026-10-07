@@ -30,8 +30,8 @@ use mictrace_server::net::interfaces::InterfaceInfo;
 use mictrace_server::net::pairing::{PairedClient, PendingPairing};
 use serde::{Deserialize, Serialize};
 
-use patchbay_ui::md3;
 use crate::theme;
+use patchbay_ui::md3;
 
 /// One operator action from this screen — applied by `app.rs` against
 /// `MictraceApp::paired_clients` (and, if a session is running, the live

@@ -19,8 +19,8 @@ use mictrace_core::groups::{Group, GroupColor, GroupId, PALETTE};
 use mictrace_core::patch::ChannelId;
 use mictrace_core::project::ChannelEntry;
 
-use patchbay_ui::md3;
 use crate::theme;
+use patchbay_ui::md3;
 
 /// One group's row, everything already resolved for painting (spec/05
 /// §5.10's ViewModel split — no core lookups happen inside [`show`]).

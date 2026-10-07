@@ -30,8 +30,8 @@ use serde::{Deserialize, Serialize};
 use crate::alerts_panel::AlertSoundSettings;
 use crate::card_photo::{AppearanceSettings, PhotoStyle, PHOTO_OPACITY_RANGE};
 use crate::channel_card::CardZoom;
-use patchbay_ui::md3;
 use crate::theme;
+use patchbay_ui::md3;
 
 /// The Settings window's left rail: one entry per section, in the order
 /// they're listed. Purely which body is on screen right now — session UI
