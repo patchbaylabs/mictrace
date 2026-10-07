@@ -41,6 +41,12 @@ pub struct ChannelEntry {
     /// `crate::actor::ActorLibrary` entry is bound to this channel (spec/05
     /// §5.11), resolved for display by `ActorLibrary::profile_for`.
     pub actor_link: Option<crate::actor::ActorId>,
+    /// spec/04 §4.1's `spare`: this channel is `actor_link`'s backup pack
+    /// rather than the one on stage. A label only — never changes metering,
+    /// alerts or rendering strength. Meaningful only while `actor_link` is
+    /// set; every path that clears the link clears this too.
+    #[serde(default)]
+    pub spare: bool,
 }
 
 /// Which raw device input carries SMPTE LTC timecode, if any (spec/02 §2.6,
@@ -170,7 +176,8 @@ CREATE TABLE IF NOT EXISTS channels (
     mic_check_state TEXT NOT NULL,
     mic_check_by TEXT,
     mic_check_at INTEGER,
-    actor_link INTEGER
+    actor_link INTEGER,
+    spare INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS marked_events (
@@ -346,6 +353,18 @@ CREATE TABLE IF NOT EXISTS actor_notes (
 /// tables into the same connection.
 pub fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(SCHEMA_SQL)?;
+    // `channels.spare` (spec/04 rev. 2026-10-07) postdates the first
+    // schema; `CREATE TABLE IF NOT EXISTS` won't add it to a file written
+    // before, so add it in place.
+    let has_spare = conn
+        .prepare("SELECT 1 FROM pragma_table_info('channels') WHERE name = 'spare'")?
+        .exists([])?;
+    if !has_spare {
+        conn.execute(
+            "ALTER TABLE channels ADD COLUMN spare INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
     conn.pragma_update(None, "user_version", 1i64)?;
     Ok(())
 }
@@ -644,8 +663,8 @@ fn write_channels(conn: &Connection, channels: &[ChannelEntry]) -> rusqlite::Res
         let (state, by, at) = check_state_columns(&channel.mic_check);
         conn.execute(
             "INSERT INTO channels
-                (id, position, name, mic_link, mic_check_state, mic_check_by, mic_check_at, actor_link)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                (id, position, name, mic_link, mic_check_state, mic_check_by, mic_check_at, actor_link, spare)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 channel.id as i64,
                 position as i64,
@@ -655,6 +674,7 @@ fn write_channels(conn: &Connection, channels: &[ChannelEntry]) -> rusqlite::Res
                 by,
                 at,
                 channel.actor_link.map(|v| v as i64),
+                channel.spare,
             ],
         )?;
     }
@@ -663,7 +683,7 @@ fn write_channels(conn: &Connection, channels: &[ChannelEntry]) -> rusqlite::Res
 
 fn read_channels(conn: &Connection) -> rusqlite::Result<Vec<ChannelEntry>> {
     let mut stmt = conn.prepare(
-        "SELECT id, name, mic_link, mic_check_state, mic_check_by, mic_check_at, actor_link
+        "SELECT id, name, mic_link, mic_check_state, mic_check_by, mic_check_at, actor_link, spare
          FROM channels ORDER BY position",
     )?;
     let rows = stmt.query_map([], |row| {
@@ -677,6 +697,7 @@ fn read_channels(conn: &Connection) -> rusqlite::Result<Vec<ChannelEntry>> {
                 row.get(5)?,
             )?,
             actor_link: row.get::<_, Option<i64>>(6)?.map(|v| v as u32),
+            spare: row.get::<_, bool>(7)?,
         })
     })?;
     rows.collect()
@@ -1475,6 +1496,7 @@ mod tests {
             mic_link: None,
             mic_check: Default::default(),
             actor_link: None,
+            spare: false,
         });
         project.save(&path).expect("save");
         let loaded = Project::load(&path).expect("load");
@@ -1522,6 +1544,7 @@ mod tests {
             mic_link: None,
             mic_check: Default::default(),
             actor_link: None,
+            spare: false,
         });
         project.marked_events.push(MarkedEvent::create(
             1,
@@ -1572,6 +1595,7 @@ mod tests {
             mic_link: None,
             mic_check: Default::default(),
             actor_link: None,
+            spare: false,
         });
         project.notebook.add_manual(
             480_000,
@@ -1621,6 +1645,7 @@ mod tests {
             mic_link: None,
             mic_check: Default::default(),
             actor_link: Some(id),
+            spare: false,
         });
 
         project.save(&path).expect("save");
@@ -1638,6 +1663,48 @@ mod tests {
         let _ = fs::remove_file(backup_path(&path));
     }
 
+    /// One actor on a primary and a spare channel survives save/load, and
+    /// a file written before `channels.spare` existed gains the column.
+    #[test]
+    fn spare_flag_persists_and_old_files_migrate() {
+        use crate::actor::ActorProfile;
+
+        let mut project = Project::default();
+        let anna = project.actor_library.add(ActorProfile::new("Anna", "Lead"));
+        project.channels.push(ChannelEntry {
+            id: 1,
+            actor_link: Some(anna),
+            ..Default::default()
+        });
+        project.channels.push(ChannelEntry {
+            id: 2,
+            actor_link: Some(anna),
+            spare: true,
+            ..Default::default()
+        });
+        let path = temp_path("spare-roundtrip");
+        project.save(&path).expect("save");
+        assert_eq!(Project::load(&path).expect("load"), project);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(backup_path(&path));
+
+        let conn = Connection::open_in_memory().expect("open");
+        conn.execute_batch(
+            "CREATE TABLE channels (id INTEGER PRIMARY KEY, position INTEGER NOT NULL, \
+             name TEXT NOT NULL, mic_link INTEGER, mic_check_state TEXT NOT NULL, \
+             mic_check_by TEXT, mic_check_at INTEGER, actor_link INTEGER);",
+        )
+        .expect("old schema");
+        ensure_schema(&conn).expect("migrate");
+        ensure_schema(&conn).expect("idempotent");
+        let has_spare = conn
+            .prepare("SELECT 1 FROM pragma_table_info('channels') WHERE name = 'spare'")
+            .expect("prepare")
+            .exists([])
+            .expect("query");
+        assert!(has_spare);
+    }
+
     /// Removing an actor clears every link pointing at it, so a removal can
     /// never leave a channel holding a dangling id
     /// ([`Project::remove_actor`]).
@@ -1651,11 +1718,13 @@ mod tests {
         project.channels.push(ChannelEntry {
             id: 1,
             actor_link: Some(anna),
+            spare: false,
             ..Default::default()
         });
         project.channels.push(ChannelEntry {
             id: 2,
             actor_link: Some(bo),
+            spare: false,
             ..Default::default()
         });
 
@@ -1680,6 +1749,7 @@ mod tests {
             mic_link: None,
             mic_check: Default::default(),
             actor_link: None,
+            spare: false,
         });
         project.groups.push(Group {
             id: 0,
@@ -1777,6 +1847,7 @@ mod tests {
                 at: 480_000,
             },
             actor_link: None,
+            spare: false,
         });
         project.save(&path).expect("save");
         let loaded = Project::load(&path).expect("load");
@@ -1820,6 +1891,7 @@ mod tests {
             mic_link: Some(mic_id),
             mic_check: Default::default(),
             actor_link: None,
+            spare: false,
         });
 
         project.save(&path).expect("save");
@@ -1883,6 +1955,7 @@ mod tests {
             mic_link: None,
             mic_check: Default::default(),
             actor_link: None,
+            spare: false,
         });
         first.save(&path).expect("first save");
 

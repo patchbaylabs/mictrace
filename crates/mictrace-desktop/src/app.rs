@@ -42,7 +42,7 @@ use mictrace_server::net::telemetry_poller::{
 use crate::actor_library_view;
 use crate::actor_photo;
 use crate::alerts_panel::{self, AlertSoundSettings};
-use crate::card_photo::{self, AppearanceSettings, PhotoTextureCache};
+use crate::card_photo::{self, AppearanceSettings, ClientPhotoTextures, PhotoTextureCache};
 use crate::channel_card::{self, CardZoom};
 use crate::cli::CliOptions;
 use crate::connect_window;
@@ -74,6 +74,7 @@ use crate::viewmodel::{
     scrub_seek_sample, scrub_window_amplitudes, timeline_points_from_network_windowed,
     ChannelCardVm, FocusPinState,
 };
+use crate::wire_photos::WirePhotos;
 use patchbay_ui::md3;
 
 /// A Timeline window's drag-select "Export selection" Save-As dialog result
@@ -940,7 +941,10 @@ fn apply_edit_channel(
                 Some(existing) => existing.profile = profile,
                 None => entry.actor_link = Some(library.add(profile)),
             },
-            None => entry.actor_link = None,
+            None => {
+                entry.actor_link = None;
+                entry.spare = false;
+            }
         }
     }
     let resolved = library.profile_for(entry.actor_link).cloned();
@@ -2192,6 +2196,14 @@ pub struct MictraceApp {
     /// `&mut self` methods on the main-window pass, never a deferred
     /// viewport closure.
     photo_textures: PhotoTextureCache,
+    /// Server mode: headshot ids for the snapshot + the encoder behind
+    /// `Command::RequestActorPhoto` (spec/03 §3.2 "Actor photo transfer").
+    wire_photos: WirePhotos,
+    /// Client mode: decoded textures for server-sent headshots, keyed by
+    /// `photo_id`. Separate from `photo_textures` (path-keyed) so the two
+    /// namespaces can never collide, and deliberately *not* reset on
+    /// reconnect — ids are version keys, the bytes stay valid.
+    client_photo_textures: ClientPhotoTextures,
     diagnostics_stats: Option<DiagnosticsStats>,
     diagnostics_last_refresh: Instant,
     /// See [`OccupancyHistory`]. Sampled on its own `DIAGNOSTICS_REFRESH_
@@ -2405,6 +2417,11 @@ pub struct MictraceApp {
     /// this path instead of prompting again.
     current_show_path: Option<PathBuf>,
     show_file_error: Option<String>,
+    /// In-flight Save As panel. The panel runs on a worker thread, never
+    /// inside the egui frame: `NSSavePanel::runModal` spins a nested run
+    /// loop, and resizing it re-enters winit's handler mid-frame, which
+    /// panics across an FFI boundary and aborts the process.
+    save_as_rx: Option<std::sync::mpsc::Receiver<Option<PathBuf>>>,
     /// Autosave (spec/01 §Persistence: "autosaves the project on change
     /// (debounced 2 s)"): the core debounce tracker plus the last-saved
     /// `ShowFile` it compares against. Dirty detection is a whole-snapshot
@@ -2916,6 +2933,7 @@ fn build_channel_entries(count: u16) -> Vec<ChannelEntry> {
             mic_link: None,
             mic_check: Default::default(),
             actor_link: None,
+            spare: false,
         })
         .collect()
 }
@@ -3674,6 +3692,8 @@ impl MictraceApp {
             network_osc_input: Arc::new(Mutex::new((String::new(), String::new()))),
             appearance_settings: Arc::new(Mutex::new(appearance_settings)),
             photo_textures: PhotoTextureCache::default(),
+            wire_photos: WirePhotos::default(),
+            client_photo_textures: ClientPhotoTextures::default(),
             diagnostics_stats: None,
             diagnostics_last_refresh: Instant::now(),
             occupancy_history: OccupancyHistory::default(),
@@ -3707,6 +3727,7 @@ impl MictraceApp {
             telemetry_now: Vec::new(),
             current_show_path,
             show_file_error,
+            save_as_rx: None,
             autosave: mictrace_core::project::Autosave::new(),
             autosave_baseline: None,
             autosave_last_check: Instant::now(),
@@ -5409,6 +5430,7 @@ impl MictraceApp {
         // `telemetry_history.clear()` below already guards against for RF
         // history.
         self.photo_textures = PhotoTextureCache::default();
+        self.wire_photos.clear();
         *self
             .telemetry_sources
             .lock()
@@ -5502,6 +5524,7 @@ impl MictraceApp {
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = AppearanceSettings::default();
         self.photo_textures = PhotoTextureCache::default();
+        self.wire_photos.clear();
         *self
             .telemetry_sources
             .lock()
@@ -5555,15 +5578,39 @@ impl MictraceApp {
     /// its `.bak`, and `actors/` (`show_file::bundle_show_path`'s own doc
     /// comment on why a show is a bundle rather than a loose file).
     fn save_show_as(&mut self) {
-        let Some(picked) = rfd::FileDialog::new()
-            .set_title("Save Show")
-            // No extension in the suggested name: what the operator types
-            // here becomes the folder's name, and "show.mictrace" would
-            // invite a folder called that.
-            .set_file_name("show")
-            .add_filter("mictrace show", &["mictrace"])
-            .save_file()
-        else {
+        if self.save_as_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.save_as_rx = Some(rx);
+        std::thread::spawn(move || {
+            let picked = rfd::FileDialog::new()
+                .set_title("Save Show")
+                // No extension in the suggested name: what the operator types
+                // here becomes the folder's name, and "show.mictrace" would
+                // invite a folder called that.
+                .set_file_name("show")
+                .add_filter("mictrace show", &["mictrace"])
+                .save_file();
+            let _ = tx.send(picked);
+        });
+    }
+
+    /// Per-frame: finishes a Save As once its panel has returned.
+    fn poll_save_as(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.save_as_rx else {
+            return;
+        };
+        let picked = match rx.try_recv() {
+            Ok(p) => p,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                return;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
+        };
+        self.save_as_rx = None;
+        let Some(picked) = picked else {
             return;
         };
         let Some(path) = show_file::bundle_show_path(&picked) else {
@@ -6992,6 +7039,9 @@ impl MictraceApp {
             Command::RequestReplay { channel, range } => {
                 self.dispatch_request_replay(origin, channel, range)
             }
+            Command::RequestActorPhoto { photo_id } => {
+                self.dispatch_request_actor_photo(origin, photo_id)
+            }
             Command::SetReceiverBinding { channel, binding } => {
                 self.dispatch_set_receiver_binding(origin, channel, binding)
             }
@@ -7188,11 +7238,11 @@ impl MictraceApp {
         };
         match updated {
             Some(snapshot) => {
+                let delta = self
+                    .wire_photos
+                    .channel_updated(self.project_dir().as_deref(), snapshot);
                 let network = self.audio.as_ref().and_then(|s| s.network.as_ref());
-                broadcast_delta_via_network(
-                    network,
-                    mictrace_proto::DeltaPayload::ChannelUpdated(snapshot),
-                );
+                broadcast_delta_via_network(network, delta);
             }
             None => tracing::debug!(
                 ?origin,
@@ -7267,6 +7317,9 @@ impl MictraceApp {
         };
         match delta {
             Some(delta) => {
+                let delta = self
+                    .wire_photos
+                    .decorate_delta(self.project_dir().as_deref(), delta);
                 let network = self.audio.as_ref().and_then(|s| s.network.as_ref());
                 broadcast_delta_via_network(network, delta);
             }
@@ -7746,6 +7799,7 @@ impl MictraceApp {
     /// M5.11). Requires a running session for the same reason
     /// `dispatch_save_snapshot` does.
     fn dispatch_recall_snapshot(&mut self, origin: CommandOrigin, snapshot_id: SnapshotId) {
+        let project_dir = self.project_dir();
         let snapshot = {
             let snapshots_guard = self.snapshots.lock().unwrap_or_else(|p| p.into_inner());
             snapshots_guard
@@ -7797,14 +7851,14 @@ impl MictraceApp {
             // alone must reach every mirror, since `state_hash` covers both.
             if change.name_changed || change.mic_check_reset {
                 if let Some(entry) = channels_guard.iter().find(|c| c.id == change.channel) {
+                    let channel_snapshot = mictrace_core::wire::channel_snapshot(
+                        entry,
+                        library_guard.profile_for(entry.actor_link),
+                    );
                     broadcast_delta_via_network(
                         session.network.as_ref(),
-                        mictrace_proto::DeltaPayload::ChannelUpdated(
-                            mictrace_core::wire::channel_snapshot(
-                                entry,
-                                library_guard.profile_for(entry.actor_link),
-                            ),
-                        ),
+                        self.wire_photos
+                            .channel_updated(project_dir.as_deref(), channel_snapshot),
                     );
                 }
             }
@@ -7898,6 +7952,40 @@ impl MictraceApp {
     /// straight from its own local `ReplayReader`
     /// (`export_channel_to`/`export_channel_range_to`), never by sending
     /// itself a `Command::RequestReplay` round trip.
+    /// The directory the current show lives in — where actor headshots are
+    /// stored (spec/04 §4.6). `None` until the show has been saved once.
+    fn project_dir(&self) -> Option<PathBuf> {
+        self.current_show_path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf)
+    }
+
+    /// `Command::RequestActorPhoto` (spec/03 §3.2 "Actor photo transfer"):
+    /// queues the encode; [`Self::send_ready_actor_photos`] ships the result
+    /// once the worker finishes.
+    fn dispatch_request_actor_photo(&mut self, origin: CommandOrigin, photo_id: u64) {
+        let CommandOrigin::Client(id) = origin else {
+            return;
+        };
+        self.wire_photos.request(id, photo_id);
+    }
+
+    /// Sends every headshot the encoder finished since last frame to the
+    /// client that asked for it.
+    fn send_ready_actor_photos(&mut self) {
+        let ready = self.wire_photos.take_ready();
+        if ready.is_empty() {
+            return;
+        }
+        let Some(network) = self.audio.as_ref().and_then(|s| s.network.as_ref()) else {
+            return;
+        };
+        for (client, photo_id, bytes) in ready {
+            network.send_actor_photo(client, photo_id, bytes);
+        }
+    }
+
     fn dispatch_request_replay(
         &mut self,
         origin: CommandOrigin,
@@ -8227,6 +8315,7 @@ impl MictraceApp {
     /// there's no reason to gate republishing the snapshot itself on a
     /// timer the way the (heavier, SHA-256-hashing) hash broadcast is.
     fn publish_network_state(&mut self) {
+        let project_dir = self.project_dir();
         let Some(session) = &mut self.audio else {
             return;
         };
@@ -8259,7 +8348,7 @@ impl MictraceApp {
         // channel's `actor_link` into the profile the snapshot carries
         // (`wire::channel_snapshot`'s own doc comment, TODO X.31).
         let actor_library_guard = self.actor_library.lock().unwrap_or_else(|p| p.into_inner());
-        let snapshot = mictrace_core::wire::build_state_snapshot(
+        let mut snapshot = mictrace_core::wire::build_state_snapshot(
             &channels_guard,
             &patch_guard,
             session.alert_engine.open_events(),
@@ -8277,6 +8366,8 @@ impl MictraceApp {
         drop(groups_guard);
         drop(notebook_guard);
         drop(actor_library_guard);
+        self.wire_photos
+            .decorate_state(project_dir.as_deref(), &mut snapshot);
         network.latest_snapshot().publish(snapshot.clone());
 
         let now = Instant::now();
@@ -8925,32 +9016,26 @@ impl MictraceApp {
             }
         }
 
+        let project_dir = self.project_dir();
         let changed = {
             let mut channels = self.channels.lock().unwrap_or_else(|p| p.into_inner());
             let mut library = self.actor_library.lock().unwrap_or_else(|p| p.into_inner());
-            let before = channels.clone();
+            let channels_before = channels.clone();
+            let library_before = library.clone();
             actor_library_view::apply_draft(&draft, &photos, &mut library, &mut channels);
-            // Which channels' rendered identity actually moved — either the
-            // link changed, or the actor they still point at was edited.
-            // Only those need a `ChannelUpdated` broadcast.
-            channels
-                .iter()
-                .zip(before.iter())
-                .filter(|(now, was)| {
-                    now.actor_link != was.actor_link
-                        || library.profile_for(now.actor_link)
-                            != library.profile_for(was.actor_link)
-                })
-                .map(|(now, _)| {
-                    mictrace_core::wire::channel_snapshot(now, library.profile_for(now.actor_link))
-                })
-                .collect::<Vec<_>>()
+            // Only channels whose rendered identity moved need a
+            // `ChannelUpdated` (see `changed_channel_snapshots`).
+            actor_library_view::changed_channel_snapshots(
+                (&channels_before, &library_before),
+                (&channels, &library),
+            )
         };
         for snapshot in changed {
             let network = self.audio.as_ref().and_then(|s| s.network.as_ref());
             broadcast_delta_via_network(
                 network,
-                mictrace_proto::DeltaPayload::ChannelUpdated(snapshot),
+                self.wire_photos
+                    .channel_updated(project_dir.as_deref(), snapshot),
             );
         }
 
@@ -11086,26 +11171,55 @@ impl MictraceApp {
     /// `save_actor_edit` (spec/04 §4.6: photos live beside the project
     /// file).
     fn paint_card_photo(&mut self, ui: &egui::Ui, rect: egui::Rect, card: &ChannelCardVm) {
-        let photo_path = card.photo_relative.as_deref().and_then(|relative| {
-            self.current_show_path
-                .as_ref()
-                .and_then(|p| p.parent())
-                .map(|dir| dir.join(relative))
-        });
+        let texture = self.card_photo_texture(ui.ctx(), card);
         let settings = *self
             .appearance_settings
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         card_photo::paint(
-            &mut self.photo_textures,
-            ui.ctx(),
             ui.painter(),
             rect,
             &settings,
             card.actor_name.as_deref(),
             &card.name,
-            photo_path.as_deref(),
+            texture.as_ref(),
         );
+    }
+
+    /// The headshot texture for `card`, if one is available right now.
+    ///
+    /// Server mode reads the file named by `photo_relative` from the show's
+    /// directory. Client mode looks `photo_id` up in the session's
+    /// `ActorPhotos`; the first frame an id is seen and not yet downloaded
+    /// it queues one `Command::RequestActorPhoto` (`mark_requested` makes
+    /// that once per id per connection) and returns `None`, so the card
+    /// shows its initials until the bytes land — the grid repaints every
+    /// frame while connected, so no explicit wake-up is needed.
+    fn card_photo_texture(
+        &mut self,
+        ctx: &egui::Context,
+        card: &ChannelCardVm,
+    ) -> Option<egui::TextureHandle> {
+        if let Some(relative) = card.photo_relative.as_deref() {
+            let path = self.project_dir()?.join(relative);
+            return self.photo_textures.get_or_load(ctx, &path);
+        }
+        let photo_id = card.photo_id?;
+        let photos = self.client_session.as_ref()?.actor_photos();
+        match photos.get(photo_id) {
+            Some(bytes) => self
+                .client_photo_textures
+                .get_or_load(ctx, photo_id, &bytes),
+            None => {
+                if photos.mark_requested(photo_id) {
+                    self.pending_client_commands
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .push(mictrace_proto::Command::RequestActorPhoto { photo_id });
+                }
+                None
+            }
+        }
     }
 
     fn show_card(&mut self, ui: &mut egui::Ui, card: &ChannelCardVm) {
@@ -11296,6 +11410,7 @@ impl MictraceApp {
             &crate::viewmodel::card_lead_label(card, card_label),
             &card.name,
             card.channel + 1,
+            card.spare,
             dimmed,
         );
         channel_card::paint_mic_check_pip(&painter, &layout, card.mic_check);
@@ -11367,9 +11482,10 @@ impl MictraceApp {
             egui::Sense::hover(),
         )
         .on_hover_text(format!(
-            "{}  ·  Ch {}",
+            "{}  ·  Ch {}{}",
             crate::viewmodel::card_title(card, card_label),
-            card.channel + 1
+            card.channel + 1,
+            if card.spare { "  ·  spare" } else { "" }
         ));
     }
 
@@ -13697,6 +13813,7 @@ impl MictraceApp {
         while let Some(action) = self.menu.poll() {
             self.handle_menu_action(action);
         }
+        self.poll_save_as(&ctx);
         self.sync_menu_state();
         // `mic_check_mode` remaps Space/`a`/Escape while the Mic Check
         // overlay is up (spec/05 §5.6's keyboard, TODO M5.10) — read before
@@ -13771,6 +13888,7 @@ impl MictraceApp {
         // `Command::RequestReplay`s that button's queued this session, see
         // `pending_client_replay_export`'s doc comment.
         self.apply_pending_client_replay_exports();
+        self.send_ready_actor_photos();
         // The Patch Editor's device-input <-> channel mapping edits (no
         // `Command` exists for those — `pending_patch_broadcast`'s doc
         // comment) broadcast directly.
@@ -15764,6 +15882,33 @@ impl MictraceApp {
 
 #[cfg(test)]
 mod tests {
+    /// Every server-side `ChannelUpdated` must carry the actor's current
+    /// `photo_id`, and the only way to guarantee that across this file's
+    /// emit sites is for them all to go through `WirePhotos::channel_updated`/
+    /// `decorate_delta`. Those handlers need a live `NetworkServer` to
+    /// observe, so this scans the non-test source instead: a new raw
+    /// `DeltaPayload::ChannelUpdated(..)` construction here would silently
+    /// leave clients without a headshot, and fails this test.
+    #[test]
+    fn no_raw_channel_updated_broadcasts() {
+        let source = include_str!("app.rs");
+        let production = &source[..source.find("#[cfg(test)]").expect("test module")];
+        let raw: Vec<_> = production
+            .lines()
+            .enumerate()
+            .filter(|(_, line)| {
+                let code = line.trim_start();
+                !code.starts_with("//") && code.contains("DeltaPayload::ChannelUpdated(")
+            })
+            .map(|(n, _)| n + 1)
+            .collect();
+        assert!(
+            raw.is_empty(),
+            "raw ChannelUpdated at app.rs lines {raw:?}: use WirePhotos::channel_updated / \
+             decorate_delta so the delta carries photo_id"
+        );
+    }
+
     use super::*;
 
     /// A `CreationContext` for `MictraceApp::new` to read `egui_ctx` from in
@@ -18070,6 +18215,7 @@ mod tests {
                 mic_link: None,
                 mic_check: Default::default(),
                 actor_link: None,
+                spare: false,
             },
             ChannelEntry {
                 id: 2,
@@ -18077,6 +18223,7 @@ mod tests {
                 mic_link: None,
                 mic_check: Default::default(),
                 actor_link: None,
+                spare: false,
             },
         ];
         let snapshot = apply_edit_channel(
@@ -18100,6 +18247,7 @@ mod tests {
             mic_link: None,
             mic_check: Default::default(),
             actor_link: None,
+            spare: false,
         }];
         assert!(apply_edit_channel(
             &mut channels,
@@ -18118,6 +18266,7 @@ mod tests {
             mic_link: None,
             mic_check: Default::default(),
             actor_link: None,
+            spare: false,
         }];
         assert!(apply_edit_channel(
             &mut channels,
@@ -18177,11 +18326,13 @@ mod tests {
             ChannelEntry {
                 id: 1,
                 actor_link: Some(anna),
+                spare: false,
                 ..Default::default()
             },
             ChannelEntry {
                 id: 2,
                 actor_link: Some(anna),
+                spare: false,
                 ..Default::default()
             },
         ];
@@ -18221,6 +18372,7 @@ mod tests {
         let mut channels = vec![ChannelEntry {
             id: 1,
             actor_link: Some(anna),
+            spare: false,
             ..Default::default()
         }];
 
@@ -18340,6 +18492,7 @@ mod tests {
             mic_link: None,
             mic_check: Default::default(),
             actor_link: None,
+            spare: false,
         }];
         let mut inventory = MicInventory::default();
         let id = inventory.add("H-14", "DPA 4061");
@@ -18361,6 +18514,7 @@ mod tests {
             mic_link: Some(id),
             mic_check: Default::default(),
             actor_link: None,
+            spare: false,
         }];
 
         let note = apply_mic_link_action(&mut channels, &mut inventory, 1, MicLinkAction::Unlink)
@@ -18378,6 +18532,7 @@ mod tests {
             mic_link: None,
             mic_check: Default::default(),
             actor_link: None,
+            spare: false,
         }];
         let mut inventory = MicInventory::default();
 
@@ -18411,6 +18566,7 @@ mod tests {
             mic_link: Some(old_id),
             mic_check: Default::default(),
             actor_link: None,
+            spare: false,
         }];
 
         let note = apply_mic_link_action(

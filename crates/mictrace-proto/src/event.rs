@@ -127,6 +127,7 @@ mod tests {
                 name: "Host".into(),
                 mic_check: CheckState::Unchecked,
                 actor: None,
+                spare: false,
             }],
             patch: vec![PatchEntry {
                 device_input: 0,

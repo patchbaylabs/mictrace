@@ -39,7 +39,7 @@
 //! see [`NetworkWaveforms`]'s own doc comment for why TODO M4.11's lesson
 //! rules that shape out here specifically).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -653,8 +653,83 @@ impl ReplayExports {
     }
 }
 
+/// Ceiling on one `ActorPhoto` uni stream's payload. The server downscales
+/// headshots to card size before sending (typically well under 200 KiB), so
+/// this only exists to refuse a corrupt or hostile stream without
+/// allocating up to [`MAX_UNI_PAYLOAD_BYTES`].
+pub const MAX_ACTOR_PHOTO_BYTES: u64 = 4 * 1024 * 1024;
+
+#[derive(Default)]
+struct ActorPhotosInner {
+    ready: HashMap<u64, Arc<Vec<u8>>>,
+    pending: HashSet<u64>,
+}
+
+/// Client-side store for server-sent actor headshots (spec/03 §3.2 "Actor
+/// photo transfer"), keyed by `ActorProfileEntry::photo_id`. Holds the
+/// encoded (JPEG/PNG) bytes exactly as received; decoding into a texture is
+/// the UI's job. Cheap to clone (`Arc` inside).
+///
+/// Unlike [`ReplayExports`], completed photos survive a reconnect: the id
+/// is a version key, so a reconnect to the same show finds them still valid
+/// and skips the re-download, while a different show simply never asks for
+/// the old ids. Only the *pending* set is cleared on reconnect
+/// ([`reset_pending`](Self::reset_pending)) — a request that was in flight
+/// on the dead connection will never be answered.
+#[derive(Clone, Default)]
+pub struct ActorPhotos(Arc<Mutex<ActorPhotosInner>>);
+
+impl ActorPhotos {
+    fn store(&self, photo_id: u64, bytes: Vec<u8>) {
+        let mut inner = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        inner.pending.remove(&photo_id);
+        inner.ready.insert(photo_id, Arc::new(bytes));
+    }
+
+    /// The photo's encoded bytes, if they've arrived.
+    pub fn get(&self, photo_id: u64) -> Option<Arc<Vec<u8>>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .ready
+            .get(&photo_id)
+            .cloned()
+    }
+
+    /// Records that `photo_id` is wanted. `true` means it is neither
+    /// downloaded nor already requested, so the caller should now send
+    /// `Command::RequestActorPhoto` — exactly once per id per connection.
+    pub fn mark_requested(&self, photo_id: u64) -> bool {
+        let mut inner = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if inner.ready.contains_key(&photo_id) {
+            return false;
+        }
+        inner.pending.insert(photo_id)
+    }
+
+    /// Forgets in-flight requests (see the type's doc comment). Downloaded
+    /// photos are kept.
+    pub fn reset_pending(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pending
+            .clear();
+    }
+}
+
+/// Whether an `ActorPhoto` payload may be stored: exactly the promised
+/// length (a short read means a truncated image), non-empty, and within
+/// [`MAX_ACTOR_PHOTO_BYTES`].
+fn actor_photo_payload_ok(promised_len: u64, payload: &[u8]) -> bool {
+    promised_len > 0
+        && promised_len <= MAX_ACTOR_PHOTO_BYTES
+        && payload.len() as u64 == promised_len
+}
+
 /// Builds a fresh [`AudioOut`] + [`AudioStats`] + [`NetworkMeters`] +
-/// [`NetworkTimeline`] + [`NetworkWaveforms`] + [`ReplayExports`] set for a
+/// [`NetworkTimeline`] + [`NetworkWaveforms`] + [`ReplayExports`] +
+/// [`ActorPhotos`] set for a
 /// new connection — `net::client_session::run` calls this once, right
 /// before spawning [`run`], and keeps one side of each on
 /// [`crate::net::client_session::ClientSession`] for the UI to poll.
@@ -665,6 +740,7 @@ pub fn new_handles() -> (
     NetworkTimeline,
     NetworkWaveforms,
     ReplayExports,
+    ActorPhotos,
 ) {
     (
         AudioOut::new(),
@@ -673,6 +749,7 @@ pub fn new_handles() -> (
         NetworkTimeline::default(),
         NetworkWaveforms::default(),
         ReplayExports::default(),
+        ActorPhotos::default(),
     )
 }
 
@@ -874,6 +951,7 @@ pub(crate) async fn run_uni(
     network_waveforms: NetworkWaveforms,
     network_timeline: NetworkTimeline,
     replay_exports: ReplayExports,
+    actor_photos: ActorPhotos,
 ) {
     loop {
         let recv = match connection.accept_uni().await {
@@ -886,8 +964,16 @@ pub(crate) async fn run_uni(
         let network_waveforms = network_waveforms.clone();
         let network_timeline = network_timeline.clone();
         let replay_exports = replay_exports.clone();
+        let actor_photos = actor_photos.clone();
         tokio::spawn(async move {
-            handle_uni_stream(recv, &network_waveforms, &network_timeline, &replay_exports).await;
+            handle_uni_stream(
+                recv,
+                &network_waveforms,
+                &network_timeline,
+                &replay_exports,
+                &actor_photos,
+            )
+            .await;
         });
     }
 }
@@ -910,6 +996,7 @@ async fn handle_uni_stream(
     network_waveforms: &NetworkWaveforms,
     network_timeline: &NetworkTimeline,
     replay_exports: &ReplayExports,
+    actor_photos: &ActorPhotos,
 ) {
     let mut decoder = FrameDecoder::new();
     let header = loop {
@@ -1016,6 +1103,18 @@ async fn handle_uni_stream(
                 tracing::debug!(error = %err, "malformed HistoryBackfillBody payload; dropping");
             }
         },
+        UniStreamHeader::ActorPhoto { photo_id, len } => {
+            if actor_photo_payload_ok(len, &payload) {
+                actor_photos.store(photo_id, payload);
+            } else {
+                tracing::debug!(
+                    photo_id,
+                    promised = len,
+                    got = payload.len(),
+                    "ActorPhoto payload doesn't match its header (or is oversized); dropping"
+                );
+            }
+        }
         _ => {
             tracing::debug!("unrecognized uni-stream header kind; dropping");
         }
@@ -1050,7 +1149,7 @@ mod tests {
 
     #[test]
     fn new_handles_start_empty() {
-        let (out, stats, meters, timeline, waveforms, replay_exports) = new_handles();
+        let (out, stats, meters, timeline, waveforms, replay_exports, actor_photos) = new_handles();
         let mut buf = [0.0f32; 8];
         assert_eq!(out.pop_into(&mut buf), 0);
         assert_eq!(stats.snapshot(), JitterStats::default());
@@ -1062,6 +1161,7 @@ mod tests {
         assert_eq!(waveforms.snapshot_channel(0, &mut columns), 0);
         assert!(columns.is_empty());
         assert!(replay_exports.take(0).is_none());
+        assert!(actor_photos.get(1).is_none());
     }
 
     #[test]
@@ -1837,6 +1937,36 @@ mod tests {
         let mut rows = Vec::new();
         timeline.snapshot_channel(0, &mut rows);
         assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn actor_photo_payload_must_match_its_header_and_the_size_cap() {
+        assert!(actor_photo_payload_ok(3, &[1, 2, 3]));
+        assert!(!actor_photo_payload_ok(4, &[1, 2, 3]), "truncated");
+        assert!(!actor_photo_payload_ok(2, &[1, 2, 3]), "trailing bytes");
+        assert!(!actor_photo_payload_ok(0, &[]), "empty");
+        let big = vec![0u8; MAX_ACTOR_PHOTO_BYTES as usize + 1];
+        assert!(!actor_photo_payload_ok(big.len() as u64, &big), "over cap");
+        let max = vec![0u8; MAX_ACTOR_PHOTO_BYTES as usize];
+        assert!(actor_photo_payload_ok(max.len() as u64, &max));
+    }
+
+    #[test]
+    fn actor_photos_request_once_then_serve_and_survive_a_pending_reset() {
+        let photos = ActorPhotos::default();
+        assert!(
+            photos.mark_requested(7),
+            "first ask should trigger a request"
+        );
+        assert!(!photos.mark_requested(7), "already pending");
+        photos.reset_pending();
+        assert!(photos.mark_requested(7), "reconnect re-requests lost ones");
+
+        photos.store(7, vec![1, 2, 3]);
+        assert_eq!(photos.get(7).as_deref(), Some(&vec![1, 2, 3]));
+        assert!(!photos.mark_requested(7), "downloaded: never re-request");
+        photos.reset_pending();
+        assert!(photos.get(7).is_some(), "reset_pending keeps downloads");
     }
 
     #[test]

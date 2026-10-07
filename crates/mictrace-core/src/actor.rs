@@ -163,46 +163,59 @@ impl ActorLibrary {
     }
 }
 
-/// Binds `actor` to `to` (or unbinds it entirely with `None`), enforcing
-/// spec/05 §5.11's assignment rules in one place so the Actor Library
-/// window and any future caller can't drift apart:
+/// Links `actor` to channel `to`, marking it `spare` or not — spec/04 §4.1's
+/// assignment rules in one place so the Actor Library window and any future
+/// caller can't drift apart:
 ///
 /// - a **channel** holds at most one actor — falls out of `actor_link`
-///   being a single field, but the previous occupant's link is what this
-///   function overwrites;
-/// - an **actor** holds at most one channel — assigning to a new channel
-///   *moves* it, clearing whatever channel it was on before. spec/05 §5.11's
-///   per-actor `Channel [ Ch 1 ▾ ]` picker is a single-value control, so
-///   two channels showing the same person would be state the operator has
-///   no way to see or undo from that UI. The data model itself (the link
-///   lives on the channel) would support one-actor-many-channels if a
-///   spare-pack workflow ever wants it; only this rule constrains it.
-pub fn assign_actor(channels: &mut [ChannelEntry], actor: ActorId, to: Option<ChannelId>) {
+///   being a single field, so linking over an occupied channel displaces
+///   its previous occupant (their other channels are untouched);
+/// - an **actor** may be linked from any number of channels (primary,
+///   backup, dual). Linking *adds*; it never clears the actor's other
+///   channels.
+///
+/// An unknown channel id is ignored rather than panicking (a show resized
+/// down via Settings→Audio's active-channel limit while the library still
+/// remembers the old binding).
+pub fn link_actor(channels: &mut [ChannelEntry], actor: ActorId, to: ChannelId, spare: bool) {
+    if let Some(channel) = channels.iter_mut().find(|c| c.id == to) {
+        channel.actor_link = Some(actor);
+        channel.spare = spare;
+    }
+}
+
+/// Clears every `actor_link` pointing at `actor` (and the `spare` flag that
+/// only means something alongside it) — the channel-side half of removing a
+/// library entry (see [`ActorLibrary::remove`]).
+pub fn unlink_actor(channels: &mut [ChannelEntry], actor: ActorId) {
     for channel in channels.iter_mut() {
         if channel.actor_link == Some(actor) {
             channel.actor_link = None;
-        }
-    }
-    if let Some(target) = to {
-        if let Some(channel) = channels.iter_mut().find(|c| c.id == target) {
-            channel.actor_link = Some(actor);
+            channel.spare = false;
         }
     }
 }
 
-/// Clears every `actor_link` pointing at `actor` — the channel-side half of
-/// removing a library entry (see [`ActorLibrary::remove`]).
-pub fn unlink_actor(channels: &mut [ChannelEntry], actor: ActorId) {
-    assign_actor(channels, actor, None);
+/// Replaces `actor`'s whole channel set with `to` (`(channel, spare)`
+/// pairs): the Actor Library's Save commit for one row.
+pub fn set_actor_channels(channels: &mut [ChannelEntry], actor: ActorId, to: &[(ChannelId, bool)]) {
+    unlink_actor(channels, actor);
+    for &(channel, spare) in to {
+        link_actor(channels, actor, channel, spare);
+    }
 }
 
-/// The channel `actor` is currently bound to, if any — the inverse lookup
-/// spec/05 §5.11's per-actor channel picker renders.
-pub fn channel_for_actor(channels: &[ChannelEntry], actor: ActorId) -> Option<ChannelId> {
-    channels
+/// Every channel `actor` is on as `(channel, spare)`, non-spare first and
+/// then spares, each in channel-id order (spec/04 §4.1's listing order) —
+/// the inverse lookup the Actor Library's per-actor channel list renders.
+pub fn channels_for_actor(channels: &[ChannelEntry], actor: ActorId) -> Vec<(ChannelId, bool)> {
+    let mut out: Vec<(ChannelId, bool)> = channels
         .iter()
-        .find(|c| c.actor_link == Some(actor))
-        .map(|c| c.id)
+        .filter(|c| c.actor_link == Some(actor))
+        .map(|c| (c.id, c.spare))
+        .collect();
+    out.sort_by_key(|&(id, spare)| (spare, id));
+    out
 }
 
 #[cfg(test)]
@@ -358,63 +371,104 @@ mod tests {
     }
 
     #[test]
-    fn assign_actor_binds_the_target_channel() {
+    fn link_actor_binds_the_target_channel() {
         let mut channels = vec![channel(1), channel(2)];
-        assign_actor(&mut channels, 7, Some(2));
+        link_actor(&mut channels, 7, 2, false);
         assert_eq!(channels[0].actor_link, None);
         assert_eq!(channels[1].actor_link, Some(7));
-        assert_eq!(channel_for_actor(&channels, 7), Some(2));
+        assert_eq!(channels_for_actor(&channels, 7), vec![(2, false)]);
     }
 
-    /// spec/05 §5.11's single-value channel picker: re-assigning an actor
-    /// *moves* it, so the channel it used to sit on is left unbound rather
-    /// than showing the same person twice.
+    /// spec/04 §4.1: linking *adds* — an actor can be on a primary and a
+    /// spare channel at once.
     #[test]
-    fn assign_actor_moves_rather_than_duplicating() {
+    fn an_actor_can_be_linked_from_several_channels() {
+        let mut channels = vec![channel(1), channel(2), channel(3)];
+        link_actor(&mut channels, 7, 1, false);
+        link_actor(&mut channels, 7, 3, true);
+
+        assert_eq!(channels[0].actor_link, Some(7));
+        assert_eq!(channels[1].actor_link, None);
+        assert_eq!(channels[2].actor_link, Some(7));
+        assert!(channels[2].spare);
+        assert!(!channels[0].spare);
+    }
+
+    #[test]
+    fn channels_for_actor_lists_non_spares_first_then_spares_by_id() {
+        let mut channels = vec![channel(1), channel(2), channel(3), channel(4)];
+        link_actor(&mut channels, 7, 1, true);
+        link_actor(&mut channels, 7, 2, false);
+        link_actor(&mut channels, 7, 4, false);
+        link_actor(&mut channels, 7, 3, true);
+
+        assert_eq!(
+            channels_for_actor(&channels, 7),
+            vec![(2, false), (4, false), (1, true), (3, true)]
+        );
+    }
+
+    /// A channel holds at most one actor, so binding a second one to an
+    /// occupied channel displaces the first from *that channel only*.
+    #[test]
+    fn linking_a_second_actor_to_an_occupied_channel_displaces_only_that_link() {
         let mut channels = vec![channel(1), channel(2)];
-        assign_actor(&mut channels, 7, Some(1));
-        assign_actor(&mut channels, 7, Some(2));
-
-        assert_eq!(channels[0].actor_link, None);
-        assert_eq!(channels[1].actor_link, Some(7));
-    }
-
-    /// The other half of the exclusivity rule: a channel holds at most one
-    /// actor, so binding a second one to an occupied channel displaces the
-    /// first (which is then unbound entirely, not silently moved).
-    #[test]
-    fn assigning_a_second_actor_to_an_occupied_channel_displaces_the_first() {
-        let mut channels = vec![channel(1)];
-        assign_actor(&mut channels, 7, Some(1));
-        assign_actor(&mut channels, 8, Some(1));
+        link_actor(&mut channels, 7, 1, false);
+        link_actor(&mut channels, 7, 2, true);
+        link_actor(&mut channels, 8, 1, false);
 
         assert_eq!(channels[0].actor_link, Some(8));
-        assert_eq!(channel_for_actor(&channels, 7), None);
+        assert_eq!(channels_for_actor(&channels, 7), vec![(2, true)]);
+    }
+
+    /// Displacing an occupant takes the slot over completely: the new
+    /// actor's flag wins, so a displaced spare doesn't leave its flag behind.
+    #[test]
+    fn linking_over_a_spare_channel_takes_the_new_flag() {
+        let mut channels = vec![channel(1)];
+        link_actor(&mut channels, 7, 1, true);
+        link_actor(&mut channels, 8, 1, false);
+        assert!(!channels[0].spare);
     }
 
     #[test]
-    fn assign_actor_with_none_unbinds_without_touching_other_channels() {
-        let mut channels = vec![channel(1), channel(2)];
-        assign_actor(&mut channels, 7, Some(1));
-        assign_actor(&mut channels, 8, Some(2));
+    fn unlink_actor_clears_every_link_and_spare_flag_without_touching_others() {
+        let mut channels = vec![channel(1), channel(2), channel(3)];
+        link_actor(&mut channels, 7, 1, false);
+        link_actor(&mut channels, 7, 2, true);
+        link_actor(&mut channels, 8, 3, true);
 
         unlink_actor(&mut channels, 7);
 
         assert_eq!(channels[0].actor_link, None);
-        assert_eq!(channels[1].actor_link, Some(8));
+        assert_eq!(channels[1].actor_link, None);
+        assert!(!channels[1].spare, "spare is meaningless without a link");
+        assert_eq!(channels[2].actor_link, Some(8));
+        assert!(channels[2].spare);
     }
 
-    /// Assigning to a channel id that doesn't exist (a show resized down
-    /// via Settings→Audio's active-channel limit while the library still
-    /// remembers the old binding) unbinds rather than panicking.
     #[test]
-    fn assigning_to_an_unknown_channel_leaves_the_actor_unbound() {
-        let mut channels = vec![channel(1)];
-        assign_actor(&mut channels, 7, Some(1));
-        assign_actor(&mut channels, 7, Some(99));
+    fn set_actor_channels_replaces_the_whole_set() {
+        let mut channels = vec![channel(1), channel(2), channel(3)];
+        link_actor(&mut channels, 7, 1, false);
+        link_actor(&mut channels, 7, 2, true);
 
+        set_actor_channels(&mut channels, 7, &[(2, false), (3, true)]);
+
+        assert_eq!(
+            channels_for_actor(&channels, 7),
+            vec![(2, false), (3, true)]
+        );
         assert_eq!(channels[0].actor_link, None);
-        assert_eq!(channel_for_actor(&channels, 7), None);
+    }
+
+    /// An unknown channel id (a show resized down) is ignored, not a panic.
+    #[test]
+    fn linking_an_unknown_channel_is_a_no_op() {
+        let mut channels = vec![channel(1)];
+        link_actor(&mut channels, 7, 99, false);
+        assert_eq!(channels[0].actor_link, None);
+        assert!(channels_for_actor(&channels, 7).is_empty());
     }
 
     #[test]

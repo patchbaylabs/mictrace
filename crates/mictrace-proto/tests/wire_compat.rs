@@ -249,6 +249,28 @@ const UNI_STREAM_REPLAY_AUDIO_BYTES: [u8; 10] = [0, 9, 128, 247, 2, 192, 7, 128,
 /// identical value). Frozen wire format v1 (TODO M4.15).
 const UNI_STREAM_HISTORY_BACKFILL_BYTES: [u8; 3] = [1, 172, 2];
 
+/// `UniStreamHeader::ActorPhoto { photo_id: 300, len: 20_000 }`: variant
+/// index `2`, then `photo_id = 300` (two-byte varint `172, 2`), `len =
+/// 20_000` (three-byte varint `160, 156, 1`). Frozen wire
+/// format v3.
+const UNI_STREAM_ACTOR_PHOTO_BYTES: [u8; 6] = [2, 172, 2, 160, 156, 1];
+
+#[test]
+fn golden_uni_stream_header_actor_photo_matches_frozen_bytes() {
+    let header = UniStreamHeader::ActorPhoto {
+        photo_id: 300,
+        len: 20_000,
+    };
+    assert_eq!(
+        header.encode().expect("encode"),
+        UNI_STREAM_ACTOR_PHOTO_BYTES
+    );
+    assert_eq!(
+        UniStreamHeader::decode(&UNI_STREAM_ACTOR_PHOTO_BYTES).expect("decode"),
+        header
+    );
+}
+
 #[test]
 fn golden_uni_stream_header_replay_audio_matches_frozen_bytes() {
     let header = UniStreamHeader::ReplayAudio {

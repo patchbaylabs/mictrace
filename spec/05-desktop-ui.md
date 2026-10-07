@@ -125,7 +125,9 @@ tracing every flip.
   has no library, that menu item opens a per-channel edit dialog instead and the
   server folds the result into its library). So a card reads as two joined halves:
   the **actor's name** from the library, the **channel's name** from the patch
-  editor. Channels without an actor show an initials placeholder. This is an overlay
+  editor. Channels without an actor show an initials placeholder. In client mode the
+  headshot is fetched from the server on first sight (03 §3.2 "Actor photo transfer"),
+  so a client card shows the initials placeholder only until the image arrives. This is an overlay
   on the entire card that has a global adjustable opacity
 - **Card photo style** (global appearance setting): **thumbnail** (default, as
   drawn above) or **full-bleed** — the headshot fills the whole card and every
@@ -514,7 +516,8 @@ editor: the library is project state a client holds no copy of). Reachable from 
 - A **"+ Add new actor"** button at the top of the window; each row carries a
   headshot thumbnail (initials placeholder until one is uploaded) beside **Name**,
   **Role**, **Pronouns**, a headshot **Choose photo… / Remove photo** pair, and a
-  **Channel** picker binding that actor to an input channel. A **Delete** button per
+  **Channels** list binding that actor to one or more input channels, each with a
+  **Spare** checkbox and a remove (×) button, plus an "Add channel" picker. A **Delete** button per
   row removes them from the cast.
 - **Save** and **Revert** sit at the top beside "+", with an unsaved-changes marker.
   Unlike the rest of the app, edits here are buffered rather than written through: a
@@ -525,8 +528,13 @@ editor: the library is project state a client holds no copy of). Reachable from 
   §4.6) **only on Save**, so a cancelled edit never leaves an orphan image in the show
   folder. With no show saved yet there is no directory to copy into, and the window
   says so rather than silently dropping the image.
-- Assignment follows §4.1's rules: picking a channel that another actor holds moves
-  them off it, and reassigning an actor clears the channel they came from.
+- Assignment follows §4.1's rules: an actor can hold any number of channels, a channel
+  holds one actor, so picking a channel another actor already holds takes it from them
+  (their other channels are untouched). **Spare** is the §4.1 `spare` flag; it is
+  buffered with the rest of the row and applied on Save.
+- A **spare** channel's card keeps its full-strength meter and colours (§4.1: never
+  dimmed) and shows a small **SPARE** badge beside the name; the badge is the only
+  visual difference. `spare` rides the wire on the channel snapshot so clients show it.
 - A **"Cards show: Actor name / Role"** toggle sets what every card header leads with
   (§5.2). It lives here rather than in Settings→Appearance because this is where an
   operator is already deciding which of the two they read the show by, and — unlike

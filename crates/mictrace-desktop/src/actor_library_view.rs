@@ -68,12 +68,20 @@ pub struct DraftActor {
     /// by construction — picking clears this and vice versa (see
     /// [`DraftActor::pick_photo`]/[`DraftActor::clear_photo`]).
     pub remove_photo: bool,
-    /// Which channel this actor is assigned to (spec/05 §5.11's per-actor
-    /// picker), or `None` for a cast member not on a pack tonight.
-    pub channel: Option<ChannelId>,
+    /// The channels this actor is on as `(channel, spare)` (spec/04 §4.1:
+    /// any number, each optionally a spare), empty for a cast member not on
+    /// a pack tonight. Kept in §4.1's listing order — non-spares first, then
+    /// spares, each by channel id — by every mutator below.
+    pub channels: Vec<(ChannelId, bool)>,
 }
 
 impl DraftActor {
+    /// Restores §4.1's listing order (non-spares first, then spares, each by
+    /// channel id).
+    fn sort_channels(&mut self) {
+        self.channels.sort_by_key(|&(id, spare)| (spare, id));
+    }
+
     pub fn pick_photo(&mut self, source: PathBuf) {
         self.picked_photo = Some(source);
         self.remove_photo = false;
@@ -167,12 +175,13 @@ impl ActorLibraryDraft {
     /// how the card context menu's "Edit actor…" opens the window ready to
     /// cast the channel that was right-clicked.
     pub fn add_actor(&mut self, channel: Option<ChannelId>) -> usize {
-        self.actors.push(DraftActor {
-            channel,
-            ..Default::default()
-        });
+        self.actors.push(DraftActor::default());
+        let index = self.actors.len() - 1;
+        if let Some(channel) = channel {
+            self.add_channel(index, channel, false);
+        }
         self.dirty = true;
-        self.actors.len() - 1
+        index
     }
 
     pub fn remove_actor(&mut self, index: usize) {
@@ -182,30 +191,55 @@ impl ActorLibraryDraft {
         }
     }
 
-    /// Assigns `index`'s row to `channel`, clearing that channel off any
-    /// other row first. Mirrors `mictrace_core::actor::assign_actor`'s
-    /// exclusivity rules inside the draft, so what the operator sees while
-    /// editing matches what Save will actually produce — otherwise two rows
-    /// could both show "Ch 1" until Save silently dropped one.
-    pub fn assign_channel(&mut self, index: usize, channel: Option<ChannelId>) {
+    /// Puts `channel` on row `index` (as a spare or not), taking it off every
+    /// other row first — a channel holds one actor (§4.1), and mirroring
+    /// `mictrace_core::actor::link_actor` inside the draft keeps what the
+    /// operator sees while editing equal to what Save will produce, rather
+    /// than two rows both showing "Ch 1" until Save silently dropped one.
+    /// The row's *other* channels are untouched. Re-adding a channel the row
+    /// already has just updates its spare flag.
+    pub fn add_channel(&mut self, index: usize, channel: ChannelId, spare: bool) {
         if index >= self.actors.len() {
             return;
         }
-        if let Some(target) = channel {
-            for (i, actor) in self.actors.iter_mut().enumerate() {
-                if i != index && actor.channel == Some(target) {
-                    actor.channel = None;
-                }
+        for (i, actor) in self.actors.iter_mut().enumerate() {
+            if i != index {
+                actor.channels.retain(|&(c, _)| c != channel);
             }
         }
-        self.actors[index].channel = channel;
+        let row = &mut self.actors[index];
+        row.channels.retain(|&(c, _)| c != channel);
+        row.channels.push((channel, spare));
+        row.sort_channels();
         self.dirty = true;
     }
 
-    /// The row currently assigned to `channel`, if any — how the card
-    /// context menu finds which row to scroll to for a given card.
+    /// Takes `channel` off row `index`.
+    pub fn remove_channel(&mut self, index: usize, channel: ChannelId) {
+        if let Some(row) = self.actors.get_mut(index) {
+            row.channels.retain(|&(c, _)| c != channel);
+            self.dirty = true;
+        }
+    }
+
+    /// Flips `channel`'s spare flag on row `index`.
+    pub fn set_spare(&mut self, index: usize, channel: ChannelId, spare: bool) {
+        if let Some(row) = self.actors.get_mut(index) {
+            if let Some(entry) = row.channels.iter_mut().find(|(c, _)| *c == channel) {
+                entry.1 = spare;
+                row.sort_channels();
+                self.dirty = true;
+            }
+        }
+    }
+
+    /// The row currently holding `channel` (as primary or spare), if any —
+    /// how the card context menu finds which row to scroll to for a given
+    /// card.
     pub fn index_for_channel(&self, channel: ChannelId) -> Option<usize> {
-        self.actors.iter().position(|a| a.channel == Some(channel))
+        self.actors
+            .iter()
+            .position(|a| a.channels.iter().any(|&(c, _)| c == channel))
     }
 }
 
@@ -225,7 +259,7 @@ pub fn build_draft(library: &ActorLibrary, channels: &[ChannelEntry]) -> ActorLi
                 existing_photo: entry.profile.photo.clone(),
                 picked_photo: None,
                 remove_photo: false,
-                channel: mictrace_core::actor::channel_for_actor(channels, entry.id),
+                channels: mictrace_core::actor::channels_for_actor(channels, entry.id),
             })
             .collect(),
         dirty: false,
@@ -248,8 +282,8 @@ pub fn build_draft(library: &ActorLibrary, channels: &[ChannelEntry]) -> ActorLi
 ///   every channel that linked to them unlinked (that's the window's Delete
 ///   button landing);
 /// - channel assignment is applied through
-///   `mictrace_core::actor::assign_actor`, so the one-actor-one-channel /
-///   one-channel-one-actor rules live in exactly one place.
+///   `mictrace_core::actor::set_actor_channels`, so the
+///   one-channel-one-actor rule lives in exactly one place.
 pub fn apply_draft(
     draft: &ActorLibraryDraft,
     photos: &[Option<String>],
@@ -294,7 +328,7 @@ pub fn apply_draft(
             // person in the cast").
             None => library.add(actor.to_profile(photo, Vec::new())),
         };
-        mictrace_core::actor::assign_actor(channels, id, actor.channel);
+        mictrace_core::actor::set_actor_channels(channels, id, &actor.channels);
     }
 }
 
@@ -371,12 +405,14 @@ pub fn channel_choices(channels: &[ChannelEntry]) -> Vec<ChannelChoice> {
         .collect()
 }
 
-/// The label for whatever channel a row is assigned to, or "Unassigned".
-pub fn channel_label(choices: &[ChannelChoice], channel: Option<ChannelId>) -> String {
-    channel
-        .and_then(|id| choices.iter().find(|c| c.id == id))
+/// The label for one of a row's channels; a channel the show no longer has
+/// (resized down) reads as its bare number.
+pub fn channel_label(choices: &[ChannelChoice], channel: ChannelId) -> String {
+    choices
+        .iter()
+        .find(|c| c.id == channel)
         .map(|c| c.label.clone())
-        .unwrap_or_else(|| "Unassigned".to_string())
+        .unwrap_or_else(|| format!("Ch {}", channel + 1))
 }
 
 /// Paints the window body. `photo_thumb` is called to draw one row's
@@ -515,39 +551,65 @@ pub fn show(
                                     });
                                     ui.end_row();
 
-                                    ui.label("Channel");
-                                    ui.horizontal(|ui| {
-                                        let current =
-                                            channel_label(choices, draft.actors[index].channel);
-                                        let mut assign_to = None;
-                                        md3::select(ui, "actor-channel", current).show_ui(
-                                            ui,
-                                            |ui| {
+                                    ui.label("Channels");
+                                    ui.vertical(|ui| {
+                                        // Spec/05 §5.11: any number of channels, each
+                                        // with a Spare checkbox and a remove button.
+                                        let mut remove = None;
+                                        let mut spare_change = None;
+                                        for &(channel, spare) in &draft.actors[index].channels {
+                                            ui.horizontal(|ui| {
+                                                ui.label(channel_label(choices, channel));
+                                                let mut is_spare = spare;
                                                 if ui
-                                                    .selectable_label(
-                                                        draft.actors[index].channel.is_none(),
-                                                        "Unassigned",
+                                                    .checkbox(&mut is_spare, "Spare")
+                                                    .on_hover_text(
+                                                        "Mark as this actor's backup pack — \
+                                                         a label only, the channel is still \
+                                                         monitored normally",
+                                                    )
+                                                    .changed()
+                                                {
+                                                    spare_change = Some((channel, is_spare));
+                                                }
+                                                if md3::text_button(ui, "×")
+                                                    .on_hover_text(
+                                                        "Take this channel off the actor",
                                                     )
                                                     .clicked()
                                                 {
-                                                    assign_to = Some(None);
+                                                    remove = Some(channel);
                                                 }
-                                                for choice in choices {
+                                            });
+                                        }
+                                        if let Some((channel, spare)) = spare_change {
+                                            draft.set_spare(index, channel, spare);
+                                        }
+                                        if let Some(channel) = remove {
+                                            draft.remove_channel(index, channel);
+                                        }
+                                        let mut add = None;
+                                        md3::select(ui, "actor-channel-add", "Add channel…")
+                                            .show_ui(ui, |ui| {
+                                                for choice in choices.iter().filter(|c| {
+                                                    !draft.actors[index]
+                                                        .channels
+                                                        .iter()
+                                                        .any(|&(id, _)| id == c.id)
+                                                }) {
                                                     if ui
-                                                        .selectable_label(
-                                                            draft.actors[index].channel
-                                                                == Some(choice.id),
-                                                            &choice.label,
-                                                        )
+                                                        .selectable_label(false, &choice.label)
                                                         .clicked()
                                                     {
-                                                        assign_to = Some(Some(choice.id));
+                                                        add = Some(choice.id);
                                                     }
                                                 }
-                                            },
-                                        );
-                                        if let Some(target) = assign_to {
-                                            draft.assign_channel(index, target);
+                                            });
+                                        if let Some(channel) = add {
+                                            // A second channel for an actor who already
+                                            // has one is almost always the backup pack.
+                                            let spare = !draft.actors[index].channels.is_empty();
+                                            draft.add_channel(index, channel, spare);
                                         }
                                     });
                                     ui.end_row();
@@ -574,6 +636,36 @@ pub fn show(
     }
 
     actions
+}
+
+/// The `ChannelUpdated` snapshots a library save must broadcast: one per
+/// channel whose client-visible identity moved between `before` and `now` —
+/// its link, its spare flag, or the profile it resolves to (name, role,
+/// pronouns, headshot). The caller wraps them via
+/// `WirePhotos::channel_updated`, which adds each headshot's `photo_id`.
+///
+/// Profiles are compared across the *two* libraries. Comparing both sides
+/// through the post-edit library would call every in-place edit
+/// "unchanged" (same link, same entry), so edited headshots, names and roles
+/// would never reach connected clients.
+pub fn changed_channel_snapshots(
+    before: (&[ChannelEntry], &ActorLibrary),
+    now: (&[ChannelEntry], &ActorLibrary),
+) -> Vec<mictrace_proto::ChannelSnapshot> {
+    let ((was_channels, was_library), (now_channels, now_library)) = (before, now);
+    now_channels
+        .iter()
+        .zip(was_channels.iter())
+        .filter(|(now, was)| {
+            now.actor_link != was.actor_link
+                || now.spare != was.spare
+                || now_library.profile_for(now.actor_link)
+                    != was_library.profile_for(was.actor_link)
+        })
+        .map(|(entry, _)| {
+            mictrace_core::wire::channel_snapshot(entry, now_library.profile_for(entry.actor_link))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -618,7 +710,7 @@ mod tests {
             draft.actors[0].existing_photo.as_deref(),
             Some("actors/anna.jpg")
         );
-        assert_eq!(draft.actors[0].channel, Some(1));
+        assert_eq!(draft.actors[0].channels, vec![(1, false)]);
         assert!(!draft.is_dirty(), "a freshly built draft has no edits yet");
     }
 
@@ -648,7 +740,7 @@ mod tests {
         draft.actors[index].name = "  Cole Drolet  ".into();
         draft.actors[index].role = "Stage Manager".into();
         draft.actors[index].pronouns = " he/him ".into();
-        draft.assign_channel(index, Some(0));
+        draft.add_channel(index, 0, false);
 
         apply_draft(&draft, &resolved_photos(&draft), &mut library, &mut chans);
 
@@ -698,36 +790,73 @@ mod tests {
         assert_eq!(library.actors[0].profile.notes, vec![7]);
     }
 
-    /// spec/05 §5.11's single-value channel picker: reassigning moves the
-    /// actor, leaving the channel they came off unbound.
+    /// Moving an actor is now remove + add; the other channels stay put.
     #[test]
-    fn reassigning_an_actor_moves_them_off_the_previous_channel() {
+    fn swapping_an_actors_channel_unlinks_the_old_one() {
         let (mut library, anna) = library_with_anna();
         let mut chans = channels();
         chans[0].actor_link = Some(anna);
 
         let mut draft = build_draft(&library, &chans);
-        draft.assign_channel(0, Some(2));
+        draft.remove_channel(0, 0);
+        draft.add_channel(0, 2, false);
         apply_draft(&draft, &resolved_photos(&draft), &mut library, &mut chans);
 
         assert_eq!(chans[0].actor_link, None);
         assert_eq!(chans[2].actor_link, Some(anna));
     }
 
-    /// The draft enforces the same exclusivity *while editing*, so the
-    /// window can never show two rows claiming one channel and then
-    /// silently drop one at Save.
+    /// spec/04 §4.1: one actor on a primary and a spare channel, saved and
+    /// reloaded into a draft unchanged.
     #[test]
-    fn assigning_a_channel_already_taken_clears_it_off_the_other_row() {
+    fn an_actor_with_a_spare_channel_round_trips() {
+        let (mut library, anna) = library_with_anna();
+        let mut chans = channels();
+
+        let mut draft = build_draft(&library, &chans);
+        draft.add_channel(0, 2, true);
+        draft.add_channel(0, 0, false);
+        apply_draft(&draft, &resolved_photos(&draft), &mut library, &mut chans);
+
+        assert_eq!(chans[0].actor_link, Some(anna));
+        assert!(!chans[0].spare);
+        assert_eq!(chans[2].actor_link, Some(anna));
+        assert!(chans[2].spare);
+        assert_eq!(
+            build_draft(&library, &chans).actors[0].channels,
+            vec![(0, false), (2, true)]
+        );
+    }
+
+    #[test]
+    fn set_spare_flips_the_flag_and_reorders_the_row() {
+        let mut draft = ActorLibraryDraft::default();
+        let index = draft.add_actor(None);
+        draft.add_channel(index, 1, false);
+        draft.add_channel(index, 2, true);
+
+        draft.set_spare(index, 1, true);
+        draft.set_spare(index, 2, false);
+
+        assert_eq!(draft.actors[index].channels, vec![(2, false), (1, true)]);
+    }
+
+    /// The draft enforces the one-actor-per-channel rule *while editing*, so
+    /// the window can never show two rows claiming one channel and then
+    /// silently drop one at Save — and it takes only that channel, not the
+    /// losing row's others.
+    #[test]
+    fn adding_a_channel_already_taken_clears_it_off_the_other_row() {
         let mut draft = ActorLibraryDraft::default();
         let first = draft.add_actor(None);
         let second = draft.add_actor(None);
-        draft.assign_channel(first, Some(1));
+        draft.add_channel(first, 1, false);
+        draft.add_channel(first, 2, true);
 
-        draft.assign_channel(second, Some(1));
+        draft.add_channel(second, 1, false);
 
-        assert_eq!(draft.actors[first].channel, None);
-        assert_eq!(draft.actors[second].channel, Some(1));
+        assert_eq!(draft.actors[first].channels, vec![(2, true)]);
+        assert_eq!(draft.actors[second].channels, vec![(1, false)]);
     }
 
     #[test]
@@ -768,7 +897,7 @@ mod tests {
         let mut chans = channels();
         let mut draft = build_draft(&library, &chans);
         let index = draft.add_actor(None);
-        draft.assign_channel(index, Some(1));
+        draft.add_channel(index, 1, false);
 
         apply_draft(&draft, &resolved_photos(&draft), &mut library, &mut chans);
 
@@ -884,7 +1013,7 @@ mod tests {
         assert!(draft.is_dirty());
 
         let mut assigned = build_draft(&library, &chans);
-        assigned.assign_channel(0, Some(1));
+        assigned.add_channel(0, 1, false);
         assert!(assigned.is_dirty());
 
         assert!(!build_draft(&library, &chans).is_dirty());
@@ -894,12 +1023,11 @@ mod tests {
     fn channel_choices_pair_the_index_with_the_patch_editor_name() {
         let choices = channel_choices(&channels());
         assert_eq!(choices[0].label, "Ch 1 — Lav 1");
-        assert_eq!(channel_label(&choices, Some(2)), "Ch 3 — Lav 3");
-        assert_eq!(channel_label(&choices, None), "Unassigned");
+        assert_eq!(channel_label(&choices, 2), "Ch 3 — Lav 3");
         assert_eq!(
-            channel_label(&choices, Some(99)),
-            "Unassigned",
-            "a channel that no longer exists reads as unassigned, not a crash"
+            channel_label(&choices, 99),
+            "Ch 100",
+            "a channel that no longer exists reads as its number, not a crash"
         );
     }
 
@@ -917,7 +1045,62 @@ mod tests {
     fn add_actor_can_pre_assign_the_channel_that_opened_the_window() {
         let mut draft = ActorLibraryDraft::default();
         let index = draft.add_actor(Some(3));
-        assert_eq!(draft.actors[index].channel, Some(3));
+        assert_eq!(draft.actors[index].channels, vec![(3, false)]);
         assert_eq!(draft.index_for_channel(3), Some(index));
+    }
+
+    // --- changed_channel_snapshots ------------------------------------
+
+    fn run_save(
+        mutate: impl FnOnce(&mut ActorLibrary, &mut Vec<ChannelEntry>),
+    ) -> Vec<mictrace_proto::ChannelSnapshot> {
+        let (mut library, anna) = library_with_anna();
+        let mut chans = channels();
+        chans[1].actor_link = Some(anna);
+        let (was_library, was_chans) = (library.clone(), chans.clone());
+        mutate(&mut library, &mut chans);
+        changed_channel_snapshots((&was_chans, &was_library), (&chans, &library))
+    }
+
+    #[test]
+    fn an_in_place_headshot_edit_is_broadcast_for_the_linked_channel() {
+        let changed = run_save(|library, _| {
+            let anna = library.actors[0].id;
+            library.get_mut(anna).expect("anna").profile.photo = Some("actors/anna-2.jpg".into());
+        });
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0].id, 1);
+        assert_eq!(
+            changed[0].actor.as_ref().and_then(|a| a.photo.as_deref()),
+            Some("actors/anna-2.jpg")
+        );
+    }
+
+    #[test]
+    fn name_link_and_spare_changes_are_each_broadcast() {
+        let renamed = run_save(|library, _| {
+            let anna = library.actors[0].id;
+            library.get_mut(anna).expect("anna").profile.name = "Annie".into();
+        });
+        assert_eq!(renamed.len(), 1);
+
+        let relinked = run_save(|library, chans| {
+            let anna = library.actors[0].id;
+            chans[1].actor_link = None;
+            chans[2].actor_link = Some(anna);
+        });
+        assert_eq!(
+            relinked.iter().map(|c| c.id).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+
+        let spared = run_save(|_, chans| chans[1].spare = true);
+        assert_eq!(spared.len(), 1);
+        assert!(spared[0].spare);
+    }
+
+    #[test]
+    fn an_unchanged_save_broadcasts_nothing() {
+        assert!(run_save(|_, _| {}).is_empty());
     }
 }

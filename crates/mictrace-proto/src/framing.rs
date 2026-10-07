@@ -216,6 +216,12 @@ pub fn decode_datagram(bytes: &[u8]) -> Result<(DatagramHeader, &[u8]), ProtoErr
 ///   late-joining client's cards/Timeline show full retained history
 ///   immediately instead of starting flat (retiring TODO M4.12's
 ///   "starts flat" note).
+/// - [`ActorPhoto`](Self::ActorPhoto): reply to
+///   `Command::RequestActorPhoto`. Payload is `len` bytes of an encoded
+///   image (JPEG or PNG, sniffed by the receiver — the server downscales
+///   to card size before sending, so this is never the operator's
+///   original upload). `photo_id` echoes the request so the receiver
+///   files the bytes under the id its snapshot named.
 ///
 /// `#[non_exhaustive]`: an unrecognized kind is drained and dropped
 /// client-side (forward-compat, the same philosophy `StateDelta::Unknown`
@@ -231,6 +237,10 @@ pub enum UniStreamHeader {
     },
     HistoryBackfill {
         window_secs: u32,
+    },
+    ActorPhoto {
+        photo_id: u64,
+        len: u64,
     },
 }
 

@@ -276,6 +276,7 @@ mod tests {
             name: "Host Mic".into(),
             mic_check: CheckState::Unchecked,
             actor: None,
+            spare: false,
         }
     }
 

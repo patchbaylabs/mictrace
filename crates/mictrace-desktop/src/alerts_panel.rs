@@ -1097,6 +1097,7 @@ mod tests {
                 mic_link: None,
                 mic_check: Default::default(),
                 actor_link: None,
+                spare: false,
             },
             ChannelEntry {
                 id: 2,
@@ -1104,6 +1105,7 @@ mod tests {
                 mic_link: None,
                 mic_check: Default::default(),
                 actor_link: None,
+                spare: false,
             },
         ]
     }

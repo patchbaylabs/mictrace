@@ -36,6 +36,7 @@ pub fn required_permission(command: &Command) -> Option<DeniedPermission> {
     match command {
         Command::Listen(_)
         | Command::RequestReplay { .. }
+        | Command::RequestActorPhoto { .. }
         | Command::Transport(_)
         | Command::Ping { .. }
         | Command::Hello { .. }
@@ -134,6 +135,7 @@ mod tests {
                 channel: 0,
                 range: TimeRange::new(0, 1),
             },
+            Command::RequestActorPhoto { photo_id: 1 },
             Command::Ping { t: 0 },
             Command::Hello {
                 proto_ver: 1,
