@@ -384,8 +384,24 @@ pub fn join_channel_telemetry(
 /// 3. the channel index, for a channel with no actor at all — which is
 ///    exactly what every card showed before actors could be assigned.
 pub fn card_lead_label(card: &ChannelCardVm, label: crate::card_photo::CardLabel) -> String {
-    let name = card.actor_name.as_deref().map(str::trim).unwrap_or("");
-    let role = card.actor_role.as_deref().map(str::trim).unwrap_or("");
+    lead_label(
+        card.actor_name.as_deref(),
+        card.actor_role.as_deref(),
+        card.channel,
+        label,
+    )
+}
+
+/// [`card_lead_label`]'s fallback chain over bare fields, so surfaces that
+/// don't build a [`ChannelCardVm`] (Mic Check) lead with the same text.
+pub fn lead_label(
+    actor_name: Option<&str>,
+    actor_role: Option<&str>,
+    channel: u32,
+    label: crate::card_photo::CardLabel,
+) -> String {
+    let name = actor_name.map(str::trim).unwrap_or("");
+    let role = actor_role.map(str::trim).unwrap_or("");
     let (preferred, fallback) = match label {
         crate::card_photo::CardLabel::ActorName => (name, role),
         crate::card_photo::CardLabel::ActorRole => (role, name),
@@ -396,7 +412,7 @@ pub fn card_lead_label(card: &ChannelCardVm, label: crate::card_photo::CardLabel
     if !fallback.is_empty() {
         return fallback.to_string();
     }
-    (card.channel + 1).to_string()
+    (channel + 1).to_string()
 }
 
 /// The card's full header line: [`card_lead_label`] joined to the channel's
