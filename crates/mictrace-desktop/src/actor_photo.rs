@@ -22,7 +22,14 @@ pub const ACTORS_DIR: &str = "actors";
 /// rather than silently overwriting a different actor's already-uploaded
 /// photo that happens to share a filename (a different show's "anna.jpg"
 /// off a phone camera roll, say).
+///
+/// Oversized images (longest side over [`PROJECT_PHOTO_MAX_SIDE`]) are
+/// downscaled and re-encoded rather than copied byte-for-byte, so a
+/// phone-camera original doesn't bloat the show bundle or make every later
+/// wire transfer re-decode megabytes. Images already within the limit, and
+/// anything the `image` crate can't decode, are copied untouched.
 pub fn copy_into_project_dir(project_dir: &Path, source: &Path) -> io::Result<String> {
+    let resized = downscale_oversized(source);
     let actors_dir = project_dir.join(ACTORS_DIR);
     fs::create_dir_all(&actors_dir)?;
     let file_name = source
@@ -32,8 +39,14 @@ pub fn copy_into_project_dir(project_dir: &Path, source: &Path) -> io::Result<St
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let ext = source.extension().map(|s| s.to_string_lossy().into_owned());
-    let mut dest = actors_dir.join(file_name);
+    let ext = match &resized {
+        Some((_, ext)) => Some((*ext).to_string()),
+        None => source.extension().map(|s| s.to_string_lossy().into_owned()),
+    };
+    let mut dest = match &resized {
+        Some((_, ext)) => actors_dir.join(format!("{stem}.{ext}")),
+        None => actors_dir.join(file_name),
+    };
     let mut n = 2;
     while dest.exists() {
         let candidate = match &ext {
@@ -43,7 +56,12 @@ pub fn copy_into_project_dir(project_dir: &Path, source: &Path) -> io::Result<St
         dest = actors_dir.join(candidate);
         n += 1;
     }
-    fs::copy(source, &dest)?;
+    match resized {
+        Some((bytes, _)) => fs::write(&dest, bytes)?,
+        None => {
+            fs::copy(source, &dest)?;
+        }
+    }
     // Forward slashes on every platform (`ActorProfile::photo`'s own doc
     // comment: the stored path is meant to be portable across OSes, not
     // just machines) — `Path::join`/`strip_prefix` above produce backslash
@@ -54,6 +72,49 @@ pub fn copy_into_project_dir(project_dir: &Path, source: &Path) -> io::Result<St
         .to_string_lossy()
         .replace('\\', "/");
     Ok(relative)
+}
+
+/// Longest side, in pixels, a headshot is stored at in the project. Matches
+/// the card renderer's texture cap (`card_photo::MAX_TEXTURE_SIDE`) — the
+/// stored copy never needs more than the UI will paint.
+pub const PROJECT_PHOTO_MAX_SIDE: u32 = 1024;
+
+/// Guidance shown beside every "Choose photo…" button.
+pub const PHOTO_HINT: &str = "PNG or JPEG, portrait or square, about 1000 px on the long side \
+is plenty. Larger images are scaled down automatically.";
+
+/// JPEG quality for stored opaque photos.
+const JPEG_QUALITY: u8 = 90;
+
+/// `Some((encoded bytes, extension))` when `source` decodes and exceeds
+/// [`PROJECT_PHOTO_MAX_SIDE`]: scaled to fit (aspect ratio kept), PNG if it
+/// has alpha (JPEG would flatten it), JPEG otherwise. `None` means "copy the
+/// original" — it already fits, can't be read, or can't be decoded/encoded.
+fn downscale_oversized(source: &Path) -> Option<(Vec<u8>, &'static str)> {
+    use image::codecs::jpeg::JpegEncoder;
+    use image::{DynamicImage, ImageFormat};
+
+    let image = image::open(source).ok()?;
+    if image.width().max(image.height()) <= PROJECT_PHOTO_MAX_SIDE {
+        return None;
+    }
+    let image = image.resize(
+        PROJECT_PHOTO_MAX_SIDE,
+        PROJECT_PHOTO_MAX_SIDE,
+        image::imageops::FilterType::Lanczos3,
+    );
+    let mut out = Vec::new();
+    if image.color().has_alpha() {
+        DynamicImage::ImageRgba8(image.into_rgba8())
+            .write_to(&mut io::Cursor::new(&mut out), ImageFormat::Png)
+            .ok()?;
+        Some((out, "png"))
+    } else {
+        JpegEncoder::new_with_quality(&mut out, JPEG_QUALITY)
+            .encode_image(&image.into_rgb8())
+            .ok()?;
+        Some((out, "jpg"))
+    }
 }
 
 #[cfg(test)]
@@ -129,6 +190,66 @@ mod tests {
 
         let relative = copy_into_project_dir(&project_dir, &source).expect("copy");
         assert_eq!(relative, "actors/anna-2");
+
+        let _ = fs::remove_dir_all(&project_dir);
+        let _ = fs::remove_dir_all(&source_dir);
+    }
+
+    #[test]
+    fn an_oversized_photo_is_downscaled_and_reencoded_as_jpeg() {
+        let project_dir = temp_dir("big-project");
+        let source_dir = temp_dir("big-source");
+        let source = source_dir.join("anna.png");
+        image::RgbImage::new(3000, 2000)
+            .save(&source)
+            .expect("write source");
+
+        let relative = copy_into_project_dir(&project_dir, &source).expect("copy");
+
+        assert_eq!(relative, "actors/anna.jpg");
+        let stored = image::open(project_dir.join(&relative)).expect("decode stored");
+        assert_eq!((stored.width(), stored.height()), (1024, 683));
+
+        let _ = fs::remove_dir_all(&project_dir);
+        let _ = fs::remove_dir_all(&source_dir);
+    }
+
+    #[test]
+    fn an_oversized_photo_with_alpha_stays_png() {
+        let project_dir = temp_dir("alpha-project");
+        let source_dir = temp_dir("alpha-source");
+        let source = source_dir.join("anna.png");
+        image::RgbaImage::new(2048, 2048)
+            .save(&source)
+            .expect("write source");
+
+        let relative = copy_into_project_dir(&project_dir, &source).expect("copy");
+
+        assert_eq!(relative, "actors/anna.png");
+        let stored = image::open(project_dir.join(&relative)).expect("decode stored");
+        assert_eq!((stored.width(), stored.height()), (1024, 1024));
+        assert!(stored.color().has_alpha());
+
+        let _ = fs::remove_dir_all(&project_dir);
+        let _ = fs::remove_dir_all(&source_dir);
+    }
+
+    #[test]
+    fn a_photo_within_the_limit_is_copied_byte_for_byte() {
+        let project_dir = temp_dir("small-project");
+        let source_dir = temp_dir("small-source");
+        let source = source_dir.join("anna.png");
+        image::RgbImage::new(512, 512)
+            .save(&source)
+            .expect("write source");
+
+        let relative = copy_into_project_dir(&project_dir, &source).expect("copy");
+
+        assert_eq!(relative, "actors/anna.png");
+        assert_eq!(
+            fs::read(project_dir.join(&relative)).unwrap(),
+            fs::read(&source).unwrap()
+        );
 
         let _ = fs::remove_dir_all(&project_dir);
         let _ = fs::remove_dir_all(&source_dir);

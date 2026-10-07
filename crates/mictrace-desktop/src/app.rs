@@ -9184,6 +9184,9 @@ impl MictraceApp {
                             }
                         });
                         ui.end_row();
+                        ui.label("");
+                        ui.label(egui::RichText::new(actor_photo::PHOTO_HINT).small().weak());
+                        ui.end_row();
                     });
                 ui.separator();
                 ui.horizontal(|ui| {
