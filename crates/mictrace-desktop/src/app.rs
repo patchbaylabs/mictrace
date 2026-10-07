@@ -52,7 +52,6 @@ use crate::deny_toast::DenyToast;
 use crate::groups_panel::{self, GroupAction, GroupsPanelState};
 use crate::keymap::{command_for_key, UiCommand};
 use crate::ltc_window::{build_ltc_readout, digit_segments, LtcReadoutState, SEGMENT_ENDPOINTS};
-use patchbay_ui::md3;
 use crate::mic_asset_view::{self, MicLinkAction};
 use crate::mic_check_view::{self, MicCheckAction};
 use crate::network_settings::{self, ListenSettings};
@@ -75,6 +74,7 @@ use crate::viewmodel::{
     scrub_seek_sample, scrub_window_amplitudes, timeline_points_from_network_windowed,
     ChannelCardVm, FocusPinState,
 };
+use patchbay_ui::md3;
 
 /// A Timeline window's drag-select "Export selection" Save-As dialog result
 /// (channel, absolute sample range, destination path) — named so
@@ -1427,7 +1427,11 @@ fn solo_button(ui: &mut egui::Ui, armed: bool, solo_count: usize) -> egui::Respo
             label,
             [
                 egui::Color32::TRANSPARENT,
-                theme::mix(patchbay_ui::theme::surface_container(ui.visuals()), theme::ACCENT, theme::STATE_HOVER),
+                theme::mix(
+                    patchbay_ui::theme::surface_container(ui.visuals()),
+                    theme::ACCENT,
+                    theme::STATE_HOVER,
+                ),
                 theme::mix(
                     patchbay_ui::theme::surface_container(ui.visuals()),
                     theme::ACCENT,
@@ -1518,7 +1522,10 @@ fn settings_button(ui: &mut egui::Ui, open: bool) -> egui::Response {
         md3::variant_button_sized(
             ui,
             "⚙",
-            filled_toggle_colors(patchbay_ui::theme::surface_container_high(ui.visuals()), theme::ON_SURFACE),
+            filled_toggle_colors(
+                patchbay_ui::theme::surface_container_high(ui.visuals()),
+                theme::ON_SURFACE,
+            ),
             None,
             theme::ON_SURFACE,
             egui::vec2(28.0, 0.0),

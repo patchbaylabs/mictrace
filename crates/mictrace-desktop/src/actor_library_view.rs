@@ -43,8 +43,8 @@ use mictrace_core::patch::ChannelId;
 use mictrace_core::project::ChannelEntry;
 
 use crate::card_photo::CardLabel;
-use patchbay_ui::md3;
 use crate::theme;
+use patchbay_ui::md3;
 
 // --- Draft buffer ----------------------------------------------------------
 

@@ -32,9 +32,9 @@ use mictrace_server::telemetry_discovery::{
     ScanReport, ScanState,
 };
 
-use patchbay_ui::md3;
 use crate::telemetry_settings::TelemetryAction;
 use crate::theme;
+use patchbay_ui::md3;
 
 /// How a bulk add maps discovered receiver channels onto logical channels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
