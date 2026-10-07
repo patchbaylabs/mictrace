@@ -22,13 +22,9 @@ tracing.workspace = true
 mdns-sd.workspace = true
 rusqlite.workspace = true
 
-# Native macOS menu bar (File: New/Open/Save/Save As/Quit) — macOS-only for
-# now since `muda`'s no-window-handle `init_for_nsapp()` path only exists on
-# macOS; Windows/Linux would need per-window-handle wiring this codebase
-# can't verify cross-platform here yet, so they keep the in-window egui menu
-# (see `app.rs`'s menu bar code).
-[target.'cfg(target_os = "macos")'.dependencies]
-muda = "0.19"
+# The app menu (App/File/Show/Window, `app_menu.rs`) — native via `muda` on
+# macOS/Windows, an in-window egui bar everywhere else, behind one API.
+egui-appmenu = { git = "https://github.com/patchbaylabs/egui-appmenu", tag = "v0.1.0" }
 
 [[bin]]
 name = "mictrace"
