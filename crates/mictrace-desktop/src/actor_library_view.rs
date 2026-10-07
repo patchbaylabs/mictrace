@@ -551,6 +551,14 @@ pub fn show(
                                     });
                                     ui.end_row();
 
+                                    ui.label("");
+                                    ui.label(
+                                        egui::RichText::new(crate::actor_photo::PHOTO_HINT)
+                                            .small()
+                                            .weak(),
+                                    );
+                                    ui.end_row();
+
                                     ui.label("Channels");
                                     ui.vertical(|ui| {
                                         // Spec/05 §5.11: any number of channels, each
