@@ -154,6 +154,10 @@ pub const ACTOR_THUMB_PLACEHOLDER_TEXT: Color32 = Color32::from_gray(190);
 
 /// `channel_card.rs`'s dark halo behind the mic-check pip, so the pip
 /// itself survives landing on a bright patch of headshot.
+/// The card pip for a mic that hasn't been checked yet — orange, kept apart
+/// from `OK` (checked) and `WARN` (attention) so the three read at a glance.
+pub const MIC_CHECK_PIP_UNCHECKED: Color32 = Color32::from_rgb(240, 120, 20);
+pub const MIC_CHECK_PIP_ATTENTION: Color32 = Color32::from_rgb(230, 50, 50);
 pub const MIC_CHECK_PIP_HALO: Color32 = Color32::from_black_alpha(140);
 
 /// `groups_panel.rs`'s ring around the currently-selected swatch in the
@@ -184,9 +188,9 @@ pub const ALERT_TINT_SILENCE: Color32 = Color32::from_rgb(108, 128, 150);
 /// change how this screen actually renders.
 pub const MIC_CHECK_CHECKED: Color32 = Color32::from_rgb(46, 139, 60);
 pub const MIC_CHECK_UNCHECKED: Color32 = Color32::from_gray(70);
-/// Same caveat as [`MIC_CHECK_CHECKED`]: a separate amber from `ACCENT`/
-/// `WARN`, not an alias of either.
-pub const MIC_CHECK_ATTENTION: Color32 = Color32::from_rgb(200, 130, 0);
+/// Same caveat as [`MIC_CHECK_CHECKED`]: a separate red, not an alias
+/// of `DANGER`.
+pub const MIC_CHECK_ATTENTION: Color32 = Color32::from_rgb(200, 40, 40);
 /// The "!" attention corner button's idle fill (armed fill reuses
 /// [`AMBER_ADVISORY`] below — same literal the code already used inline).
 pub const MIC_CHECK_ATTN_IDLE: Color32 = Color32::from_gray(50);

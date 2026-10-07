@@ -9185,7 +9185,12 @@ impl MictraceApp {
                         });
                         ui.end_row();
                         ui.label("");
-                        ui.label(egui::RichText::new(actor_photo::PHOTO_HINT).small().weak());
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(actor_photo::PHOTO_HINT).small().weak(),
+                            )
+                            .wrap(),
+                        );
                         ui.end_row();
                     });
                 ui.separator();
@@ -9294,6 +9299,42 @@ impl MictraceApp {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .clone()
+        }
+    }
+
+    /// Each channel's assigned actor as `(name, role)`, resolved per mode
+    /// like [`mic_check_channels`](Self::mic_check_channels): the live
+    /// library in server mode, the snapshot's inlined profiles in client
+    /// mode (the library itself never rides the wire).
+    fn mic_check_actors(&self) -> HashMap<u16, (String, String)> {
+        if self.client_mode_active() {
+            self.client_session
+                .as_ref()
+                .and_then(|s| s.mirror())
+                .map(|m| {
+                    m.snapshot
+                        .channels
+                        .iter()
+                        .filter_map(|c| {
+                            c.actor
+                                .as_ref()
+                                .map(|a| (c.id, (a.name.clone(), a.role.clone())))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            let library = self.actor_library.lock().unwrap_or_else(|p| p.into_inner());
+            self.channels
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .filter_map(|ch| {
+                    library
+                        .profile_for(ch.actor_link)
+                        .map(|a| (ch.id, (a.name.clone(), a.role.clone())))
+                })
+                .collect()
         }
     }
 
@@ -11232,7 +11273,10 @@ impl MictraceApp {
         // its cards are live the moment they exist).
         let interactive = self.audio.is_some();
         let response = self.draw_channel_card(ui, card, CardFeed::Local, interactive);
-        if !interactive {
+        let over_pip = ui
+            .data(|d| d.get_temp::<bool>(egui::Id::new(("pip-hovered", card.channel))))
+            .unwrap_or(false);
+        if !interactive && !over_pip {
             response.on_hover_text("Start audio to listen or inspect this channel");
         }
     }
@@ -11417,6 +11461,21 @@ impl MictraceApp {
             dimmed,
         );
         channel_card::paint_mic_check_pip(&painter, &layout, card.mic_check);
+        let pip_response = ui.interact(
+            layout.pip.expand(3.0),
+            ui.id().with(("card-mic-check-pip", card.channel)),
+            egui::Sense::hover(),
+        );
+        // Recorded for the caller: the card-wide tooltip yields to the pip's.
+        let pip_hovered = pip_response.hovered();
+        ui.data_mut(|d| d.insert_temp(egui::Id::new(("pip-hovered", card.channel)), pip_hovered));
+        pip_response.on_hover_text(match card.mic_check {
+            crate::viewmodel::CardMicCheck::Unchecked => "Mic check: not checked yet",
+            crate::viewmodel::CardMicCheck::Checked => "Mic check: checked",
+            crate::viewmodel::CardMicCheck::Attention => {
+                "Mic check: checked, but flagged for attention"
+            }
+        });
         channel_card::paint_meter(&painter, layout.meter, card.rms_db, card.peak_db, card.clip);
         if let Some(rect) = layout.readout {
             channel_card::paint_readout(ui, rect, zoom, card.rms_db, dimmed);
@@ -14474,7 +14533,13 @@ impl MictraceApp {
                     } else {
                         self.focused_index % channels.len()
                     };
-                    mic_check_view::build_mic_check_vm(&channels, &groups, focused)
+                    let actors = self.mic_check_actors();
+                    let label = self
+                        .appearance_settings
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .card_label;
+                    mic_check_view::build_mic_check_vm(&channels, &groups, &actors, label, focused)
                 };
                 let actions = mic_check_view::show(ui, &vm);
                 for action in actions {

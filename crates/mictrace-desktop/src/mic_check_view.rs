@@ -23,12 +23,19 @@ use mictrace_core::mic_check::{self, CheckState, Progress};
 use mictrace_core::patch::ChannelId;
 use mictrace_core::project::ChannelEntry;
 
+use std::collections::HashMap;
+
+use crate::card_photo::CardLabel;
 use crate::theme;
+use crate::viewmodel::lead_label;
 
 /// One channel's big tri-state button, everything resolved for painting.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MicCheckCardVm {
     pub channel: ChannelId,
+    /// Actor name/role (per the grid's card-label setting), or the channel
+    /// number when none is assigned — see [`lead_label`].
+    pub lead: String,
     pub name: String,
     pub state: CheckState,
     /// Keyboard focus ring (spec/05 §5.6's "arrows move focus") — the same
@@ -49,9 +56,15 @@ pub struct MicCheckVm {
 
 /// Builds the overlay's view model — pure, no I/O. `focused_index` indexes
 /// into `channels` (the grid's own focus convention).
+///
+/// `actors` maps a channel to its assigned actor's `(name, role)`; `label`
+/// picks which leads the card, exactly as on the channel grid. Channels
+/// absent from `actors` keep the bare channel-index lead.
 pub fn build_mic_check_vm(
     channels: &[ChannelEntry],
     groups: &[Group],
+    actors: &HashMap<ChannelId, (String, String)>,
+    label: CardLabel,
     focused_index: usize,
 ) -> MicCheckVm {
     let cards = channels
@@ -59,6 +72,12 @@ pub fn build_mic_check_vm(
         .enumerate()
         .map(|(i, ch)| MicCheckCardVm {
             channel: ch.id,
+            lead: lead_label(
+                actors.get(&ch.id).map(|a| a.0.as_str()),
+                actors.get(&ch.id).map(|a| a.1.as_str()),
+                u32::from(ch.id),
+                label,
+            ),
             name: ch.name.clone(),
             state: ch.mic_check.clone(),
             focused: i == focused_index,
@@ -108,7 +127,20 @@ pub fn state_visual(state: &CheckState) -> (&'static str, egui::Color32) {
 /// Big-button footprint — comfortably above spec/05's ">= 32 px" hit-target
 /// floor ("techs wear gloves, use touchscreens"), sized so a 24-channel
 /// rig's whole checklist still fits a laptop screen without scrolling.
-const CARD_SIZE: egui::Vec2 = egui::Vec2::new(150.0, 84.0);
+const CARD_SIZE: egui::Vec2 = egui::Vec2::new(210.0, 96.0);
+
+/// Longest actor/channel line a card shows before an ellipsis — keeps long
+/// actor names from stretching the card past [`CARD_SIZE`], so the grid
+/// stays uniform.
+const TITLE_MAX_CHARS: usize = 26;
+
+fn ellipsize(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let kept: String = s.chars().take(max.saturating_sub(1)).collect();
+    format!("{}…", kept.trim_end())
+}
 
 /// Renders the Mic Check overlay body into `ui`. Returns whatever actions
 /// were clicked this frame; never mutates `vm` or core state directly
@@ -179,16 +211,15 @@ fn show_card(ui: &mut egui::Ui, card: &MicCheckCardVm, actions: &mut Vec<MicChec
         _ => String::new(),
     };
     let text = format!(
-        "{} — {}\n{}\n{}",
-        card.channel + 1,
-        card.name,
+        "{}\n{}\n{}\n{}",
+        ellipsize(&card.lead, TITLE_MAX_CHARS),
+        ellipsize(&card.name, TITLE_MAX_CHARS),
         state_label,
         by_line
     );
-    let button = egui::Button::new(egui::RichText::new(text).color(theme::MIC_CHECK_ON_TILE))
-        .fill(fill)
-        .min_size(CARD_SIZE);
-    let response = ui.add(button);
+    let button =
+        egui::Button::new(egui::RichText::new(text).color(theme::MIC_CHECK_ON_TILE)).fill(fill);
+    let response = ui.add_sized(CARD_SIZE, button);
     if response.clicked() {
         actions.push(MicCheckAction::Tap(card.channel));
     }
@@ -215,7 +246,7 @@ fn show_card(ui: &mut egui::Ui, card: &MicCheckCardVm, actions: &mut Vec<MicChec
         attn_rect,
         3.0,
         if matches!(card.state, CheckState::Attention) {
-            theme::AMBER_ADVISORY
+            theme::MIC_CHECK_PIP_ATTENTION
         } else {
             theme::MIC_CHECK_ATTN_IDLE
         },
@@ -270,7 +301,7 @@ mod tests {
             color: mictrace_core::groups::GroupColor::default(),
             members: vec![1, 2],
         }];
-        let vm = build_mic_check_vm(&channels, &groups, 1);
+        let vm = build_mic_check_vm(&channels, &groups, &HashMap::new(), CardLabel::ActorName, 1);
         assert_eq!(vm.cards.len(), 3);
         assert!(!vm.cards[0].focused);
         assert!(vm.cards[1].focused);
@@ -279,8 +310,22 @@ mod tests {
     }
 
     #[test]
+    fn build_mic_check_vm_leads_with_the_assigned_actor() {
+        let channels = vec![
+            channel(0, "Lav 1", CheckState::Unchecked),
+            channel(1, "Lav 2", CheckState::Unchecked),
+        ];
+        let actors = HashMap::from([(0, ("Anna".to_string(), "Elsa".to_string()))]);
+        let vm = build_mic_check_vm(&channels, &[], &actors, CardLabel::ActorName, 0);
+        assert_eq!(vm.cards[0].lead, "Anna");
+        assert_eq!(vm.cards[1].lead, "2");
+        let vm = build_mic_check_vm(&channels, &[], &actors, CardLabel::ActorRole, 0);
+        assert_eq!(vm.cards[0].lead, "Elsa");
+    }
+
+    #[test]
     fn build_mic_check_vm_of_no_channels_is_empty_and_zero_progress() {
-        let vm = build_mic_check_vm(&[], &[], 0);
+        let vm = build_mic_check_vm(&[], &[], &HashMap::new(), CardLabel::ActorName, 0);
         assert!(vm.cards.is_empty());
         assert_eq!(vm.progress, Progress { done: 0, total: 0 });
     }

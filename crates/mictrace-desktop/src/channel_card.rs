@@ -612,14 +612,14 @@ pub fn paint_header(
     }
 }
 
-/// spec/04 §4.2's tri-state mic-check mark. Unchecked paints nothing —
-/// a chip on every card that has never been part of a check session is
-/// noise, not information.
+/// spec/04 §4.2's tri-state mic-check mark: orange unchecked, green checked,
+/// red attention. Unchecked is painted too, so a card still waiting on its
+/// check is visible at a glance.
 pub fn paint_mic_check_pip(painter: &Painter, layout: &CardLayout, state: CardMicCheck) {
     let color = match state {
-        CardMicCheck::Unchecked => return,
+        CardMicCheck::Unchecked => theme::MIC_CHECK_PIP_UNCHECKED,
         CardMicCheck::Checked => theme::OK,
-        CardMicCheck::Attention => theme::WARN,
+        CardMicCheck::Attention => theme::MIC_CHECK_PIP_ATTENTION,
     };
     let c = layout.pip.center();
     let r = layout.pip.width() / 2.0;

@@ -552,10 +552,13 @@ pub fn show(
                                     ui.end_row();
 
                                     ui.label("");
-                                    ui.label(
-                                        egui::RichText::new(crate::actor_photo::PHOTO_HINT)
-                                            .small()
-                                            .weak(),
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(crate::actor_photo::PHOTO_HINT)
+                                                .small()
+                                                .weak(),
+                                        )
+                                        .wrap(),
                                     );
                                     ui.end_row();
 
