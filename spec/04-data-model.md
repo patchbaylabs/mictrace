@@ -17,6 +17,7 @@ Project
  ├─ Channel[≤128]
  │    ├─ id, index, name ("Lav 12"), color-inherit-from-group
  │    ├─ actor_link: ActorId?      (which ActorLibrary entry is on this channel)
+ │    ├─ spare: bool               (default false; this channel is the actor's backup pack)
  │    ├─ receiver_link: ReceiverRef?  (telemetry source binding)
  │    ├─ mic_link: MicAssetId?      (physical mic on this channel; see 4.7)
  │    ├─ mic_check: Unchecked | Checked { by, at } | Attention
@@ -67,13 +68,34 @@ itself is project-only state and is not wire-synced.
 
 `ActorProfile` is `{ name, photo: Option<PathBuf /* copied into project dir */>,
 role, pronouns?, notes: Vec<NotebookEntryId> }`. The timeline window header renders
-photo + name + latest note.
+photo + name + latest note. On the wire the photo is a `photo_id` plus an on-demand
+image transfer, not the path (03 §3.2 "Actor photo transfer").
 
-Assignment rules: a channel holds at most one actor (it is one field), and an actor
-holds at most one channel — reassigning *moves* them, clearing the channel they came
-off. Removing an actor from the library clears every link pointing at it, so a
-channel can never hold a dangling id; a link that somehow doesn't resolve renders as
-"no actor" rather than failing.
+Assignment rules (rev. 2026-10-07: was "an actor holds at most one channel"): a
+channel holds at most one actor (it is one field), but **an actor may be linked from
+any number of channels** — a primary pack plus a backup, a dual-mic setup, a spare
+that gets swapped in at intermission. Assigning an actor to a channel *adds* a link;
+it never moves or clears the actor's other channels. Removing an actor from the
+library clears every link pointing at it, so a channel can never hold a dangling id;
+a link that somehow doesn't resolve renders as "no actor" rather than failing.
+
+**Spare flag.** `Channel.spare` marks a linked channel as the actor's backup rather
+than the one currently on stage. It is a label for operators, not a behaviour switch:
+a spare channel is metered, alerted, recorded and monitored exactly like any other,
+and is **not dimmed or de-emphasised** — a spare that develops a fault is precisely
+the one the operator needs to see before it is swapped in. `spare` is meaningful only
+while `actor_link` is set (clearing the link resets it to `false`), and nothing
+enforces "exactly one primary": an actor with two non-spare channels is a valid dual
+setup, and an actor with only spare channels is allowed (the primary is simply
+unpatched today). Swapping primary and spare is a flip of the two `spare` flags, not a
+re-link.
+
+Where an actor's channels are listed together (Actor Library row, §5.11), non-spare
+channels come first, then spares, each in channel-index order. Editing an actor
+reaches every channel they are on, spares included. Notebook entries targeting the
+`Actor` appear on all of that actor's channels' timelines; entries targeting a
+`Channel` stay on that channel (so a note about one pack's battery doesn't read as a
+note about the person).
 
 Projects predating the library (which embedded an `ActorProfile` per channel) migrate
 on load: each inline profile is folded into the library and replaced by a link, with

@@ -275,14 +275,32 @@ pub fn actor_profile_to_proto(actor: &crate::actor::ActorProfile) -> proto::Acto
     )
 }
 
+/// Opaque version id for the headshot at `relative` (spec/03 §3.2 "Actor
+/// photo transfer"): SHA-256 over the project-relative path, byte length and
+/// modification time, truncated to the first 8 bytes little-endian like
+/// [`state_hash`]. It identifies a *version of the file*, not its pixels —
+/// the point is a stat-only key that changes whenever the file is replaced
+/// (`actor_photo::copy_into_project_dir` never overwrites, so in practice a
+/// path is immutable) without reading or decoding anything on the
+/// per-frame snapshot path. Clients treat it as an opaque cache key.
+pub fn photo_version_id(relative: &str, len: u64, modified_unix_nanos: u128) -> u64 {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(relative.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(len.to_le_bytes());
+    hasher.update(modified_unix_nanos.to_le_bytes());
+    let digest = hasher.finalize();
+    u64::from_le_bytes(digest[..8].try_into().expect("SHA-256 digest is 32 bytes"))
+}
+
 /// The inverse of [`actor_profile_to_proto`] — infallible, same "no
 /// fallible sub-conversions" shape as `binding_entry_from_proto`. `notes`
-/// isn't part of the wire shape (spec/04 §4.6's headshot-bytes scope cut
-/// doesn't apply to it, but a client mirror has no `Notebook` of its own to
-/// resolve ids against yet either) so it always comes back empty; the
-/// `photo` path round-trips as plain metadata even though a client can't
-/// resolve it into pixels — see `proto::ChannelSnapshot::actor`'s doc
-/// comment.
+/// isn't part of the wire shape (a client mirror has no `Notebook` of its
+/// own to resolve ids against yet) so it always comes back empty; the
+/// `photo` path round-trips as plain metadata (a client can't resolve it
+/// itself — it fetches pixels by `photo_id` instead, which is deliberately
+/// dropped here: the server recomputes it from the file it holds).
 pub fn actor_profile_from_proto(entry: &proto::ActorProfileEntry) -> crate::actor::ActorProfile {
     crate::actor::ActorProfile {
         name: entry.name.clone(),
@@ -313,6 +331,7 @@ pub fn channel_snapshot(
         mic_check_state_to_proto(&entry.mic_check),
     )
     .with_actor(actor.map(actor_profile_to_proto))
+    .with_spare(actor.is_some() && entry.spare)
 }
 
 pub fn patch_entry_to_proto(entry: patch::PatchEntry) -> proto::PatchEntry {
@@ -345,6 +364,7 @@ pub fn channel_entry_from_proto(snapshot: &proto::ChannelSnapshot) -> project::C
         mic_link: None,
         mic_check: mic_check_state_from_proto(&snapshot.mic_check),
         actor_link: None,
+        spare: false,
     }
 }
 
@@ -733,7 +753,17 @@ mod tests {
             mic_link: None,
             mic_check: Default::default(),
             actor_link: None,
+            spare: false,
         }
+    }
+
+    #[test]
+    fn photo_version_id_changes_with_any_input() {
+        let base = photo_version_id("actors/anna.jpg", 1000, 5);
+        assert_eq!(base, photo_version_id("actors/anna.jpg", 1000, 5));
+        assert_ne!(base, photo_version_id("actors/bob.jpg", 1000, 5));
+        assert_ne!(base, photo_version_id("actors/anna.jpg", 1001, 5));
+        assert_ne!(base, photo_version_id("actors/anna.jpg", 1000, 6));
     }
 
     #[test]
@@ -1280,6 +1310,21 @@ mod tests {
         assert_eq!(wire.actor.as_ref().unwrap().role, "Lead");
     }
 
+    /// `spare` rides the wire only alongside an actor — a flag on an
+    /// unlinked channel is meaningless (spec/04 §4.1).
+    #[test]
+    fn channel_snapshot_carries_spare_only_with_an_actor() {
+        let mut library = crate::actor::ActorLibrary::default();
+        let id = library.add(crate::actor::ActorProfile::new("Anna", "Lead"));
+        let mut entry = sample_channel(4, "Lav 12");
+        entry.spare = true;
+
+        assert!(!channel_snapshot(&entry, None).spare);
+
+        entry.actor_link = Some(id);
+        assert!(channel_snapshot(&entry, library.profile_for(entry.actor_link)).spare);
+    }
+
     /// The inverse conversion drops `actor_link` deliberately — a client
     /// holds no library to resolve one against (`channel_entry_from_proto`'s
     /// own doc comment). The identity itself is still on the snapshot,
@@ -1707,7 +1752,9 @@ mod tests {
     /// `StateSnapshot::notebook_entries` changed every snapshot's postcard
     /// encoding (two new, always-present fields), same kind of deliberate
     /// wire-shape change M5.4's/M5.9's own recomputation notes already
-    /// cover.
+    /// cover. Recomputed once more for spec/04 rev. 2026-10-07's
+    /// `ChannelSnapshot::spare` (a third always-present field on every
+    /// channel, same deliberate wire-shape change).
     #[test]
     fn state_hash_golden_value_for_a_fixed_tiny_snapshot() {
         let patch = patch::Patch::new();
@@ -1723,6 +1770,6 @@ mod tests {
             &[],
             &crate::actor::ActorLibrary::default(),
         );
-        assert_eq!(state_hash(&snapshot), 0x8bf261210e5d8425_u64);
+        assert_eq!(state_hash(&snapshot), 0xb01b509ab9d6c7bd_u64);
     }
 }

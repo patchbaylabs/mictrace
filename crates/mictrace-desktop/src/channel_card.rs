@@ -512,6 +512,7 @@ fn single_line(
 /// index is what a tech is given over comms ("check thirty-seven"), so it
 /// has to be findable by scanning, but it is *not* what they think in, so it
 /// stays [`theme::TEXT_FAINT`] and never competes with the name.
+#[allow(clippy::too_many_arguments)]
 pub fn paint_header(
     ui: &Ui,
     layout: &CardLayout,
@@ -519,17 +520,54 @@ pub fn paint_header(
     lead: &str,
     channel_name: &str,
     channel_index: u32,
+    spare: bool,
     dimmed: bool,
 ) {
     let painter = ui.painter();
     let alpha = if dimmed { 0.45 } else { 1.0 };
+
+    // spec/04 §4.1's SPARE badge: the only visual difference on a spare
+    // card (never dimmed). Skipped when the name rect is too narrow to
+    // spare the room — the header tooltip says "spare" in that case.
+    let mut name_width = layout.name.width();
+    if spare {
+        let badge = single_line(
+            ui,
+            "SPARE",
+            theme::mono(zoom.detail_size()),
+            theme::TEXT_DIM.gamma_multiply(alpha),
+            f32::INFINITY,
+        );
+        let badge_w = badge.size().x + 8.0;
+        if layout.name.width() > badge_w * 2.5 {
+            let rect = Rect::from_min_size(
+                pos2(
+                    layout.name.right() - badge_w,
+                    layout.name.center().y - badge.size().y / 2.0 - 1.0,
+                ),
+                egui::vec2(badge_w, badge.size().y + 2.0),
+            );
+            painter.rect_stroke(
+                rect,
+                theme::RADIUS_LANE,
+                Stroke::new(1.0, theme::TEXT_FAINT.gamma_multiply(alpha)),
+                StrokeKind::Inside,
+            );
+            painter.galley(
+                pos2(rect.left() + 4.0, rect.top() + 1.0),
+                badge,
+                theme::TEXT_DIM,
+            );
+            name_width -= badge_w + 4.0;
+        }
+    }
 
     let name = single_line(
         ui,
         lead,
         theme::text(zoom.name_size()),
         theme::TEXT.gamma_multiply(alpha),
-        layout.name.width(),
+        name_width,
     );
     painter.galley(
         pos2(

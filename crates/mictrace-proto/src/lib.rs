@@ -61,7 +61,11 @@ pub use types::*;
 ///   self-describing, so the added field shifts every subsequent element of
 ///   [`Event::Telemetry`]'s `Vec`: a v1 peer decodes element 0 and then
 ///   misparses the rest. Not forward-compatible, hence the bump.
-pub const PROTO_VER: u16 = 2;
+/// - **3** — [`ActorProfileEntry::photo_id`] (client headshot transfer) and
+///   [`ChannelSnapshot::spare`]. Same postcard story as v2: both add a field
+///   to a struct that rides inside `StateSnapshot`/`ChannelUpdated`, shifting
+///   everything after it.
+pub const PROTO_VER: u16 = 3;
 
 pub fn crate_name() -> &'static str {
     env!("CARGO_PKG_NAME")
@@ -81,6 +85,9 @@ mod tests {
     /// checklist in `PROTO_VER`'s own doc comment on the way past.
     #[test]
     fn proto_ver_is_pinned() {
-        assert_eq!(PROTO_VER, 2, "bumped for TelemetryUpdate::antennas (X.47)");
+        assert_eq!(
+            PROTO_VER, 3,
+            "bumped for ActorProfileEntry::photo_id + ChannelSnapshot::spare"
+        );
     }
 }

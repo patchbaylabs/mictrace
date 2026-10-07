@@ -62,7 +62,8 @@ use tokio::time::MissedTickBehavior;
 
 use crate::net::client::{self, ClientIdentity};
 use crate::net::client_audio::{
-    self, AudioOut, AudioStats, NetworkMeters, NetworkTimeline, NetworkWaveforms, ReplayExports,
+    self, ActorPhotos, AudioOut, AudioStats, NetworkMeters, NetworkTimeline, NetworkWaveforms,
+    ReplayExports,
 };
 use crate::net::clock_sync::{self, ClockEstimator};
 use crate::net::jitter::JitterStats;
@@ -839,6 +840,10 @@ pub struct ClientSession {
     /// connection's in-flight or completed export has no relationship to
     /// the fresh one).
     replay_exports: ReplayExports,
+    /// Server-sent actor headshots by `photo_id` (spec/03 §3.2 "Actor photo
+    /// transfer"). Downloads survive reconnects; only in-flight requests are
+    /// forgotten ([`ActorPhotos`]'s doc comment).
+    actor_photos: ActorPhotos,
     /// This connection's clock-sync estimator (spec/03 §3.5, TODO M4.7) —
     /// same eager-allocation shape as `audio_out`, reset on every
     /// reconnect.
@@ -904,6 +909,7 @@ impl ClientSession {
             network_timeline,
             network_waveforms,
             replay_exports,
+            actor_photos,
         ) = client_audio::new_handles();
         let network_telemetry = NetworkTelemetry::default();
         let network_ltc = NetworkLtc::default();
@@ -924,6 +930,7 @@ impl ClientSession {
         let network_telemetry_for_task = network_telemetry.clone();
         let network_ltc_for_task = network_ltc.clone();
         let replay_exports_for_task = replay_exports.clone();
+        let actor_photos_for_task = actor_photos.clone();
         let clock_sync_for_task = clock_sync.clone();
         let denial_for_task = denial.clone();
         let replay_window_for_task = replay_window.clone();
@@ -945,6 +952,7 @@ impl ClientSession {
             network_telemetry_for_task,
             network_ltc_for_task,
             replay_exports_for_task,
+            actor_photos_for_task,
             clock_sync_for_task,
             denial_for_task,
             replay_window_for_task,
@@ -969,6 +977,7 @@ impl ClientSession {
             network_telemetry,
             network_ltc,
             replay_exports,
+            actor_photos,
             clock_sync,
             denial,
             replay_window,
@@ -1044,6 +1053,13 @@ impl ClientSession {
     /// convention every other async client-mode state uses).
     pub fn replay_exports(&self) -> ReplayExports {
         self.replay_exports.clone()
+    }
+
+    /// Server-sent actor headshots by `photo_id`; the UI asks via
+    /// [`ActorPhotos::mark_requested`] + [`Self::send_command`] and polls
+    /// [`ActorPhotos::get`] each frame.
+    pub fn actor_photos(&self) -> ActorPhotos {
+        self.actor_photos.clone()
     }
 
     /// This connection's clock-sync estimator (spec/03 §3.5, TODO M4.7) —
@@ -1526,6 +1542,7 @@ async fn run_once(
     network_telemetry: &NetworkTelemetry,
     network_ltc: &NetworkLtc,
     replay_exports: &ReplayExports,
+    actor_photos: &ActorPhotos,
     clock_sync: &ClockSync,
     denial: &DenialTracker,
     replay_window: &ReplayWindow,
@@ -1624,6 +1641,7 @@ async fn run_once(
             network_telemetry.reset();
             network_ltc.reset();
             replay_exports.reset();
+            actor_photos.reset_pending();
             audio_stats.reset();
             clock_sync.reset();
             denial.reset();
@@ -1705,6 +1723,7 @@ async fn run_once(
         network_waveforms.clone(),
         network_timeline.clone(),
         replay_exports.clone(),
+        actor_photos.clone(),
     ));
 
     let outcome = connected_loop(
@@ -1780,6 +1799,7 @@ async fn supervise(
     network_telemetry: NetworkTelemetry,
     network_ltc: NetworkLtc,
     replay_exports: ReplayExports,
+    actor_photos: ActorPhotos,
     clock_sync: ClockSync,
     denial: DenialTracker,
     replay_window: ReplayWindow,
@@ -1810,6 +1830,7 @@ async fn supervise(
             &network_telemetry,
             &network_ltc,
             &replay_exports,
+            &actor_photos,
             &clock_sync,
             &denial,
             &replay_window,

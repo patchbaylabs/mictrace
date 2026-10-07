@@ -179,6 +179,18 @@ pub enum Command {
     ResetMicCheck {
         scope: crate::delta::MicCheckResetScope,
     },
+    /// Asks the server for the headshot a snapshot's
+    /// `ActorProfileEntry::photo_id` named (spec/03 §3.2 "Actor photo
+    /// transfer"). The reply is a `UniStreamHeader::ActorPhoto` uni stream,
+    /// not a control-stream event; an id the server doesn't recognize (the
+    /// photo changed or the show was swapped since the snapshot) is
+    /// silently ignored — the next `ChannelUpdated` carries the new id.
+    /// Listen-level: it's the same view data the client's card grid
+    /// already renders. Appended at the end of the enum, same
+    /// no-discriminant-shift convention as [`Pair`](Self::Pair).
+    RequestActorPhoto {
+        photo_id: u64,
+    },
 }
 
 impl Command {
@@ -266,6 +278,11 @@ mod tests {
             class: None,
             note: None,
         });
+    }
+
+    #[test]
+    fn request_actor_photo_round_trips() {
+        assert_round_trips(&Command::RequestActorPhoto { photo_id: u64::MAX });
     }
 
     #[test]

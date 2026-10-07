@@ -311,41 +311,75 @@ fn downscale_to_limit(image: image::RgbaImage) -> image::RgbaImage {
     )
 }
 
+/// Client-mode counterpart of [`PhotoTextureCache`]: textures for headshots
+/// the server sent over the wire (spec/03 §3.2 "Actor photo transfer"),
+/// keyed by `ActorProfileEntry::photo_id` instead of a path. A failed decode
+/// caches as `None` so a corrupt payload is only attempted once. Ids are
+/// version keys — a replaced photo arrives under a new id — so entries never
+/// go stale and the cache needn't be reset on reconnect.
+#[derive(Default)]
+pub struct ClientPhotoTextures {
+    textures: HashMap<u64, Option<egui::TextureHandle>>,
+}
+
+impl ClientPhotoTextures {
+    /// The cached texture for `photo_id`, decoding `bytes` on first sight.
+    pub fn get_or_load(
+        &mut self,
+        ctx: &egui::Context,
+        photo_id: u64,
+        bytes: &[u8],
+    ) -> Option<egui::TextureHandle> {
+        self.textures
+            .entry(photo_id)
+            .or_insert_with(|| {
+                let loaded = texture_from_bytes(ctx, format!("wire-photo-{photo_id:016x}"), bytes);
+                if loaded.is_none() {
+                    tracing::warn!(photo_id, "failed to decode server-sent actor headshot");
+                }
+                loaded
+            })
+            .clone()
+    }
+}
+
 fn load_texture(ctx: &egui::Context, path: &Path) -> Option<egui::TextureHandle> {
     let bytes = std::fs::read(path).ok()?;
-    let decoded = downscale_to_limit(image::load_from_memory(&bytes).ok()?.into_rgba8());
+    texture_from_bytes(ctx, path.to_string_lossy().to_string(), &bytes)
+}
+
+fn texture_from_bytes(
+    ctx: &egui::Context,
+    name: String,
+    bytes: &[u8],
+) -> Option<egui::TextureHandle> {
+    let decoded = downscale_to_limit(image::load_from_memory(bytes).ok()?.into_rgba8());
     let (width, height) = decoded.dimensions();
     let color_image = egui::ColorImage::from_rgba_unmultiplied(
         [width as usize, height as usize],
         decoded.as_raw(),
     );
-    Some(ctx.load_texture(
-        path.to_string_lossy().to_string(),
-        color_image,
-        egui::TextureOptions::LINEAR,
-    ))
+    Some(ctx.load_texture(name, color_image, egui::TextureOptions::LINEAR))
 }
 
 /// Paints the card photo overlay into `rect` — shared by `app.rs::
 /// show_card` and `show_network_card` so both styles apply identically in
 /// both modes (spec/05 §5.2's client-mode card parity, extended to the
 /// photo overlay the same way `card_waveform_amplitudes`/`fd_amplitudes`
-/// etc. already are: `photo_path` is simply always `None` in client mode,
-/// so this always falls through to the initials placeholder there — see
-/// `ChannelCardVm::photo_relative`'s doc comment). **Must be called before the
+/// etc. already are). `texture` is `None` whenever there's no headshot to
+/// draw — no photo set, still downloading in client mode, or undecodable —
+/// and the initials placeholder is painted instead. **Must be called before the
 /// card's `egui::Frame` is built** — see this module's "Paint order" doc
 /// comment for why that single call-site rule is what puts the alert tint
 /// (and, in full-bleed, the scrim) above the photo for free.
 #[allow(clippy::too_many_arguments)]
 pub fn paint(
-    textures: &mut PhotoTextureCache,
-    ctx: &egui::Context,
     painter: &egui::Painter,
     rect: egui::Rect,
     settings: &AppearanceSettings,
     actor_name: Option<&str>,
     channel_name: &str,
-    photo_path: Option<&Path>,
+    texture: Option<&egui::TextureHandle>,
 ) {
     let alpha = photo_alpha(settings.photo_opacity);
     if alpha == 0 {
@@ -354,7 +388,6 @@ pub fn paint(
         // nothing under it to guarantee contrast against.
         return;
     }
-    let texture = photo_path.and_then(|path| textures.get_or_load(ctx, path));
     match texture {
         Some(texture) => {
             painter.image(

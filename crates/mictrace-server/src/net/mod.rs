@@ -651,6 +651,26 @@ impl NetworkServer {
         registry.supersede_replay_task(client_id, channel, handle, cancel);
     }
 
+    /// Spawns a T3 task that sends `client_id` the encoded headshot `bytes`
+    /// for `photo_id` as an `ActorPhoto` uni stream, in reply to
+    /// `Command::RequestActorPhoto` (spec/03 §3.2 "Actor photo transfer").
+    /// Producing `bytes` (read + downscale + encode) is the caller's job —
+    /// this crate carries no image codec. An already-disconnected
+    /// `client_id` is a logged no-op.
+    pub fn send_actor_photo(&self, client_id: ClientId, photo_id: u64, bytes: Arc<Vec<u8>>) {
+        let Some(connection) = self.registry.connection_of(client_id) else {
+            tracing::debug!(
+                client_id,
+                photo_id,
+                "RequestActorPhoto for an already-disconnected client; skipping"
+            );
+            return;
+        };
+        self.runtime.spawn(async move {
+            uni_stream::send_actor_photo(&connection, photo_id, &bytes).await;
+        });
+    }
+
     /// This session's mDNS announce status (TODO M4.4) — what
     /// `mictrace-desktop`'s Diagnostics window (spec/05 §5.1) shows.
     pub fn mdns_status(&self) -> mdns::MdnsStatus {

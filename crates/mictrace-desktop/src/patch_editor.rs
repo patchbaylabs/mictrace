@@ -469,6 +469,7 @@ mod tests {
                 mic_link: None,
                 mic_check: Default::default(),
                 actor_link: None,
+                spare: false,
             })
             .collect();
         let mut ltc = LtcConfig::default();

@@ -51,6 +51,7 @@ pairing-code trust (see § Security).
 | Waveform        | datagrams                    | S→C       | `WaveformBatch` ~60 col/s — quantized min/max columns, every channel  |
 | Audio           | datagrams                    | S→C       | Opus frames for that client's listen selection                        |
 | Replay audio    | uni stream per request       | S→C       | reliable bulk transfer for export + one-shot history backfill (not latency-sensitive) |
+| Actor photo     | uni stream per request       | S→C       | one downscaled headshot image per `RequestActorPhoto` (not latency-sensitive) |
 
 Datagram payloads carry a `u32` sequence + `u64` sample-clock timestamp; receivers
 drop stale packets rather than reorder.
@@ -173,6 +174,43 @@ protocol:
 - `RequestReplay` keeps its listen-level permission (§3.6) — replay audio is the
   same monitoring data the client already hears live.
 
+**Actor photo transfer** — a client has no copy of the server's project directory
+(04 §4.6: headshots live beside the show file), so the `photo` path in
+`ActorProfileEntry` is metadata only. Headshots reach clients on demand, keyed by a
+version id rather than pushed:
+
+- **`photo_id`**: `ActorProfileEntry` carries `photo_id: Option<u64>` — an opaque
+  version id for the file `photo` names (`mictrace_core::wire::photo_version_id`:
+  SHA-256 over the relative path, byte length and mtime, first 8 bytes LE). Equal ids
+  mean "same image"; a replaced photo gets a new id. It is computed from a `stat`,
+  never by decoding, because the snapshot is rebuilt every frame and its `state_hash`
+  is compared by clients. Clients never interpret it and the server ignores any value
+  a client sends back inside an `EditChannel` (it recomputes from the file it holds).
+  `None` when the actor has no photo, the file is unreadable, or the show has not been
+  saved yet.
+- **Request**: `Command::RequestActorPhoto { photo_id }` (listen-level, §3.6 — it is
+  the same view data the card grid already shows). A client sends it once per id per
+  connection, the first time it renders a card whose `photo_id` it lacks; until the
+  image arrives the card shows the initials placeholder (05 §5.2). An id the server
+  does not recognize (stale snapshot, swapped show) is silently ignored — the next
+  `ChannelUpdated` carries the current id.
+- **Reply**: a server→client uni stream with `UniStreamHeader::ActorPhoto
+  { photo_id, len }` followed by `len` bytes of an encoded image. The server never
+  sends the operator's original: it decodes the file on a background worker (one
+  decode at a time, so a client joining a 128-actor show doesn't spike CPU/memory),
+  scales it down so neither side exceeds **512 px** (never upscaling), and re-encodes
+  as **JPEG q85**, or **PNG** if the source has an alpha channel. Results are cached
+  per id so a second client costs nothing. The client rejects a payload whose length
+  differs from `len` or exceeds **4 MiB**; the receiver sniffs the image format.
+- **Client cache**: downloaded images are keyed by `photo_id`, held in memory, and
+  survive reconnects (ids are version keys, so they cannot go stale); only the set of
+  *in-flight* requests is cleared on reconnect, so a request lost with the dead
+  connection is re-sent.
+- **Not covered**: clients cannot upload headshots. On a client, the Edit actor dialog
+  has no project folder to copy a newly picked file into, so the pick is dropped (the
+  existing `photo` path is passed through unchanged; *Remove photo* still works). The
+  Actor Library window stays server-only (05 §5.11).
+
 ## 3.3 Message model (excerpt)
 
 ```rust
@@ -216,7 +254,7 @@ advertises its own version in mDNS so the client can warn before connecting. All
 `#[non_exhaustive]`; unknown-variant tolerance via postcard's forward-compat pattern
 (wrap deltas in tagged bytes).
 
-**`PROTO_VER` is 2.** History:
+**`PROTO_VER` is 3.** History:
 
 - **1** — initial landing (M4).
 - **2** — `TelemetryUpdate` gained `antennas: Option<Antennas>`, the diversity A/B
@@ -227,6 +265,10 @@ advertises its own version in mDNS so the client can warn before connecting. All
   peer decodes element 0 and then misparses the remainder rather than failing
   cleanly, which is precisely the silent-corruption case the version handshake
   exists to prevent.
+- **3** — `ActorProfileEntry` gained `photo_id: Option<u64>` (client headshot transfer,
+  "Actor photo transfer" under §3.2) and `ChannelSnapshot` gained `spare: bool`
+  (§4.1). Same non-forward-compatible shape as v2: both fields sit inside
+  `StateSnapshot`/`ChannelUpdated`, so a v2 peer misparses everything after them.
 
 Wire details (v1, `mictrace-proto`):
 

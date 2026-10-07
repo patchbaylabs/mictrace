@@ -329,9 +329,12 @@ pub struct PatchEntry {
 
 /// One channel's actor/performer binding (spec/04 §4.1's `ActorProfile`,
 /// TODO M5.11) — the wire mirror of `mictrace_core::actor::ActorProfile`.
-/// `photo` is a project-directory-relative path (spec/04 §4.6); photo
-/// **bytes** never ride the wire — see [`ChannelSnapshot::actor`]'s doc
-/// comment for the client-mode scope cut this implies.
+/// `photo` is a project-directory-relative path (spec/04 §4.6) — metadata
+/// only, meaningless to a client that has no copy of the server's project
+/// directory. The headshot's **bytes** don't ride the snapshot either: a
+/// client resolves [`photo_id`](Self::photo_id) into pixels on demand via
+/// `Command::RequestActorPhoto` and the `UniStreamHeader::ActorPhoto` uni
+/// stream the server answers with (spec/03 §3.2 "Actor photo transfer").
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct ActorProfileEntry {
@@ -339,6 +342,13 @@ pub struct ActorProfileEntry {
     pub role: String,
     pub pronouns: Option<String>,
     pub photo: Option<String>,
+    /// Opaque version id of the photo `photo` names: equal ids mean "the
+    /// same image", a changed id means "fetch it again". Clients key their
+    /// photo cache on it and never interpret it. `None` when there is no
+    /// photo (or the server couldn't stat the file). Ignored on inbound
+    /// `EditChannel` — the server always recomputes it from the file it
+    /// actually holds. Set via [`Self::with_photo_id`].
+    pub photo_id: Option<u64>,
 }
 
 impl ActorProfileEntry {
@@ -353,7 +363,13 @@ impl ActorProfileEntry {
             role,
             pronouns,
             photo,
+            photo_id: None,
         }
+    }
+
+    pub fn with_photo_id(mut self, photo_id: Option<u64>) -> Self {
+        self.photo_id = photo_id;
+        self
     }
 }
 
@@ -404,17 +420,19 @@ pub struct ChannelSnapshot {
     pub name: String,
     pub mic_check: CheckState,
     /// spec/04 §4.1's `actor: ActorProfile?` (TODO M5.11). Carried so a
-    /// client's card grid can render the actor name/role/initials — but
-    /// **not** the headshot itself: a client has no access to the server's
-    /// project directory to resolve `ActorProfileEntry::photo` into pixels
-    /// (spec/04 §4.6: "actor photos live beside [the project file]", a
-    /// server-local filesystem concern), so a client-mode card always shows
-    /// the initials placeholder regardless of whether this carries a photo
-    /// path — a documented v1 scope cut, not a bug; see
-    /// `ActorProfileEntry::photo`'s doc comment. Set via [`Self::with_actor`]
-    /// so `ChannelSnapshot::new`'s many existing call sites don't need
+    /// client's card grid can render the actor name/role/initials. The
+    /// headshot's bytes are **not** inlined (spec/04 §4.6: "actor photos
+    /// live beside [the project file]", a server-local filesystem
+    /// concern): the entry carries `ActorProfileEntry::photo_id` and the
+    /// client fetches the image on demand. Until it arrives the card shows
+    /// the initials placeholder. Set via [`Self::with_actor`] so
+    /// `ChannelSnapshot::new`'s many existing call sites don't need
     /// updating.
     pub actor: Option<ActorProfileEntry>,
+    /// spec/04 §4.1's `spare`: this channel is `actor`'s backup pack. A
+    /// label only (the card shows a SPARE badge); meaningless when `actor`
+    /// is `None`. Set via [`Self::with_spare`], like `actor`.
+    pub spare: bool,
 }
 
 impl ChannelSnapshot {
@@ -424,7 +442,13 @@ impl ChannelSnapshot {
             name,
             mic_check,
             actor: None,
+            spare: false,
         }
+    }
+
+    pub fn with_spare(mut self, spare: bool) -> Self {
+        self.spare = spare;
+        self
     }
 
     pub fn with_actor(mut self, actor: Option<ActorProfileEntry>) -> Self {
@@ -1289,12 +1313,16 @@ mod tests {
                     by: "Cole".into(),
                     at: 480_000,
                 },
-                actor: Some(ActorProfileEntry::new(
-                    "Anna".into(),
-                    "Lead".into(),
-                    Some("she/her".into()),
-                    Some("actors/anna.jpg".into()),
-                )),
+                actor: Some(
+                    ActorProfileEntry::new(
+                        "Anna".into(),
+                        "Lead".into(),
+                        Some("she/her".into()),
+                        Some("actors/anna.jpg".into()),
+                    )
+                    .with_photo_id(Some(u64::MAX)),
+                ),
+                spare: true,
             }],
             patch: vec![PatchEntry {
                 device_input: 37,

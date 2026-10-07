@@ -1688,9 +1688,9 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       Project, entries sync via reused `Command::AddNote` + additive
       `NOTEBOOK_ENTRY_ADDED=9` delta (mirror arm dedups by id + canonically
       sorts, hash-sensitivity tested); actor name/role/pronouns/photo-path
-      sync via EditChannel patches. Headshot BYTES never ride the wire —
-      spec is silent on transfer, so client-mode cards show the initials
-      placeholder (documented scope cut); files copy collision-safe into
+      sync via EditChannel patches. Headshot BYTES did not ride the wire
+      here — client-mode cards showed the initials placeholder (scope cut,
+      retired by X.65); files copy collision-safe into
       `<project>/actors/`. UI: notebook sidebar (search, tag chips, muted
       auto rows, Add note), Timeline-header latest-note + Add note, card
       right-click → Edit actor modal. All four auto-note tracing hooks
@@ -1714,7 +1714,7 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       yet — they landed in X.32, which added the Settings→Appearance knob).
       `image` crate gained jpeg/gif/bmp features matching the upload
       dialog's filter. Client cards inherit styles over the initials
-      placeholder (headshot bytes still don't ride the wire).)_
+      placeholder (until X.65 delivers the headshot).)_
 - [x] (2026-07-24) **M5.13** Threshold suggestions from dismissal counts (local, 08 §8.5)
       _(In `AlertEngine`: per-(channel, kind) dismissal tallies (only real
       Active→Dismissed transitions count), suggestion at 5 dismissals
@@ -4832,6 +4832,37 @@ running `make dev` against real hardware.
       that same window already omits its line for the same reason.
       spec/05 §5.3 amended in this PR, since the lane no longer matches its
       original "background heat strip" wording.)_
+
+- [x] (2026-10-07) **X.64** One actor on many channels, with a spare flag
+      (spec/04 §4.1, spec/05 §5.11 rev. 2026-10-07)
+      _(Backup/dual/spare packs: the old rule "an actor holds at most one
+      channel" made the operator duplicate a person to cover a spare.
+      Linking now *adds*; `ChannelEntry::spare` (default false; SQLite
+      `channels.spare`, added in place to older files by `ensure_schema`)
+      labels a channel as the actor's backup. Spare is a label only — never
+      dimmed, still metered/alerted. `ChannelSnapshot::spare` is a new
+      always-present wire field, so the `state_hash` golden was recomputed
+      and old/new builds must not be mixed on one LAN (pre-0.1, same as
+      M5.11's `actor`). The Actor Library row's single Channel picker is now
+      a list with per-channel Spare checkbox and ×; a second channel added to
+      an actor defaults to spare. Cards show a SPARE badge.)_
+- [x] (2026-10-07) **X.65** Send actor headshots to clients (spec/03 §3.2 "Actor photo
+      transfer", 04 §4.6, 05 §5.2)
+      _(Clients have no project folder, so `photo` was only a path they couldn't
+      resolve. `ActorProfileEntry::photo_id` (stat-derived version id, so the
+      per-frame snapshot rebuild and `state_hash` stay decode-free) +
+      `Command::RequestActorPhoto` + `UniStreamHeader::ActorPhoto` uni stream.
+      Server (`wire_photos.rs`): ids memoized per path, one background worker
+      downscales to 512 px and re-encodes (JPEG q85 / PNG if alpha), cached per
+      id; the UI thread polls `take_ready` and hands bytes to
+      `NetworkServer::send_actor_photo`. Client: `ActorPhotos` (id → bytes, kept
+      across reconnects, pending set cleared) + `ClientPhotoTextures`; a card
+      requests an id once on first sight and shows initials until it lands.
+      `card_photo::paint` now takes the resolved texture instead of a path.
+      `ChannelUpdated` is decorated with the id at all four emit sites (edit,
+      mic check, snapshot recall, actor library). **`PROTO_VER` 2 → 3**, which
+      also covers X.64's `ChannelSnapshot::spare`. Not done: client-side
+      headshot upload, an on-disk client cache.)_
 
 ### Embedded chat: sidestage (no spec section yet — X.39)
 

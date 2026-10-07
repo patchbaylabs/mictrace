@@ -3161,6 +3161,68 @@ async fn request_replay_round_trip_delivers_clamped_samples_from_the_ring() {
         .expect("shutdown must not panic");
 }
 
+/// `NetworkServer::send_actor_photo` end to end: the encoded bytes handed to
+/// the server arrive at a real `ClientSession`'s `ActorPhotos` store under
+/// the id the snapshot named, byte-for-byte, and `mark_requested` stops
+/// asking once they have (spec/03 §3.2 "Actor photo transfer").
+#[tokio::test]
+async fn send_actor_photo_round_trip_delivers_bytes_under_the_requested_id() {
+    let store = PairedClientsStore::load_or_default_at(None);
+    let identity = paired_client_identity(&store, "Photo Tester", ClientKind::Desktop);
+    let server = start_test_server(store.clone());
+
+    let session = ClientSession::connect(
+        loopback_addr(&server),
+        identity,
+        Arc::new(resolve_verifier(None, &TofuStore::load_or_default_at(None))),
+        None,
+        "Photo Tester".into(),
+        None,
+        PROTO_VER,
+    )
+    .expect("build client session");
+    let state = wait_for_state(&session, |s| {
+        matches!(
+            s,
+            ClientSessionState::Connected { .. } | ClientSessionState::Failed { .. }
+        )
+    })
+    .await;
+    assert!(
+        matches!(state, ClientSessionState::Connected { .. }),
+        "expected Connected, got {state:?}"
+    );
+    let client_id = wait_for_registered_client(&server).await;
+
+    let photos = session.actor_photos();
+    assert!(photos.mark_requested(42));
+    // Larger than one QUIC packet so the payload really is multi-chunk.
+    let bytes: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+    server.send_actor_photo(client_id, 42, Arc::new(bytes.clone()));
+
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    let received = loop {
+        if let Some(got) = photos.get(42) {
+            break got;
+        }
+        assert!(Instant::now() < deadline, "no ActorPhoto arrived in time");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(*received, bytes);
+    assert!(
+        !photos.mark_requested(42),
+        "downloaded ids are never re-requested"
+    );
+    assert!(photos.get(43).is_none());
+
+    tokio::task::spawn_blocking(move || drop(session))
+        .await
+        .expect("ClientSession drop must not panic");
+    tokio::task::spawn_blocking(move || server.shutdown())
+        .await
+        .expect("shutdown must not panic");
+}
+
 /// spec/03 §3.2's "a newer request for the same channel supersedes": a
 /// large, slow-to-stream first request is immediately followed by a small
 /// second request for the same channel — the client must only ever see the
@@ -3432,6 +3494,7 @@ async fn mic_check_by_two_clients_simultaneously_stays_consistent() {
             mic_link: None,
             mic_check: Default::default(),
             actor_link: None,
+            spare: false,
         })
         .collect();
     let groups = vec![Group {

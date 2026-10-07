@@ -36,6 +36,7 @@ mod theme;
 mod timeline_window;
 mod version;
 mod viewmodel;
+mod wire_photos;
 
 use app::MictraceApp;
 

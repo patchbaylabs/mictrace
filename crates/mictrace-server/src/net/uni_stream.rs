@@ -14,6 +14,9 @@
 //!   `Welcome`/`Event::ReplayConfig` — `net::connection::handle_connection_
 //!   inner` spawns this from `HistorySources::build_backfill`'s snapshot.
 //!
+//! - [`send_actor_photo`]: reply to `Command::RequestActorPhoto`, spawned by
+//!   `net::NetworkServer::send_actor_photo` with already-encoded bytes.
+//!
 //! Every failure in here (stream open, header/body encode, a write) is
 //! logged and just ends the send — same "scoped to this one attempt, never
 //! propagated" discipline `net::connection`/`net::audio_encode` already
@@ -234,6 +237,42 @@ pub(crate) async fn send_history_backfill(
     }
     if let Err(err) = send.write_all(&payload).await {
         tracing::debug!(error = %err, "failed to write HistoryBackfillBody");
+        return;
+    }
+    let _ = send.finish();
+}
+
+/// Opens a fresh uni stream on `connection` and writes the `ActorPhoto`
+/// header + the already-downscaled, already-encoded image `bytes` as its raw
+/// payload, in reply to `Command::RequestActorPhoto` (spec/03 §3.2 "Actor
+/// photo transfer"). Same best-effort discipline as the senders above: a
+/// failure leaves that client's card on its initials placeholder, never a
+/// dropped connection.
+pub(crate) async fn send_actor_photo(connection: &quinn::Connection, photo_id: u64, bytes: &[u8]) {
+    let header = UniStreamHeader::ActorPhoto {
+        photo_id,
+        len: bytes.len() as u64,
+    };
+    let framed_header = match encode_uni_stream_header(&header) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            tracing::warn!(photo_id, error = %err, "failed to encode ActorPhoto header");
+            return;
+        }
+    };
+    let mut send = match connection.open_uni().await {
+        Ok(send) => send,
+        Err(err) => {
+            tracing::debug!(photo_id, error = %err, "failed to open ActorPhoto uni stream");
+            return;
+        }
+    };
+    if let Err(err) = send.write_all(&framed_header).await {
+        tracing::debug!(photo_id, error = %err, "failed to write ActorPhoto header");
+        return;
+    }
+    if let Err(err) = send.write_all(bytes).await {
+        tracing::debug!(photo_id, error = %err, "failed to write ActorPhoto payload");
         return;
     }
     let _ = send.finish();
