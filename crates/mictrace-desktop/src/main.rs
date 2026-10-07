@@ -9,6 +9,7 @@ mod actor_library_view;
 mod actor_photo;
 mod alerts_panel;
 mod app;
+mod app_menu;
 mod card_photo;
 mod channel_card;
 mod cli;
@@ -22,8 +23,6 @@ mod keymap;
 mod ltc_window;
 mod mic_asset_view;
 mod mic_check_view;
-#[cfg(target_os = "macos")]
-mod native_menu;
 mod network_settings;
 mod notebook_panel;
 mod patch_editor;
@@ -81,7 +80,7 @@ fn main() -> eframe::Result<()> {
     let devices = mictrace_server::device::enumerate_devices();
     tracing::info!("enumerated {} audio device(s)", devices.len());
 
-    let options = eframe::NativeOptions {
+    let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(window_title())
             // Sized so both launch views open usable without a manual
@@ -96,13 +95,17 @@ fn main() -> eframe::Result<()> {
             .with_icon(load_app_icon()),
         ..Default::default()
     };
+    // Wires `TranslateAcceleratorW` into the Win32 message loop so the app
+    // menu's `muda` accelerators fire on Windows — a no-op on every other
+    // platform, so this needs no `cfg`. See `egui_appmenu`'s crate docs.
+    egui_appmenu::install_event_loop_hook(&mut options);
 
     eframe::run_native(
         "mictrace",
         options,
         Box::new(move |cc| {
             theme::apply(&cc.egui_ctx, theme::Options::default());
-            let mut app = MictraceApp::new(devices, log_ring, cli_options);
+            let mut app = MictraceApp::new(cc, devices, log_ring, cli_options);
             // First-run setup wizard (spec/05 §5.13, TODO X.48): deliberately
             // NOT part of `MictraceApp::new` itself — every existing unit
             // test constructs an app via `MictraceApp::new` directly and
@@ -114,13 +117,6 @@ fn main() -> eframe::Result<()> {
             // that guarantee without the test suite having to know the
             // wizard exists.
             app.activate_first_run_wizard_if_needed();
-            // Lets a native menu click schedule its own frame instead of
-            // waiting for one — without this, clicking the macOS menu bar
-            // (pointer outside our window, so no egui input) leaves the
-            // click queued until something else repaints. See
-            // `native_menu::NativeMenu::install`.
-            #[cfg(target_os = "macos")]
-            app.attach_menu_repaint(&cc.egui_ctx);
             Ok(Box::new(app))
         }),
     )

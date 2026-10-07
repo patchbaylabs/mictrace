@@ -1343,6 +1343,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "egui-appmenu"
+version = "0.1.0"
+source = "git+https://github.com/patchbaylabs/egui-appmenu?tag=v0.1.0#89ff919cbcf8ae5026232bea98b25c61c1ebce1f"
+dependencies = [
+ "eframe",
+ "egui",
+ "muda",
+ "raw-window-handle",
+ "windows-sys 0.60.2",
+ "winit",
+]
+
+[[package]]
 name = "egui-wgpu"
 version = "0.35.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2811,13 +2824,13 @@ version = "0.1.0"
 dependencies = [
  "eframe",
  "egui",
+ "egui-appmenu",
  "image",
  "mdns-sd",
  "mictrace-core",
  "mictrace-engine",
  "mictrace-proto",
  "mictrace-server",
- "muda",
  "patchbay-ui",
  "rfd",
  "rusqlite",

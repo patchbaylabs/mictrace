@@ -1489,7 +1489,7 @@ fn alerts_button(ui: &mut egui::Ui, badge: usize) -> egui::Response {
 
 /// The toolbar's ⚙ Settings button (TODO X.46) — replaces the old text
 /// "Settings" button now that Groups/Notebook/Actors/Patch/Connect/
-/// Diagnostics moved to the menu bar (Show/Window, `native_menu.rs`) and
+/// Diagnostics moved to the menu bar (Show/Window, `app_menu.rs`) and
 /// Settings is the one window-opener still worth a hand landing on mid-show
 /// (audio device swaps, alert threshold tweaks). U+2699 ⚙ is present in the
 /// vendored DejaVu Sans Mono (`theme::install_fonts` prepends it to both
@@ -2412,15 +2412,14 @@ pub struct MictraceApp {
     /// full `build_show_file` clone every frame would be wasted work,
     /// same internal-throttle shape as `refresh_occupancy_stats`.
     autosave_last_check: Instant,
-    /// macOS-native menu bar — App/File/Show/Window (see `native_menu.rs`)
-    /// — other platforms use the in-window egui menu instead (`ui()`'s menu
-    /// bar code). `None` in unit test builds: `muda` can only create menu
+    /// The app menu — App/File/Show/Window (see `app_menu.rs`) — native via
+    /// `muda` on macOS/Windows, an in-window `egui::MenuBar` everywhere
+    /// else, behind one `egui_appmenu::AppMenu` API. Built by
+    /// [`Self::build_menu`], which substitutes the in-window backend under
+    /// `cfg(test)` regardless of target OS: `muda` can only create menu
     /// items on the real process main thread, which `cargo test`'s harness
-    /// threads aren't — tests never drive `ui()` anyway, so
-    /// `install_native_menu` skips the real `muda` calls entirely under
-    /// `cfg(test)` rather than panicking.
-    #[cfg(target_os = "macos")]
-    native_menu: Option<crate::native_menu::NativeMenu>,
+    /// threads aren't.
+    menu: crate::app_menu::AppMenu,
     selection: ListenSelection,
     shared_selection: SharedSelection,
     focused_index: usize,
@@ -2971,21 +2970,6 @@ fn selection_route_is_wire(client_mode_active: bool) -> bool {
     client_mode_active
 }
 
-/// Real app runs install the native menu; `cargo test`'s harness threads
-/// aren't `muda`'s required main thread and unit tests never drive `ui()`
-/// (where it'd be polled) anyway, so skip the real call under `cfg(test)`.
-#[cfg(target_os = "macos")]
-fn install_native_menu() -> Option<crate::native_menu::NativeMenu> {
-    #[cfg(test)]
-    {
-        None
-    }
-    #[cfg(not(test))]
-    {
-        Some(crate::native_menu::NativeMenu::install())
-    }
-}
-
 /// A brand-new show's starting grid: sized to whichever input device is the
 /// OS default (falling back to `FALLBACK_CHANNEL_COUNT`), 1:1 patched.
 /// Shared by `new()` (no show file to load, or the remembered one is
@@ -3522,7 +3506,17 @@ fn paint_rf_legend(
 }
 
 impl MictraceApp {
-    pub fn new(devices: Vec<DeviceInfo>, log_ring: LogRing, options: CliOptions) -> Self {
+    /// `cc` is only read for `egui_appmenu::AppMenu::new` (it needs
+    /// `cc.egui_ctx` everywhere, and the window's HWND on Windows) — every
+    /// other field here is built the same way it always was. Test call
+    /// sites pass `&test_creation_context()` (below), which `AppMenu::new`
+    /// never actually inspects under `cfg(test)`.
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        devices: Vec<DeviceInfo>,
+        log_ring: LogRing,
+        options: CliOptions,
+    ) -> Self {
         let (mut channels, mut patch) = default_channels_and_patch(&devices);
         let mut output_patch = OutputPatch::stereo_front();
         let mut ltc_config = LtcConfig::default();
@@ -3709,8 +3703,7 @@ impl MictraceApp {
             autosave: mictrace_core::project::Autosave::new(),
             autosave_baseline: None,
             autosave_last_check: Instant::now(),
-            #[cfg(target_os = "macos")]
-            native_menu: install_native_menu(),
+            menu: Self::build_menu(cc),
             selection: ListenSelection::None,
             shared_selection: SharedSelection::default(),
             focused_index: 0,
@@ -3766,6 +3759,25 @@ impl MictraceApp {
         }
     }
 
+    /// `muda` (macOS/Windows) requires the process main thread, which is
+    /// exactly where `eframe::run_native`'s builder closure (and so `new`)
+    /// runs in production. A `cargo test` harness thread isn't that main
+    /// thread — every existing unit test constructs a `MictraceApp` directly
+    /// (see `activate_first_run_wizard_if_needed`'s doc comment below) — so
+    /// this switches to `AppMenu::new_in_window` under `cfg(test)`, the same
+    /// role `install_native_menu`'s own `cfg(test)` branch used to play. See
+    /// `egui_appmenu`'s crate docs on why that switch has to be the caller's
+    /// choice rather than something the crate can detect itself.
+    #[cfg(test)]
+    fn build_menu(cc: &eframe::CreationContext<'_>) -> crate::app_menu::AppMenu {
+        crate::app_menu::AppMenu::new_in_window(cc, crate::app_menu::definition())
+    }
+
+    #[cfg(not(test))]
+    fn build_menu(cc: &eframe::CreationContext<'_>) -> crate::app_menu::AppMenu {
+        crate::app_menu::AppMenu::new(cc, crate::app_menu::definition())
+    }
+
     /// Activates the first-run setup wizard (spec/05 §5.13, TODO X.48) if
     /// this looks like a genuinely fresh install: `show_file::
     /// last_show_path()` returns `None` (no last-opened-show pointer at
@@ -3777,7 +3789,7 @@ impl MictraceApp {
     /// method needing nothing `new()` didn't already compute).
     ///
     /// **Deliberately not called from `MictraceApp::new` itself.** Every
-    /// existing unit test constructs an app via `MictraceApp::new(vec![],
+    /// existing unit test constructs an app via `MictraceApp::new(&test_creation_context(), vec![],
     /// LogRing::default(), CliOptions::default())` directly, and
     /// `show_file::last_show_path()`'s `cfg(test)` redirection to a
     /// per-process temp file (that method's own doc comment) means it
@@ -13509,16 +13521,99 @@ impl eframe::App for MictraceApp {
 }
 
 impl MictraceApp {
-    /// Hands the native menu the `egui::Context` it needs to wake a sleeping
-    /// egui when an item is clicked — see `NativeMenu::attach_repaint`.
-    /// Called from `main.rs` right after construction, because `new()` has
-    /// no `Context` of its own and every test call site would otherwise have
-    /// to invent one.
-    #[cfg(target_os = "macos")]
-    pub fn attach_menu_repaint(&self, ctx: &egui::Context) {
-        if let Some(menu) = self.native_menu.as_ref() {
-            menu.attach_repaint(ctx);
+    /// Dispatches one menu click (`app_menu.rs`), the same actions whether it
+    /// came from a native `muda` click (macOS/Windows, via
+    /// [`Self::render_root`]'s `poll()` loop) or an in-window button
+    /// (everywhere else, via its `ui()` call) — one match instead of the
+    /// native/fallback pair this module used to carry.
+    fn handle_menu_action(&mut self, action: crate::app_menu::MenuAction) {
+        use crate::app_menu::MenuAction;
+        match action {
+            MenuAction::New => self.new_show(),
+            MenuAction::Open => self.open_show(),
+            MenuAction::Save => self.save_show(),
+            MenuAction::SaveAs => self.save_show_as(),
+            MenuAction::About => self.show_about = true,
+            // Opens, never toggles — see the item's own comment in
+            // `app_menu.rs`. Assigning `true` when it's already open is a
+            // deliberate no-op rather than a close: the toolbar's ⚙ cog and
+            // the window's own close button are what close it.
+            MenuAction::Settings => self.show_settings = true,
+            // Server-mode-only, same as the old toolbar's "Patch" button —
+            // `sync_menu_state` (below) disables this item in client mode,
+            // so this arm is a cheap belt-and-braces check rather than the
+            // only thing standing between a client and a window with
+            // nothing behind it.
+            MenuAction::PatchEditor => {
+                if !self.client_mode_active() {
+                    self.show_patch_editor = !self.show_patch_editor;
+                }
+            }
+            // Not a plain toggle: today's `open_actor_library` also
+            // populates the window's draft state from the actor library, so
+            // opening and closing aren't symmetric the way every other item
+            // here is — preserved exactly from the old toolbar button.
+            // Server-mode-only, same belt-and-braces reasoning as
+            // `PatchEditor` above; `sync_menu_state` is what actually keeps
+            // a client from reaching this in the first place.
+            MenuAction::ActorLibrary => {
+                if !self.client_mode_active() {
+                    if self.show_actor_library {
+                        self.show_actor_library = false;
+                    } else {
+                        self.open_actor_library(None);
+                    }
+                }
+            }
+            MenuAction::Groups => {
+                if !self.client_mode_active() {
+                    self.show_groups_panel = !self.show_groups_panel;
+                }
+            }
+            MenuAction::Notebook => {
+                self.show_notebook_panel = !self.show_notebook_panel;
+            }
+            MenuAction::Connect => {
+                self.show_connect_window = !self.show_connect_window;
+            }
+            MenuAction::Diagnostics => {
+                self.show_diagnostics = !self.show_diagnostics;
+            }
+            MenuAction::SetupWizard => {
+                self.open_setup_wizard();
+            }
         }
+    }
+
+    /// Reflects this frame's `show_*` state onto the menu's check marks and
+    /// Patch Editor/Actors/Groups' enabled state — see
+    /// `egui_appmenu::AppMenu::set_checked`/`set_enabled`'s doc comments.
+    /// Called every frame, unconditionally, right after handling this
+    /// frame's clicks: cheap (six `set_checked` calls plus three
+    /// `set_enabled`s), and simpler than trying to call it only on the
+    /// frames something actually changed. On the native backends this
+    /// updates the check marks immediately; on the in-window fallback
+    /// backend it's what the *next* frame's `ui()` draws from.
+    fn sync_menu_state(&mut self) {
+        use crate::app_menu::MenuAction;
+        let client_mode = self.client_mode_active();
+        self.menu
+            .set_checked(&MenuAction::PatchEditor, self.show_patch_editor);
+        self.menu
+            .set_checked(&MenuAction::ActorLibrary, self.show_actor_library);
+        self.menu
+            .set_checked(&MenuAction::Groups, self.show_groups_panel);
+        self.menu
+            .set_checked(&MenuAction::Notebook, self.show_notebook_panel);
+        self.menu
+            .set_checked(&MenuAction::Connect, self.show_connect_window);
+        self.menu
+            .set_checked(&MenuAction::Diagnostics, self.show_diagnostics);
+        self.menu
+            .set_enabled(&MenuAction::PatchEditor, !client_mode);
+        self.menu
+            .set_enabled(&MenuAction::ActorLibrary, !client_mode);
+        self.menu.set_enabled(&MenuAction::Groups, !client_mode);
     }
 
     /// The whole per-frame UI, split off [`eframe::App::ui`] so tests can
@@ -13549,246 +13644,53 @@ impl MictraceApp {
         // patch editor) apply/broadcast themselves inline instead of
         // waiting on the paused pump — see `wizard_show_server_io`.
         //
-        // macOS still drains (and discards) native-menu events while the
-        // wizard is up, rather than skipping `poll()` entirely: `muda`
-        // queues clicks on its own dispatch thread regardless of whether
-        // this function is reading them (`native_menu.rs`'s own doc
-        // comment), so a stray click on a now-invisible native menu item
-        // must not sit in that queue and fire the moment the wizard
-        // closes. There is nothing to *act on* here either way — the app
-        // menu's Quit never reaches `MenuAction` at all (`MenuAction`'s own
-        // doc comment), and every other item just opens a window the
-        // wizard is already covering.
+        // `egui_appmenu`'s native backends (macOS/Windows) still drain (and
+        // discard) menu events while the wizard is up, rather than skipping
+        // `poll()` entirely: `muda` queues clicks on its own dispatch thread
+        // regardless of whether this function is reading them, so a stray
+        // click on a now-invisible menu item must not sit in that queue and
+        // fire the moment the wizard closes. There is nothing to *act on*
+        // here either way — the app menu's Quit never reaches `MenuAction`
+        // at all (`MenuAction`'s own doc comment), and every other item just
+        // opens a window the wizard is already covering. On the in-window
+        // fallback backend `poll()` never yields anything (see
+        // `egui_appmenu::AppMenu::poll`'s doc comment) since this function
+        // returns before ever calling `ui()`, so the loop below is a no-op
+        // there.
         if self.setup_wizard.is_some() {
-            #[cfg(target_os = "macos")]
-            while self.native_menu.as_ref().and_then(|m| m.poll()).is_some() {}
+            while self.menu.poll().is_some() {}
             self.render_setup_wizard(ui);
             return;
         }
 
-        // Show file (channel names/patch/settings, spec/04 §4.6) — pulled
-        // forward from its later-milestone home for testing convenience
-        // (TODO.md's cross-cutting entry). macOS gets a real native menu
-        // bar (`native_menu.rs`, polled below); other platforms fall back
-        // to this in-window egui one — a genuine native menu there needs
-        // per-window-handle wiring this codebase can't verify
-        // cross-platform in this environment yet.
-        //
-        // Show/Window hold the six controls that used to live at the
-        // toolbar's right edge (Patch/Actors/Groups/Notebook/Connect/
-        // Diagnostics, TODO X.46) — see `native_menu.rs`'s module doc for
-        // the Show/Window split rationale. `client_mode` is read here
-        // (rather than at its historical spot just above the toolbar,
-        // `render_root`'s later `let client_mode = …`) only for the
-        // non-macOS `add_enabled` calls below; the macOS arm re-reads
-        // `client_mode_active()` itself right before `sync_state` so its
-        // check marks reflect this frame's connect/disconnect, not a stale
-        // value from before `apply_pending_connect_actions` runs later in
-        // this function.
-        #[cfg(not(target_os = "macos"))]
-        let client_mode = self.client_mode_active();
-        #[cfg(not(target_os = "macos"))]
-        egui::Panel::top("menu_bar").show(ui, |ui| {
-            egui::MenuBar::new().ui(ui, |ui| {
-                ui.menu_button("File", |ui| {
-                    if ui.button("New").clicked() {
-                        self.new_show();
-                        ui.close();
-                    }
-                    if ui.button("Open…").clicked() {
-                        self.open_show();
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui.button("Save").clicked() {
-                        self.save_show();
-                        ui.close();
-                    }
-                    if ui.button("Save As…").clicked() {
-                        self.save_show_as();
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui.button("Quit").clicked() {
-                        ui.close();
-                        ui.send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
-                });
-                // Show = the show's own content (spec/05 §5.1) — Patch
-                // Editor, Actors and Groups are all project state a client
-                // holds no copy of, so they're disabled (not hidden) in
-                // client mode, the same "Server-mode only." convention the
-                // toolbar buttons used. Notebook works in both modes, so it
-                // sits below a separator instead of being grouped with the
-                // other three. `ui.checkbox` (not `ui.button`) so open
-                // state reads the same as the native menu's check marks —
-                // no accelerators here, `muda` supplies those on macOS only
-                // and the File menu above doesn't wire any either.
-                ui.menu_button("Show", |ui| {
-                    ui.add_enabled_ui(!client_mode, |ui| {
-                        if ui
-                            .checkbox(&mut self.show_patch_editor, "Patch Editor…")
-                            .clicked()
-                        {
-                            ui.close();
-                        }
-                        // Not a plain checkbox toggle: opening needs
-                        // `open_actor_library` to actually populate the
-                        // window's draft state, the same asymmetry the old
-                        // toolbar button had (see the macOS arm's
-                        // `ActorLibrary` match below for why closing is the
-                        // one case a plain assignment is enough).
-                        let mut actor_library_open = self.show_actor_library;
-                        if ui.checkbox(&mut actor_library_open, "Actors…").clicked() {
-                            if self.show_actor_library {
-                                self.show_actor_library = false;
-                            } else {
-                                self.open_actor_library(None);
-                            }
-                            ui.close();
-                        }
-                        if ui.checkbox(&mut self.show_groups_panel, "Groups").clicked() {
-                            ui.close();
-                        }
-                    });
-                    ui.separator();
-                    if ui
-                        .checkbox(&mut self.show_notebook_panel, "Notebook")
-                        .clicked()
-                    {
-                        ui.close();
-                    }
-                });
-                // Window = session/system surfaces, never mode-gated — the
-                // conventional home for "show me this window" (spec/05
-                // §5.1). Connect and Diagnostics are what's left here once
-                // Actor Library (show content) moved to Show above.
-                ui.menu_button("Window", |ui| {
-                    if ui
-                        .checkbox(&mut self.show_connect_window, "Connect…")
-                        .clicked()
-                    {
-                        ui.close();
-                    }
-                    if ui
-                        .checkbox(&mut self.show_diagnostics, "Diagnostics")
-                        .clicked()
-                    {
-                        ui.close();
-                    }
-                    ui.separator();
-                    // Setup wizard… (spec/05 §5.13, TODO X.48): a plain
-                    // button, not a checkbox like Connect/Diagnostics above
-                    // — see `native_menu::MenuAction::SetupWizard`'s doc
-                    // comment for why "checked" has no clean meaning for a
-                    // full-window takeover with its own internal flow
-                    // state. Always (re)starts at Welcome.
-                    if ui.button("Setup wizard…").clicked() {
-                        self.open_setup_wizard();
-                        ui.close();
-                    }
-                });
-                ui.menu_button("Help", |ui| {
-                    if ui.button("About mictrace").clicked() {
-                        self.show_about = true;
-                        ui.close();
-                    }
-                });
-            });
-        });
+        // The app menu (`app_menu.rs`) — native via `muda` on macOS/Windows
+        // (drawn by the OS, nothing to render here), an in-window
+        // `egui::MenuBar` everywhere else. Same three steps regardless of
+        // which: draw (fallback backend only) and collect this frame's
+        // clicks, dispatch them, then push this frame's `show_*` state back
+        // onto the menu's check marks/enabled state for the next click (or,
+        // on the native backends, right now).
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let menu_actions = egui::Panel::top("menu_bar")
+            .show(ui, |ui| self.menu.ui(ui))
+            .inner;
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        for action in menu_actions {
+            self.handle_menu_action(action);
+        }
         // Same actions, dispatched from the native menu bar's click events
-        // instead of egui buttons — see `native_menu.rs`'s doc comment for
-        // why this is macOS-only. Same "drain a queue" shape as
-        // `pending_ui_commands` below. No `Quit` arm: the app menu's native
-        // Quit item terminates the process directly, without ever reaching
-        // this event loop.
-        //
-        // Drained to empty rather than one-per-frame: the queue is fed by
-        // `muda`'s dispatch, which can land several clicks between two
-        // frames (the frame that services them is one this same handler
-        // requested), and leaving the rest for later frames would reinstate
-        // a smaller version of the lag this queue exists to remove.
-        // The `self.native_menu` borrow ends with the scrutinee here —
-        // `poll()` returns a plain `Copy` `MenuAction`, holding nothing — so
-        // the match body is free to mutate `self`.
-        #[cfg(target_os = "macos")]
-        while let Some(action) = self.native_menu.as_ref().and_then(|m| m.poll()) {
-            match action {
-                crate::native_menu::MenuAction::New => self.new_show(),
-                crate::native_menu::MenuAction::Open => self.open_show(),
-                crate::native_menu::MenuAction::Save => self.save_show(),
-                crate::native_menu::MenuAction::SaveAs => self.save_show_as(),
-                crate::native_menu::MenuAction::About => self.show_about = true,
-                // Opens, never toggles — see the item's own comment in
-                // `native_menu.rs`. Assigning `true` when it's already open
-                // is a deliberate no-op rather than a close: the toolbar's
-                // ⚙ cog and the window's own close button are what close it.
-                crate::native_menu::MenuAction::Settings => self.show_settings = true,
-                // Server-mode-only, same as the old toolbar's "Patch"
-                // button — `sync_state` (below) greys this item in client
-                // mode, so this arm is a cheap belt-and-braces check rather
-                // than the only thing standing between a client and a
-                // window with nothing behind it.
-                crate::native_menu::MenuAction::PatchEditor => {
-                    if !self.client_mode_active() {
-                        self.show_patch_editor = !self.show_patch_editor;
-                    }
-                }
-                // Not a plain toggle: today's `open_actor_library` also
-                // populates the window's draft state from the actor
-                // library, so opening and closing aren't symmetric the way
-                // every other item here is — preserved exactly from the old
-                // toolbar button. Server-mode-only, same belt-and-braces
-                // reasoning as `PatchEditor` above; `sync_state` is what
-                // actually keeps a client from reaching this in the first
-                // place.
-                crate::native_menu::MenuAction::ActorLibrary => {
-                    if !self.client_mode_active() {
-                        if self.show_actor_library {
-                            self.show_actor_library = false;
-                        } else {
-                            self.open_actor_library(None);
-                        }
-                    }
-                }
-                crate::native_menu::MenuAction::Groups => {
-                    if !self.client_mode_active() {
-                        self.show_groups_panel = !self.show_groups_panel;
-                    }
-                }
-                crate::native_menu::MenuAction::Notebook => {
-                    self.show_notebook_panel = !self.show_notebook_panel;
-                }
-                crate::native_menu::MenuAction::Connect => {
-                    self.show_connect_window = !self.show_connect_window;
-                }
-                crate::native_menu::MenuAction::Diagnostics => {
-                    self.show_diagnostics = !self.show_diagnostics;
-                }
-                crate::native_menu::MenuAction::SetupWizard => {
-                    self.open_setup_wizard();
-                }
-            }
+        // instead of in-window buttons. Drained to empty rather than
+        // one-per-frame: the queue is fed by `muda`'s dispatch, which can
+        // land several clicks between two frames (the frame that services
+        // them is one this same handler requested), and leaving the rest
+        // for later frames would reinstate a smaller version of the lag
+        // this queue exists to remove. No `Quit` action ever arrives here:
+        // the app menu's native Quit item terminates the process directly,
+        // without ever reaching this event loop.
+        while let Some(action) = self.menu.poll() {
+            self.handle_menu_action(action);
         }
-        // Reflects this frame's `show_*` state onto the native menu's check
-        // marks and Patch Editor/Actors/Groups' enabled state — see
-        // `NativeMenu::sync_state`'s doc comment. Called every frame,
-        // unconditionally, right after the poll above: cheap (six
-        // `set_checked` calls plus three `set_enabled`s on plain `Rc`-backed
-        // wrappers), and simpler than trying to call it only on the frames
-        // something actually changed.
-        #[cfg(target_os = "macos")]
-        if let Some(native_menu) = self.native_menu.as_ref() {
-            native_menu.sync_state(crate::native_menu::MenuState {
-                patch_editor_open: self.show_patch_editor,
-                actor_library_open: self.show_actor_library,
-                groups_open: self.show_groups_panel,
-                notebook_open: self.show_notebook_panel,
-                connect_open: self.show_connect_window,
-                diagnostics_open: self.show_diagnostics,
-                client_mode: self.client_mode_active(),
-            });
-        }
+        self.sync_menu_state();
         // `mic_check_mode` remaps Space/`a`/Escape while the Mic Check
         // overlay is up (spec/05 §5.6's keyboard, TODO M5.10) — read before
         // the `ctx.input` closure since `self` can't be borrowed inside it.
@@ -14140,8 +14042,8 @@ impl MictraceApp {
             // reasoning that they're "opened once at setup and then left
             // alone" (still true) and so belong furthest from the hand.
             // TODO X.46 moved all six into the menu bar instead (Show/Window
-            // — `native_menu.rs` on macOS, the matching in-window egui
-            // fallback below on other platforms): the menu bar *is* "furthest
+            // — `app_menu.rs`, native via `muda` on macOS/Windows, an
+            // in-window egui bar on other platforms): the menu bar *is* "furthest
             // from the hand", more so than a toolbar corner, and unlike a row
             // of text buttons it can show which of the six are currently open
             // with a check mark instead of relying on the operator's memory.
@@ -15857,6 +15759,17 @@ impl MictraceApp {
 mod tests {
     use super::*;
 
+    /// A `CreationContext` for `MictraceApp::new` to read `egui_ctx` from in
+    /// tests — never a real window/HWND, and `egui_appmenu::AppMenu::new`
+    /// never asks this one for either: under `cfg(test)` it always uses its
+    /// in-window fallback backend regardless of target OS (`muda` needs the
+    /// real process main thread, which `cargo test`'s harness threads
+    /// aren't), so only the type needs to line up here, not real platform
+    /// content.
+    fn test_creation_context() -> eframe::CreationContext<'static> {
+        eframe::CreationContext::_new_kittest(egui::Context::default())
+    }
+
     // --- sidebar toggles must not renumber widget ids ----------------------
 
     /// Drives the whole UI headlessly for `passes` frames, clicking the
@@ -15870,7 +15783,12 @@ mod tests {
     /// `AlertTint` colors, never `Color32::RED`).
     #[cfg(debug_assertions)]
     fn click_toolbar_button(label: &str) -> (bool, Vec<egui::Rect>) {
-        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let mut app = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            CliOptions::default(),
+        );
         let ctx = egui::Context::default();
         ctx.set_visuals(egui::Visuals::dark());
         ctx.all_styles_mut(|style| style.debug.warn_if_rect_changes_id = true);
@@ -15953,7 +15871,12 @@ mod tests {
     /// button click or a menu checkbox is what flipped the bool.
     #[cfg(debug_assertions)]
     fn toggle_sidebar_field(set_open: fn(&mut MictraceApp)) -> Vec<egui::Rect> {
-        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let mut app = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            CliOptions::default(),
+        );
         let ctx = egui::Context::default();
         ctx.set_visuals(egui::Visuals::dark());
         ctx.all_styles_mut(|style| style.debug.warn_if_rect_changes_id = true);
@@ -16112,7 +16035,12 @@ mod tests {
         // the button switching *back* to its plain state, which
         // `toggle_sidebar_field` can't drive since it always starts from a
         // fresh (closed) app.
-        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let mut app = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            CliOptions::default(),
+        );
         app.show_settings = true;
         let ctx = egui::Context::default();
         ctx.set_visuals(egui::Visuals::dark());
@@ -16160,7 +16088,12 @@ mod tests {
     /// egui is the one `CardZoom::size` promised.
     #[test]
     fn cards_land_exactly_on_their_zoom_footprint_in_both_modes() {
-        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let mut app = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            CliOptions::default(),
+        );
         let channels = app
             .channels
             .lock()
@@ -16280,7 +16213,12 @@ mod tests {
     /// control that silently no-ops is worse than no control.
     #[test]
     fn the_zoom_setting_round_trips_through_the_grid() {
-        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let mut app = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            CliOptions::default(),
+        );
         assert_eq!(app.card_zoom(), CardZoom::default());
         for zoom in CardZoom::ALL {
             app.set_card_zoom(zoom);
@@ -16713,7 +16651,12 @@ mod tests {
 
     #[test]
     fn new_show_clears_the_telemetry_history_ring() {
-        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let mut app = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            CliOptions::default(),
+        );
         app.telemetry_history = stub_telemetry_history();
         app.new_show();
         assert!(
@@ -16724,7 +16667,12 @@ mod tests {
 
     #[test]
     fn apply_show_file_clears_the_telemetry_history_ring() {
-        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let mut app = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            CliOptions::default(),
+        );
         app.telemetry_history = stub_telemetry_history();
         app.apply_show_file(app.build_show_file());
         assert!(
@@ -16746,7 +16694,12 @@ mod tests {
 
     #[test]
     fn show_file_round_trips_the_output_patch() {
-        let app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let app = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            CliOptions::default(),
+        );
         *app.output_patch.lock().unwrap() = custom_output_patch();
         let show = app.build_show_file();
         assert_eq!(
@@ -16755,7 +16708,12 @@ mod tests {
             "Save must write the operator's actual monitor routing, not the stereo-front default"
         );
 
-        let mut other = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let mut other = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            CliOptions::default(),
+        );
         other.apply_show_file(show);
         assert_eq!(
             *other.output_patch.lock().unwrap(),
@@ -16773,7 +16731,12 @@ mod tests {
 
     #[test]
     fn show_file_round_trips_the_group_alert_overrides() {
-        let app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let app = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            CliOptions::default(),
+        );
         let tuned = AlertThresholds {
             rf_min_dbm: -70,
             ..AlertThresholds::default()
@@ -16790,7 +16753,12 @@ mod tests {
             serde_json::from_str(&json).expect("integer-keyed override map survives JSON");
         assert_eq!(loaded.alert_group_overrides.get(&5), Some(&tuned));
 
-        let mut other = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let mut other = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            CliOptions::default(),
+        );
         other.apply_show_file(loaded);
         assert_eq!(
             other.alert_group_overrides.lock().unwrap().get(&5),
@@ -16807,7 +16775,12 @@ mod tests {
 
     #[test]
     fn removing_a_group_drops_its_alert_override() {
-        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let mut app = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            CliOptions::default(),
+        );
         app.alert_group_overrides
             .lock()
             .unwrap()
@@ -16833,7 +16806,12 @@ mod tests {
     #[test]
     fn autosave_writes_the_show_after_the_debounce_without_a_manual_save() {
         let path = autosave_temp_show_path("debounce");
-        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let mut app = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            CliOptions::default(),
+        );
         app.current_show_path = Some(path.clone());
 
         // The constructor stamps `autosave_last_check` at real "now", so the
@@ -16871,7 +16849,12 @@ mod tests {
     #[test]
     fn autosave_ignores_an_edit_reverted_inside_the_debounce_window() {
         let path = autosave_temp_show_path("reverted");
-        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let mut app = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            CliOptions::default(),
+        );
         app.current_show_path = Some(path.clone());
 
         let t0 = Instant::now() + AUTOSAVE_CHECK_INTERVAL;
@@ -16896,7 +16879,12 @@ mod tests {
 
     #[test]
     fn disconnect_action_clears_the_telemetry_history_ring() {
-        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let mut app = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            CliOptions::default(),
+        );
         app.telemetry_history = stub_telemetry_history();
         app.pending_connect_actions
             .lock()
@@ -17624,7 +17612,12 @@ mod tests {
 
     #[test]
     fn default_channels_and_patch_share_the_same_indexing() {
-        let app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let app = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            CliOptions::default(),
+        );
         let patch = app.patch.lock().unwrap_or_else(|p| p.into_inner());
         let channels = app.channels.lock().unwrap_or_else(|p| p.into_inner());
         assert!(!channels.is_empty());
@@ -17646,7 +17639,12 @@ mod tests {
     /// every other click.
     #[test]
     fn solo_channel_command_exclusively_solos_regardless_of_focus() {
-        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let mut app = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            CliOptions::default(),
+        );
         assert!(
             app.focused_index != 3,
             "sanity: the test channel isn't already focus-adjacent"
@@ -17674,7 +17672,12 @@ mod tests {
     /// guard).
     #[test]
     fn close_waveform_window_clears_the_open_field_and_does_not_panic_without_a_session() {
-        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let mut app = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            CliOptions::default(),
+        );
         app.open_waveform_window = Some(3);
 
         app.handle_command(UiCommand::CloseWaveformWindow(3));
@@ -17688,7 +17691,12 @@ mod tests {
     /// may clear it. Covers the same race the field's doc comment calls out.
     #[test]
     fn close_waveform_window_ignores_a_stale_channel_that_is_no_longer_open() {
-        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let mut app = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            CliOptions::default(),
+        );
         app.open_waveform_window = Some(5);
 
         app.handle_command(UiCommand::CloseWaveformWindow(3));
@@ -17700,14 +17708,24 @@ mod tests {
     fn export_channel_to_rejects_an_empty_range_without_a_running_session() {
         // No audio session running: `export_channel_to` must return early
         // (no session to read from) rather than panic on `session.audio`.
-        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let mut app = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            CliOptions::default(),
+        );
         app.export_channel_to(7, PathBuf::from("/tmp/should-not-be-written.wav"));
         assert!(app.audio.is_none(), "sanity: still no session");
     }
 
     #[test]
     fn export_channel_range_to_rejects_an_empty_range_without_a_running_session() {
-        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let mut app = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            CliOptions::default(),
+        );
         app.export_channel_range_to(
             3,
             50..50, // empty
@@ -17887,7 +17905,12 @@ mod tests {
     /// session-scoped apply in this file already has, and must not panic.
     #[test]
     fn apply_pending_server_commands_drains_the_queue_without_a_running_session() {
-        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let mut app = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            CliOptions::default(),
+        );
         app.pending_server_commands
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -17909,7 +17932,12 @@ mod tests {
 
     #[test]
     fn apply_pending_server_commands_is_a_no_op_with_an_empty_queue() {
-        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let mut app = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            CliOptions::default(),
+        );
         // Must not panic reaching for `self.audio` when there's nothing
         // queued either.
         app.apply_pending_server_commands();
@@ -18412,7 +18440,12 @@ mod tests {
     /// mutation logic).
     #[test]
     fn apply_alert_action_ack_dismiss_and_ack_all_route_through_dispatch_command() {
-        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let mut app = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            CliOptions::default(),
+        );
         // No session running -- these must reach `dispatch_ack_alert` (via
         // `dispatch_command`) and no-op there without panicking, the same
         // "no session, nothing to do" shape every dispatch handler has.
@@ -18429,7 +18462,12 @@ mod tests {
     /// match arm set is covered and never panics reaching for `self.audio`.
     #[test]
     fn dispatch_command_listen_is_a_no_op_without_a_running_session() {
-        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let mut app = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            CliOptions::default(),
+        );
         app.dispatch_command(
             CommandOrigin::Server,
             mictrace_proto::Command::Listen(mictrace_proto::ListenSelection::solo(3)),
@@ -18451,7 +18489,12 @@ mod tests {
     /// dispatch tests below.)
     #[test]
     fn dispatch_command_ignores_not_yet_implemented_commands_without_panicking() {
-        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let mut app = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            CliOptions::default(),
+        );
         app.dispatch_command(
             CommandOrigin::Server,
             mictrace_proto::Command::AddNote {
@@ -18486,7 +18529,12 @@ mod tests {
     /// listen-level for.
     #[test]
     fn client_permissions_is_none_without_a_running_session() {
-        let app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let app = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            CliOptions::default(),
+        );
         assert_eq!(app.client_permissions(1), None);
     }
 
@@ -18498,7 +18546,12 @@ mod tests {
 
     #[test]
     fn deny_client_command_without_a_session_is_a_harmless_no_op() {
-        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let mut app = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            CliOptions::default(),
+        );
         app.deny_client_command(
             1,
             mictrace_proto::DeniedPermission::Mark,
@@ -18515,7 +18568,12 @@ mod tests {
     /// permissions, yet a `Server`-origin call still renames the channel.
     #[test]
     fn dispatch_command_server_origin_bypasses_the_permission_gate() {
-        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let mut app = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            CliOptions::default(),
+        );
         app.dispatch_command(
             CommandOrigin::Server,
             mictrace_proto::Command::EditChannel {
@@ -18534,7 +18592,12 @@ mod tests {
     /// command's own claimed value.
     #[test]
     fn dispatch_set_mic_check_applies_and_stamps_the_resolved_actor() {
-        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let mut app = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            CliOptions::default(),
+        );
         app.dispatch_command(
             CommandOrigin::Server,
             mictrace_proto::Command::SetMicCheck {
@@ -18559,7 +18622,12 @@ mod tests {
     /// completion-note edge detector re-armed.
     #[test]
     fn dispatch_reset_mic_check_all_resets_every_channel() {
-        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let mut app = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            CliOptions::default(),
+        );
         app.dispatch_command(
             CommandOrigin::Server,
             mictrace_proto::Command::SetMicCheck {
@@ -18585,7 +18653,12 @@ mod tests {
     /// crossing (the auto note fires once there), and a reset re-arms it.
     #[test]
     fn mic_check_completion_edge_fires_once_when_the_last_channel_is_checked() {
-        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let mut app = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            CliOptions::default(),
+        );
         let ids: Vec<u16> = {
             let channels = app.channels.lock().unwrap_or_else(|p| p.into_inner());
             channels.iter().map(|c| c.id).collect()
@@ -18626,7 +18699,12 @@ mod tests {
     /// (mark-gated) must be denied before it ever mutates state.
     #[test]
     fn dispatch_command_client_origin_set_mic_check_is_denied_and_does_not_mutate_state() {
-        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let mut app = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            CliOptions::default(),
+        );
         app.dispatch_command(
             CommandOrigin::Client(1),
             mictrace_proto::Command::SetMicCheck {
@@ -18649,7 +18727,12 @@ mod tests {
     /// staying untouched, not just "no panic."
     #[test]
     fn dispatch_command_client_origin_edit_channel_is_denied_and_does_not_mutate_state() {
-        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let mut app = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            CliOptions::default(),
+        );
         let original_name = app.channels.lock().unwrap_or_else(|p| p.into_inner())[0]
             .name
             .clone();
@@ -18673,7 +18756,12 @@ mod tests {
     /// `mark`/`edit`-gated commands, never listen-level ones.
     #[test]
     fn dispatch_command_client_origin_listen_level_commands_are_never_denied() {
-        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let mut app = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            CliOptions::default(),
+        );
         // `dispatch_listen`'s own doc comment: a `Client` origin's `Listen`
         // reaches its no-registry-no-op branch, not the permission gate's
         // early return -- this at least proves it isn't rejected upstream
@@ -18700,7 +18788,12 @@ mod tests {
 
     #[test]
     fn focusing_a_timeline_window_solos_its_channel_and_parks_the_previous() {
-        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let mut app = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            CliOptions::default(),
+        );
         app.open_waveform_window = Some(7);
         app.apply_selection(ListenSelection::solo(3));
 
@@ -18716,7 +18809,12 @@ mod tests {
 
     #[test]
     fn unfocusing_a_timeline_window_restores_the_previous_selection() {
-        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let mut app = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            CliOptions::default(),
+        );
         app.open_waveform_window = Some(7);
         app.apply_selection(ListenSelection::solo(3));
 
@@ -18732,7 +18830,12 @@ mod tests {
     /// still happen exactly once.
     #[test]
     fn closing_the_window_restores_even_if_a_focused_frame_arrives_late() {
-        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let mut app = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            CliOptions::default(),
+        );
         app.open_waveform_window = Some(7);
         app.apply_selection(ListenSelection::solo(3));
         tick_timeline_focus(&mut app, Some(7));
@@ -18749,7 +18852,12 @@ mod tests {
     /// Timeline is meant to be the only thing audible.
     #[test]
     fn a_focused_timeline_reclaims_the_selection_if_something_else_changes_it() {
-        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let mut app = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            CliOptions::default(),
+        );
         app.open_waveform_window = Some(7);
         tick_timeline_focus(&mut app, Some(7));
 
@@ -18822,7 +18930,12 @@ mod tests {
     /// nothing.
     #[test]
     fn root_frames_without_a_fresh_focus_report_do_not_flicker_the_selection() {
-        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let mut app = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            CliOptions::default(),
+        );
         app.open_waveform_window = Some(7);
         app.apply_selection(ListenSelection::solo(3));
 
@@ -18853,7 +18966,12 @@ mod tests {
     /// not repaint promptly once backgrounded.
     #[test]
     fn a_focused_main_window_releases_the_selection_even_if_the_timeline_still_claims_focus() {
-        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let mut app = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            CliOptions::default(),
+        );
         app.open_waveform_window = Some(7);
         app.apply_selection(ListenSelection::solo(3));
         tick_timeline_focus(&mut app, Some(7));
@@ -18870,7 +18988,12 @@ mod tests {
     /// lose the real "before" forever.
     #[test]
     fn staying_focused_does_not_overwrite_the_parked_selection() {
-        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let mut app = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            CliOptions::default(),
+        );
         app.open_waveform_window = Some(7);
         app.apply_selection(ListenSelection::solo(3));
 
@@ -18906,7 +19029,12 @@ mod tests {
     /// server-mode behavior, only add the client-mode branch.
     #[test]
     fn apply_selection_in_server_mode_writes_the_shared_selection_path() {
-        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let mut app = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            CliOptions::default(),
+        );
         assert!(!app.client_mode_active(), "sanity: no client session");
 
         app.apply_selection(ListenSelection::solo(4));
@@ -18924,7 +19052,12 @@ mod tests {
     /// whatever the plain-click half of it just did.
     #[test]
     fn handle_moded_card_click_first_click_exclusive_then_additive_toggle() {
-        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let mut app = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            CliOptions::default(),
+        );
         app.set_solo_mode_armed(true);
 
         // First click after arming replaces the selection (exclusive),
@@ -18960,7 +19093,12 @@ mod tests {
     /// matching this leans on).
     #[test]
     fn handle_moded_card_click_double_click_reverts_the_plain_click_half() {
-        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let mut app = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            CliOptions::default(),
+        );
         // A leftover selection from before arming — the spec: "the first
         // click after arming replaces the whole listen selection ...
         // discarding whatever the selection held before arming."
@@ -18996,7 +19134,12 @@ mod tests {
     /// about it depends on `client_mode_active()`.
     #[test]
     fn set_solo_mode_armed_resets_awaiting_first_click_the_same_way_every_time() {
-        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let mut app = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            CliOptions::default(),
+        );
 
         app.set_solo_mode_armed(true);
         assert!(app.solo_mode_armed);
@@ -19151,7 +19294,12 @@ mod tests {
         let (server, client_identity) = spawn_test_server_and_pair_client();
         let session = connect_test_client_session(&server, client_identity);
 
-        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let mut app = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            CliOptions::default(),
+        );
         app.client_session = Some(session);
         assert!(app.client_mode_active());
 
@@ -19198,7 +19346,12 @@ mod tests {
         let (server, client_identity) = spawn_test_server_and_pair_client();
         let session = connect_test_client_session(&server, client_identity);
 
-        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let mut app = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            CliOptions::default(),
+        );
         app.client_session = Some(session);
         assert!(
             wait_until(TEST_TIMEOUT, || matches!(
@@ -19245,7 +19398,12 @@ mod tests {
         let (server, client_identity) = spawn_test_server_and_pair_client();
         let session = connect_test_client_session(&server, client_identity);
 
-        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let mut app = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            CliOptions::default(),
+        );
         app.client_session = Some(session);
         assert!(
             wait_until(TEST_TIMEOUT, || matches!(
@@ -19301,7 +19459,12 @@ mod tests {
         let (server, client_identity) = spawn_test_server_and_pair_client();
         let session = connect_test_client_session(&server, client_identity);
 
-        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let mut app = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            CliOptions::default(),
+        );
         app.client_session = Some(session);
         assert!(
             wait_until(TEST_TIMEOUT, || matches!(
@@ -19395,7 +19558,12 @@ mod tests {
         let (server, client_identity) = spawn_test_server_and_pair_client();
         let session = connect_test_client_session(&server, client_identity);
 
-        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let mut app = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            CliOptions::default(),
+        );
         app.client_session = Some(session);
         assert!(
             wait_until(TEST_TIMEOUT, || matches!(
@@ -19457,7 +19625,12 @@ mod tests {
     /// double-checks the `client_session.is_none()` case explicitly).
     #[test]
     fn moded_card_click_sequence_in_server_mode_never_touches_a_client_session() {
-        let mut app = MictraceApp::new(vec![], LogRing::default(), CliOptions::default());
+        let mut app = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            CliOptions::default(),
+        );
         assert!(app.client_session.is_none());
         app.set_solo_mode_armed(true);
 
