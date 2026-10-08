@@ -4638,15 +4638,7 @@ impl MictraceApp {
         ui.add_space(16.0);
         md3::card(ui).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            let device_input_count = self.audio.as_ref().map_or_else(
-                || {
-                    self.channels
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .len() as u16
-                },
-                |a| a.capture.input_rings().len() as u16,
-            );
+            let device_input_count = self.patch_device_input_count();
             let device_output_count = self
                 .audio
                 .as_ref()
@@ -6302,10 +6294,6 @@ impl MictraceApp {
             engine.stop();
             drop(capture);
             capture::stop_all_on_this_thread();
-            // Replay is RAM-resident and transient (spec/02 §2.3): it just
-            // frees when `replay` (and any in-flight export worker's clone)
-            // drops — nothing to clean up on disk.
-            drop(replay);
             // Graceful QUIC close (every connected client sees a clean
             // `ApplicationClosed` instead of a bare timeout, spec/03 §3.7) —
             // blocking, bounded (`NetworkServer::shutdown`'s own doc
@@ -6313,6 +6301,20 @@ impl MictraceApp {
             // just above.
             if let Some(network) = network {
                 network.shutdown();
+            }
+            // Replay is RAM-resident and transient (spec/02 §2.3): it just
+            // frees when `replay` (and any in-flight export worker's clone)
+            // drops — nothing to clean up on disk. At 128 channels that is
+            // gigabytes of touched pages (28.8 MB/channel at the default
+            // window) handed back to the OS one ring at a time, which
+            // froze the UI for seconds when done inline. Nothing here needs
+            // the memory back synchronously (a new session allocates its own
+            // rings), so release it off the UI thread.
+            if let Err(err) = std::thread::Builder::new()
+                .name("mictrace-replay-free".into())
+                .spawn(move || drop(replay))
+            {
+                tracing::warn!(error = %err, "could not spawn replay-free thread");
             }
             self.network_error = None;
         }
@@ -10869,6 +10871,28 @@ impl MictraceApp {
         tracing::info!(channels = count, "resized channel grid from Settings→Audio");
     }
 
+    /// How many physical inputs the Patch Editor offers per channel card:
+    /// the open stream's real count while audio runs, otherwise the selected
+    /// device's — never the card count, which `active_input_channels` caps.
+    /// Falls back to the card count only when no device is enumerable.
+    fn patch_device_input_count(&self) -> u16 {
+        if let Some(a) = self.audio.as_ref() {
+            return a.capture.input_rings().len() as u16;
+        }
+        let settings = self
+            .audio_settings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        settings::selected_input_channels(&self.devices, &settings)
+            .map(|n| n.clamp(1, MAX_CHANNEL_COUNT))
+            .unwrap_or_else(|| {
+                self.channels
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .len() as u16
+            })
+    }
+
     fn apply_pending_telemetry_actions(&mut self) {
         let actions: Vec<TelemetryAction> = std::mem::take(
             &mut *self
@@ -14598,11 +14622,7 @@ impl MictraceApp {
                 .map(|a| a.capture.routing().len() as u16)
                 .unwrap_or(0);
             let channels = self.channels.clone();
-            let device_input_count = self
-                .audio
-                .as_ref()
-                .map(|a| a.capture.input_rings().len() as u16)
-                .unwrap_or_else(|| channels.lock().unwrap_or_else(|p| p.into_inner()).len() as u16);
+            let device_input_count = self.patch_device_input_count();
             // LTC designation (spec/02 §2.6): edits apply straight to the
             // tick thread's lock-free control handle, same "no command
             // round-trip" rationale as `output_routing` above; the status
