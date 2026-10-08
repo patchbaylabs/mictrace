@@ -1696,7 +1696,7 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       through `poll_audio_start`/`stop_audio` could not be faked there and are covered
       by the M4.19 server tests), `tests/network.rs` waker and `chn` tests.
       Implemented by Claude Sonnet 5.5 in a subagent (workflow).)_
-- [ ] **M4.21** Desktop client UI: stopped state and Connect window indicator (05 §5.2,
+- [x] (2026-10-08) **M4.21** Desktop client UI: stopped state and Connect window indicator (05 §5.2,
       §5.9)
       - Banner "audio not running on server", empty meters with no error styling, and
         disabled session-bound controls (solo/listen, transport/scrub, replay export,
@@ -1706,6 +1706,42 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
         TXT key (nothing shown for an older announce).
       - Acceptance: view-model tests for stopped/running transitions and control
         enablement; connection and listen selection survive a stop/start cycle.
+      _(One gate in `viewmodel.rs`: `client_audio_rate(state) -> Option<u32>` is
+      `Some` only while `Connected` with `audio_running` and a nonzero rate;
+      `client_audio_stopped` is `Connected` with audio off;
+      `client_display_rate` is `None` when stopped and otherwise keeps the old
+      48 kHz placeholder for the connecting/reconnecting states (so a dropped
+      link still reads stale). Users: `client_transport_context` (so
+      `advance_client_transport` and `apply_transport` never see rate 0),
+      `client_diagnostics_snapshot`, the client Timeline window,
+      `render_network_alerts_panel` and the card grid
+      (`build_network_channel_cards` now takes `audio_rate: Option<u32>`, `None`
+      means nothing is stale). Zero-rate guards, no invented rate:
+      `network_meters_stale`, `behind_label` (`--:--`), `build_transport_strip`
+      (idle, not LIVE), `scrub_seek_sample`, `export_range`, `marker_fraction`,
+      and `alerts_panel`'s age helper (zero age; `build_network_alert_rows` takes
+      `Option<(now, rate)>`). `connect_window::status_line` reads "Connected to X
+      — audio stopped"; the discovered-server row adds an `audio running`/`audio
+      stopped` tag beside the channel count from `DiscoveredTxt.audio_running`
+      (nothing for `None`). Banner: a `md3::card` "Audio not running on server" under
+      the client status line, dim text, no error colour. Controls:
+      `viewmodel::client_controls(connected, audio_running, mark_allowed)` →
+      `ClientControls`; `apply_selection`, `handle_moded_card_click`, the `S`
+      Solo-mode toggle, `apply_transport`, `apply_network_alert_action` and
+      `apply_pending_client_commands` (drops the five session-bound commands) are
+      inert while stopped, so every keyboard shortcut is too; the toolbar Solo
+      button and the alert row/“Ack all” buttons are drawn disabled
+      (`add_enabled_ui`, `AlertRowVm::actions_enabled`). The client Timeline/
+      waveform window is **closed** while stopped (like `stop_audio`):
+      `reconcile_client_audio_stopped` clears `open_waveform_window`, drag
+      state, the parked selection and RF history each frame; it stays closed
+      after audio restarts. No selection state changes while stopped, so the grid
+      agrees with the session layer's remembered/re-sent selection on recovery.
+      Tests: `viewmodel.rs`, `connect_window.rs`, `alerts_panel.rs`, and the
+      `app.rs` loopback `client_stopped_state_blocks_session_bound_commands_and_
+      recovers_on_attach`. `DenialState`'s fields are private, so
+      `client_controls` takes `mark_allowed: bool`. Implemented by Claude Sonnet
+      5.5 in a subagent (workflow).)_
 - [ ] **M4.22** Launch reconnect to the last server (03 §3.7, 05 §5.9)
       - Persist one "last server" record (certificate fingerprint, last working
         `host:port`, auto-connect flag) beside the TOFU known-server record; set on

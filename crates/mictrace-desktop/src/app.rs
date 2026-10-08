@@ -1298,12 +1298,9 @@ fn client_diagnostics_snapshot(
     output_error: Option<String>,
 ) -> ClientDiagnosticsVm {
     let state = session.state();
-    let sample_rate = match &state {
-        mictrace_server::net::client_session::ClientSessionState::Connected {
-            sample_rate, ..
-        } => Some(*sample_rate),
-        _ => None,
-    };
+    // Audio stopped (or not connected): no rate, so the estimate reads "—"
+    // (the Diagnostics text) rather than extrapolating from 0 Hz.
+    let sample_rate = crate::viewmodel::client_audio_rate(Some(&state));
     let clock_sync = session.clock_sync();
     ClientDiagnosticsVm {
         status_line: crate::connect_window::status_line(Some(&state)),
@@ -6903,6 +6900,59 @@ impl MictraceApp {
         self.client_session.is_some()
     }
 
+    /// `true` while this client is `Connected` to a server whose audio is
+    /// stopped (spec/03 §3.7, TODO M4.21) — the calm "Audio not running on
+    /// server" state. Always `false` in server mode and while the client is
+    /// connecting or reconnecting. Every session-bound client action checks
+    /// this (or [`client_controls`](Self::client_controls)) rather than
+    /// re-deriving it.
+    fn client_audio_stopped(&self) -> bool {
+        self.client_session
+            .as_ref()
+            .is_some_and(|s| crate::viewmodel::client_audio_stopped(Some(&s.state())))
+    }
+
+    /// Which session-bound client controls are enabled this frame
+    /// ([`crate::viewmodel::client_controls`]). With no client session (server
+    /// mode) everything reads enabled, so server-mode paths that share a
+    /// helper with client mode are unaffected.
+    fn client_controls(&self) -> crate::viewmodel::ClientControls {
+        use mictrace_server::net::client_session::ClientSessionState;
+        let Some(session) = &self.client_session else {
+            return crate::viewmodel::client_controls(false, true, true);
+        };
+        let (connected, audio_running) = match session.state() {
+            ClientSessionState::Connected { audio_running, .. } => (true, audio_running),
+            _ => (false, true),
+        };
+        crate::viewmodel::client_controls(
+            connected,
+            audio_running,
+            session.denial_state().mark_allowed(),
+        )
+    }
+
+    /// Per-frame housekeeping while a connected client's server has no audio
+    /// (TODO M4.21), the client counterpart of the window/selection cleanup
+    /// `stop_audio` does in server mode: the per-channel Timeline/waveform
+    /// window is **closed** (not left showing a frozen last frame) and
+    /// in-progress drag-select / parked-selection state is dropped, since it
+    /// references the old session's clock. Idempotent and stateless, so it
+    /// needs no transition tracking; the window stays closed after audio
+    /// restarts (the operator reopens it), like server mode after a restart.
+    fn reconcile_client_audio_stopped(&mut self) {
+        if !self.client_audio_stopped() {
+            return;
+        }
+        self.open_waveform_window = None;
+        self.timeline_drag
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        self.timeline_prior_selection = None;
+        self.telemetry_history.clear();
+    }
+
     /// Snapshots whichever telemetry holder is currently active — server
     /// mode's `AudioSession::latest_telemetry`, client mode's
     /// `ClientSession::network_telemetry` — matching the same mode branch
@@ -6973,7 +7023,17 @@ impl MictraceApp {
     /// `ClientSession` — this method isn't pure (it mutates `self.selection`
     /// and, in the wire case, sends over the network), so it's covered
     /// instead by loopback tests that exercise a real `ClientSession`.
+    ///
+    /// **Stopped server (TODO M4.21):** a connected client whose server has
+    /// no audio session does nothing here — neither a `Command::Listen` nor a
+    /// local ring change, so `self.selection` stays equal to the selection
+    /// the session layer remembers (`last_listen_selection`) and re-sends
+    /// after the next `Welcome`; on recovery the grid and the server agree
+    /// without any reconciliation.
     fn apply_selection(&mut self, selection: ListenSelection) {
+        if self.client_audio_stopped() {
+            return;
+        }
         if selection_route_is_wire(self.client_mode_active()) {
             self.set_client_selection(selection);
         } else {
@@ -7040,21 +7100,21 @@ impl MictraceApp {
 
     /// The sample rate/live-edge context [`apply_transport`](Self::apply_transport)
     /// and [`advance_client_transport`](Self::advance_client_transport) both
-    /// need, resolved once: `None` unless a client session exists and has
-    /// reached `Connected` (nothing to drive a transport mirror against
-    /// before then). `live_edge` is the `ClockEstimator`'s best current
+    /// need, resolved once: `None` unless a client session exists, has
+    /// reached `Connected` and the server's audio is running (nothing to
+    /// drive a transport mirror against before then, or while it is
+    /// stopped). `live_edge` is the `ClockEstimator`'s best current
     /// estimate of the server's sample clock (spec/03 §3.5), or `0` before
     /// the first `Pong` of this connection has landed — the same "reads as
     /// nothing yet" convention `ClockSync::server_clock_now_live` itself
     /// documents.
     fn client_transport_context(&self) -> Option<(u32, u64)> {
         let session = self.client_session.as_ref()?;
-        let mictrace_server::net::client_session::ClientSessionState::Connected {
-            sample_rate, ..
-        } = session.state()
-        else {
-            return None;
-        };
+        // The M4.21 audio gate: `None` unless `Connected` *and* the server's
+        // audio is running, so a stopped server (`sample_rate: 0`) never
+        // reaches `advance_client_transport`'s elapsed × rate or
+        // `apply_transport`'s `rate * 10`.
+        let sample_rate = crate::viewmodel::client_audio_rate(Some(&session.state()))?;
         let live_edge = session
             .clock_sync()
             .server_clock_now_live(sample_rate)
@@ -8441,7 +8501,15 @@ impl MictraceApp {
         let Some(session) = &self.client_session else {
             return;
         };
+        // Last line of defence for TODO M4.21: whatever queued a
+        // session-bound command (a window closure racing the stop) it is
+        // dropped here while the server's audio is stopped. Everything else
+        // (state edits, photo requests) goes through.
+        let stopped = crate::viewmodel::client_audio_stopped(Some(&session.state()));
         for command in commands {
+            if stopped && crate::viewmodel::is_session_bound_command(&command) {
+                continue;
+            }
             session.send_command(command);
         }
     }
@@ -8473,10 +8541,17 @@ impl MictraceApp {
     /// frame regardless" shape as the rest of this method, just checking a
     /// different condition first.
     fn apply_pending_client_replay_exports(&mut self) {
+        // "Connected" here also means the server's audio is running: a stopped
+        // server (TODO M4.21) starts a new epoch that clears the session's
+        // `replay_exports` table, so a request in flight when audio stopped
+        // can never be answered either.
         let connected = self.client_session.as_ref().is_some_and(|session| {
             matches!(
                 session.state(),
-                mictrace_server::net::client_session::ClientSessionState::Connected { .. }
+                mictrace_server::net::client_session::ClientSessionState::Connected {
+                    audio_running: true,
+                    ..
+                }
             )
         });
         if !connected {
@@ -8487,7 +8562,11 @@ impl MictraceApp {
                     .unwrap_or_else(|p| p.into_inner()),
             );
             if !stale.is_empty() {
-                self.set_export_status("Export failed: disconnected before the server replied");
+                self.set_export_status(if self.client_audio_stopped() {
+                    "Export failed: audio stopped on the server before it replied"
+                } else {
+                    "Export failed: disconnected before the server replied"
+                });
             }
             return;
         }
@@ -9894,27 +9973,20 @@ impl MictraceApp {
         // — the outside-the-crate-friendly form, since this UI thread has
         // no access to the connection's own private reference instant;
         // see that method's doc comment) rather than a live tick-thread
-        // edge; `0`/a 48 kHz fallback before the first `Pong` ever lands
-        // (age then just reads as "just now" until a real estimate
-        // exists, never a panic or a nonsensical negative).
-        let (now, sample_rate) = self
-            .client_session
-            .as_ref()
-            .map(|session| {
-                let sample_rate = match session.state() {
-                    mictrace_server::net::client_session::ClientSessionState::Connected {
-                        sample_rate,
-                        ..
-                    } => sample_rate,
-                    _ => 48_000,
-                };
-                let now = session
-                    .clock_sync()
-                    .server_clock_now_live(sample_rate)
-                    .unwrap_or(0);
-                (now, sample_rate)
-            })
-            .unwrap_or((0, 48_000));
+        // edge; `0` before the first `Pong` ever lands (age then just
+        // reads as "just now" until a real estimate exists, never a panic
+        // or a nonsensical negative).
+        // While the server's audio is stopped there is no rate and no clock
+        // (`client_display_rate` is `None`): `build_network_alert_rows` then
+        // reports zero ages instead of computing them from an invented rate.
+        let clock = self.client_session.as_ref().and_then(|session| {
+            let sample_rate = crate::viewmodel::client_display_rate(Some(&session.state()))?;
+            let now = session
+                .clock_sync()
+                .server_clock_now_live(sample_rate)
+                .unwrap_or(0);
+            Some((now, sample_rate))
+        });
         // TODO M4.9's affordance-gating heuristic (`DenialState::
         // mark_allowed`'s own doc comment): optimistic (`true`) until this
         // connection's first mark denial, or if there's no session at all
@@ -9927,9 +9999,9 @@ impl MictraceApp {
         let rows = alerts_panel::build_network_alert_rows(
             &alerts,
             &channels,
-            now,
-            sample_rate,
+            clock,
             mark_allowed,
+            self.client_controls().ack,
         );
 
         let mut actions = Vec::new();
@@ -9968,6 +10040,13 @@ impl MictraceApp {
         let Some(session) = &self.client_session else {
             return;
         };
+        // Ack/Dismiss/Ack all and "▶ replay" are drawn disabled while the
+        // server has no audio session (TODO M4.21); a click that raced the
+        // stop is dropped here too. Close is the only action that still
+        // applies.
+        if self.client_audio_stopped() && !matches!(action, alerts_panel::AlertAction::Close) {
+            return;
+        }
         match action {
             alerts_panel::AlertAction::Ack(id) => {
                 session.send_command(mictrace_proto::Command::AckAlert {
@@ -10866,7 +10945,12 @@ impl MictraceApp {
             // alongside the other channel-count-independent commands rather
             // than falling through to the `channels.is_empty()` guard below.
             UiCommand::ToggleSoloMode => {
-                self.set_solo_mode_armed(!self.solo_mode_armed);
+                // Inert while a connected client's server has no audio
+                // (TODO M4.21): Solo mode only exists to change what card
+                // clicks do to the listen selection.
+                if !self.client_audio_stopped() {
+                    self.set_solo_mode_armed(!self.solo_mode_armed);
+                }
                 return;
             }
             // "⌥-click the toggle (or ⇧S) clears all solos" (spec/05 §5.2) —
@@ -11446,6 +11530,12 @@ impl MictraceApp {
         now: f64,
         max_double_click_delay: f64,
     ) {
+        // A connected client whose server has no audio session (TODO M4.21)
+        // has nothing to listen to or inspect: card clicks are inert (the
+        // Timeline window would have no data, and selection is disabled).
+        if self.client_audio_stopped() {
+            return;
+        }
         if is_double_click {
             // Double-click always opens the Timeline Window, even while
             // Solo mode is armed (spec/05 §5.2: "an escape hatch so the
@@ -13170,10 +13260,13 @@ impl MictraceApp {
         let Some(session) = &self.client_session else {
             return;
         };
-        let mictrace_server::net::client_session::ClientSessionState::Connected {
-            sample_rate, ..
-        } = session.state()
-        else {
+        // The M4.21 audio gate: `Connected` *and* audio running. While the
+        // server's audio is stopped the window is not shown at all (the
+        // viewport simply isn't requested this frame, so egui closes it) and
+        // `reconcile_client_audio_stopped` has already cleared
+        // `open_waveform_window` — the same outcome as server mode's
+        // `stop_audio`, rather than a frozen last frame that looks live.
+        let Some(sample_rate) = crate::viewmodel::client_audio_rate(Some(&session.state())) else {
             return;
         };
         let live_edge = session
@@ -13412,8 +13505,10 @@ impl MictraceApp {
                             ui,
                             |ui| {
                                 ui.horizontal(|ui| {
+                                    // `sample_rate` is nonzero here: this window
+                                    // only exists while the server's audio runs.
                                     let secs = (selection.end - selection.start) as f64
-                                        / f64::from(sample_rate.max(1));
+                                        / f64::from(sample_rate);
                                     ui.small(format!("Selection: {secs:.1}s"));
                                     // spec/05 §5.3, TODO M4.15: pulls the
                                     // drag-selected range over the wire
@@ -14306,6 +14401,9 @@ impl MictraceApp {
         // between wire commands (spec/03 §3.2, TODO M4.14) — see
         // `advance_client_transport`'s doc comment.
         self.advance_client_transport();
+        // Before anything below can reopen a window or read a selection:
+        // a stopped server's per-channel window is closed (TODO M4.21).
+        self.reconcile_client_audio_stopped();
         self.poll_latency_test();
         if self.latency_test_requested.swap(false, Ordering::Relaxed) {
             self.run_latency_test();
@@ -14405,23 +14503,17 @@ impl MictraceApp {
                 .client_session
                 .as_ref()
                 .and_then(|s| s.network_meters().snapshot());
-            let (estimated_now, sample_rate) = self
+            // `None` while the server's audio is stopped: cards then render
+            // with empty meters and no stale treatment (TODO M4.21).
+            let audio_rate = self
                 .client_session
                 .as_ref()
-                .map(|session| {
-                    let sample_rate = match session.state() {
-                        mictrace_server::net::client_session::ClientSessionState::Connected {
-                            sample_rate,
-                            ..
-                        } => sample_rate,
-                        _ => 48_000,
-                    };
-                    (
-                        session.clock_sync().server_clock_now_live(sample_rate),
-                        sample_rate,
-                    )
-                })
-                .unwrap_or((None, 48_000));
+                .and_then(|s| crate::viewmodel::client_display_rate(Some(&s.state())));
+            let estimated_now = self
+                .client_session
+                .as_ref()
+                .zip(audio_rate)
+                .and_then(|(session, rate)| session.clock_sync().server_clock_now_live(rate));
             // Server mode's card telemetry rows come off `LatestTelemetry`
             // (`AudioSession`'s own field); client mode joins the same wire
             // `TelemetryUpdate` shape from `ClientSession::network_telemetry`
@@ -14449,7 +14541,7 @@ impl MictraceApp {
                 &channels,
                 meters.as_ref(),
                 estimated_now,
-                sample_rate,
+                audio_rate,
                 &self.selection,
                 &alert_tints,
                 &self.telemetry_now,
@@ -14602,11 +14694,20 @@ impl MictraceApp {
                         ListenSelection::Multi(trims) => trims.len(),
                         ListenSelection::None => 0,
                     };
-                    let solo_response = solo_button(ui, self.solo_mode_armed, solo_count)
-                        .on_hover_text(
-                            "Arm grid Solo mode (S) — card clicks toggle listen instead of \
-                             opening Timeline. ⌥-click or ⇧S clears all solos.",
-                        );
+                    // Disabled (not hidden, not swapped for another widget)
+                    // while a connected client's server has no audio session
+                    // (TODO M4.21).
+                    let solo_enabled = self.client_controls().listen;
+                    let solo_response = ui
+                        .add_enabled_ui(solo_enabled, |ui| {
+                            solo_button(ui, self.solo_mode_armed, solo_count)
+                                .on_hover_text(
+                                    "Arm grid Solo mode (S) — card clicks toggle listen instead \
+                                 of opening Timeline. ⌥-click or ⇧S clears all solos.",
+                                )
+                                .on_disabled_hover_text("Audio is not running on the server")
+                        })
+                        .inner;
                     if solo_response.clicked() {
                         // ⌥-click clears the listen selection without
                         // touching whether Solo mode is armed (spec/05 §5.2:
@@ -14804,6 +14905,27 @@ impl MictraceApp {
                     },
                     crate::connect_window::status_line(state.as_ref()),
                 );
+                // Spec/05 §5.2 "Client-mode 'audio not running' state" (TODO
+                // M4.21): a calm, informational notice — not a fault, so no
+                // error/warning colour, no stale-dimming of the cards below.
+                // Drawn as a `md3::card` with dim body text, the same
+                // surface the Settings and setup-wizard notices use; it is
+                // simply not drawn once a running `Welcome` arrives.
+                if crate::viewmodel::client_audio_stopped(state.as_ref()) {
+                    md3::card(ui).show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new("Audio not running on server").color(theme::TEXT),
+                        );
+                        ui.label(
+                            egui::RichText::new(
+                                "Channels can still be edited. Listening, replay and \
+                                 alert actions return when the server starts audio.",
+                            )
+                            .small()
+                            .color(theme::TEXT_DIM),
+                        );
+                    });
+                }
                 if let Some(err) = &self.client_output_error {
                     ui.colored_label(theme::AMBER_ADVISORY, format!("⚠ no audio output: {err}"));
                 }
@@ -20769,5 +20891,203 @@ mod tests {
             delay > Duration::ZERO && delay <= HASH_BROADCAST_INTERVAL,
             "one idle client: wake at most every hash interval, got {delay:?}"
         );
+    }
+    // --- client stopped-audio UI (TODO M4.21) --------------------------------
+
+    fn test_session_inputs() -> mictrace_server::net::SessionInputs {
+        mictrace_server::net::SessionInputs {
+            channel_count: 16,
+            sample_rate: 48_000,
+            clock: Arc::new(mictrace_server::net::PlaceholderClock::default()),
+            audio_taps: mictrace_server::audio_stream::ClientAudioTaps::new(240),
+            replay_readers: Vec::new(),
+            replay_window_secs: 300,
+            meters: mictrace_server::engine_thread::LatestMeters::default(),
+            timeline: mictrace_server::engine_thread::LatestTimeline::new(1, 1),
+            waveforms: mictrace_server::engine_thread::LatestWaveforms::new(1, 1),
+            ltc: mictrace_server::engine_thread::LatestLtc::default(),
+        }
+    }
+
+    /// A client connected to a server with no audio session is in the stopped
+    /// state and sends none of the session-bound commands when their actions
+    /// are invoked; attach brings it back to running with the remembered
+    /// listen selection active again; detach stops it again. The session
+    /// stays `Connected` throughout (spec/03 §3.7).
+    #[test]
+    fn client_stopped_state_blocks_session_bound_commands_and_recovers_on_attach() {
+        use mictrace_proto::Command;
+        use mictrace_server::net::client_session::ClientSessionState;
+
+        let host = app_with_running_server();
+        let server = host.network().expect("server running");
+        server.attach_session(
+            test_session_inputs(),
+            mictrace_proto::StateSnapshot::default(),
+        );
+        let session = connect_client_to_app(&host);
+        let client_id = wait_until_client_registered(server);
+
+        let mut app = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            CliOptions::default(),
+        );
+        app.client_session = Some(session);
+        // Every poll below also asserts the connection never left `Connected`.
+        let state_is = |app: &MictraceApp, running: bool| {
+            let state = app.client_session.as_ref().expect("session").state();
+            assert!(
+                matches!(state, ClientSessionState::Connected { .. }),
+                "audio stop/start must never leave Connected, got {state:?}"
+            );
+            matches!(
+                state,
+                ClientSessionState::Connected { audio_running, .. } if audio_running == running
+            )
+        };
+        let server_listen = || {
+            drain_listen_commands_into_audio_taps(server);
+            server
+                .audio_taps()
+                .and_then(|taps| taps.listen_selection(client_id))
+        };
+
+        // Running: the controls are all on and a solo reaches the server.
+        assert!(wait_until(TEST_TIMEOUT, || state_is(&app, true)));
+        assert!(!app.client_audio_stopped());
+        assert!(app.client_controls().listen && app.client_controls().transport);
+        assert!(app.client_transport_context().is_some());
+        app.handle_command(UiCommand::SoloChannel(5));
+        assert!(wait_until(TEST_TIMEOUT, || server_listen()
+            == Some(mictrace_proto::ListenSelection::solo(5))));
+
+        // Audio stops: still connected, now in the stopped state.
+        server.detach_session(mictrace_proto::StateSnapshot::default());
+        assert!(wait_until(TEST_TIMEOUT, || state_is(&app, false)));
+        assert!(app.client_audio_stopped());
+        let controls = app.client_controls();
+        assert!(!controls.listen && !controls.transport && !controls.replay_export);
+        assert!(!controls.mark && !controls.ack);
+        assert_eq!(app.client_transport_context(), None);
+        match app.client_session.as_ref().expect("session").state() {
+            ClientSessionState::Connected { sample_rate, .. } => assert_eq!(sample_rate, 0),
+            other => panic!("expected Connected, got {other:?}"),
+        }
+        // The session layer's own re-send of the remembered selection after
+        // the stopped `Welcome` may still be in flight; let it land so the
+        // actions below are what the barrier check sees.
+        let seen = std::cell::RefCell::new(Vec::<Command>::new());
+        std::thread::sleep(Duration::from_millis(100));
+        let _ = server.command_inbox().drain();
+
+        // Invoke every session-bound action.
+        app.open_waveform_window = Some(3);
+        app.handle_command(UiCommand::SoloChannel(9));
+        app.handle_command(UiCommand::ClearAllSolos);
+        app.handle_command(UiCommand::ClearSelection);
+        app.handle_command(UiCommand::ToggleSoloMode);
+        assert!(!app.solo_mode_armed, "Solo mode must not arm while stopped");
+        app.handle_moded_card_click(4, false, true, 0.0, 0.3);
+        app.handle_moded_card_click(4, true, true, 0.0, 0.3);
+        app.handle_command(UiCommand::TransportTogglePlay);
+        app.handle_command(UiCommand::TransportLive);
+        app.handle_command(UiCommand::TransportJumpBack10s);
+        app.handle_command(UiCommand::TransportJumpForward10s);
+        app.handle_command(UiCommand::TransportSeek(1_000));
+        app.apply_network_alert_action(alerts_panel::AlertAction::Ack(1));
+        app.apply_network_alert_action(alerts_panel::AlertAction::Dismiss(1));
+        app.apply_network_alert_action(alerts_panel::AlertAction::AckAll(vec![1, 2]));
+        app.apply_network_alert_action(alerts_panel::AlertAction::ReplayJump { channel: 2, at: 0 });
+        {
+            let mut queue = app
+                .pending_client_commands
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            queue.push(Command::MarkFault {
+                channel: 0,
+                range: mictrace_proto::TimeRange::new(0, 480),
+                class: None,
+                note: None,
+            });
+            queue.push(Command::RequestReplay {
+                channel: 0,
+                range: mictrace_proto::TimeRange::new(0, 480),
+            });
+            queue.push(Command::Listen(mictrace_proto::ListenSelection::solo(9)));
+        }
+        app.apply_pending_client_commands();
+        app.reconcile_client_audio_stopped();
+        assert_eq!(app.open_waveform_window, None, "the Timeline window closes");
+        assert_eq!(
+            app.selection,
+            ListenSelection::solo(5),
+            "selection untouched"
+        );
+
+        // A state-editing command sent afterwards is the ordering barrier:
+        // one ordered control stream, so everything before it has arrived.
+        app.client_session
+            .as_ref()
+            .expect("session")
+            .send_command(Command::SetMicCheck {
+                channel: 0,
+                state: mictrace_proto::CheckState::Attention,
+            });
+        assert!(
+            wait_until(TEST_TIMEOUT, || {
+                let mut seen = seen.borrow_mut();
+                seen.extend(server.command_inbox().drain().into_iter().map(|(_, c)| c));
+                seen.iter()
+                    .any(|c| matches!(c, Command::SetMicCheck { .. }))
+            }),
+            "state-editing commands still go out while stopped"
+        );
+        let seen = seen.borrow();
+        let leaked: Vec<&Command> = seen
+            .iter()
+            .filter(|c| crate::viewmodel::is_session_bound_command(c))
+            // The one allowed exception: the session layer's own re-send of
+            // the remembered selection (solo 5) after a `Welcome`.
+            .filter(|c| {
+                !matches!(c, Command::Listen(sel)
+                    if *sel == mictrace_proto::ListenSelection::solo(5))
+            })
+            .collect();
+        assert!(
+            leaked.is_empty(),
+            "no session-bound command may be sent while stopped, saw {leaked:?}"
+        );
+
+        // Audio starts again: running, and the remembered selection is active
+        // on the server again without the operator touching anything.
+        server.attach_session(
+            test_session_inputs(),
+            mictrace_proto::StateSnapshot::default(),
+        );
+        assert!(wait_until(TEST_TIMEOUT, || state_is(&app, true)));
+        assert!(!app.client_audio_stopped());
+        assert!(app.client_controls().listen && app.client_controls().ack);
+        assert!(
+            wait_until(TEST_TIMEOUT, || server_listen()
+                == Some(mictrace_proto::ListenSelection::solo(5))),
+            "the remembered listen selection must be re-sent after the running Welcome"
+        );
+        assert_eq!(
+            app.selection,
+            ListenSelection::solo(5),
+            "the grid shows the selection the server now has"
+        );
+        // Controls work again.
+        app.handle_command(UiCommand::SoloChannel(7));
+        assert!(wait_until(TEST_TIMEOUT, || server_listen()
+            == Some(mictrace_proto::ListenSelection::solo(7))));
+        assert_eq!(app.selection, ListenSelection::solo(7));
+
+        // And stopped once more.
+        server.detach_session(mictrace_proto::StateSnapshot::default());
+        assert!(wait_until(TEST_TIMEOUT, || state_is(&app, false)));
+        assert!(app.client_audio_stopped());
     }
 }
