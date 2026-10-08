@@ -409,9 +409,10 @@ record behind. Both are server-mode only (Stream A needs the local replay store)
 - **Audio**: independent input and output device pickers (any pairing, e.g. Dante VSC
   in / headphone jack out); output choices are constrained to the input's sample rate,
   with mismatched devices shown greyed-out with the reason. Buffer size, measured
-  round-trip display, clock-slip counter. An **active input channels** limit ("all", or
-  the first N of the device's inputs) so unused interface/Dante inputs never get a
-  channel card or patch slot, and so can't trip a Silence alert — with an **Apply**
+  round-trip display, clock-slip counter. A **card count** ("one per input", or
+  N cards) so a big interface doesn't force 128 channel cards on screen. It limits
+  *cards*, not inputs: the Patch Editor always offers every input the device has (also
+  while audio is stopped), so any input can be assigned to any card — with an **Apply**
   button that resizes the channel grid immediately. Applying must not require starting
   or restarting audio: choosing the right count is trial-and-error against what the
   grid actually looks like, and a resize must preserve every channel's name, actor,
