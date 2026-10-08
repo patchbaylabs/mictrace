@@ -3710,3 +3710,473 @@ async fn mic_check_by_two_clients_simultaneously_stays_consistent() {
         .await
         .expect("shutdown must not panic");
 }
+
+// --- M4.18 loopback tests: mid-connection Welcome, stopped state ----------
+//
+// Today's server still sends exactly one `Welcome` per connection (the
+// attach/detach server side is M4.19), so these inject the re-sent
+// `Welcome`/`ReplayConfig` pairs the spec describes through
+// `ClientRegistry::send_event`, which enqueues onto the client's real
+// control stream exactly like a server-built event would.
+
+/// Connects a `ClientSession` to `server` as a pre-paired client and waits
+/// for `Connected`, returning the session and the client's registry id.
+async fn connect_session(
+    server: &NetworkServer,
+    store: &PairedClientsStore,
+) -> (ClientSession, mictrace_server::net::ClientId) {
+    let identity = paired_client_identity(store, "Epoch Tester", ClientKind::Desktop);
+    let tofu_store = TofuStore::load_or_default_at(None);
+    let verifier = Arc::new(resolve_verifier(None, &tofu_store));
+    let session = ClientSession::connect(
+        loopback_addr(server),
+        identity,
+        verifier,
+        Some(tofu_store),
+        "Epoch Tester".into(),
+        Some("Test Server".into()),
+        PROTO_VER,
+    )
+    .expect("build client session");
+    wait_for_state(&session, |s| {
+        matches!(s, ClientSessionState::Connected { .. })
+    })
+    .await;
+    let id = wait_for_registered_client(server).await;
+    (session, id)
+}
+
+/// Sends a `METERS` datagram with sequence `seq`, repeatedly until the
+/// client's `NetworkMeters` publishes one (datagrams are unreliable and the
+/// client's pipeline task may be a beat behind a just-injected `Welcome`).
+async fn deliver_meters_datagram(
+    server: &NetworkServer,
+    id: mictrace_server::net::ClientId,
+    session: &ClientSession,
+    seq: u32,
+) {
+    let payload = mictrace_proto::MeterBatch::new(vec![mictrace_proto::MeterFrame {
+        channel: 1,
+        rms_db: -20.0,
+        peak_db: -10.0,
+        clip: false,
+    }])
+    .encode()
+    .expect("encode meter batch");
+    let meters = session.network_meters();
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        while meters.snapshot().is_none() {
+            let _ = server.registry().send_datagram(
+                id,
+                DatagramHeader::new(datagram_kind::METERS, seq, 1_000),
+                &payload,
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the METERS datagram must reach the client");
+}
+
+fn welcome_event(
+    snapshot: StateSnapshot,
+    sample_rate: u32,
+    clock: u64,
+    audio_running: bool,
+) -> Event {
+    Event::Welcome {
+        snapshot,
+        sample_rate,
+        clock,
+        audio_running,
+    }
+}
+
+/// spec/03 §3.3 "Audio state rides `Welcome`": a `Welcome` re-sent on the
+/// live connection is a new epoch in both directions (running -> stopped,
+/// stopped -> running). The session stays `Connected` with updated fields,
+/// session-scoped stores are cleared, the mirror is re-seeded, and the
+/// datagram pipeline restarts fresh (a low `seq` after a high one is
+/// accepted again).
+#[tokio::test]
+async fn resent_welcome_resets_the_epoch_in_both_directions() {
+    let store = PairedClientsStore::load_or_default_at(None);
+    let server = start_test_server(store.clone());
+    let (session, id) = connect_session(&server, &store).await;
+    match wait_for_state(&session, |s| {
+        matches!(
+            s,
+            ClientSessionState::Connected {
+                audio_running: true,
+                ..
+            }
+        )
+    })
+    .await
+    {
+        ClientSessionState::Connected {
+            server_name,
+            sample_rate,
+            link_lost,
+            ..
+        } => {
+            assert_eq!(server_name.as_deref(), Some("Test Server"));
+            assert_eq!(sample_rate, 48_000);
+            assert!(!link_lost);
+        }
+        other => panic!("expected Connected, got {other:?}"),
+    }
+
+    // Seed epoch-scoped state: a mirror delta, a denial, a meter batch (high
+    // `seq`, so only a fresh tracker accepts the low one used later).
+    let registry = server.registry();
+    registry.broadcast_event(Event::Delta(
+        StateDelta::encode(&DeltaPayload::ChannelUpdated(ChannelSnapshot::new(
+            9,
+            "Old epoch".into(),
+            CheckState::Unchecked,
+        )))
+        .expect("encode delta"),
+    ));
+    registry
+        .send_event(
+            id,
+            Event::Denied {
+                permission: DeniedPermission::Mark,
+                detail: "old epoch".into(),
+            },
+        )
+        .expect("send Denied");
+    wait_until(TEST_TIMEOUT, || {
+        session.denial_state().denial_count == 1
+            && session
+                .mirror()
+                .is_some_and(|m| m.snapshot.channels.iter().any(|c| c.id == 9))
+    })
+    .await;
+    deliver_meters_datagram(&server, id, &session, 1_000).await;
+    assert_eq!(session.replay_window_secs(), Some(300));
+
+    // running -> stopped.
+    registry
+        .send_event(id, welcome_event(sample_snapshot("Stopped"), 0, 0, false))
+        .expect("send stopped Welcome");
+    registry
+        .send_event(id, Event::ReplayConfig { window_secs: 0 })
+        .expect("send ReplayConfig 0");
+    wait_until(TEST_TIMEOUT, || session.replay_window_secs() == Some(0)).await;
+    assert_eq!(
+        session.state(),
+        ClientSessionState::Connected {
+            server_name: Some("Test Server".into()),
+            sample_rate: 0,
+            clock: 0,
+            audio_running: false,
+            link_lost: false,
+        }
+    );
+    let mirror = session.mirror().expect("mirror re-seeded");
+    assert_eq!(mirror.snapshot, sample_snapshot("Stopped"));
+    assert!(!mirror.desynced);
+    assert_eq!(session.network_meters().snapshot(), None);
+    assert_eq!(session.denial_state().denial_count, 0);
+    assert!(session.network_ltc().snapshot().is_none());
+    assert!(session.network_telemetry().snapshot().is_empty());
+
+    // stopped -> running, with a different clock.
+    registry
+        .send_event(
+            id,
+            welcome_event(StateSnapshot::default(), 44_100, 777, true),
+        )
+        .expect("send running Welcome");
+    registry
+        .send_event(id, Event::ReplayConfig { window_secs: 120 })
+        .expect("send ReplayConfig 120");
+    wait_until(TEST_TIMEOUT, || session.replay_window_secs() == Some(120)).await;
+    assert_eq!(
+        session.state(),
+        ClientSessionState::Connected {
+            server_name: Some("Test Server".into()),
+            sample_rate: 44_100,
+            clock: 777,
+            audio_running: true,
+            link_lost: false,
+        }
+    );
+    assert_eq!(
+        session.mirror().expect("mirror").snapshot,
+        StateSnapshot::default()
+    );
+
+    // The restarted pipeline accepts a `seq` far below the pre-restart one
+    // (fresh last-seen trackers) and the old task is not competing for
+    // datagrams (this would flake or hang if two tasks raced `read_datagram`
+    // and the loser's state dropped the packet).
+    deliver_meters_datagram(&server, id, &session, 5).await;
+
+    tokio::task::spawn_blocking(move || drop(session))
+        .await
+        .expect("ClientSession drop must not panic");
+    tokio::task::spawn_blocking(move || server.shutdown())
+        .await
+        .expect("shutdown must not panic");
+}
+
+/// The last listen selection is re-sent after a re-sent `Welcome`
+/// (spec/03 §3.3), observable as a second `Listen` in the server's command
+/// inbox.
+#[tokio::test]
+async fn listen_selection_is_resent_after_a_resent_welcome() {
+    let store = PairedClientsStore::load_or_default_at(None);
+    let server = start_test_server(store.clone());
+    let (session, id) = connect_session(&server, &store).await;
+
+    let selection = mictrace_proto::ListenSelection::solo(11);
+    session.send_command(Command::Listen(selection.clone()));
+
+    let seen = std::sync::atomic::AtomicUsize::new(0);
+    let count_listens = || {
+        for (_, command) in server.command_inbox().drain() {
+            if matches!(&command, Command::Listen(s) if *s == selection) {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        seen.load(std::sync::atomic::Ordering::SeqCst)
+    };
+    wait_until(TEST_TIMEOUT, || count_listens() == 1).await;
+
+    server
+        .registry()
+        .send_event(id, welcome_event(sample_snapshot("Stopped"), 0, 0, false))
+        .expect("send Welcome");
+    wait_until(TEST_TIMEOUT, || count_listens() == 2).await;
+
+    tokio::task::spawn_blocking(move || drop(session))
+        .await
+        .expect("ClientSession drop must not panic");
+    tokio::task::spawn_blocking(move || server.shutdown())
+        .await
+        .expect("shutdown must not panic");
+}
+
+// --- fake raw-QUIC server (a peer that speaks the control stream by hand) --
+
+struct FakePeer {
+    endpoint: quinn::Endpoint,
+    addr: SocketAddr,
+}
+
+impl FakePeer {
+    fn start() -> Self {
+        let config = fresh_identity()
+            .expect("fake peer identity")
+            .quinn_server_config()
+            .expect("fake peer server config");
+        let endpoint =
+            quinn::Endpoint::server(config, SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+                .expect("bind fake peer");
+        let addr = endpoint.local_addr().expect("fake peer addr");
+        Self { endpoint, addr }
+    }
+
+    /// Accepts the next connection and its control stream, reads `Hello`.
+    async fn accept(&self) -> (quinn::Connection, quinn::SendStream, quinn::RecvStream) {
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            let incoming = self.endpoint.accept().await.expect("endpoint open");
+            let connection = incoming.await.expect("handshake");
+            let (send, mut recv) = connection.accept_bi().await.expect("control stream");
+            let mut decoder = FrameDecoder::new();
+            let hello = fake_recv_command(&mut recv, &mut decoder).await;
+            assert!(matches!(hello, Command::Hello { .. }), "got {hello:?}");
+            (connection, send, recv)
+        })
+        .await
+        .expect("fake peer must receive a Hello")
+    }
+}
+
+async fn fake_recv_command(recv: &mut quinn::RecvStream, decoder: &mut FrameDecoder) -> Command {
+    loop {
+        if let Some(frame) = decoder.next_frame().expect("frame") {
+            return Command::decode(&frame).expect("decode command");
+        }
+        let mut buf = [0u8; 4096];
+        let n = recv
+            .read(&mut buf)
+            .await
+            .expect("read")
+            .expect("stream open");
+        decoder.push(&buf[..n]);
+    }
+}
+
+async fn fake_send_event(send: &mut quinn::SendStream, event: &Event) {
+    let framed = encode_frame(&event.encode().expect("encode event")).expect("frame event");
+    send.write_all(&framed).await.expect("write event");
+}
+
+fn start_client_to(addr: SocketAddr) -> ClientSession {
+    let tofu_store = TofuStore::load_or_default_at(None);
+    let verifier = Arc::new(resolve_verifier(None, &tofu_store));
+    ClientSession::connect(
+        addr,
+        fresh_client_identity(),
+        verifier,
+        Some(tofu_store),
+        "Fake Peer Tester".into(),
+        None,
+        PROTO_VER,
+    )
+    .expect("build client session")
+}
+
+/// `Pong` while audio is stopped: the heartbeat is answered (no
+/// `link_lost`), but the Pong's `server_clock` never reaches the clock
+/// estimator. A non-zero `server_clock` is sent deliberately, so a client
+/// that wrongly fed it in would visibly grow an estimate. A `Denied` event
+/// after the `Pong` is the ordering marker: the control stream is ordered,
+/// so once it is observed the `Pong` has been processed.
+#[tokio::test]
+async fn pong_while_stopped_keeps_link_healthy_and_clock_estimate_empty() {
+    let peer = FakePeer::start();
+    let session = start_client_to(peer.addr);
+    let (connection, mut send, mut recv) = peer.accept().await;
+
+    fake_send_event(
+        &mut send,
+        &welcome_event(StateSnapshot::default(), 0, 0, false),
+    )
+    .await;
+    fake_send_event(&mut send, &Event::ReplayConfig { window_secs: 0 }).await;
+    wait_for_state(&session, |s| {
+        matches!(
+            s,
+            ClientSessionState::Connected {
+                audio_running: false,
+                sample_rate: 0,
+                ..
+            }
+        )
+    })
+    .await;
+
+    // The client pings immediately on entering its steady state.
+    let mut decoder = FrameDecoder::new();
+    let t = loop {
+        if let Command::Ping { t } = fake_recv_command(&mut recv, &mut decoder).await {
+            break t;
+        }
+    };
+    fake_send_event(
+        &mut send,
+        &Event::Pong {
+            t,
+            server_clock: 12_345,
+        },
+    )
+    .await;
+    fake_send_event(
+        &mut send,
+        &Event::Denied {
+            permission: DeniedPermission::Mark,
+            detail: "marker".into(),
+        },
+    )
+    .await;
+    wait_until(TEST_TIMEOUT, || session.denial_state().denial_count == 1).await;
+
+    assert!(session.clock_sync().rtt_stats().is_none());
+    assert_eq!(session.clock_sync().server_clock_now_live(48_000), None);
+    assert!(matches!(
+        session.state(),
+        ClientSessionState::Connected {
+            link_lost: false,
+            audio_running: false,
+            ..
+        }
+    ));
+
+    drop((send, recv));
+    connection.close(0u32.into(), b"test done");
+    tokio::task::spawn_blocking(move || drop(session))
+        .await
+        .expect("ClientSession drop must not panic");
+}
+
+/// The 13-byte v3-shaped `Welcome` (no trailing `audio_running`), as pinned
+/// by `mictrace-proto`'s `WELCOME_V3_BYTES`.
+const WELCOME_V3_BYTES: [u8; 13] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 247, 2, 1];
+
+async fn fake_send_v3_welcome(send: &mut quinn::SendStream) {
+    let framed = encode_frame(&WELCOME_V3_BYTES).expect("frame v3 welcome");
+    send.write_all(&framed).await.expect("write v3 welcome");
+}
+
+fn assert_older_server_failure(state: ClientSessionState) {
+    match state {
+        ClientSessionState::Failed { reason } => assert!(
+            reason.contains("older, incompatible version"),
+            "expected the older-server reason, got: {reason}"
+        ),
+        other => panic!("expected Failed, got {other:?}"),
+    }
+}
+
+/// v4 client against a v3 server's `Welcome`: a distinct, terminal failure.
+#[tokio::test]
+async fn v3_shaped_welcome_fails_with_a_server_is_older_error() {
+    let peer = FakePeer::start();
+    let session = start_client_to(peer.addr);
+    let (connection, mut send, _recv) = peer.accept().await;
+    fake_send_v3_welcome(&mut send).await;
+
+    let state = wait_for_state(&session, |s| matches!(s, ClientSessionState::Failed { .. })).await;
+    assert_older_server_failure(state);
+
+    connection.close(0u32.into(), b"test done");
+    tokio::task::spawn_blocking(move || drop(session))
+        .await
+        .expect("ClientSession drop must not panic");
+}
+
+/// Same, but on a session that had already reached `Connected` once (so an
+/// ordinary retryable failure *would* enter the reconnect loop): the server
+/// comes back as an older version, and the client must go straight to
+/// `Failed` and never dial again.
+#[tokio::test]
+async fn older_server_after_a_reconnect_is_terminal_and_never_retried() {
+    let peer = FakePeer::start();
+    let session = start_client_to(peer.addr);
+    let (connection, mut send, _recv) = peer.accept().await;
+    fake_send_event(
+        &mut send,
+        &welcome_event(StateSnapshot::default(), 48_000, 1, true),
+    )
+    .await;
+    fake_send_event(&mut send, &Event::ReplayConfig { window_secs: 300 }).await;
+    wait_for_state(&session, |s| {
+        matches!(s, ClientSessionState::Connected { .. })
+    })
+    .await;
+
+    // "Restart" as an older server: drop the connection (retryable, code 0)
+    // and answer the reconnect with a v3 `Welcome`.
+    connection.close(0u32.into(), b"restarting");
+    let (connection2, mut send2, _recv2) = peer.accept().await;
+    fake_send_v3_welcome(&mut send2).await;
+
+    let state = wait_for_state(&session, |s| matches!(s, ClientSessionState::Failed { .. })).await;
+    assert_older_server_failure(state);
+
+    // No further attempt: the longest backoff is 1 s; wait past it. (This is
+    // the one negative check in the file, so it has to be a bounded wait.)
+    let retried = tokio::time::timeout(Duration::from_millis(1_500), peer.endpoint.accept()).await;
+    assert!(retried.is_err(), "the client must not dial again");
+    assert!(matches!(session.state(), ClientSessionState::Failed { .. }));
+
+    connection2.close(0u32.into(), b"test done");
+    tokio::task::spawn_blocking(move || drop(session))
+        .await
+        .expect("ClientSession drop must not panic");
+}

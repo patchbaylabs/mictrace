@@ -1544,7 +1544,7 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       until M4.20. No `Welcome` golden existed before, so two were added (running /
       stopped) plus a v3-shaped-bytes-fail-to-decode test. Implemented by Claude
       Sonnet 5.5 in a subagent (workflow).)_
-- [ ] **M4.18** Client session: mid-connection `Welcome` and stopped state (03 §3.3,
+- [x] (2026-10-08) **M4.18** Client session: mid-connection `Welcome` and stopped state (03 §3.3,
       §3.7)
       - A `Welcome` arriving on an established connection runs the same epoch reset as
         a reconnect: mirror re-seeded; meters, timeline, waveforms, telemetry, LTC,
@@ -1561,6 +1561,24 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       - Acceptance: loopback tests for epoch reset on a re-sent `Welcome` (both
         directions), listen re-send, `Pong` ignored while stopped, and older-server
         error.
+      _(Client side only; the real server still sends one `Welcome` (M4.19), so the
+      tests inject re-sent `Welcome`/`ReplayConfig` pairs via `ClientRegistry::send_event`.
+      `ClientSessionState::Connected` gains `audio_running`. The epoch reset is one
+      `SessionHandles::reset_epoch`, shared by `run_once` and `connected_loop`'s new
+      `Event::Welcome` arm, which also updates the state in place (never leaves
+      `Connected`), aborts and awaits the old datagram task before spawning a fresh
+      `client_audio::run` (none while stopped), and re-sends the listen selection.
+      `ReplayConfig` is now the normal mid-connection path; `window_secs: 0` is safe
+      (`resize` clamps to 1). `Pong` splits heartbeat from clock sample:
+      `ClockEstimator::on_heartbeat_ack` while stopped, and for pings sent before the
+      latest `Welcome`; `on_pong`/`server_clock_now` treat `sample_rate == 0` as "no
+      sample"/`None` instead of `.max(1)`. A frame that fails to decode before any
+      `Welcome` (`ControlStreamError::Decode`) is `AttemptOutcome::Terminal` ("older,
+      incompatible version"). Not prevented: an old-epoch uni stream (replay export or
+      backfill) accepted after the reset still lands in the fresh stores, since
+      streams carry no epoch tag. Tests: unit tests in `client_session.rs`/
+      `clock_sync.rs`; loopback tests plus a raw-QUIC `FakePeer` in
+      `tests/network.rs`. Implemented by Claude Sonnet 5.5 in a subagent (workflow).)_
 - [ ] **M4.19** Server: attach/detach audio session without restarting the server
       (03 §3.1–§3.5, §3.7)
       - `NetworkServer::spawn` loses its session inputs (channel count, sample rate,
