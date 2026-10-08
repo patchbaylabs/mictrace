@@ -12,9 +12,25 @@ pairing-code trust (see § Security).
   (e.g. LAN only, not a VPN/public NIC also present on the machine) — the
   server then binds one QUIC endpoint per selected interface, all on the
   same port, so clients on any of them connect identically.
+- **Server lifetime**: the server (QUIC endpoints, mDNS announce, OSC bridge) is
+  owned by the app, not by an audio session. It starts at app launch when networking
+  is enabled, a server identity exists and the app is not in client mode; it stops
+  when networking is disabled, when the app connects out as a client, and at exit.
+  It does **not** start or stop with audio — a client can discover, connect and pair
+  before the operator presses Start audio, and is told whether audio is running
+  (`Welcome.audio_running`, §3.3). Changing the port, the listen interfaces or the
+  OSC settings restarts the server through an explicit **Apply** in Settings→Network
+  (§5.9): connected clients drop and come back through the normal reconnect path
+  (§3.7). A bind failure is surfaced (Settings→Network and Diagnostics) and never
+  affects audio.
 - Server announces `_mictrace._udp.local` via mDNS with TXT records:
-  `ver`, `name` (show name), `chn` (channel count), `cert` (SPKI fingerprint),
-  and — present only while the OSC bridge is enabled — `osc` (its UDP port, §3.8).
+  `ver`, `name` (show name), `chn` (number of configured channel cards — the count
+  the `StateSnapshot` carries, not the running session's channel count), `cert`
+  (SPKI fingerprint), `audio` (`1` while audio is running, `0` otherwise) and — present
+  only while the OSC bridge is enabled — `osc` (its UDP port, §3.8). The server
+  re-registers the TXT record when audio starts or stops and when the card count
+  changes. Browsers ignore TXT keys they do not know, so an older browser simply never
+  sees `audio`.
 - Client UI lists discovered servers; manual `host:port` entry as fallback (for VLANs
   that block mDNS — common on show networks).
 - **Pairing**: first connection shows a 6-digit code on the server; client operator
@@ -39,8 +55,8 @@ pairing-code trust (see § Security).
   Known fingerprint ⇒ straight to `Welcome` (silent reconnect; last-seen name/kind
   refreshed, permissions untouched).
 - **Revocation** takes effect at next connect; the server also proactively closes a
-  revoked client's live connection (close code `REVOKED` = 4) when a session is
-  running.
+  revoked client's live connection (close code `REVOKED` = 4) whenever the server is
+  up.
 
 ## 3.2 Streams & datagrams
 
@@ -54,7 +70,12 @@ pairing-code trust (see § Security).
 | Actor photo     | uni stream per request       | S→C       | one downscaled headshot image per `RequestActorPhoto` (not latency-sensitive) |
 
 Datagram payloads carry a `u32` sequence + `u64` sample-clock timestamp; receivers
-drop stale packets rather than reorder.
+drop stale packets rather than reorder. `seq` stays monotonic per kind per
+connection across audio stop/start on the same connection — it never restarts when a
+new audio session attaches, so a receiver's staleness check keeps working. The sample
+clock and the waveform/timeline indices **do** restart with each audio session, which
+is why every `Welcome` is an epoch boundary for the client (§3.3, §3.7). While audio
+is stopped no Meters/Timeline/Waveform/Audio datagrams are sent.
 
 **State sync rides the control stream in v1** (TODO M4.5): `Welcome{StateSnapshot}`
 and every subsequent `StateDelta` are just more control-stream traffic, sharing the
@@ -94,8 +115,9 @@ server's. Design, chosen for the 128-channel ceiling:
 - **Loss tolerance**: per-kind `seq` staleness (§3.2) as usual; a lost datagram is
   a hole in the client's column ring that reads as silence `{0, 0}` — the card
   shows a one-column flat gap rather than a time-compacted or reordered plot.
-  No retransmit, no backfill: a client that connects (or reconnects — fresh
-  `Welcome` resets the ring, M4.8's epoch rule) starts flat and fills in real time
+  No retransmit, no backfill: a client that connects (or reconnects — any fresh
+  `Welcome`, including one re-sent when audio starts, resets the ring, M4.8's epoch
+  rule) starts flat and fills in real time
   over the card's ~60 s window. A one-shot reliable backfill over a uni stream is
   a plausible later nicety, not v1.
 - **Always on, all channels**: like `METERS`, waveform is view-level data every
@@ -110,8 +132,9 @@ with the exact server-mode UX (05 §5.3–5.4). Design:
   engine-type-mirroring convention `ListenSelection` uses). Listen-level
   permission (§3.6 "listen (always)"): a client may only ever affect its own
   ears. `Event::ReplayConfig { window_secs: u32 }` (appended) is sent immediately
-  after every `Welcome` so the client can size its history rings and scrub
-  geometry to the server's actual `--replay-seconds` window — retiring M4.7's
+  after every `Welcome` (first or re-sent) so the client can size its history rings
+  and scrub geometry to the server's actual `--replay-seconds` window (0 while audio
+  is stopped — there is no replay store, §3.3) — retiring M4.7's
   doc'd "Welcome doesn't carry that value" scope cut without amending `Welcome`'s
   own bytes (existing goldens stay untouched).
 - **Server side — no engine-tick involvement**: each client's per-tap Opus encode
@@ -159,9 +182,10 @@ protocol:
   - `HistoryBackfill { window_secs: u32 }` — payload is a postcard
     `HistoryBackfillBody`: every channel's retained waveform columns (quantized
     i8 pairs, §"Waveform streaming") and 1 Hz timeline points with their absolute
-    indices. Server-initiated once, right after `Welcome`/`ReplayConfig`, so a
-    late-joining client's cards/Timeline show the full retained history
-    immediately instead of filling over real time (~4.6 MB at the 128-channel
+    indices. Server-initiated once per `Welcome` that has `audio_running` true, right
+    after `Welcome`/`ReplayConfig` (so also after the `Welcome` re-sent at audio start;
+    none while audio is stopped), so a late-joining client's cards/Timeline show
+    the full retained history immediately instead of filling over real time (~4.6 MB at the 128-channel
     ceiling; retires M4.12's "starts flat" note). Client-side, backfill merges
     under the live datagrams already arriving: datagram columns/points win on
     index collision (they're newer or equal, and loss-tolerant freshness beats
@@ -233,12 +257,13 @@ enum Command {                       // client → server
 }
 
 enum Event {                         // server → client
-    Welcome { snapshot: StateSnapshot, sample_rate: u32, clock: u64 },
+    Welcome { snapshot: StateSnapshot, sample_rate: u32, clock: u64,
+              audio_running: bool },  // sent after Hello/pairing, and again on every audio start/stop
     Delta(StateDelta),               // channels, groups, notes, mic-check, alerts…
     Meters(MeterBatch),              // datagram
     Timeline(TimelineBatch),         // datagram
     Waveform(WaveformBatch),         // datagram — quantized min/max columns (§3.2)
-    ReplayConfig { window_secs: u32 }, // right after Welcome: the server's replay window
+    ReplayConfig { window_secs: u32 }, // right after every Welcome: the server's replay window (0 = audio stopped)
     Ltc(LtcFrame),
     Alert(AlertEvent),
     Pong { t: u64, server_clock: u64 },
@@ -254,7 +279,7 @@ advertises its own version in mDNS so the client can warn before connecting. All
 `#[non_exhaustive]`; unknown-variant tolerance via postcard's forward-compat pattern
 (wrap deltas in tagged bytes).
 
-**`PROTO_VER` is 3.** History:
+**`PROTO_VER` is 4.** History:
 
 - **1** — initial landing (M4).
 - **2** — `TelemetryUpdate` gained `antennas: Option<Antennas>`, the diversity A/B
@@ -269,6 +294,9 @@ advertises its own version in mDNS so the client can warn before connecting. All
   "Actor photo transfer" under §3.2) and `ChannelSnapshot` gained `spare: bool`
   (§4.1). Same non-forward-compatible shape as v2: both fields sit inside
   `StateSnapshot`/`ChannelUpdated`, so a v2 peer misparses everything after them.
+- **4** — `Event::Welcome` gained a trailing `audio_running: bool` (the server is up
+  whether or not audio is, §3.1). Same non-forward-compatible shape as v2 and v3: the
+  extra byte changes `Welcome`'s postcard encoding, so a v3 peer cannot decode it.
 
 Wire details (v1, `mictrace-proto`):
 
@@ -344,6 +372,43 @@ Wire details (v1, `mictrace-proto`):
   the paired store entirely (revoked mid-session) is treated as denied for
   everything above listen-level. `Server`-origin commands (the operator's own local
   UI) bypass the gate entirely.
+- **Audio state rides `Welcome` (v4)**: there is no separate audio-state event. The
+  server sends `Welcome` once after `Hello`/pairing as before and **re-sends a fresh
+  `Welcome` on the same live connection every time audio starts or stops**, built from
+  the snapshot published in that same UI frame and enqueued on the client's outbound
+  queue in the same frame, so it is ordered correctly against the `StateDelta`s around
+  it. Every `Welcome`, first or re-sent, is a new **epoch**: the client re-seeds its
+  state mirror from the snapshot and discards all session-scoped data (meters,
+  timeline, waveforms, telemetry, LTC, the clock-sync estimate, the replay window,
+  in-flight replay exports, permission-denial state), exactly as it does on a
+  reconnect. `Event::ReplayConfig` follows every `Welcome`, and the client re-sends its
+  listen selection after every `Welcome`. Reason it is a full `Welcome` and not a
+  lighter event: alerts and marked events are session-scoped and leave the snapshot
+  when audio stops, so a lighter event would leave the client's mirror stale and trip
+  the `StateHash` desync check into a forced reconnect. A client whose outbound queue
+  cannot take the `Welcome` is closed so that it reconnects (§3.7).
+- **Values while audio is stopped**: `Welcome { sample_rate: 0, clock: 0,
+  audio_running: false }`; `ReplayConfig { window_secs: 0 }`; no history backfill
+  stream; no Meters/Timeline/Waveform/Audio datagrams; no `Event::Telemetry` (receiver
+  telemetry polling is session-scoped and does not run while audio is stopped).
+  `Pong.server_clock` is 0 and the client must not feed it to its `ClockEstimator`.
+  Heartbeat Ping/Pong continues for link-loss detection (§3.7). `sample_rate` and
+  `clock` are meaningless when `audio_running` is false; a client must never divide by
+  that rate.
+- **v4 client, v3 server**: the v3 server's `Welcome` lacks the trailing byte, so the
+  v4 client fails to decode it. The client reports this as a non-retryable "server is
+  older" error instead of retrying. A v4 server refuses a v3 client with close code 1
+  like any older client.
+- **Commands with no audio session**: nothing is queued and there is no new failure
+  reply. State-editing commands whose state lives outside the audio session apply and
+  broadcast normally: `EditChannel`, `SetMicCheck`, `ResetMicCheck`, `AddNote`, the
+  group commands, `SetReceiverBinding`, `UpsertTelemetrySource`,
+  `RemoveTelemetrySource`, `RequestActorPhoto`. Session-bound commands are dropped
+  server-side with a debug log, and the client disables their controls while
+  `audio_running` is false: `Listen` (re-sent by the client after every `Welcome`),
+  `Transport`, `RequestReplay`, `MarkFault`, `AckAlert`. `SaveSnapshot`/
+  `RecallSnapshot` while no audio session exists: **open** — not yet decided (TODO
+  M4.20).
 - QUIC application close codes (server → refused client): 0 shutdown, 1 version too
   old, 2 protocol violation, 3 pairing failed, 4 revoked.
 
@@ -351,7 +416,9 @@ Wire details (v1, `mictrace-proto`):
 
 - Encoder: **Opus**, 48 kHz, mono (dual-mono selections downmix), **20 ms frames**,
   64 kbps default (adjustable 32–128 in settings), `OPUS_APPLICATION_RESTRICTED_LOWDELAY`.
-- One encoder per connected client, encoding that client's monitor mix. Encoding
+- One encoder per connected client **while audio is running**, encoding that client's
+  monitor mix; clients already connected when audio starts get theirs at that moment,
+  and all are torn down when it stops. Encoding
   happens on T3 (tokio) from a per-client SPSC tap fed by the engine tick — never on
   the RT thread.
 - Client side: adaptive jitter buffer, target 2 frames (40 ms), growing to 6 under
@@ -372,8 +439,9 @@ Wire details (v1, `mictrace-proto`):
 - **Per-client tap**: `mictrace_server::audio_stream::ClientAudioTaps` — spec/01
   §threads' "per-client SPSC tap" is a `mictrace_engine::ring::SampleRing` (reused,
   not hand-rolled) plus a pre-allocated mono mix scratch buffer, created when a
-  client connects (right after `Welcome`) and destroyed on disconnect. Each engine
-  tick, after draining that tick's input blocks, the tick thread briefly locks the
+  client connects while audio is running (right after `Welcome`), or for every
+  already-connected client when audio starts, and destroyed on disconnect or when
+  audio stops. Each engine tick, after draining that tick's input blocks, the tick thread briefly locks the
   tap table (the same "O(taps) work under a brief lock" precedent the M1.6 patch
   fan-out established) and, per tap, sums the tick's live per-channel blocks per that
   client's `ListenSelection` (identical solo/multi/trim semantics to §2.8's local
@@ -429,6 +497,9 @@ timestamp for meters, alerts, timeline, replay, and LTC. Clients maintain an off
 estimate via Ping/Pong (EWMA of RTT/2) — good to a few ms, which is ample for aligning
 timeline displays and replay requests. No attempt at inter-device _audio_ sync in v1.
 
+While audio is stopped there is no sample clock: `Pong.server_clock` is 0 and the
+client ignores it for clock sync (§3.3).
+
 **Implementation (TODO M4.7):**
 
 - **Server clock**: `engine_thread::EngineClock`, an `Arc<AtomicU64>` the tick loop
@@ -438,9 +509,9 @@ timeline displays and replay requests. No attempt at inter-device _audio_ sync i
   quantity the tick loop already tracks as `live_edge` for the replay cursor, so
   there's only one definition of "samples since engine start" — not a second,
   independently-incremented counter. `mictrace-server::net::ClockSource` is
-  implemented for it directly; `mictrace-desktop`'s `poll_audio_start` passes it into
-  `NetworkServer::spawn`, replacing the M4.2-era `PlaceholderClock` (which remains,
-  for tests/dev use only, as a fixed wall-clock-elapsed stand-in).
+  implemented for it directly; `mictrace-desktop`'s `poll_audio_start` hands it to the
+  already-running server when audio starts, replacing the M4.2-era
+  `PlaceholderClock` (which remains, for tests/dev use only, as a fixed wall-clock-elapsed stand-in).
 - **Heartbeat / Ping cadence**: `net::client_session::ClientSession` sends
   `Command::Ping{t: local_monotonic_micros}` every 2 s — §3.7's heartbeat timer,
   reused for both purposes (failure detection *and* this clock-sync exchange) rather
@@ -502,6 +573,26 @@ strictly smaller than what any paired client, even a listen-only one, can observ
 - Server restart: clients rediscover via mDNS, re-handshake, receive fresh
   `StateSnapshot`; sample clock restarts and clients discard cached timeline history
   (epoch id in `Welcome` guards this).
+- **Audio stop/start is not a disconnect**: the connection, pairing and the client's
+  listen selection survive it. The server re-sends `Welcome` on the live connection
+  (§3.3) and the same epoch rule as for a restart applies: the client discards
+  session-scoped data and re-seeds its mirror, then re-sends its listen selection.
+  Until a `Welcome` with `audio_running` true arrives the client shows the "audio not
+  running" state (05 §5.2) and recovers by itself.
+- **Launch reconnect (client)**: the client persists one "last server" record — the
+  server's certificate fingerprint, the last `host:port` that worked and an
+  auto-connect flag — alongside the TOFU known-server record. It is set when a
+  connection reaches Connected, cleared when the operator disconnects by hand, and
+  kept when the app quits while connected or reconnecting. At launch `--connect` wins
+  if given; otherwise a flagged record means the app does not start the local server
+  and starts a connect pinned to the saved fingerprint, dialing the saved address
+  while browsing mDNS in parallel for a service whose `cert` TXT matches (covers a
+  changed IP); whichever reaches the server first wins. A different identity at the
+  saved address fails the handshake, never shows a pairing prompt, stops the retrying
+  and is reported. A launch auto-connect retries on the reconnect backoff (250 ms,
+  500 ms, then 1 s capped) until it connects or the operator cancels; a manually
+  started connect keeps the rule above (a first attempt that never connects does not
+  retry).
 - A slow client only hurts itself: datagrams drop, its Opus stream pauses (per-client
   send queues are bounded).
 - OSC peers can never degrade the QUIC clients: bridge sockets are logged-and-dropped
