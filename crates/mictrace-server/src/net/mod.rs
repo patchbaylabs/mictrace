@@ -498,6 +498,8 @@ impl NetworkServer {
             channel_count,
             &identity.fingerprint_hex(),
             osc_bridge.as_ref().map(osc::OscBridge::port),
+            // The server only exists while audio runs until M4.20.
+            true,
         ) {
             Ok(announce) => (Some(announce), None),
             Err(err) => {

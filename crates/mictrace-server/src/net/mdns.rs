@@ -1,7 +1,9 @@
 //! mDNS/DNS-SD announce + shared discovery TXT parsing (spec/03-network-
 //! protocol.md §3.1: "Server announces `_mictrace._udp.local` via mDNS with
-//! TXT records: `ver`, `name` (show name), `chn` (channel count), `cert`
-//! (SPKI fingerprint)." TODO M4.4). Two halves:
+//! TXT records: `ver`, `name` (show name), `chn` (configured channel-card
+//! count), `cert` (SPKI fingerprint), `audio` (`1` while audio runs, `0`
+//! otherwise) and, while the OSC bridge is on, `osc`." TODO M4.4/M4.17).
+//! Two halves:
 //!
 //! - [`MdnsAnnounce`]: the server side — registered when `net::NetworkServer`
 //!   spawns, unregistered when [`stop`](MdnsAnnounce::stop) runs (called
@@ -28,7 +30,8 @@
 //! fixed at whatever [`MdnsAnnounce::start`] was called with (session-start
 //! channel count), matching `net::NetworkServer::spawn`'s existing
 //! `sample_rate`-captured-once convention. A future milestone can re-
-//! `register` if this turns out to matter in practice.
+//! `register` if this turns out to matter in practice. (M4.20 retires this
+//! scope cut: the announce is re-registered when `audio` flips.)
 
 use std::collections::HashMap;
 
@@ -42,6 +45,9 @@ const TXT_VER: &str = "ver";
 const TXT_NAME: &str = "name";
 const TXT_CHN: &str = "chn";
 const TXT_CERT: &str = "cert";
+/// spec/03 §3.1: `1` while the server's audio session is running, `0`
+/// otherwise.
+const TXT_AUDIO: &str = "audio";
 /// spec/03 §3.8: "present only while the OSC bridge is enabled — `osc` (its
 /// UDP port)."
 const TXT_OSC: &str = "osc";
@@ -73,18 +79,25 @@ pub enum MdnsStatus {
 /// exact key/value shape is unit-testable without a real mDNS daemon.
 /// `osc_port` is `Some` only while the OSC bridge (spec/03 §3.8, TODO M5.15)
 /// is enabled and bound — `None` omits the `osc` key entirely, rather than
-/// announcing a disabled/unbound bridge.
+/// announcing a disabled/unbound bridge. `channel_count` is the number of
+/// configured channel cards (the count the `StateSnapshot` carries), and
+/// `audio_running` becomes the `audio` key (`"1"`/`"0"`).
 pub fn build_txt_properties(
     name: &str,
     channel_count: u16,
     cert_fingerprint_hex: &str,
     osc_port: Option<u16>,
+    audio_running: bool,
 ) -> HashMap<String, String> {
     let mut props = HashMap::new();
     props.insert(TXT_VER.to_string(), mictrace_proto::PROTO_VER.to_string());
     props.insert(TXT_NAME.to_string(), name.to_string());
     props.insert(TXT_CHN.to_string(), channel_count.to_string());
     props.insert(TXT_CERT.to_string(), cert_fingerprint_hex.to_string());
+    props.insert(
+        TXT_AUDIO.to_string(),
+        if audio_running { "1" } else { "0" }.to_string(),
+    );
     if let Some(port) = osc_port {
         props.insert(TXT_OSC.to_string(), port.to_string());
     }
@@ -104,6 +117,10 @@ pub struct DiscoveredTxt {
     /// Present only when the announcing server has its OSC bridge enabled
     /// (spec/03 §3.8, TODO M5.15) — see [`build_txt_properties`]'s `osc_port`.
     pub osc_port: Option<u16>,
+    /// `Some(true)`/`Some(false)` for `audio=1`/`audio=0`; `None` when the
+    /// key is absent (an older announce) or unrecognized — unknown is never
+    /// read as "stopped".
+    pub audio_running: Option<bool>,
 }
 
 /// Parses a discovered service's TXT record — the reading side of
@@ -122,6 +139,11 @@ pub fn parse_txt(props: &TxtProperties) -> DiscoveredTxt {
         osc_port: props
             .get_property_val_str(TXT_OSC)
             .and_then(|v| v.parse().ok()),
+        audio_running: match props.get_property_val_str(TXT_AUDIO) {
+            Some("1") => Some(true),
+            Some("0") => Some(false),
+            _ => None,
+        },
     }
 }
 
@@ -193,11 +215,18 @@ impl MdnsAnnounce {
         channel_count: u16,
         cert_fingerprint_hex: &str,
         osc_port: Option<u16>,
+        audio_running: bool,
     ) -> Result<Self, MdnsAnnounceError> {
         let daemon =
             ServiceDaemon::new().map_err(|err| MdnsAnnounceError::Daemon(err.to_string()))?;
         let host_name = format!("{}.local.", sanitize_host_label(name));
-        let props = build_txt_properties(name, channel_count, cert_fingerprint_hex, osc_port);
+        let props = build_txt_properties(
+            name,
+            channel_count,
+            cert_fingerprint_hex,
+            osc_port,
+            audio_running,
+        );
         let service_info = ServiceInfo::new(SERVICE_TYPE, name, &host_name, "", port, props)
             .map_err(|err| MdnsAnnounceError::ServiceInfo(err.to_string()))?
             .enable_addr_auto();
@@ -242,7 +271,7 @@ mod tests {
 
     #[test]
     fn build_txt_properties_carries_every_spec_03_field() {
-        let props = build_txt_properties("FOH Server", 32, "abc123", None);
+        let props = build_txt_properties("FOH Server", 32, "abc123", None, true);
         assert_eq!(
             props.get(TXT_VER),
             Some(&mictrace_proto::PROTO_VER.to_string())
@@ -251,11 +280,18 @@ mod tests {
         assert_eq!(props.get(TXT_CHN), Some(&"32".to_string()));
         assert_eq!(props.get(TXT_CERT), Some(&"abc123".to_string()));
         assert_eq!(props.get(TXT_OSC), None);
+        assert_eq!(props.get(TXT_AUDIO), Some(&"1".to_string()));
+    }
+
+    #[test]
+    fn build_txt_properties_audio_is_zero_when_audio_is_stopped() {
+        let props = build_txt_properties("FOH Server", 32, "abc123", None, false);
+        assert_eq!(props.get(TXT_AUDIO), Some(&"0".to_string()));
     }
 
     #[test]
     fn build_txt_properties_includes_osc_port_only_when_the_bridge_is_enabled() {
-        let props = build_txt_properties("FOH Server", 32, "abc123", Some(48621));
+        let props = build_txt_properties("FOH Server", 32, "abc123", Some(48621), true);
         assert_eq!(props.get(TXT_OSC), Some(&"48621".to_string()));
     }
 
@@ -294,6 +330,23 @@ mod tests {
     fn parse_txt_reads_the_osc_port_when_present() {
         let txt = txt_properties_from(&[("name", "FOH Server"), ("osc", "48621")]);
         assert_eq!(parse_txt(&txt).osc_port, Some(48621));
+    }
+
+    #[test]
+    fn parse_txt_reads_the_audio_flag() {
+        let on = txt_properties_from(&[("audio", "1")]);
+        assert_eq!(parse_txt(&on).audio_running, Some(true));
+        let off = txt_properties_from(&[("audio", "0")]);
+        assert_eq!(parse_txt(&off).audio_running, Some(false));
+    }
+
+    #[test]
+    fn parse_txt_treats_a_garbage_or_absent_audio_flag_as_unknown() {
+        let garbage = txt_properties_from(&[("audio", "yes")]);
+        assert_eq!(parse_txt(&garbage).audio_running, None);
+        // An older (pre-v4) announce has no `audio` key at all.
+        let older = txt_properties_from(&[("ver", "3"), ("name", "Old Server")]);
+        assert_eq!(parse_txt(&older).audio_running, None);
     }
 
     #[test]

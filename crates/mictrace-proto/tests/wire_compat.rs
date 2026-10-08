@@ -18,7 +18,8 @@
 
 use mictrace_proto::{
     AckVerdict, AlertEvent, AlertKind, AlertStatus, ChannelPatch, Command, DeniedPermission, Event,
-    FaultClass, LikelyCause, TimeRange, TransportCommand, UniStreamHeader, WaveformBatch,
+    FaultClass, LikelyCause, StateSnapshot, TimeRange, TransportCommand, UniStreamHeader,
+    WaveformBatch,
 };
 
 /// `Command::Ping { t: 42 }`, postcard-encoded: variant index `9` (`Ping` is
@@ -300,4 +301,55 @@ fn golden_uni_stream_header_history_backfill_matches_frozen_bytes() {
         UniStreamHeader::decode(&UNI_STREAM_HISTORY_BACKFILL_BYTES).expect("decode"),
         header
     );
+}
+
+/// `Event::Welcome { snapshot: StateSnapshot::default(), sample_rate:
+/// 48_000, clock: 1, audio_running: true }`, postcard-encoded: variant index
+/// `0` (`Welcome`, the first `Event` variant), the empty snapshot's eight
+/// empty `Vec`s as eight zero length bytes, `sample_rate = 48_000` as the
+/// three-byte varint `128, 247, 2`, `clock = 1`, then the trailing
+/// `audio_running` bool (`1`). Frozen wire format v4 (TODO M4.17).
+const WELCOME_AUDIO_RUNNING_BYTES: [u8; 14] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 247, 2, 1, 1];
+
+/// Same value with `audio_running: false`: identical except the final byte.
+const WELCOME_AUDIO_STOPPED_BYTES: [u8; 14] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 247, 2, 1, 0];
+
+/// The v3 shape of the same `Welcome`: no trailing `audio_running` byte.
+const WELCOME_V3_BYTES: [u8; 13] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 247, 2, 1];
+
+fn sample_welcome(audio_running: bool) -> Event {
+    Event::Welcome {
+        snapshot: StateSnapshot::default(),
+        sample_rate: 48_000,
+        clock: 1,
+        audio_running,
+    }
+}
+
+#[test]
+fn golden_event_welcome_audio_running_matches_frozen_bytes() {
+    let event = sample_welcome(true);
+    assert_eq!(event.encode().expect("encode"), WELCOME_AUDIO_RUNNING_BYTES);
+    assert_eq!(
+        Event::decode(&WELCOME_AUDIO_RUNNING_BYTES).expect("decode"),
+        event
+    );
+}
+
+#[test]
+fn golden_event_welcome_audio_stopped_matches_frozen_bytes() {
+    let event = sample_welcome(false);
+    assert_eq!(event.encode().expect("encode"), WELCOME_AUDIO_STOPPED_BYTES);
+    assert_eq!(
+        Event::decode(&WELCOME_AUDIO_STOPPED_BYTES).expect("decode"),
+        event
+    );
+}
+
+#[test]
+fn v3_shaped_welcome_fails_to_decode() {
+    // A v3 server's `Welcome` lacks the trailing byte (spec/03 §3.3's "v4
+    // client, v3 server"): it must be a decode error, never a `Welcome`
+    // with a guessed `audio_running`.
+    assert!(Event::decode(&WELCOME_V3_BYTES).is_err());
 }

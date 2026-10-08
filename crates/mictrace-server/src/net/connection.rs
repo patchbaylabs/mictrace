@@ -315,6 +315,9 @@ async fn handle_connection_inner(
         snapshot: ctx.latest_snapshot.get(),
         sample_rate: ctx.sample_rate,
         clock: ctx.clock.now(),
+        // The server only exists while audio runs until M4.19/M4.20 decouple
+        // them (spec/03 §3.1).
+        audio_running: true,
     };
     send_frame(&mut send, &welcome).await?;
 
