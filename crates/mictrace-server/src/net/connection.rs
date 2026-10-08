@@ -14,21 +14,19 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use mictrace_engine::replay::ReplayReader;
 use mictrace_proto::{encode_frame, ClientKind, Command, Event, FrameDecoder};
 use rustls::pki_types::CertificateDer;
 use thiserror::Error;
 use tokio::sync::mpsc;
 
-use crate::audio_stream::ClientAudioTaps;
-use crate::net::audio_encode;
-use crate::net::history::HistorySources;
+use crate::net::history;
 use crate::net::inbox::CommandInbox;
 use crate::net::pairing::{PairedClientsStore, PendingPairings};
 use crate::net::peer_cert::spki_fingerprint_hex;
-use crate::net::registry::{ClientId, ClientRegistry};
+use crate::net::registry::ClientId;
+use crate::net::session::SessionHub;
 use crate::net::snapshot::SharedSnapshot;
-use crate::net::{uni_stream, ClockSource};
+use crate::net::uni_stream;
 
 /// QUIC application-level close codes this server sends back to a refused
 /// client (spec/03 §3.3's versioning paragraph, §3.7's failure behavior),
@@ -50,6 +48,11 @@ pub mod close_code {
     /// The operator revoked this client from Settings→Network while it was
     /// still connected (`registry::ClientRegistry::close_by_fingerprint`).
     pub const REVOKED: u32 = 4;
+    /// The server could not enqueue an audio-state `Welcome`/`ReplayConfig`
+    /// for this client (its bounded outbound queue was full, spec/03 §3.3
+    /// "Audio state rides `Welcome`"). Retryable: the client reconnects and
+    /// gets a fresh handshake that matches the server's real audio state.
+    pub const RESYNC: u32 = 5;
 }
 
 /// Read buffer size for draining a client's control stream into the
@@ -75,52 +78,22 @@ const PAIRING_TIMEOUT: Duration = Duration::from_secs(60);
 /// too).
 const MAX_PAIR_ATTEMPTS: u8 = 3;
 
-/// What `Welcome`/`Pong`'s clock/sample-rate fields come from for this
-/// connection's lifetime. A trait object (`ClockSource`) rather than a
-/// concrete tick-thread handle: see `net`'s module doc for why this module
-/// deliberately doesn't depend on `engine_thread`. `paired`/`pending` back
-/// the M4.3 pairing gate below.
+/// Per-server state every connection task shares. Anything bound to an
+/// audio session (sample rate, sample clock, taps, replay, history) lives in
+/// `hub` (`net::session`), because the server outlives audio sessions;
+/// `Welcome`/`Pong` read it from there. `paired`/`pending` back the M4.3
+/// pairing gate below.
 pub(crate) struct ConnectionContext {
-    pub sample_rate: u32,
-    pub clock: Arc<dyn ClockSource>,
+    pub hub: Arc<SessionHub>,
     pub paired: PairedClientsStore,
     pub pending: PendingPairings,
     /// Where every decoded post-handshake `Command` (barring `Ping`) lands
     /// for `mictrace-desktop`'s UI thread to dispatch (spec/04 §4.6, TODO
     /// M4.5) — see [`CommandInbox`]'s module doc comment.
     pub inbox: CommandInbox,
-    /// The latest full state the UI thread has published — `Welcome`'s
-    /// `snapshot` field reads this instead of `StateSnapshot::default()`
-    /// (TODO M4.5).
+    /// The latest full state the UI thread has published — a connection's
+    /// first `Welcome` carries it (TODO M4.5).
     pub latest_snapshot: SharedSnapshot,
-    /// Per-client audio taps (spec/01 §threads, TODO M4.6) — a tap is
-    /// created here right after `Welcome`/`ClientRegistry::insert` and its
-    /// encoder task spawned (`net::audio_encode::run`); both are torn down
-    /// once this connection's `control_loop` returns. The *same* shared
-    /// handle the engine tick thread was given at session start
-    /// (`net::NetworkServer::audio_taps`'s doc comment).
-    pub audio_taps: ClientAudioTaps,
-    /// This session's Opus encoder bitrate (spec/03 §3.4, TODO M4.6) —
-    /// `net::NetworkConfig::bitrate_bps`, threaded through so every
-    /// client's encoder task is created with it.
-    pub audio_bitrate_bps: u32,
-    /// Per-channel replay readers (spec/03 §3.2 "Per-client replay
-    /// transport", TODO M4.14) — one shared table for the whole session,
-    /// handed to every client's `audio_encode::run` task alongside its own
-    /// tap (`audio_taps`'s own doc comment: created once, torn down with
-    /// the session, not per-connection).
-    pub replay_readers: Arc<Vec<Option<ReplayReader>>>,
-    /// This session's actual replay window (spec/03 §3.2, TODO M4.14) —
-    /// `Event::ReplayConfig`'s payload, sent right after every `Welcome` so
-    /// a client can size its history rings/scrub geometry to match instead
-    /// of a guessed fixed constant.
-    pub replay_window_secs: u32,
-    /// This session's history-backfill snapshot source (spec/03 §3.2, TODO
-    /// M4.15) — `handle_connection_inner` reads this right after `Welcome`/
-    /// `Event::ReplayConfig` to send the one-shot `HistoryBackfill` uni
-    /// stream (`HistorySources::build_backfill`'s doc comment covers the
-    /// `None`-until-`spawn_meter_timeline_broadcast` race).
-    pub history_sources: HistorySources,
 }
 
 /// Internal-only: never escapes this module as a real error value (see the
@@ -158,20 +131,15 @@ enum PairingOutcome {
 /// stream's first frame as the handshake, gates on pairing (spec/03 §3.1),
 /// then (if accepted) loops replying to `Ping`/logging every other
 /// `Command` until the connection ends.
-pub(crate) async fn handle_connection(
-    incoming: quinn::Incoming,
-    registry: ClientRegistry,
-    ctx: Arc<ConnectionContext>,
-) {
+pub(crate) async fn handle_connection(incoming: quinn::Incoming, ctx: Arc<ConnectionContext>) {
     let remote_addr = incoming.remote_address();
-    if let Err(err) = handle_connection_inner(incoming, registry, ctx).await {
+    if let Err(err) = handle_connection_inner(incoming, ctx).await {
         tracing::warn!(%remote_addr, error = %err, "client connection ended with an error");
     }
 }
 
 async fn handle_connection_inner(
     incoming: quinn::Incoming,
-    registry: ClientRegistry,
     ctx: Arc<ConnectionContext>,
 ) -> Result<(), ConnectionTaskError> {
     let connection = incoming.await?;
@@ -307,81 +275,65 @@ async fn handle_connection_inner(
         }
     }
 
+    // The first `Welcome` (and `ReplayConfig`) is built from the session
+    // state read atomically here, written straight to the stream, and only
+    // then is the client registered. `hub.register` compares the view's
+    // generation with the current one: if audio started or stopped in
+    // between, it enqueues a correcting `Welcome` (`net::session`'s module
+    // doc comment).
+    let view = ctx.hub.welcome_view();
     let welcome = Event::Welcome {
-        // TODO M4.5: the real, live snapshot the UI thread last published
-        // (`ctx.latest_snapshot`) -- `StateSnapshot::default()` (empty but
-        // valid) only until the app's first `publish` call, e.g. a session
-        // that hasn't run a single frame yet.
+        // The latest snapshot the UI thread published (TODO M4.5);
+        // `StateSnapshot::default()` only until its first publish.
         snapshot: ctx.latest_snapshot.get(),
-        sample_rate: ctx.sample_rate,
-        clock: ctx.clock.now(),
-        // The server only exists while audio runs until M4.19/M4.20 decouple
-        // them (spec/03 §3.1).
-        audio_running: true,
+        sample_rate: view.sample_rate,
+        clock: view.clock,
+        audio_running: view.audio_running(),
     };
     send_frame(&mut send, &welcome).await?;
 
     // spec/03 §3.2 "Per-client replay transport" (TODO M4.14): sent right
-    // after every `Welcome`, first connect or reconnect alike, so the
-    // client can size its history rings/scrub geometry to this session's
-    // actual replay window rather than a guessed fixed constant.
+    // after every `Welcome`, so the client can size its history rings/scrub
+    // geometry to this session's actual replay window (0 while audio is
+    // stopped).
     send_frame(
         &mut send,
         &Event::ReplayConfig {
-            window_secs: ctx.replay_window_secs,
+            window_secs: view.replay_window_secs,
         },
     )
     .await?;
 
     // spec/03 §3.2 "Replay bulk transfer + history backfill" (TODO M4.15):
-    // sent once, right after `Welcome`/`Event::ReplayConfig`, first connect
-    // or reconnect alike, so a (re)joining client's cards/Timeline show the
-    // full retained history immediately instead of starting flat and
-    // filling over real time. Its own uni stream, spawned rather than
-    // awaited here, so a large backfill (spec/03: ~4.6 MB at the 128-
-    // channel ceiling) never delays `control_loop` from starting. A `None`
-    // source (`HistorySources`'s own doc comment: vanishingly unlikely --
-    // this connection would have to race ahead of `spawn_meter_timeline_
-    // broadcast`) just skips this client's backfill, logged at debug --
-    // never a panic or a blocked `Welcome`.
-    match ctx.history_sources.build_backfill() {
-        Some(body) => {
-            let backfill_connection = connection.clone();
-            let window_secs = ctx.replay_window_secs;
-            tokio::spawn(async move {
-                uni_stream::send_history_backfill(&backfill_connection, window_secs, &body).await;
-            });
-        }
-        None => {
-            tracing::debug!(%remote_addr, client = %name, "history sources not ready yet; skipping this client's backfill");
-        }
-    }
+    // built only after a connection's *first* `Welcome`, and only if that
+    // `Welcome` reported audio running (nothing to send while stopped; a
+    // `Welcome` re-sent at attach follows a session with no history yet).
+    // Sent from its own spawned task after registration so a large backfill
+    // (spec/03: ~4.6 MB at the 128-channel ceiling) never delays
+    // `control_loop`.
+    let backfill = view
+        .history
+        .as_ref()
+        .map(|(waveforms, timeline)| history::build(waveforms, timeline));
 
-    let (id, outbound_rx) = registry.insert(
+    let registration = ctx.hub.register(
         name.clone(),
         kind,
         remote_addr,
         fingerprint_hex,
         connection.clone(),
+        view.generation,
     );
+    let id = registration.id;
     tracing::info!(client = %name, %remote_addr, ?kind, "client connected");
 
-    // Per-client audio tap + encoder task (spec/01 §threads, spec/03 §3.4,
-    // TODO M4.6): created here, right after `Welcome`, per this module's
-    // tap-lifecycle contract. The encoder task ties its own lifetime to
-    // `connection.closed()` (`audio_encode::run`'s doc comment) rather than
-    // being explicitly stopped here -- it and the `ctx.audio_taps.remove`
-    // below both fire off the same underlying event.
-    let audio_tap = ctx.audio_taps.insert(id);
-    tokio::spawn(audio_encode::run(
-        audio_tap,
-        registry.clone(),
-        id,
-        connection.clone(),
-        ctx.audio_bitrate_bps,
-        ctx.clock.clone(),
-        ctx.replay_readers.clone(),
-    ));
+    if let (Some(body), true) = (backfill, registration.first_welcome_current) {
+        let backfill_connection = connection.clone();
+        let window_secs = view.replay_window_secs;
+        tokio::spawn(async move {
+            uni_stream::send_history_backfill(&backfill_connection, window_secs, &body).await;
+        });
+    }
 
     let result = control_loop(
         &mut send,
@@ -391,12 +343,11 @@ async fn handle_connection_inner(
         id,
         &name,
         &ctx,
-        outbound_rx,
+        registration.outbound_rx,
     )
     .await;
 
-    registry.remove(id);
-    ctx.audio_taps.remove(id);
+    ctx.hub.unregister(id);
     tracing::info!(client = %name, %remote_addr, "client disconnected");
 
     result
@@ -478,7 +429,8 @@ fn generate_pairing_code() -> String {
 }
 
 /// Runs after a successful handshake: replies to `Ping` directly (clock
-/// sync — `ctx.clock` is the real engine tick clock since TODO M4.7), hands
+/// sync — `ctx.hub.server_clock()`: the attached session's clock, 0 while
+/// detached), hands
 /// every other
 /// decoded `Command` to `ctx.inbox` for the UI thread to dispatch (spec/04
 /// §4.6 — permission checks against `client_id` (TODO M4.9) happen at that
@@ -518,7 +470,7 @@ async fn control_loop(
                     Ok(Command::Ping { t }) => {
                         let pong = Event::Pong {
                             t,
-                            server_clock: ctx.clock.now(),
+                            server_clock: ctx.hub.server_clock(),
                         };
                         send_frame(send, &pong).await?;
                     }

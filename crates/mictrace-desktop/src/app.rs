@@ -6171,27 +6171,30 @@ impl MictraceApp {
                         identity,
                         &server_name,
                         channel_count as u16,
-                        sample_rate,
-                        clock,
                         self.paired_clients.clone(),
-                        audio_taps.clone(),
-                        replay_readers,
-                        replay_window_secs_u32,
                     ) {
                         Ok(server) => {
-                            // Meters/timeline/waveform datagram broadcast
-                            // (spec/03 §3.2, TODO M4.7 + M4.12): its own T3
-                            // task on the server's runtime, fed the *same*
-                            // `meters`/`timeline`/`waveforms` handles the
-                            // local UI reads — see `NetworkServer::
-                            // spawn_meter_timeline_broadcast`'s doc comment
-                            // for why this is a separate call rather than
-                            // folded into `spawn`.
-                            server.spawn_meter_timeline_broadcast(
-                                meters.clone(),
-                                timeline.clone(),
-                                waveforms.clone(),
-                                latest_ltc.clone(),
+                            // Attach this session (TODO M4.19): starts the
+                            // meters/timeline/waveform datagram broadcast
+                            // (spec/03 §3.2, TODO M4.7 + M4.12) fed the
+                            // *same* `meters`/`timeline`/`waveforms`
+                            // handles the local UI reads, and the per-client
+                            // taps/encoders. The server has no clients yet
+                            // here, so the snapshot only seeds the mailbox.
+                            server.attach_session(
+                                mictrace_server::net::SessionInputs {
+                                    channel_count: channel_count as u16,
+                                    sample_rate,
+                                    clock,
+                                    audio_taps: audio_taps.clone(),
+                                    replay_readers,
+                                    replay_window_secs: replay_window_secs_u32,
+                                    meters: meters.clone(),
+                                    timeline: timeline.clone(),
+                                    waveforms: waveforms.clone(),
+                                    ltc: latest_ltc.clone(),
+                                },
+                                self.build_network_snapshot(),
                             );
                             Some(server)
                         }
@@ -6289,17 +6292,29 @@ impl MictraceApp {
                 engine,
                 replay,
                 network,
+                telemetry_poller,
                 ..
             } = session;
             engine.stop();
             drop(capture);
             capture::stop_all_on_this_thread();
-            // Graceful QUIC close (every connected client sees a clean
-            // `ApplicationClosed` instead of a bare timeout, spec/03 §3.7) —
-            // blocking, bounded (`NetworkServer::shutdown`'s own doc
-            // comment), same convention as `capture::stop_all_on_this_thread`
-            // just above.
+            // Receiver polling is session-scoped (spec/03 §3.3): stop it on
+            // either runtime before the session detaches.
+            if let Some(poller) = &telemetry_poller {
+                poller.stop();
+            }
             if let Some(network) = network {
+                // Detach (TODO M4.19) stops the broadcast/encoder tasks and
+                // tells connected clients audio stopped, with a snapshot
+                // built now that no session exists (no alerts/marks). The
+                // server is still shut down right after until M4.20 moves
+                // its ownership to the app.
+                network.detach_session(self.build_network_snapshot());
+                // Graceful QUIC close (every connected client sees a clean
+                // `ApplicationClosed` instead of a bare timeout, spec/03
+                // §3.7) — blocking, bounded (`NetworkServer::shutdown`'s own
+                // doc comment), same convention as
+                // `capture::stop_all_on_this_thread` just above.
                 network.shutdown();
             }
             // Replay is RAM-resident and transient (spec/02 §2.3): it just
@@ -7909,7 +7924,7 @@ impl MictraceApp {
             .audio
             .as_ref()
             .and_then(|s| s.network.as_ref())
-            .map(|n| n.audio_taps())
+            .and_then(|n| n.audio_taps())
         {
             taps.set_listen(id, &selection);
         }
@@ -7936,7 +7951,7 @@ impl MictraceApp {
             .audio
             .as_ref()
             .and_then(|s| s.network.as_ref())
-            .map(|n| n.audio_taps())
+            .and_then(|n| n.audio_taps())
         {
             taps.queue_transport(id, cmd);
         }
@@ -8303,26 +8318,20 @@ impl MictraceApp {
         broadcast_delta_via_network(network, mictrace_proto::DeltaPayload::PatchChanged(entries));
     }
 
-    /// Publishes this frame's canonical `StateSnapshot` to the network layer
-    /// (feeds a freshly-`Welcome`d client's `Welcome.snapshot`) and, every
-    /// `HASH_BROADCAST_INTERVAL`, broadcasts a `DeltaPayload::StateHash`
-    /// clients use to detect desync (spec/03's state-hash desync check,
-    /// TODO M4.5). A no-op when no session (and therefore no
-    /// `NetworkServer`) is running.
-    ///
-    /// The snapshot rebuild itself runs every frame regardless of the hash
-    /// cadence — cheap at <=128 channels plus a realistic number of open
-    /// alerts/marks (`mictrace_core::wire::build_state_snapshot`/
-    /// `state_hash`'s own doc comment covers the cost reasoning in detail);
-    /// there's no reason to gate republishing the snapshot itself on a
-    /// timer the way the (heavier, SHA-256-hashing) hash broadcast is.
-    fn publish_network_state(&mut self) {
+    /// Builds the canonical `StateSnapshot` the network layer publishes: what
+    /// a connecting client's `Welcome` carries and what the periodic
+    /// `StateHash` hashes. Also used for the snapshot handed to
+    /// `NetworkServer::attach_session`/`detach_session`, so it works with no
+    /// audio session: alerts and marked events are session-scoped, hence empty
+    /// then (spec/03 §3.3 "Audio state rides `Welcome`").
+    fn build_network_snapshot(&self) -> mictrace_proto::StateSnapshot {
         let project_dir = self.project_dir();
-        let Some(session) = &mut self.audio else {
-            return;
-        };
-        let Some(network) = session.network.as_ref() else {
-            return;
+        let (alert_engine, marked_events) = match &self.audio {
+            Some(session) => (
+                Some(&session.alert_engine),
+                session.marked_events.as_slice(),
+            ),
+            None => (None, &[][..]),
         };
         let channels_guard = self.channels.lock().unwrap_or_else(|p| p.into_inner());
         let patch_guard = self.patch.lock().unwrap_or_else(|p| p.into_inner());
@@ -8353,8 +8362,8 @@ impl MictraceApp {
         let mut snapshot = mictrace_core::wire::build_state_snapshot(
             &channels_guard,
             &patch_guard,
-            session.alert_engine.open_events(),
-            &session.marked_events,
+            alert_engine.into_iter().flat_map(AlertEngine::open_events),
+            marked_events,
             &telemetry_sources_guard,
             &bindings_guard,
             &groups_guard,
@@ -8370,6 +8379,33 @@ impl MictraceApp {
         drop(actor_library_guard);
         self.wire_photos
             .decorate_state(project_dir.as_deref(), &mut snapshot);
+        snapshot
+    }
+
+    /// Publishes this frame's canonical `StateSnapshot` to the network layer
+    /// (feeds a freshly-`Welcome`d client's `Welcome.snapshot`) and, every
+    /// `HASH_BROADCAST_INTERVAL`, broadcasts a `DeltaPayload::StateHash`
+    /// clients use to detect desync (spec/03's state-hash desync check,
+    /// TODO M4.5). A no-op when no session (and therefore no
+    /// `NetworkServer`) is running.
+    ///
+    /// The snapshot rebuild itself runs every frame regardless of the hash
+    /// cadence — cheap at <=128 channels plus a realistic number of open
+    /// alerts/marks (`mictrace_core::wire::build_state_snapshot`/
+    /// `state_hash`'s own doc comment covers the cost reasoning in detail);
+    /// there's no reason to gate republishing the snapshot itself on a
+    /// timer the way the (heavier, SHA-256-hashing) hash broadcast is.
+    fn publish_network_state(&mut self) {
+        if !matches!(&self.audio, Some(session) if session.network.is_some()) {
+            return;
+        }
+        let snapshot = self.build_network_snapshot();
+        let Some(session) = &mut self.audio else {
+            return;
+        };
+        let Some(network) = session.network.as_ref() else {
+            return;
+        };
         network.latest_snapshot().publish(snapshot.clone());
 
         let now = Instant::now();
@@ -19446,14 +19482,24 @@ mod tests {
             &server_identity,
             "M4.13 Test Server",
             16,
-            48_000,
-            clock,
             paired.clone(),
-            audio_taps,
-            Vec::new(),
-            300,
         )
         .expect("server must bind on an OS-chosen ephemeral port");
+        server.attach_session(
+            mictrace_server::net::SessionInputs {
+                channel_count: 16,
+                sample_rate: 48_000,
+                clock,
+                audio_taps,
+                replay_readers: Vec::new(),
+                replay_window_secs: 300,
+                meters: mictrace_server::engine_thread::LatestMeters::default(),
+                timeline: mictrace_server::engine_thread::LatestTimeline::new(1, 1),
+                waveforms: mictrace_server::engine_thread::LatestWaveforms::new(1, 1),
+                ltc: mictrace_server::engine_thread::LatestLtc::default(),
+            },
+            mictrace_proto::StateSnapshot::default(),
+        );
 
         let client_identity = mictrace_server::net::client::ClientIdentity::load_or_generate_at(
             &unique_test_identity_path("client-identity"),
@@ -19510,7 +19556,9 @@ mod tests {
     fn drain_listen_commands_into_audio_taps(server: &mictrace_server::net::NetworkServer) {
         for (client_id, command) in server.command_inbox().drain() {
             if let mictrace_proto::Command::Listen(selection) = command {
-                server.audio_taps().set_listen(client_id, &selection);
+                if let Some(taps) = server.audio_taps() {
+                    taps.set_listen(client_id, &selection);
+                }
             }
         }
     }
@@ -19566,7 +19614,9 @@ mod tests {
         );
         let client_id = wait_until_client_registered(&server);
         assert_eq!(
-            server.audio_taps().listen_selection(client_id),
+            server
+                .audio_taps()
+                .and_then(|taps| taps.listen_selection(client_id)),
             Some(mictrace_proto::ListenSelection::None),
             "sanity: freshly connected client starts unselected"
         );
@@ -19576,7 +19626,9 @@ mod tests {
         assert!(
             wait_until(TEST_TIMEOUT, || {
                 drain_listen_commands_into_audio_taps(&server);
-                server.audio_taps().listen_selection(client_id)
+                server
+                    .audio_taps()
+                    .and_then(|taps| taps.listen_selection(client_id))
                     == Some(mictrace_proto::ListenSelection::solo(5))
             }),
             "Command::Listen(Solo(5)) must reach the server's audio tap"
@@ -19619,7 +19671,9 @@ mod tests {
         app.handle_command(UiCommand::SoloChannel(2));
         assert!(wait_until(TEST_TIMEOUT, || {
             drain_listen_commands_into_audio_taps(&server);
-            server.audio_taps().listen_selection(client_id)
+            server
+                .audio_taps()
+                .and_then(|taps| taps.listen_selection(client_id))
                 == Some(mictrace_proto::ListenSelection::solo(2))
         }));
 
@@ -19628,7 +19682,9 @@ mod tests {
         assert!(
             wait_until(TEST_TIMEOUT, || {
                 drain_listen_commands_into_audio_taps(&server);
-                server.audio_taps().listen_selection(client_id)
+                server
+                    .audio_taps()
+                    .and_then(|taps| taps.listen_selection(client_id))
                     == Some(mictrace_proto::ListenSelection::None)
             }),
             "ClearAllSolos must reach the server as Command::Listen(None)"
@@ -19673,7 +19729,9 @@ mod tests {
         app.handle_moded_card_click(7, false, true, 0.0, 0.3);
         assert!(wait_until(TEST_TIMEOUT, || {
             drain_listen_commands_into_audio_taps(&server);
-            server.audio_taps().listen_selection(client_id)
+            server
+                .audio_taps()
+                .and_then(|taps| taps.listen_selection(client_id))
                 == Some(mictrace_proto::ListenSelection::solo(7))
         }));
 
@@ -19683,7 +19741,9 @@ mod tests {
             wait_until(TEST_TIMEOUT, || {
                 drain_listen_commands_into_audio_taps(&server);
                 matches!(
-                    server.audio_taps().listen_selection(client_id),
+                    server
+                .audio_taps()
+                .and_then(|taps| taps.listen_selection(client_id)),
                     Some(mictrace_proto::ListenSelection::Multi(ref trims))
                         if trims.len() == 2
                             && trims.iter().any(|(ch, _)| *ch == 7)

@@ -182,9 +182,10 @@ protocol:
   - `HistoryBackfill { window_secs: u32 }` — payload is a postcard
     `HistoryBackfillBody`: every channel's retained waveform columns (quantized
     i8 pairs, §"Waveform streaming") and 1 Hz timeline points with their absolute
-    indices. Server-initiated once per `Welcome` that has `audio_running` true, right
-    after `Welcome`/`ReplayConfig` (so also after the `Welcome` re-sent at audio start;
-    none while audio is stopped), so a late-joining client's cards/Timeline show
+    indices. Server-initiated once per connection, right after its first
+    `Welcome`/`ReplayConfig`, and only when that `Welcome` has `audio_running` true
+    (none while audio is stopped; none after a `Welcome` re-sent at audio start — the
+    session has just begun, so there is no history to send), so a late-joining client's cards/Timeline show
     the full retained history immediately instead of filling over real time (~4.6 MB at the 128-channel
     ceiling; retires M4.12's "starts flat" note). Client-side, backfill merges
     under the live datagrams already arriving: datagram columns/points win on
@@ -410,7 +411,9 @@ Wire details (v1, `mictrace-proto`):
   `RecallSnapshot` while no audio session exists: **open** — not yet decided (TODO
   M4.20).
 - QUIC application close codes (server → refused client): 0 shutdown, 1 version too
-  old, 2 protocol violation, 3 pairing failed, 4 revoked.
+  old, 2 protocol violation, 3 pairing failed, 4 revoked, 5 resync (the server could
+  not enqueue an audio-state `Welcome`/`ReplayConfig` for this client; retryable — the
+  client reconnects and gets a fresh handshake).
 
 ## 3.4 Audio streaming (server → client)
 

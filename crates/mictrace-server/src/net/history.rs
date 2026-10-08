@@ -5,64 +5,19 @@
 //! `Welcome`/`Event::ReplayConfig` so a client's cards/Timeline show the
 //! full retained history immediately instead of starting flat.
 //!
-//! `net::connection::handle_connection_inner` needs a live
-//! [`crate::engine_thread::LatestWaveforms`]/[`crate::engine_thread::
-//! LatestTimeline`] pair to build that backfill from — but
-//! `NetworkServer::spawn` itself is called *before* those handles exist
-//! (`mictrace-desktop`'s `poll_audio_start` only has them once the engine
-//! tick thread has started, and only threads them into the network runtime
-//! afterward, via the separate `spawn_meter_timeline_broadcast` call — see
-//! that method's own doc comment for why it's deliberately not folded into
-//! `spawn`). [`HistorySources`] is this gap's bridge: a shared, `None`-
-//! until-set cell threaded into every connection's `ConnectionContext`, set
-//! exactly once by `spawn_meter_timeline_broadcast`. A connection that
-//! somehow races ahead of that call (vanishingly unlikely — the desktop
-//! caller makes both calls back to back, long before the QUIC endpoint's
-//! accept loop could plausibly see its first real connection) just skips
-//! the backfill for that one client, logged at debug — never a panic or a
-//! blocked `Welcome`.
-
-use std::sync::{Arc, Mutex};
+//! `net::connection::handle_connection_inner` builds that backfill from the
+//! attached session's [`LatestWaveforms`]/[`LatestTimeline`] pair (the same
+//! handles the broadcast task polls, held by `net::session`'s attached-session
+//! slot). Only a connection's first `Welcome` can be followed by a backfill,
+//! and only when that `Welcome` reported audio running (spec/03 §3.2): while
+//! detached there is no pair to build from, and a `Welcome` re-sent at attach
+//! has no history to send.
 
 use mictrace_proto::{
     quantize_waveform_sample, ChannelHistory, HistoryBackfillBody, TimelineHistoryPoint,
 };
 
 use crate::engine_thread::{LatestTimeline, LatestWaveforms};
-
-/// Cheap to clone (`Arc` inside) — every clone shares the same underlying
-/// cell, matching this codebase's other shared-handle types
-/// (`snapshot::SharedSnapshot`, `registry::ClientRegistry`, ...).
-#[derive(Clone, Default)]
-pub struct HistorySources(Arc<Mutex<Option<(LatestWaveforms, LatestTimeline)>>>);
-
-impl HistorySources {
-    /// `NetworkServer::spawn_meter_timeline_broadcast`-internal: called
-    /// exactly once per session, with the same `LatestWaveforms`/
-    /// `LatestTimeline` handles the meters/timeline/waveform broadcast task
-    /// itself reads (this module's own doc comment: "the same snapshot
-    /// sources the broadcast arms use," spec/03 §3.2's own wording).
-    pub(crate) fn set(&self, waveforms: LatestWaveforms, timeline: LatestTimeline) {
-        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = Some((waveforms, timeline));
-    }
-
-    /// `net::connection`-internal: `None` until `set` has landed (this
-    /// module's own doc comment covers the — vanishingly unlikely —
-    /// pre-`spawn_meter_timeline_broadcast` race).
-    pub(crate) fn get(&self) -> Option<(LatestWaveforms, LatestTimeline)> {
-        self.0.lock().unwrap_or_else(|p| p.into_inner()).clone()
-    }
-
-    /// `net::connection`-internal: builds this session's current
-    /// `HistoryBackfillBody` snapshot (see [`build`]'s own doc comment), or
-    /// `None` if [`set`](Self::set) hasn't landed yet (this struct's own
-    /// doc comment's race). Called exactly once per connection, right after
-    /// `Welcome`/`Event::ReplayConfig`.
-    pub(crate) fn build_backfill(&self) -> Option<HistoryBackfillBody> {
-        self.get()
-            .map(|(waveforms, timeline)| build(&waveforms, &timeline))
-    }
-}
 
 /// Builds one [`HistoryBackfillBody`] snapshot from `waveforms`/`timeline`:
 /// every channel's currently retained quantized waveform columns and 1 Hz
@@ -75,7 +30,7 @@ impl HistorySources {
 /// for both — `LatestWaveforms`/`LatestTimeline` are always constructed
 /// with the same `channel_count` (`engine_thread::spawn`), so there's no
 /// separate `LatestTimeline::channel_count` to disagree with it.
-fn build(waveforms: &LatestWaveforms, timeline: &LatestTimeline) -> HistoryBackfillBody {
+pub(crate) fn build(waveforms: &LatestWaveforms, timeline: &LatestTimeline) -> HistoryBackfillBody {
     let channel_count = waveforms.channel_count();
     let mut channels = Vec::with_capacity(channel_count);
     let mut waveform_scratch = Vec::new();
@@ -144,26 +99,6 @@ fn build(waveforms: &LatestWaveforms, timeline: &LatestTimeline) -> HistoryBackf
 mod tests {
     use super::*;
 
-    #[test]
-    fn reads_as_none_before_set_is_ever_called() {
-        let sources = HistorySources::default();
-        assert!(sources.get().is_none());
-    }
-
-    #[test]
-    fn set_is_visible_through_every_clone() {
-        let sources = HistorySources::default();
-        let clone = sources.clone();
-        sources.set(LatestWaveforms::new(1, 1), LatestTimeline::new(1, 1));
-        assert!(clone.get().is_some());
-    }
-
-    #[test]
-    fn build_backfill_is_none_before_set_ever_lands() {
-        let sources = HistorySources::default();
-        assert!(sources.build_backfill().is_none());
-    }
-
     /// `LatestWaveforms::append`/`LatestTimeline::append` are private to
     /// `engine_thread` (only the tick thread ever publishes into them) — a
     /// real populated-data check lives in `tests/network.rs`'s backfill
@@ -180,9 +115,7 @@ mod tests {
     /// `waveform_end == timeline_end == 0` here, that real portion is empty.
     #[test]
     fn build_backfill_on_fresh_never_published_sources_has_one_empty_channel_history_per_channel() {
-        let sources = HistorySources::default();
-        sources.set(LatestWaveforms::new(3, 2), LatestTimeline::new(3, 2));
-        let body = sources.build_backfill().expect("sources are set");
+        let body = build(&LatestWaveforms::new(3, 2), &LatestTimeline::new(3, 2));
         assert_eq!(body.channels.len(), 3);
         for (idx, channel) in body.channels.iter().enumerate() {
             assert_eq!(channel.channel, idx as u16);

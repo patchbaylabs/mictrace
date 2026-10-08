@@ -24,14 +24,15 @@
 //! what runs *concurrently* with the QUIC server, not that mDNS itself must
 //! live inside that runtime), not spawned onto it.
 //!
-//! ## Scope cut (TODO M4.4)
-//! TXT values that change mid-session — `chn` after a patch edit changes
-//! the channel count — are **not** live-re-announced. The TXT record is
-//! fixed at whatever [`MdnsAnnounce::start`] was called with (session-start
-//! channel count), matching `net::NetworkServer::spawn`'s existing
-//! `sample_rate`-captured-once convention. A future milestone can re-
-//! `register` if this turns out to matter in practice. (M4.20 retires this
-//! scope cut: the announce is re-registered when `audio` flips.)
+//! ## Live TXT updates (TODO M4.19)
+//! TXT values that change while the server runs — `audio` when a session is
+//! attached/detached, `chn` when the configured card count changes, `osc` —
+//! are re-announced with [`MdnsAnnounce::reannounce`], which re-`register`s
+//! the same instance with the new record (mdns-sd's documented way to update
+//! a service). `net::NetworkServer::attach_session`/`detach_session` call it
+//! when `audio` flips, and `NetworkServer::set_announced_channel_count` for a
+//! card-count change (the desktop wires that in M4.20). A re-registration
+//! failure is logged and never fatal, like every other mDNS failure here.
 
 use std::collections::HashMap;
 
@@ -200,6 +201,25 @@ pub struct MdnsAnnounce {
     fullname: String,
     name: String,
     port: u16,
+    /// Kept so [`reannounce`](Self::reannounce) can rebuild the record; the
+    /// fields that never change for one announce.
+    cert_fingerprint_hex: String,
+}
+
+/// Builds the registrable service record — shared by [`MdnsAnnounce::start`]
+/// and [`MdnsAnnounce::reannounce`] so both produce the identical instance
+/// name/host and differ only in their TXT values.
+fn build_service_info(
+    name: &str,
+    port: u16,
+    txt: HashMap<String, String>,
+) -> Result<ServiceInfo, MdnsAnnounceError> {
+    let host_name = format!("{}.local.", sanitize_host_label(name));
+    Ok(
+        ServiceInfo::new(SERVICE_TYPE, name, &host_name, "", port, txt)
+            .map_err(|err| MdnsAnnounceError::ServiceInfo(err.to_string()))?
+            .enable_addr_auto(),
+    )
 }
 
 impl MdnsAnnounce {
@@ -219,7 +239,6 @@ impl MdnsAnnounce {
     ) -> Result<Self, MdnsAnnounceError> {
         let daemon =
             ServiceDaemon::new().map_err(|err| MdnsAnnounceError::Daemon(err.to_string()))?;
-        let host_name = format!("{}.local.", sanitize_host_label(name));
         let props = build_txt_properties(
             name,
             channel_count,
@@ -227,9 +246,7 @@ impl MdnsAnnounce {
             osc_port,
             audio_running,
         );
-        let service_info = ServiceInfo::new(SERVICE_TYPE, name, &host_name, "", port, props)
-            .map_err(|err| MdnsAnnounceError::ServiceInfo(err.to_string()))?
-            .enable_addr_auto();
+        let service_info = build_service_info(name, port, props)?;
         let fullname = service_info.get_fullname().to_string();
         daemon
             .register(service_info)
@@ -240,7 +257,38 @@ impl MdnsAnnounce {
             fullname,
             name: name.to_string(),
             port,
+            cert_fingerprint_hex: cert_fingerprint_hex.to_string(),
         })
+    }
+
+    /// Re-registers this announce with fresh TXT values (module doc comment's
+    /// "Live TXT updates"). Non-blocking (a command to the daemon thread).
+    /// The caller logs an `Err` and carries on — the announce keeps
+    /// advertising its previous record.
+    pub fn reannounce(
+        &self,
+        channel_count: u16,
+        osc_port: Option<u16>,
+        audio_running: bool,
+    ) -> Result<(), MdnsAnnounceError> {
+        let props = build_txt_properties(
+            &self.name,
+            channel_count,
+            &self.cert_fingerprint_hex,
+            osc_port,
+            audio_running,
+        );
+        let service_info = build_service_info(&self.name, self.port, props)?;
+        self.daemon
+            .register(service_info)
+            .map_err(|err| MdnsAnnounceError::Register(err.to_string()))?;
+        tracing::debug!(
+            channel_count,
+            ?osc_port,
+            audio_running,
+            "mDNS announce updated"
+        );
+        Ok(())
     }
 
     pub fn status(&self) -> MdnsStatus {
@@ -420,6 +468,7 @@ mod tests {
             fullname: "Test._mictrace._udp.local.".to_string(),
             name: "Test".to_string(),
             port: 48620,
+            cert_fingerprint_hex: "ab".to_string(),
         };
         assert_eq!(
             announce.status(),
@@ -429,5 +478,29 @@ mod tests {
             }
         );
         announce.stop();
+    }
+
+    #[test]
+    fn service_info_txt_flips_audio_and_carries_updated_chn_and_osc() {
+        let record = |chn, osc, audio| {
+            let txt = build_txt_properties("Test", chn, "ab", osc, audio);
+            let info = build_service_info("Test", 48620, txt).expect("builds");
+            let props = info.get_properties();
+            let get = |key: &str| props.get_property_val_str(key).map(str::to_string);
+            (get("audio"), get("chn"), get("osc"), get("cert"))
+        };
+        assert_eq!(
+            record(16, None, true),
+            (Some("1".into()), Some("16".into()), None, Some("ab".into()))
+        );
+        assert_eq!(
+            record(24, Some(9000), false),
+            (
+                Some("0".into()),
+                Some("24".into()),
+                Some("9000".into()),
+                Some("ab".into())
+            )
+        );
     }
 }

@@ -11,8 +11,9 @@
 //!   (never the tick thread) — the range clamp against `ReplayReader::
 //!   valid_range` and every `read_at` call happen right here.
 //! - [`send_history_backfill`]: server-initiated, once, right after
-//!   `Welcome`/`Event::ReplayConfig` — `net::connection::handle_connection_
-//!   inner` spawns this from `HistorySources::build_backfill`'s snapshot.
+//!   `Welcome`/`Event::ReplayConfig` of a connection that connected while
+//!   audio was running — `net::connection::handle_connection_inner` spawns
+//!   this from `history::build`'s snapshot.
 //!
 //! - [`send_actor_photo`]: reply to `Command::RequestActorPhoto`, spawned by
 //!   `net::NetworkServer::send_actor_photo` with already-encoded bytes.
