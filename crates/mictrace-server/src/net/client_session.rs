@@ -1285,7 +1285,13 @@ async fn establish(
         tokio::select! {
             frame = read_event(recv, decoder) => {
                 match frame {
-                    Ok(Some(Event::Welcome { snapshot, sample_rate, clock })) => {
+                    Ok(Some(Event::Welcome {
+                        snapshot,
+                        sample_rate,
+                        clock,
+                        // Stopped-state handling lands in M4.18.
+                        audio_running: _,
+                    })) => {
                         welcome = Some((sample_rate, clock, snapshot));
                     }
                     Ok(Some(Event::ReplayConfig { window_secs })) => {

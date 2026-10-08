@@ -1522,7 +1522,7 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       through either. Implemented by Claude Sonnet 5 in an interactive
       session (workflow).)_
 
-- [ ] **M4.17** Proto v4: `Event::Welcome.audio_running` (03 §3.1, §3.3)
+- [x] (2026-10-08) **M4.17** Proto v4: `Event::Welcome.audio_running` (03 §3.1, §3.3)
       - `Event::Welcome` gains a trailing `audio_running: bool`; `PROTO_VER` 3 → 4 with
         the history entry in 03 §3.3; the version pin test updated.
       - Golden bytes for `Welcome` (both `audio_running` values) added to
@@ -1536,6 +1536,14 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
         (behavior otherwise unchanged); a v3 client is refused with close code 1.
       - Acceptance: `cargo test --workspace` green; engine/proto dependency ban list
         still clean.
+      _(Wire change only; no behaviour change yet. `Welcome` gains a trailing
+      `audio_running`, `PROTO_VER` 4. Server always sends `true`; the client
+      destructures it as `audio_running: _` until M4.18. mDNS `build_txt_properties`/
+      `MdnsAnnounce::start` take `audio_running`; `DiscoveredTxt.audio_running` is
+      `Option<bool>` (absent/garbage = `None`). `NetworkServer::spawn` passes `true`
+      until M4.20. No `Welcome` golden existed before, so two were added (running /
+      stopped) plus a v3-shaped-bytes-fail-to-decode test. Implemented by Claude
+      Sonnet 5.5 in a subagent (workflow).)_
 - [ ] **M4.18** Client session: mid-connection `Welcome` and stopped state (03 §3.3,
       §3.7)
       - A `Welcome` arriving on an established connection runs the same epoch reset as
