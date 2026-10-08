@@ -118,6 +118,12 @@ fn main() -> eframe::Result<()> {
             // that guarantee without the test suite having to know the
             // wizard exists.
             app.activate_first_run_wizard_if_needed();
+            // The QUIC server runs from launch, not from Start audio
+            // (spec/03 §3.1 "Server lifetime"). Deliberately NOT part of
+            // `MictraceApp::new` for the same reason as the wizard above:
+            // every unit test builds an app through `new()` and must not
+            // bind a real port. Deferred while the first-run wizard is up.
+            app.start_network_at_launch();
             Ok(Box::new(app))
         }),
     )

@@ -272,9 +272,19 @@ pub struct ClientRegistry {
     /// TODO X.39: session-cumulative "at least one client connected" time
     /// and peak concurrent clients. See [`ConnectedTime`]'s doc comment.
     connected_time: Arc<ConnectedTime>,
+    /// TODO M4.20: called after a client registers or unregisters.
+    waker: crate::net::waker::Waker,
 }
 
 impl ClientRegistry {
+    /// A registry that calls `waker` after every insert and effective remove.
+    pub(crate) fn with_waker(waker: crate::net::waker::Waker) -> Self {
+        Self {
+            waker,
+            ..Self::default()
+        }
+    }
+
     /// `net::connection`-internal: registers a newly `Welcome`d client,
     /// creating its bounded outbound `Event` queue and handing the
     /// receiving half back to the caller (`connection.rs`'s control-loop
@@ -318,6 +328,7 @@ impl ClientRegistry {
             // `ConnectedTime`'s doc comment.
             self.connected_time.record_insert(table.len());
         }
+        self.waker.wake();
         (id, outbound_rx)
     }
 
@@ -340,6 +351,9 @@ impl ClientRegistry {
             self.connected_time.record_remove(table.len());
             entry
         };
+        if entry.is_some() {
+            self.waker.wake();
+        }
         if let Some(entry) = entry {
             // The connection is already gone (or on its way out) by the
             // time this runs, so there's no client left to observe a

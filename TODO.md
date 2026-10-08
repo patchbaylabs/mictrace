@@ -1633,7 +1633,7 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       section plus unit tests in `telemetry_poller.rs`, `mdns.rs`,
       `client_session.rs`. Implemented by Claude Sonnet 5.5 in a subagent
       (workflow).)_
-- [ ] **M4.20** Desktop: server owned by the app, not the audio session (03 §3.1, 05
+- [x] (2026-10-08) **M4.20** Desktop: server owned by the app, not the audio session (03 §3.1, 05
       §5.9)
       - Server ownership moves from `AudioSession` to the app: started at launch when
         networking is enabled, an identity exists and the app is not in client mode;
@@ -1654,6 +1654,48 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       - Acceptance: a client discovers, pairs and edits a channel name before Start
         audio; Start/Stop audio re-sends `Welcome` to it; changing the port via Apply
         drops and reconnects it.
+      _(`MictraceApp::network` replaces `AudioSession.network` (accessor `network()`);
+      `start_network_server`/`stop_network_server` are the only spawn/shutdown sites.
+      Starts: `start_network_at_launch` (called from `main.rs`, not `new()`, so tests
+      never bind a port; deferred while the first-run wizard is up and run by
+      `sync_network_after_wizard` when it closes), the Disconnect action, and Apply.
+      Stops: `start_client_connect` success, Apply, and `Drop` (after `stop_audio`).
+      Eligible = enabled, identity loaded, not client mode, no pending `--connect`. A
+      failed `--connect` resolve leaves no server (nothing re-evaluates after
+      `pending_cli_connect` is taken); M4.22 reworks launch connect. `poll_audio_start`
+      attaches (`session_inputs` builds `SessionInputs` from a live session, which now
+      stores `sample_rate`/`audio_taps`/`replay_window_secs`); `stop_audio` detaches
+      only. `last_hash_broadcast` moved to the app; the snapshot mailbox is also seeded
+      at spawn so an early client is not `Welcome`d an empty snapshot. **`chn`
+      finding:** `attach_session` overwrote the announced `chn` with the session's
+      channel count; it no longer does, and `publish_network_state` calls
+      `set_announced_channel_count` when the card count changes. Settings→Network gains
+      a port field and an Apply button (`NetworkAction::Apply`, one `filled_button`
+      kind, disabled via `add_enabled_ui`); port/interfaces/OSC edits are compared
+      with `network_applied` and stay pending until Apply, which detaches, shuts down,
+      respawns, re-attaches the running session and moves its telemetry poller to the
+      new runtime; a bind failure shows beside the button and Apply retries it. The
+      old "applies next session start" banners are gone. There is no in-app
+      networking enable/disable control (`--no-network` only). Repaint waker:
+      `NetworkConfig::waker` (`net::waker::Waker`, an `Arc<dyn Fn() + Send + Sync>`),
+      called after the lock is released from inbox push, pending-pairing insert/
+      remove/cancel and registry insert/remove; the app passes a closure that calls
+      `request_repaint_of` for the root, Settings and Diagnostics viewports. While
+      clients are connected `publish_network_state` calls `request_repaint_after` for
+      the next `StateHash`; with none connected it requests nothing. **No-session
+      commands:** `EditChannel`, `SetMicCheck`, `ResetMicCheck`, `AddNote`, group
+      commands, `SetReceiverBinding`, telemetry-source commands and
+      `RequestActorPhoto` apply and broadcast; `Listen`, `Transport`, `RequestReplay`,
+      `MarkFault` and `AckAlert` are dropped with `tracing::debug!`. **`SaveSnapshot`/
+      `RecallSnapshot` decision: dropped too** (debug log, no state change), because
+      they capture and restore per-channel alert-threshold overrides that live only in
+      the session's `AlertEngine`; applying only the name half would make the command
+      mean something else than with audio running (03 §3.3 updated). OSC `/focus` with
+      no session ranges over the card count. Tests: `app.rs` `app-owned server`
+      section (real loopback server and client, no `AudioSession`: attach/detach
+      through `poll_audio_start`/`stop_audio` could not be faked there and are covered
+      by the M4.19 server tests), `tests/network.rs` waker and `chn` tests.
+      Implemented by Claude Sonnet 5.5 in a subagent (workflow).)_
 - [ ] **M4.21** Desktop client UI: stopped state and Connect window indicator (05 §5.2,
       §5.9)
       - Banner "audio not running on server", empty meters with no error styling, and

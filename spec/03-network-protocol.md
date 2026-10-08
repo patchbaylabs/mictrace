@@ -408,8 +408,10 @@ Wire details (v1, `mictrace-proto`):
   server-side with a debug log, and the client disables their controls while
   `audio_running` is false: `Listen` (re-sent by the client after every `Welcome`),
   `Transport`, `RequestReplay`, `MarkFault`, `AckAlert`. `SaveSnapshot`/
-  `RecallSnapshot` while no audio session exists: **open** — not yet decided (TODO
-  M4.20).
+  `RecallSnapshot` are **also dropped** with a debug log while no audio session
+  exists: they capture and restore each member's alert-threshold overrides, which live
+  only in the session's alert engine, and applying just the name half would make the
+  command mean something different from what it does with audio running.
 - QUIC application close codes (server → refused client): 0 shutdown, 1 version too
   old, 2 protocol violation, 3 pairing failed, 4 revoked, 5 resync (the server could
   not enqueue an audio-state `Welcome`/`ReplayConfig` for this client; retryable — the
