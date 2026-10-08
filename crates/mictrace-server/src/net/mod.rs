@@ -123,6 +123,7 @@ pub mod telemetry_poller;
 pub(crate) mod tls_identity;
 pub mod tofu;
 pub(crate) mod uni_stream;
+pub mod waker;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::ops::Range;
@@ -139,6 +140,7 @@ pub use pairing::PairedClientsStore;
 pub use registry::{ClientId, ClientInfo, ClientRegistry};
 pub use session::SessionInputs;
 pub use snapshot::SharedSnapshot;
+pub use waker::Waker;
 
 use crate::audio_stream::ClientAudioTaps;
 use crate::net::session::SessionHub;
@@ -183,6 +185,11 @@ pub struct NetworkConfig {
     /// itself (see `osc`'s module doc comment for why it isn't a separate
     /// `spawn_osc_bridge` call like the telemetry poller/meter broadcast).
     pub osc: Option<osc::OscConfig>,
+    /// Called from the network runtime when the UI thread has something to
+    /// service: a command landed in the inbox, a pending pairing was added
+    /// or removed, a client registered or unregistered (TODO M4.20). The
+    /// default is a no-op. See [`waker`].
+    pub waker: Waker,
 }
 
 impl Default for NetworkConfig {
@@ -192,6 +199,7 @@ impl Default for NetworkConfig {
             bitrate_bps: crate::audio_codec::DEFAULT_BITRATE_BPS,
             listen_addrs: Vec::new(),
             osc: None,
+            waker: Waker::default(),
         }
     }
 }
@@ -408,9 +416,9 @@ impl NetworkServer {
             return Err(err);
         }
 
-        let registry = ClientRegistry::default();
-        let pending_pairings = pairing::PendingPairings::default();
-        let command_inbox = CommandInbox::default();
+        let registry = ClientRegistry::with_waker(config.waker.clone());
+        let pending_pairings = pairing::PendingPairings::with_waker(config.waker.clone());
+        let command_inbox = CommandInbox::with_waker(config.waker.clone());
         let latest_snapshot = SharedSnapshot::default();
         let hub = Arc::new(SessionHub::new(
             runtime.handle().clone(),
@@ -515,8 +523,9 @@ impl NetworkServer {
     /// continues (spec/03 §3.2). Attaching while a session is attached
     /// replaces it (detach, then attach).
     pub fn attach_session(&self, inputs: SessionInputs, snapshot: StateSnapshot) {
-        self.announced_channel_count
-            .store(inputs.channel_count, Ordering::Relaxed);
+        // `inputs.channel_count` is the session's channel count; the mDNS
+        // `chn` stays the configured card count (spec/03 §3.1) and is only
+        // changed by `set_announced_channel_count`.
         self.hub.attach(inputs, snapshot);
         self.reannounce(true);
     }
@@ -538,12 +547,17 @@ impl NetworkServer {
     }
 
     /// Updates the mDNS `chn` TXT value (spec/03 §3.1: the configured
-    /// channel-card count) and re-announces. Wired to card-count changes in
-    /// M4.20.
+    /// channel-card count) and re-announces. Called by the desktop app when
+    /// the card count changes.
     pub fn set_announced_channel_count(&self, channel_count: u16) {
         self.announced_channel_count
             .store(channel_count, Ordering::Relaxed);
         self.reannounce(self.hub.is_attached());
+    }
+
+    /// The `chn` value last announced (the configured card count).
+    pub fn announced_channel_count(&self) -> u16 {
+        self.announced_channel_count.load(Ordering::Relaxed)
     }
 
     /// Re-registers the mDNS announce with the current `chn`/`osc`/`audio`

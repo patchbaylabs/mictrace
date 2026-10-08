@@ -4816,3 +4816,173 @@ async fn older_server_after_a_reconnect_is_terminal_and_never_retried() {
         .await
         .expect("ClientSession drop must not panic");
 }
+
+// --- Waker (TODO M4.20) ---------------------------------------------------
+
+/// The optional `NetworkConfig::waker` fires on every event the UI thread
+/// has to service: a pending pairing added and removed, a client registered,
+/// a command landing in the inbox, and a client unregistering.
+#[tokio::test]
+async fn waker_fires_on_pairing_registration_inbox_push_and_disconnect() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let wakes = Arc::new(AtomicU64::new(0));
+    let waker = {
+        let wakes = wakes.clone();
+        mictrace_server::net::Waker::new(Arc::new(move || {
+            wakes.fetch_add(1, Ordering::SeqCst);
+        }))
+    };
+    let store = PairedClientsStore::load_or_default_at(None);
+    let identity = fresh_identity().expect("build test identity");
+    let server = NetworkServer::spawn(
+        NetworkConfig {
+            port: 0,
+            waker,
+            ..NetworkConfig::default()
+        },
+        &identity,
+        "Test Server",
+        16,
+        store.clone(),
+    )
+    .expect("server must bind");
+    let seen = || wakes.load(Ordering::SeqCst);
+
+    let client_identity = fresh_client_identity();
+    let (endpoint, connection) = connect(loopback_addr(&server), &client_identity).await;
+    let (mut send, mut recv) = connection.open_bi().await.expect("open control stream");
+    let mut decoder = FrameDecoder::new();
+    send_command(
+        &mut send,
+        &Command::Hello {
+            proto_ver: PROTO_VER,
+            name: "Waker Tester".into(),
+            kind: ClientKind::Desktop,
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_event(&mut recv, &mut decoder).await,
+        Some(Event::PairRequired)
+    ));
+
+    // Pending pairing added.
+    let code = wait_for_pending_code(&server).await;
+    assert!(seen() >= 1, "pending-pairing add must wake");
+
+    // Pairing resolves: the pending entry is removed, then the client
+    // registers; both wake.
+    let before = seen();
+    send_command(&mut send, &Command::Pair { code }).await;
+    assert!(matches!(
+        recv_event(&mut recv, &mut decoder).await,
+        Some(Event::Welcome { .. })
+    ));
+    wait_for_registered_client(&server).await;
+    wait_until(TEST_TIMEOUT, || seen() >= before + 2).await;
+
+    // Inbox push.
+    let before = seen();
+    send_command(
+        &mut send,
+        &Command::SetMicCheck {
+            channel: 0,
+            state: CheckState::Attention,
+        },
+    )
+    .await;
+    wait_until(TEST_TIMEOUT, || seen() > before).await;
+    assert_eq!(server.command_inbox().drain().len(), 1);
+
+    // Unregister.
+    let before = seen();
+    drop((send, recv, connection));
+    endpoint.close(0u32.into(), b"client going away");
+    endpoint.wait_idle().await;
+    wait_until(TEST_TIMEOUT, || server.registry().is_empty()).await;
+    wait_until(TEST_TIMEOUT, || seen() > before).await;
+
+    tokio::task::spawn_blocking(move || server.shutdown())
+        .await
+        .expect("shutdown must not panic");
+}
+
+/// A pending pairing the operator cancels also wakes (Cancel button path).
+#[tokio::test]
+async fn waker_fires_when_the_operator_cancels_a_pending_pairing() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let wakes = Arc::new(AtomicU64::new(0));
+    let waker = {
+        let wakes = wakes.clone();
+        mictrace_server::net::Waker::new(Arc::new(move || {
+            wakes.fetch_add(1, Ordering::SeqCst);
+        }))
+    };
+    let identity = fresh_identity().expect("build test identity");
+    let server = NetworkServer::spawn(
+        NetworkConfig {
+            port: 0,
+            waker,
+            ..NetworkConfig::default()
+        },
+        &identity,
+        "Test Server",
+        16,
+        PairedClientsStore::load_or_default_at(None),
+    )
+    .expect("server must bind");
+
+    let client_identity = fresh_client_identity();
+    let (endpoint, connection) = connect(loopback_addr(&server), &client_identity).await;
+    let (mut send, mut recv) = connection.open_bi().await.expect("open control stream");
+    let mut decoder = FrameDecoder::new();
+    send_command(
+        &mut send,
+        &Command::Hello {
+            proto_ver: PROTO_VER,
+            name: "Cancelled".into(),
+            kind: ClientKind::Desktop,
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_event(&mut recv, &mut decoder).await,
+        Some(Event::PairRequired)
+    ));
+    wait_for_pending_code(&server).await;
+    let id = server.pending_pairings().snapshot()[0].id;
+    let before = wakes.load(Ordering::SeqCst);
+    server.pending_pairings().cancel(id);
+    wait_until(TEST_TIMEOUT, || wakes.load(Ordering::SeqCst) > before).await;
+    wait_until(TEST_TIMEOUT, || {
+        server.pending_pairings().snapshot().is_empty()
+    })
+    .await;
+
+    drop((send, recv, connection));
+    endpoint.close(0u32.into(), b"test done");
+    tokio::task::spawn_blocking(move || server.shutdown())
+        .await
+        .expect("shutdown must not panic");
+}
+
+/// `attach_session` must not change the announced `chn` (the configured card
+/// count, spec/03 §3.1) to the session's channel count.
+#[test]
+fn attach_session_does_not_override_the_announced_card_count() {
+    let server = start_test_server_without_session(PairedClientsStore::load_or_default_at(None));
+    let mut inputs = stub_session_inputs(
+        ClientAudioTaps::new(240),
+        Arc::new(PlaceholderClock::default()),
+        Vec::new(),
+        300,
+    );
+    inputs.channel_count = 4;
+    server.attach_session(inputs, StateSnapshot::default());
+    assert_eq!(server.announced_channel_count(), 16);
+    server.set_announced_channel_count(24);
+    assert_eq!(server.announced_channel_count(), 24);
+    server.shutdown();
+}

@@ -467,8 +467,9 @@ record behind. Both are server-mode only (Stream A needs the local replay store)
   selectable — so a tech can cross-check a client's pin, 03 §3.1). mDNS announce
   landed at M4.4 (`_mictrace._udp.local`, TXT `ver`/`name`/`chn`/`cert`, plus `audio`
   and optional `osc`, 03 §3.1); the
-  announced `name` is the machine hostname and the port is still the `--port` CLI
-  flag — no in-app editing of either yet, a scope cut for a later milestone. The
+  announced `name` is the machine hostname — no in-app editing of it yet, a scope cut
+  for a later milestone; the port defaults from the `--port` CLI flag and is editable
+  here, taking effect on Apply. The
   Connect window (§5.1) is the client side: mDNS browse list + manual `host:port`
   fallback, version-mismatch warning, pairing-code entry, one active connection at a
   time. Each discovered server also shows whether its audio is running (the `audio`

@@ -50,6 +50,25 @@ pub enum NetworkAction {
     },
     /// The operator-side refusal Cancel button on a pending row.
     CancelPending(u64),
+    /// The Apply button (spec/05 §5.9): restart the server with the edited
+    /// port, interfaces and OSC settings (TODO M4.20).
+    Apply,
+}
+
+/// What the Apply row needs from the app each frame (TODO M4.20).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NetworkApplyView {
+    /// Apply is clickable: the server should be running and either the
+    /// edits differ from what it was started with or it is not running
+    /// (a failed bind, retried by clicking Apply).
+    pub enabled: bool,
+    /// The edits differ from what the running server was started with.
+    pub pending: bool,
+    /// The last bind failure, shown next to the button.
+    pub error: Option<String>,
+    /// Why there is no server to apply to (`--no-network`, client mode, no
+    /// identity), if so.
+    pub note: Option<String>,
 }
 
 /// Settings→Network's "Listen on" interface picker (spec/05 §5.9): which
@@ -172,7 +191,6 @@ pub(crate) fn show_osc_bridge_settings(
     osc: &mut OscBridgeSettings,
     allowlist_input: &mut String,
     alert_target_input: &mut String,
-    session_running: bool,
 ) {
     md3::section_heading(ui, "OSC bridge");
     ui.small(
@@ -180,13 +198,6 @@ pub(crate) fn show_osc_bridge_settings(
          Deck) can focus a channel and drop cue/note annotations without \
          pairing. Unauthenticated convenience tier — off by default.",
     );
-    if session_running {
-        ui.colored_label(
-            theme::WARN,
-            "Changes here apply the next time the session is started \
-             (Stop, then Start again).",
-        );
-    }
     ui.add(md3::switch(&mut osc.enabled, "Enable OSC bridge"));
     show_osc_message_reference(ui);
     if !osc.enabled {
@@ -309,16 +320,8 @@ pub(crate) fn show_listen_settings(
     ui: &mut egui::Ui,
     listen: &mut ListenSettings,
     interfaces: &[InterfaceInfo],
-    session_running: bool,
 ) {
     md3::section_heading(ui, "Listen on");
-    if session_running {
-        ui.colored_label(
-            theme::WARN,
-            "Changes here apply the next time the session is started \
-             (Stop, then Start again).",
-        );
-    }
     // Immediate-effect state (it reveals/hides the per-interface list the
     // instant it's toggled), not a selection reviewed as part of a form --
     // switch, not checkbox (X.39), same reasoning as `settings.rs`'s Auto/
@@ -365,9 +368,14 @@ pub(crate) fn show_listen_settings(
 /// function's other rows use — this is a settings *value*, not a discrete
 /// operator action to replay), `interfaces` is a fresh
 /// `interfaces::enumerate_interfaces()` call the caller makes once per
-/// frame this window is open. `session_running` only gates the "changes
-/// apply on next start" banner, same convention as `settings::show`'s
-/// `audio_running`.
+/// frame this window is open.
+///
+/// `port`, `listen` and `osc` are edits that reach the running server only
+/// through the **Apply** button (TODO M4.20, spec/05 §5.9): it queues
+/// [`NetworkAction::Apply`] and `apply` says whether it is clickable and
+/// shows the last bind failure beside it. The button is one widget kind in
+/// every state (disabled via `add_enabled_ui`, never swapped for a different
+/// widget), so its egui `Id` stays stable.
 #[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut egui::Ui,
@@ -375,24 +383,51 @@ pub fn show(
     paired: &[PairedClient],
     server_fingerprint_hex: Option<&str>,
     now_unix_s: u64,
+    port: &mut u16,
     listen: &mut ListenSettings,
     interfaces: &[InterfaceInfo],
-    session_running: bool,
     osc: &mut OscBridgeSettings,
     osc_allowlist_input: &mut String,
     osc_alert_target_input: &mut String,
+    apply: &NetworkApplyView,
 ) -> Vec<NetworkAction> {
     let mut actions = Vec::new();
 
-    show_listen_settings(ui, listen, interfaces, session_running);
+    show_listen_settings(ui, listen, interfaces);
+    ui.horizontal(|ui| {
+        ui.label("Port");
+        ui.add(egui::DragValue::new(port).range(1..=65535));
+    });
     ui.separator();
 
-    show_osc_bridge_settings(
-        ui,
-        osc,
-        osc_allowlist_input,
-        osc_alert_target_input,
-        session_running,
+    show_osc_bridge_settings(ui, osc, osc_allowlist_input, osc_alert_target_input);
+    ui.separator();
+
+    ui.horizontal(|ui| {
+        let clicked = ui
+            .add_enabled_ui(apply.enabled, |ui| {
+                md3::filled_button(ui, "Apply")
+                    .on_hover_text("Restart the server with these port, interface and OSC settings")
+                    .clicked()
+            })
+            .inner;
+        if clicked {
+            actions.push(NetworkAction::Apply);
+        }
+        if let Some(error) = &apply.error {
+            ui.colored_label(theme::DANGER, format!("Server failed to start: {error}"));
+        } else if apply.pending {
+            ui.colored_label(
+                theme::WARN,
+                "Pending: Apply restarts the server; connected clients reconnect.",
+            );
+        } else if let Some(note) = &apply.note {
+            ui.small(note);
+        }
+    });
+    ui.small(
+        "The server runs from app launch, so none of these need audio stopped. \
+         Audio keeps running if the server fails to bind.",
     );
     ui.separator();
 
