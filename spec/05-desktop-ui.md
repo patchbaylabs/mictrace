@@ -156,6 +156,17 @@ tracing every flip.
   the server shows, which misreads at a glance (a card must look the same on every
   screen in the booth). Staleness dims the row (same > 1 s-behind-server-clock
   rule as the meter bar).
+- **Client-mode "audio not running" state**: a client can be connected, paired and
+  browsing the show while the server's audio is stopped (`Welcome.audio_running` is
+  false, 03 §3.3). The grid then shows a banner "audio not running on server", cards
+  render empty meters and no history rows **without any error styling** (this is a
+  normal state, not a fault: no stale-dimming, no red), and the session-bound controls
+  — Solo/listen, the transport strip and Timeline scrub, Replay export, Mark, alert
+  Ack/Dismiss — are disabled. Controls for state that lives outside the audio session
+  (channel and actor edits, mic check, notes, groups) stay enabled. The connection,
+  pairing and listen selection survive a stop/start cycle (03 §3.7): when the next
+  `Welcome` with `audio_running` true arrives the client re-seeds from it and the
+  banner clears on its own, with no operator action.
 - **Client-mode interaction parity (TODO M4.13)**: the moded Solo toggle, count
   badge, `S`/`⇧S` bindings, first-click-exclusive-then-additive semantics,
   double-click revert, and the disarmed-click/double-click → Timeline Window
@@ -444,17 +455,31 @@ record behind. Both are server-mode only (Stream A needs the local replay store)
 - **Network**: server name, port, a "Listen on" interface picker (03 §3.1: an "All
   interfaces" toggle, on by default, that when unchecked reveals a checkbox per
   network interface — checking one or more restricts the QUIC server to binding just
-  those, applied the next time the session is started), paired clients list (name,
+  those), the OSC settings, and an explicit **Apply** that restarts the server
+  (03 §3.1) when port, interfaces or OSC settings changed: connected clients drop
+  and reconnect through the normal reconnect path, and a bind failure is shown next
+  to the button and never touches audio. The server itself runs from app launch
+  rather than from Start audio, so none of these require audio to be stopped or
+  started. Paired clients list (name,
   kind, fingerprint prefix, last seen) with permission toggles (`listen` shown
   always-on/disabled, 03 §3.6) + revoke, pending pairing requests with the live
   6-digit code + operator-side Cancel, and the server's own SPKI fingerprint (small,
   selectable — so a tech can cross-check a client's pin, 03 §3.1). mDNS announce
-  landed at M4.4 (`_mictrace._udp.local`, TXT `ver`/`name`/`chn`/`cert`); the
+  landed at M4.4 (`_mictrace._udp.local`, TXT `ver`/`name`/`chn`/`cert`, plus `audio`
+  and optional `osc`, 03 §3.1); the
   announced `name` is the machine hostname and the port is still the `--port` CLI
   flag — no in-app editing of either yet, a scope cut for a later milestone. The
   Connect window (§5.1) is the client side: mDNS browse list + manual `host:port`
   fallback, version-mismatch warning, pairing-code entry, one active connection at a
-  time.
+  time. Each discovered server also shows whether its audio is running (the `audio`
+  TXT key, 03 §3.1; absent from an older server's announce, in which case nothing is
+  shown). A manual **Disconnect** forgets the server for launch reconnect; the app
+  quitting while connected or reconnecting does not (03 §3.7). At launch with a
+  remembered server the main window shows a "Connecting to <name>…" screen with
+  **Cancel** instead of the normal start screen: it keeps retrying until it connects,
+  Cancel clears the remembered server and returns to the normal start screen, and an
+  identity mismatch at the saved address stops the retrying and reports it (no
+  pairing prompt).
 - **Alerts**: per-kind alert sound (off / soft / loud — §5.8); global thresholds
   with per-group override matrix.
 - **Telemetry**: add/edit receiver sources (type, IP), binding table, live probe, and a
