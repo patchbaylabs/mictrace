@@ -162,6 +162,28 @@ pub struct AudioSettings {
     pub active_input_channels: Option<u16>,
 }
 
+/// Channel count of the input device Settings→Audio has selected (or the
+/// system default when none is), straight from the enumerated device list.
+///
+/// The Patch Editor's "Device input" picker needs this while audio is
+/// *stopped*: it must always offer every physical input the device has,
+/// independent of how many channel cards are shown (`active_input_channels`).
+/// Falling back to the card count there made a 128-input interface capped at
+/// 31 cards offer only inputs 1-31 until audio started.
+pub fn selected_input_channels(devices: &[DeviceInfo], settings: &AudioSettings) -> Option<u16> {
+    let mut inputs = devices.iter().filter(|d| d.kind == DeviceKind::Input);
+    settings
+        .input_device
+        .as_deref()
+        .and_then(|name| {
+            devices
+                .iter()
+                .find(|d| d.kind == DeviceKind::Input && d.name == name)
+        })
+        .or_else(|| inputs.find(|d| d.is_default))
+        .map(|d| d.channels)
+}
+
 /// Renders the Audio settings body into `ui`, mutating `settings` directly
 /// (same `&mut`-param pattern as `patch_editor::show`) — the caller owns
 /// getting that mutation back out to wherever `start_audio()` reads it from.
@@ -302,7 +324,7 @@ pub fn show(
     }
 
     ui.separator();
-    md3::section_heading(ui, "Active input channels");
+    md3::section_heading(ui, "Channel cards");
     let mut apply = None;
     match selected_input.map(|d| d.channels) {
         Some(max_channels) => {
@@ -312,7 +334,7 @@ pub fn show(
             if ui
                 .add(md3::switch(
                     &mut all,
-                    format!("All ({max_channels} available)"),
+                    format!("One card per input ({max_channels} available)"),
                 ))
                 .changed()
             {
@@ -329,7 +351,7 @@ pub fn show(
             }
             if let Some(count) = settings.active_input_channels.as_mut() {
                 *count = (*count).clamp(1, max_channels);
-                ui.add(md3::slider(count, 1..=max_channels).text("channels"));
+                ui.add(md3::slider(count, 1..=max_channels).text("cards"));
             }
             // Without this the grid only picks the new count up the next time
             // audio starts, so checking your work meant a Stop/Start cycle —
@@ -337,7 +359,7 @@ pub fn show(
             // The one recommended action on this screen -- Filled (X.39).
             ui.horizontal(|ui| {
                 if md3::filled_button(ui, "Apply")
-                    .on_hover_text("Resize the channel grid to this count now")
+                    .on_hover_text("Resize the card grid to this count now")
                     .clicked()
                 {
                     apply = Some(
@@ -347,18 +369,18 @@ pub fn show(
                     );
                 }
                 ui.small(match settings.active_input_channels {
-                    Some(n) => format!("grid will show {n} channel(s)"),
-                    None => format!("grid will show all {max_channels} channel(s)"),
+                    Some(n) => format!("grid will show {n} card(s)"),
+                    None => format!("grid will show {max_channels} card(s)"),
                 });
             });
             ui.small(
-                "Only the first N inputs get channel cards/patch slots — the rest of the \
-                 device's channels are never patched, so an unused Dante/interface input \
-                 can't trip a Silence alert.",
+                "How many channel cards are shown. This does not limit the device: the Patch \
+                 Editor can assign any of its inputs to any card, so a 128-input interface \
+                 can feed 31 cards.",
             );
         }
         None => {
-            ui.small("Select an input device to set an active-channel limit.");
+            ui.small("Select an input device to set a card count.");
         }
     }
     apply
