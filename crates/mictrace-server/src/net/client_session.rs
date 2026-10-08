@@ -39,6 +39,15 @@
 //! mismatch sets it, so a desync becomes "drop + reconnect for a fresh
 //! snapshot" rather than a flag nothing ever clears.
 //!
+//! ## Launch reconnect (TODO M4.22, spec/03 §3.7)
+//! [`ClientSession::connect_launch`] is the one entry point that differs: it
+//! pins the saved fingerprint (never trust-on-first-use), dials the saved
+//! address while [`ClientSession::offer_address`] may add an mDNS-found one
+//! (first to reach the server wins, the other dial is dropped), retries from
+//! the very first attempt on the same backoff, and treats `PairRequired`
+//! and a different identity as terminal. Every other entry point behaves as
+//! before.
+//!
 //! ## Scope cut (TODO M4.4, updated at M4.8; narrowed at X.49)
 //! `Event::Alert` is still just logged — rendering it is
 //! `mictrace-desktop`'s job (TODO M4.8's client-mode grid/alerts panel
@@ -57,7 +66,7 @@ use mictrace_proto::{
     ListenSelection,
 };
 use thiserror::Error;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::MissedTickBehavior;
 
 use crate::net::client::{self, ClientIdentity};
@@ -615,6 +624,14 @@ pub enum ClientSessionState {
     Failed {
         reason: String,
     },
+    /// Launch reconnect only (TODO M4.22): the server at the dialed address
+    /// presented a different certificate than the pinned one. Terminal and
+    /// distinct from `Failed` so the UI can say "a different server answered"
+    /// rather than "nothing answered". Both fields are fingerprint prefixes.
+    IdentityMismatch {
+        expected: String,
+        observed: String,
+    },
     /// Ended cleanly — the operator disconnected (dropping the
     /// `ClientSession`, see its `Drop` impl) or the server closed with
     /// `SERVER_SHUTDOWN` (close code 0) *before this session ever reached
@@ -877,6 +894,20 @@ pub struct ClientSession {
     /// same eager-allocation shape as `clock_sync`/`denial`, reset on every
     /// reconnect.
     replay_window: ReplayWindow,
+    /// Launch reconnect only (TODO M4.22): where [`offer_address`]
+    /// (Self::offer_address) publishes an mDNS-found address to the supervisor.
+    launch_addr_tx: Option<watch::Sender<Option<SocketAddr>>>,
+}
+
+/// What distinguishes a launch reconnect (TODO M4.22) inside the supervisor.
+struct LaunchSpec {
+    /// The pinned server identity.
+    fingerprint_hex: String,
+    /// The address dialed on every attempt; moves to whichever address last
+    /// reached the server.
+    saved_addr: SocketAddr,
+    /// An address found by mDNS, if any.
+    discovered: watch::Receiver<Option<SocketAddr>>,
 }
 
 impl ClientSession {
@@ -913,6 +944,84 @@ impl ClientSession {
         display_name: String,
         target_label: Option<String>,
         proto_ver: u16,
+    ) -> Result<Self, ClientSessionError> {
+        Self::spawn(
+            addr,
+            identity,
+            verifier,
+            tofu_store,
+            display_name,
+            target_label,
+            proto_ver,
+            None,
+        )
+    }
+
+    /// Launch reconnect to the last server (TODO M4.22, spec/03 §3.7). Always
+    /// pinned to `fingerprint_hex`: a different identity at `addr` fails the
+    /// handshake ([`ClientSessionState::IdentityMismatch`]), never falls back
+    /// to trust-on-first-use and never shows a pairing prompt (`PairRequired`
+    /// is terminal here). Dials `addr`, plus any address passed to
+    /// [`offer_address`](Self::offer_address); the first to reach the server
+    /// wins and the other dial is dropped. Retries from the first attempt on
+    /// the reconnect backoff until `Connected` or the session is dropped;
+    /// terminal refusals (version, revoked, pairing, mismatch) still stop it.
+    /// `target_label` is the server's saved name.
+    pub fn connect_launch(
+        addr: SocketAddr,
+        identity: ClientIdentity,
+        fingerprint_hex: String,
+        tofu_store: Option<TofuStore>,
+        display_name: String,
+        target_label: Option<String>,
+        proto_ver: u16,
+    ) -> Result<Self, ClientSessionError> {
+        let (tx, rx) = watch::channel(None);
+        let launch = LaunchSpec {
+            fingerprint_hex: fingerprint_hex.clone(),
+            saved_addr: addr,
+            discovered: rx,
+        };
+        let mut session = Self::spawn(
+            addr,
+            identity,
+            Arc::new(TofuVerifier::pinned(fingerprint_hex)),
+            tofu_store,
+            display_name,
+            target_label,
+            proto_ver,
+            Some(launch),
+        )?;
+        session.launch_addr_tx = Some(tx);
+        Ok(session)
+    }
+
+    /// Launch reconnect only: tells the supervisor a server announcing the
+    /// pinned fingerprint was found at `addr` (the mDNS side of the race).
+    /// Idempotent; a no-op on any other kind of session.
+    pub fn offer_address(&self, addr: SocketAddr) {
+        if let Some(tx) = &self.launch_addr_tx {
+            tx.send_if_modified(|current| {
+                if *current == Some(addr) {
+                    false
+                } else {
+                    *current = Some(addr);
+                    true
+                }
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn(
+        addr: SocketAddr,
+        identity: ClientIdentity,
+        verifier: Arc<TofuVerifier>,
+        tofu_store: Option<TofuStore>,
+        display_name: String,
+        target_label: Option<String>,
+        proto_ver: u16,
+        launch: Option<LaunchSpec>,
     ) -> Result<Self, ClientSessionError> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -980,6 +1089,7 @@ impl ClientSession {
             pair_rx,
             command_rx,
             cancel_rx,
+            launch,
         ));
 
         Ok(Self {
@@ -1002,6 +1112,7 @@ impl ClientSession {
             clock_sync,
             denial,
             replay_window,
+            launch_addr_tx: None,
         })
     }
 
@@ -1224,6 +1335,9 @@ enum AttemptOutcome {
     /// A terminal refusal (`is_terminal_close_code`) — never retried,
     /// regardless of whether this session had ever reached `Connected`.
     Terminal { reason: String },
+    /// Launch reconnect only: a pinned handshake met a different identity.
+    /// Never retried. Fields are fingerprint prefixes.
+    IdentityMismatch { expected: String, observed: String },
     /// Everything else: a clean server shutdown (close code 0, spec/03
     /// §3.7's "server restart"), any other/unrecognized close code, a raw
     /// connection/read error, or this attempt's own proactive close
@@ -1278,6 +1392,132 @@ fn outcome_for_read_error(
     }
 }
 
+/// Shown when a launch reconnect meets `PairRequired` (TODO M4.22).
+const LAUNCH_PAIR_REQUIRED_MESSAGE: &str = "The server no longer recognizes this client (it was \
+    unpaired or revoked there). Connect manually from the Connect window to pair again.";
+
+/// How long one launch-reconnect attempt waits for the server to answer a
+/// dial before the backoff takes over. A dead UDP port gives no refusal, so
+/// without this a single attempt would hang for QUIC's idle timeout.
+const LAUNCH_DIAL_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// First 8 hex chars of a fingerprint — the only form ever shown or put in a
+/// state snapshot (`network_settings::fingerprint_prefix`'s convention).
+fn fingerprint_prefix(fingerprint_hex: &str) -> String {
+    fingerprint_hex.chars().take(8).collect()
+}
+
+/// Why a launch dial gave up (TODO M4.22).
+enum LaunchDialError {
+    Mismatch { expected: String, observed: String },
+    Failed(String),
+    Cancelled,
+}
+
+type DialResult = Result<(quinn::Endpoint, quinn::Connection), client::ConnectError>;
+
+/// One pinned dial. Its own verifier, so two racing dials never share
+/// `observed` state and a mismatch is attributed to the right one.
+async fn dial_pinned(
+    addr: SocketAddr,
+    fingerprint_hex: &str,
+    identity: &ClientIdentity,
+) -> (SocketAddr, DialResult, Option<(String, String)>) {
+    let verifier = Arc::new(TofuVerifier::pinned(fingerprint_hex.to_string()));
+    let result = client::connect_with_verifier(addr, identity, verifier.clone()).await;
+    (addr, result, verifier.pin_mismatch())
+}
+
+type BoxedDial<'a> = std::pin::Pin<
+    Box<
+        dyn std::future::Future<Output = (SocketAddr, DialResult, Option<(String, String)>)>
+            + Send
+            + 'a,
+    >,
+>;
+
+async fn poll_dial(
+    slot: &mut Option<BoxedDial<'_>>,
+) -> (SocketAddr, DialResult, Option<(String, String)>) {
+    match slot {
+        Some(dial) => dial.await,
+        None => std::future::pending().await,
+    }
+}
+
+/// The race (spec/03 §3.7): dial the saved address, and also any address
+/// `discovered` offers, whichever completes first wins and the other future
+/// is dropped (which abandons its handshake). A mismatch on either is
+/// terminal. Bounded by [`LAUNCH_DIAL_TIMEOUT`] and cancellable.
+async fn dial_launch(
+    launch: &mut LaunchSpec,
+    identity: &ClientIdentity,
+    cancel_rx: &mut oneshot::Receiver<()>,
+) -> Result<(quinn::Endpoint, quinn::Connection, SocketAddr), LaunchDialError> {
+    let fingerprint = launch.fingerprint_hex.clone();
+    let saved = launch.saved_addr;
+    let mut saved_dial: Option<BoxedDial<'_>> =
+        Some(Box::pin(dial_pinned(saved, &fingerprint, identity)));
+    let mut found_dial: Option<BoxedDial<'_>> = None;
+    let mut found_addr: Option<SocketAddr> = None;
+    let mut watch_open = true;
+    let mut last_error = String::new();
+    let deadline = tokio::time::sleep(LAUNCH_DIAL_TIMEOUT);
+    tokio::pin!(deadline);
+
+    loop {
+        let offered = *launch.discovered.borrow_and_update();
+        if let Some(addr) = offered {
+            if addr != saved && found_addr != Some(addr) {
+                found_dial = Some(Box::pin(dial_pinned(addr, &fingerprint, identity)));
+                found_addr = Some(addr);
+            }
+        }
+        if saved_dial.is_none() && found_dial.is_none() {
+            return Err(LaunchDialError::Failed(last_error));
+        }
+
+        let finished = tokio::select! {
+            done = poll_dial(&mut saved_dial) => {
+                saved_dial = None;
+                done
+            }
+            done = poll_dial(&mut found_dial) => {
+                found_dial = None;
+                done
+            }
+            changed = launch.discovered.changed(), if watch_open => {
+                watch_open = changed.is_ok();
+                continue;
+            }
+            _ = &mut deadline => {
+                return Err(LaunchDialError::Failed(format!(
+                    "no answer from {saved} within {} s",
+                    LAUNCH_DIAL_TIMEOUT.as_secs()
+                )));
+            }
+            _ = &mut *cancel_rx => return Err(LaunchDialError::Cancelled),
+        };
+        let (addr, result, mismatch) = finished;
+        match result {
+            Ok((endpoint, connection)) => {
+                // Dropping the other slot abandons the losing dial.
+                launch.saved_addr = addr;
+                return Ok((endpoint, connection, addr));
+            }
+            Err(err) => {
+                if let Some((expected, observed)) = mismatch {
+                    return Err(LaunchDialError::Mismatch {
+                        expected: fingerprint_prefix(&expected),
+                        observed: fingerprint_prefix(&observed),
+                    });
+                }
+                last_error = err.to_string();
+            }
+        }
+    }
+}
+
 /// Waits for `Welcome`, handling an intervening `PairRequired` (spec/03
 /// §3.1) by publishing `ClientSessionState::PairingRequired` and relaying
 /// whatever code the operator submits via `pair_rx` as `Command::Pair`.
@@ -1296,6 +1536,7 @@ async fn establish(
     pair_rx: &mut mpsc::UnboundedReceiver<String>,
     cancel_rx: &mut oneshot::Receiver<()>,
     state: &Arc<Mutex<ClientSessionState>>,
+    launch: bool,
 ) -> AttemptOutcome {
     let mut pairing = false;
     // Set the moment `Welcome` lands; `establish` keeps looping (instead of
@@ -1332,6 +1573,14 @@ async fn establish(
                             snapshot,
                             first_pairing: pairing,
                             replay_window_secs: window_secs,
+                        };
+                    }
+                    // Launch reconnect never shows a pairing prompt (spec/03
+                    // §3.7): the server no longer knows this client.
+                    Ok(Some(Event::PairRequired)) if launch => {
+                        close_and_wait(connection, 0, b"launch reconnect: not paired").await;
+                        return AttemptOutcome::Terminal {
+                            reason: LAUNCH_PAIR_REQUIRED_MESSAGE.to_string(),
                         };
                     }
                     Ok(Some(Event::PairRequired)) => {
@@ -1755,14 +2004,35 @@ async fn run_once(
     command_rx: &mut mpsc::UnboundedReceiver<Command>,
     last_listen_selection: &mut Option<ListenSelection>,
     cancel_rx: &mut oneshot::Receiver<()>,
+    launch: &mut Option<LaunchSpec>,
 ) -> (bool, AttemptOutcome) {
     // One fixed monotonic reference point for this one attempt
     // (`local_micros`'s own doc comment) -- both the heartbeat send times
     // and the Pong-arrival times below are measured from this.
     let started = Instant::now();
-    let (endpoint, connection) =
+    let (endpoint, connection, addr, connected_fingerprint) = if let Some(launch) = launch.as_mut()
+    {
+        match dial_launch(launch, identity, cancel_rx).await {
+            Ok((endpoint, connection, addr)) => (
+                endpoint,
+                connection,
+                addr,
+                Some(launch.fingerprint_hex.clone()),
+            ),
+            Err(LaunchDialError::Mismatch { expected, observed }) => {
+                return (
+                    false,
+                    AttemptOutcome::IdentityMismatch { expected, observed },
+                )
+            }
+            Err(LaunchDialError::Failed(reason)) => {
+                return (false, AttemptOutcome::Retryable { reason })
+            }
+            Err(LaunchDialError::Cancelled) => return (false, AttemptOutcome::OperatorDisconnect),
+        }
+    } else {
         match client::connect_with_verifier(addr, identity, verifier.clone()).await {
-            Ok(pair) => pair,
+            Ok((endpoint, connection)) => (endpoint, connection, addr, None),
             Err(err) => {
                 return (
                     false,
@@ -1771,7 +2041,9 @@ async fn run_once(
                     },
                 )
             }
-        };
+        }
+    };
+    let launch_mode = launch.is_some();
 
     let (mut send, mut recv) = match connection.open_bi().await {
         Ok(pair) => pair,
@@ -1813,6 +2085,7 @@ async fn run_once(
         pair_rx,
         cancel_rx,
         state,
+        launch_mode,
     )
     .await;
 
@@ -1875,6 +2148,17 @@ async fn run_once(
             link_lost: false,
         },
     );
+
+    // Arm launch reconnect for this server (TODO M4.22): every time a
+    // connection reaches `Connected`, a reconnect and an mDNS-found address
+    // included. A launch session knows the identity it pinned; any other
+    // session uses what the handshake observed.
+    if let (Some(store), Some(fingerprint)) = (
+        tofu_store,
+        connected_fingerprint.or_else(|| verifier.observed_fingerprint_hex()),
+    ) {
+        store.set_last_server(&fingerprint, addr, target_label.as_deref());
+    }
 
     // Restore the last operator-chosen listen selection across a reconnect
     // gap (TODO M4.8's "restores selection < 3 s" acceptance, spec/07 §M4)
@@ -1941,8 +2225,11 @@ async fn run_once(
 ///   old / pairing failed / revoked / protocol violation, `describe_close_
 ///   code`/`is_terminal_close_code`): stop immediately,
 ///   `ClientSessionState::Failed`. Also never retried.
+/// - `AttemptOutcome::IdentityMismatch` (launch reconnect only): stop,
+///   `ClientSessionState::IdentityMismatch`.
 /// - `AttemptOutcome::Retryable` **and this session has never reached
-///   `Connected`**: the very first connect attempt failed (bad host,
+///   `Connected`** (and is not a launch reconnect, which retries from the
+///   start, TODO M4.22): the very first connect attempt failed (bad host,
 ///   unreachable server, a version-refusal-shaped-but-not-quite case, …) —
 ///   surfaced as `Failed` and stops, matching this module's pre-M4.8
 ///   connect-failure behavior (and its own tests): a technician typing the
@@ -1984,7 +2271,11 @@ async fn supervise(
     mut pair_rx: mpsc::UnboundedReceiver<String>,
     mut command_rx: mpsc::UnboundedReceiver<Command>,
     mut cancel_rx: oneshot::Receiver<()>,
+    mut launch: Option<LaunchSpec>,
 ) {
+    // A launch reconnect retries from its very first attempt (TODO M4.22);
+    // every other session only once it has reached `Connected`.
+    let retry_from_start = launch.is_some();
     let mut ever_connected = false;
     let mut last_listen_selection: Option<ListenSelection> = None;
     let mut reconnect_attempt: u32 = 0;
@@ -2016,6 +2307,7 @@ async fn supervise(
             &mut command_rx,
             &mut last_listen_selection,
             &mut cancel_rx,
+            &mut launch,
         )
         .await;
         if reached_connected {
@@ -2052,8 +2344,15 @@ async fn supervise(
                 set_state(&state, ClientSessionState::Failed { reason });
                 return;
             }
+            AttemptOutcome::IdentityMismatch { expected, observed } => {
+                set_state(
+                    &state,
+                    ClientSessionState::IdentityMismatch { expected, observed },
+                );
+                return;
+            }
             AttemptOutcome::Retryable { reason } => {
-                if !ever_connected {
+                if !ever_connected && !retry_from_start {
                     set_state(&state, ClientSessionState::Failed { reason });
                     return;
                 }

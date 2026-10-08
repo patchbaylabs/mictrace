@@ -594,7 +594,10 @@ strictly smaller than what any paired client, even a listen-only one, can observ
   while browsing mDNS in parallel for a service whose `cert` TXT matches (covers a
   changed IP); whichever reaches the server first wins. A different identity at the
   saved address fails the handshake, never shows a pairing prompt, stops the retrying
-  and is reported. A launch auto-connect retries on the reconnect backoff (250 ms,
+  and is reported. A server that answers but asks for pairing (it no longer knows
+  this client) also stops the launch reconnect, with a message to connect manually.
+  Every such terminal outcome keeps the record, so the next launch tries again; only
+  Cancel or a manual Disconnect clears it. A launch auto-connect retries on the reconnect backoff (250 ms,
   500 ms, then 1 s capped) until it connects or the operator cancels; a manually
   started connect keeps the rule above (a first attempt that never connects does not
   retry).

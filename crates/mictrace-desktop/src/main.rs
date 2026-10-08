@@ -123,7 +123,7 @@ fn main() -> eframe::Result<()> {
             // `MictraceApp::new` for the same reason as the wizard above:
             // every unit test builds an app through `new()` and must not
             // bind a real port. Deferred while the first-run wizard is up.
-            app.start_network_at_launch();
+            app.start_at_launch();
             Ok(Box::new(app))
         }),
     )

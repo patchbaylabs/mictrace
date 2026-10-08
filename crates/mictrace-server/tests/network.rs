@@ -4986,3 +4986,285 @@ fn attach_session_does_not_override_the_announced_card_count() {
     assert_eq!(server.announced_channel_count(), 24);
     server.shutdown();
 }
+
+// ---------------------------------------------------------------------------
+// Launch reconnect (TODO M4.22, spec/03 §3.7)
+// ---------------------------------------------------------------------------
+
+/// A UDP port nothing is listening on right now: bind, read the port, drop.
+fn free_udp_port() -> u16 {
+    let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind probe socket");
+    socket.local_addr().expect("probe addr").port()
+}
+
+fn loopback(port: u16) -> SocketAddr {
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
+}
+
+/// A server with a known identity on a chosen port (`0` = ephemeral), no
+/// audio session.
+fn start_server_with_identity(
+    identity: &ServerIdentity,
+    port: u16,
+    paired: PairedClientsStore,
+) -> NetworkServer {
+    NetworkServer::spawn(
+        NetworkConfig {
+            port,
+            ..NetworkConfig::default()
+        },
+        identity,
+        "Launch Server",
+        16,
+        paired,
+    )
+    .expect("server must bind")
+}
+
+fn launch_session(
+    addr: SocketAddr,
+    client: ClientIdentity,
+    fingerprint: &str,
+    tofu: &TofuStore,
+) -> ClientSession {
+    ClientSession::connect_launch(
+        addr,
+        client,
+        fingerprint.to_string(),
+        Some(tofu.clone()),
+        "Test Client".into(),
+        Some("Launch Server".into()),
+        PROTO_VER,
+    )
+    .expect("build launch session")
+}
+
+async fn drop_session(session: ClientSession) {
+    tokio::task::spawn_blocking(move || drop(session))
+        .await
+        .expect("ClientSession drop must not panic");
+}
+
+/// A launch attempt against a port with nothing listening keeps retrying
+/// (state `Reconnecting`, attempt counting up) instead of failing once, and
+/// connects as soon as a server with the pinned identity appears there. The
+/// connect arms the last-server flag.
+#[tokio::test]
+async fn launch_reconnect_retries_a_dead_port_until_the_server_appears() {
+    let paired = PairedClientsStore::load_or_default_at(None);
+    let client = paired_client_identity(&paired, "Test Client", ClientKind::Desktop);
+    let identity = fresh_identity().expect("identity");
+    let fingerprint = identity.fingerprint_hex();
+    let port = free_udp_port();
+    let tofu = TofuStore::load_or_default_at(None);
+
+    let session = launch_session(loopback(port), client, &fingerprint, &tofu);
+    let state = wait_for_state(&session, |s| {
+        matches!(s, ClientSessionState::Reconnecting { .. })
+    })
+    .await;
+    assert!(matches!(state, ClientSessionState::Reconnecting { .. }));
+    assert!(
+        tofu.auto_connect_target().is_none(),
+        "a failed attempt must not touch the record"
+    );
+
+    let server = start_server_with_identity(&identity, port, paired);
+    wait_for_state(&session, |s| {
+        matches!(s, ClientSessionState::Connected { .. })
+    })
+    .await;
+    let target = tofu.auto_connect_target().expect("Connected arms the flag");
+    assert_eq!(target.fingerprint_hex, fingerprint);
+    assert_eq!(target.address, loopback(port).to_string());
+
+    drop_session(session).await;
+    assert!(
+        tofu.auto_connect_target().is_some(),
+        "dropping the session (quitting) keeps the flag"
+    );
+    tokio::task::spawn_blocking(move || server.shutdown())
+        .await
+        .expect("shutdown must not panic");
+}
+
+/// Unchanged behaviour: a manually started connect against the same kind of
+/// dead port fails once and stops (no `Reconnecting`). Ignored by default:
+/// with nothing listening QUIC only gives up at its 30 s idle timeout.
+/// `manual_connect_that_fails_its_first_attempt_does_not_retry` covers the
+/// same branch quickly.
+#[tokio::test]
+#[ignore = "waits out QUIC's 30 s idle timeout"]
+async fn manual_connect_to_a_dead_port_still_fails_once_without_retrying() {
+    let client = fresh_client_identity();
+    let tofu = TofuStore::load_or_default_at(None);
+    let session = ClientSession::connect(
+        loopback(free_udp_port()),
+        client,
+        Arc::new(resolve_verifier(None, &tofu)),
+        Some(tofu),
+        "Test Client".into(),
+        None,
+        PROTO_VER,
+    )
+    .expect("build session");
+
+    let deadline = Instant::now() + Duration::from_secs(40);
+    loop {
+        match session.state() {
+            ClientSessionState::Failed { .. } => break,
+            ClientSessionState::Reconnecting { .. } => panic!("manual connect must not retry"),
+            _ => {}
+        }
+        assert!(Instant::now() < deadline, "manual connect never failed");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop_session(session).await;
+}
+
+/// A different identity at the saved address: reported as an identity
+/// mismatch, no pairing prompt, retrying stops.
+#[tokio::test]
+async fn launch_reconnect_identity_mismatch_is_terminal_and_never_prompts_pairing() {
+    let paired = PairedClientsStore::load_or_default_at(None);
+    let impostor = fresh_identity().expect("identity");
+    let server = start_server_with_identity(&impostor, 0, paired);
+    let saved_fingerprint = fresh_identity().expect("identity").fingerprint_hex();
+    let tofu = TofuStore::load_or_default_at(None);
+
+    let session = launch_session(
+        loopback_addr(&server),
+        fresh_client_identity(),
+        &saved_fingerprint,
+        &tofu,
+    );
+    let state = wait_for_state(&session, |s| {
+        matches!(
+            s,
+            ClientSessionState::PairingRequired | ClientSessionState::IdentityMismatch { .. }
+        ) || matches!(s, ClientSessionState::Connected { .. })
+    })
+    .await;
+    match state {
+        ClientSessionState::IdentityMismatch { expected, observed } => {
+            assert_eq!(expected, saved_fingerprint[..8]);
+            assert_eq!(observed, impostor.fingerprint_hex()[..8]);
+        }
+        other => panic!("expected IdentityMismatch, got {other:?}"),
+    }
+    // Retrying has stopped: the state stays put and the server never saw a
+    // pairing request.
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    assert!(matches!(
+        session.state(),
+        ClientSessionState::IdentityMismatch { .. }
+    ));
+    assert!(server.pending_pairings().snapshot().is_empty());
+    assert!(tofu.auto_connect_target().is_none());
+
+    drop_session(session).await;
+    tokio::task::spawn_blocking(move || server.shutdown())
+        .await
+        .expect("shutdown must not panic");
+}
+
+/// The server no longer knows this client: `PairRequired` is terminal in
+/// launch mode, with the "connect manually" message and no pairing state.
+#[tokio::test]
+async fn launch_reconnect_pair_required_is_terminal_with_a_connect_manually_message() {
+    let identity = fresh_identity().expect("identity");
+    let fingerprint = identity.fingerprint_hex();
+    let server =
+        start_server_with_identity(&identity, 0, PairedClientsStore::load_or_default_at(None));
+    let tofu = TofuStore::load_or_default_at(None);
+
+    let session = launch_session(
+        loopback_addr(&server),
+        fresh_client_identity(),
+        &fingerprint,
+        &tofu,
+    );
+    let state = wait_for_state(&session, |s| {
+        !matches!(
+            s,
+            ClientSessionState::Connecting | ClientSessionState::Reconnecting { .. }
+        )
+    })
+    .await;
+    match state {
+        ClientSessionState::Failed { reason } => {
+            assert!(reason.contains("Connect manually"), "got: {reason}")
+        }
+        other => panic!("expected Failed, got {other:?}"),
+    }
+    assert!(tofu.auto_connect_target().is_none());
+
+    drop_session(session).await;
+    tokio::task::spawn_blocking(move || server.shutdown())
+        .await
+        .expect("shutdown must not panic");
+}
+
+/// The address-changed case: the saved address is dead, mDNS (here:
+/// `offer_address`) supplies the server's real one, and the dial there wins.
+/// The record then holds the address that worked.
+#[tokio::test]
+async fn launch_reconnect_connects_via_an_offered_address_when_the_saved_one_is_dead() {
+    let paired = PairedClientsStore::load_or_default_at(None);
+    let client = paired_client_identity(&paired, "Test Client", ClientKind::Desktop);
+    let identity = fresh_identity().expect("identity");
+    let fingerprint = identity.fingerprint_hex();
+    let server = start_server_with_identity(&identity, 0, paired);
+    let tofu = TofuStore::load_or_default_at(None);
+
+    let session = launch_session(loopback(free_udp_port()), client, &fingerprint, &tofu);
+    session.offer_address(loopback_addr(&server));
+    wait_for_state(&session, |s| {
+        matches!(s, ClientSessionState::Connected { .. })
+    })
+    .await;
+    assert_eq!(
+        tofu.auto_connect_target().expect("armed").address,
+        loopback_addr(&server).to_string()
+    );
+
+    drop_session(session).await;
+    tokio::task::spawn_blocking(move || server.shutdown())
+        .await
+        .expect("shutdown must not panic");
+}
+
+/// Fast companion to the ignored dead-port test: a manual connect whose
+/// first attempt fails (a pinned verifier meeting another identity) ends in
+/// `Failed` and never enters `Reconnecting` — today's behaviour, unchanged
+/// by the launch path.
+#[tokio::test]
+async fn manual_connect_that_fails_its_first_attempt_does_not_retry() {
+    let identity = fresh_identity().expect("identity");
+    let server =
+        start_server_with_identity(&identity, 0, PairedClientsStore::load_or_default_at(None));
+    let tofu = TofuStore::load_or_default_at(None);
+    let session = ClientSession::connect(
+        loopback_addr(&server),
+        fresh_client_identity(),
+        Arc::new(TofuVerifier::pinned("0".repeat(64))),
+        Some(tofu),
+        "Test Client".into(),
+        None,
+        PROTO_VER,
+    )
+    .expect("build session");
+
+    wait_for_state(&session, |s| matches!(s, ClientSessionState::Failed { .. })).await;
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    assert!(
+        matches!(session.state(), ClientSessionState::Failed { .. }),
+        "no retry after a manual first failure, got {:?}",
+        session.state()
+    );
+
+    drop_session(session).await;
+    tokio::task::spawn_blocking(move || server.shutdown())
+        .await
+        .expect("shutdown must not panic");
+}

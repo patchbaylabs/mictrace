@@ -2785,7 +2785,7 @@ pub struct MictraceApp {
     /// the app, not by an audio session. Runs whenever networking is enabled,
     /// an identity loaded and the app is not in client mode
     /// (`MictraceApp::network_eligible`); started at launch
-    /// (`start_network_at_launch`) and when client mode ends, stopped when
+    /// (`start_at_launch`) and when client mode ends, stopped when
     /// the operator connects out, on drop, and replaced by Settings→Network
     /// Apply (`apply_network_settings`). `None` when it is not eligible to run
     /// or its bind failed (`network_error`) — never affects audio. Read it
@@ -2925,6 +2925,11 @@ pub struct MictraceApp {
     /// what the Connect window's manual-entry field already does, not a
     /// live setting anything re-reads.
     pending_cli_connect: Option<(String, u16)>,
+    /// A launch reconnect to the last server is in progress (TODO M4.22):
+    /// set by `start_launch_reconnect`, cleared when the session first
+    /// reaches `Connected`, or on Cancel/Dismiss/a manual connect. While set,
+    /// the main window shows the "Connecting to <name>…" screen.
+    launch_reconnect: Option<LaunchReconnect>,
     /// Whether a client-mode `cpal` output stream (`mictrace_server::
     /// client_output`) is currently open on this thread (TODO M4.8, design
     /// decision #3: "Stream lifecycle tied to the session — open on
@@ -3029,6 +3034,18 @@ fn active_channel_count(device_channel_count: u16, active_input_channels: Option
 /// (client mode) routes a selection over the wire
 /// (`set_client_selection`/`Command::Listen`); `false` (server mode) routes
 /// it through `SharedSelection` (`set_selection`).
+/// The launch reconnect screen's state (TODO M4.22).
+struct LaunchReconnect {
+    /// The saved server name shown in "Connecting to <name>…".
+    name: String,
+    fingerprint_hex: String,
+    /// The mDNS side of the race: the Connect window's browser
+    /// (`connect_window::MdnsBrowser`), owned here so it runs without the
+    /// window open. `None` if the daemon could not start (the saved address
+    /// is still dialed).
+    browser: Option<crate::connect_window::MdnsBrowser>,
+}
+
 fn selection_route_is_wire(client_mode_active: bool) -> bool {
     client_mode_active
 }
@@ -3670,20 +3687,24 @@ impl MictraceApp {
         // orthogonal concern. A missing/corrupt persisted file just starts
         // empty (`TofuStore::load_or_default`'s doc comment covers the same
         // self-healing rationale `PairedClientsStore`'s does).
+        // Tests never read or write the real platform config dir: they get an
+        // in-memory store (and replace it when they need a file).
+        #[cfg(not(test))]
         let client_tofu_store = mictrace_server::net::tofu::TofuStore::load_or_default();
+        #[cfg(test)]
+        let client_tofu_store = mictrace_server::net::tofu::TofuStore::load_or_default_at(None);
         // Probed once here purely to have something to show in the Connect
         // window before the operator's first connect attempt; the actual
         // identity used for each connection is freshly loaded again at
         // that point (`start_client_connect`'s doc comment covers why: it's
         // cheap, and avoids needing a `Clone` impl for a private-key type).
-        let client_identity_error =
-            match mictrace_server::net::client::ClientIdentity::load_or_generate() {
-                Ok(_) => None,
-                Err(err) => {
-                    tracing::warn!(error = %err, "failed to load/generate client TLS identity; outbound connections disabled");
-                    Some(err.to_string())
-                }
-            };
+        let client_identity_error = match Self::load_client_identity() {
+            Ok(_) => None,
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to load/generate client TLS identity; outbound connections disabled");
+                Some(err.to_string())
+            }
+        };
 
         Self {
             output_patch: Arc::new(Mutex::new(output_patch)),
@@ -3717,6 +3738,7 @@ impl MictraceApp {
             connect_error: Arc::new(Mutex::new(None)),
             pending_connect_actions: Arc::new(Mutex::new(Vec::new())),
             pending_cli_connect: options.connect.clone(),
+            launch_reconnect: None,
             client_output_open: false,
             client_output_attempted: false,
             client_output_error: None,
@@ -4019,6 +4041,16 @@ impl MictraceApp {
             WizardExit::Continue => self.setup_wizard = Some(wiz),
             WizardExit::Close => {
                 self.setup_wizard = None;
+                // The wizard deferred the launch decision (`start_at_launch`):
+                // a flagged last server reconnects now, unless the wizard
+                // just set this machine up as the server.
+                if !matches!(wiz.mode, Some(WizardMode::Server))
+                    && !self.client_mode_active()
+                    && self.pending_cli_connect.is_none()
+                    && self.network.is_none()
+                {
+                    self.start_launch_reconnect();
+                }
                 self.sync_network_after_wizard();
                 // Release the wizard's minimum-size floor (set in the
                 // `window_sized` block above) — zero means unconstrained,
@@ -6436,11 +6468,178 @@ impl MictraceApp {
     /// through `new()` and must not bind a real port. Deferred while the
     /// first-run setup wizard is up (`sync_network_after_wizard` starts it
     /// when the wizard closes, with whatever port/interfaces it chose).
-    pub fn start_network_at_launch(&mut self) {
-        if self.setup_wizard.is_some() {
+    ///
+    /// Decision order (spec/03 §3.7 "Launch reconnect (client)", TODO M4.22):
+    /// the wizard defers everything; then `--connect` (already pending, so
+    /// the local server stays off and `apply_cli_connect` runs on the first
+    /// frame); then a flagged last-server record starts a launch reconnect
+    /// and no local server; otherwise the local server starts per M4.20.
+    pub fn start_at_launch(&mut self) {
+        if self.setup_wizard.is_some() || self.pending_cli_connect.is_some() {
+            return;
+        }
+        if self.start_launch_reconnect() {
             return;
         }
         self.start_network_server();
+    }
+
+    /// This client's mutual-TLS identity. Tests use a per-process file in the
+    /// temp dir instead of the platform config dir.
+    fn load_client_identity(
+    ) -> Result<mictrace_server::net::client::ClientIdentity, mictrace_server::net::IdentityError>
+    {
+        #[cfg(not(test))]
+        {
+            mictrace_server::net::client::ClientIdentity::load_or_generate()
+        }
+        #[cfg(test)]
+        {
+            // Parallel tests must all see one key: generate it exactly once.
+            static GENERATE: std::sync::Once = std::sync::Once::new();
+            let path = std::env::temp_dir().join(format!(
+                "mictrace-test-{}-client-identity.pem",
+                std::process::id()
+            ));
+            GENERATE.call_once(|| {
+                let _ = mictrace_server::net::client::ClientIdentity::load_or_generate_at(&path);
+            });
+            mictrace_server::net::client::ClientIdentity::load_or_generate_at(&path)
+        }
+    }
+
+    /// Starts the pinned launch reconnect to the flagged last server, if
+    /// there is one and it can be started. `false` means nothing was started
+    /// and the caller falls back to the normal start-up.
+    fn start_launch_reconnect(&mut self) -> bool {
+        let Some(target) = self.client_tofu_store.auto_connect_target() else {
+            return false;
+        };
+        let Ok(addr) = target.address.parse::<SocketAddr>() else {
+            tracing::warn!("saved last-server address is unusable; starting normally");
+            return false;
+        };
+        let identity = match Self::load_client_identity() {
+            Ok(identity) => identity,
+            Err(err) => {
+                tracing::warn!(error = %err, "client TLS identity unavailable; no launch reconnect");
+                return false;
+            }
+        };
+        let name = self
+            .client_tofu_store
+            .get(&target.fingerprint_hex)
+            .map(|known| known.name)
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| target.address.clone());
+        match mictrace_server::net::client_session::ClientSession::connect_launch(
+            addr,
+            identity,
+            target.fingerprint_hex.clone(),
+            Some(self.client_tofu_store.clone()),
+            mictrace_server::net::mdns::local_display_name(),
+            Some(name.clone()),
+            mictrace_proto::PROTO_VER,
+        ) {
+            Ok(session) => {
+                self.client_session = Some(session);
+                self.stop_network_for_client_mode();
+                let browser = match crate::connect_window::MdnsBrowser::start() {
+                    Ok(browser) => Some(browser),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "mDNS browse unavailable for launch reconnect");
+                        None
+                    }
+                };
+                self.launch_reconnect = Some(LaunchReconnect {
+                    name,
+                    fingerprint_hex: target.fingerprint_hex,
+                    browser,
+                });
+                true
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "launch reconnect could not start");
+                false
+            }
+        }
+    }
+
+    /// Per-frame upkeep of a launch reconnect: ends the launch screen once
+    /// the session reaches `Connected`, and feeds the session any address
+    /// mDNS found for the saved fingerprint.
+    fn poll_launch_reconnect(&mut self) {
+        use mictrace_server::net::client_session::ClientSessionState;
+        let Some(launch) = self.launch_reconnect.as_mut() else {
+            return;
+        };
+        let Some(session) = self.client_session.as_ref() else {
+            self.launch_reconnect = None;
+            return;
+        };
+        if matches!(session.state(), ClientSessionState::Connected { .. }) {
+            self.launch_reconnect = None;
+            return;
+        }
+        if let Some(browser) = launch.browser.as_mut() {
+            browser.poll();
+            if let Some(addr) =
+                crate::connect_window::launch_address_for(&browser.rows(), &launch.fingerprint_hex)
+            {
+                session.offer_address(addr);
+            }
+        }
+        // Nothing else repaints an idle window while it retries.
+        self.repaint_ctx
+            .request_repaint_after(Duration::from_millis(250));
+    }
+
+    /// Ends the client session and returns to the normal start state: the
+    /// local server starts per M4.20's rules. `forget` clears the
+    /// auto-connect flag (a manual Disconnect, Cancel); `false` leaves it set
+    /// (dismissing a terminal launch failure). The session is dropped first,
+    /// so a `Connected` racing the drop cannot re-arm the flag afterwards.
+    fn end_client_session(&mut self, forget: bool) {
+        self.client_session = None;
+        self.launch_reconnect = None;
+        if forget {
+            self.client_tofu_store.clear_auto_connect();
+        }
+        self.start_network_server();
+        // Same stale-RF-history guard as `stop_audio`'s own doc comment — an
+        // operator-initiated disconnect is just as much an epoch boundary as
+        // a fresh reconnect (`start_client_connect`), so the old rig's RF
+        // readings must not linger into whatever connects next.
+        self.telemetry_history.clear();
+        // A Timeline window from the old session must not restore its parked
+        // selection into the new one (spec/05 §5.3).
+        self.timeline_prior_selection = None;
+    }
+
+    /// The launch screen's button: Cancel forgets the server, Dismiss (shown
+    /// for a terminal failure) keeps it so the next launch tries again.
+    fn apply_launch_action(&mut self, action: crate::connect_window::LaunchAction) {
+        self.end_client_session(action == crate::connect_window::LaunchAction::Cancel);
+    }
+
+    /// Whether the main window is showing a launch reconnect's terminal
+    /// failure rather than progress.
+    fn launch_reconnect_failed(&self) -> bool {
+        use mictrace_server::net::client_session::ClientSessionState;
+        self.launch_reconnect.is_some()
+            && matches!(
+                self.client_session.as_ref().map(|s| s.state()),
+                Some(
+                    ClientSessionState::Failed { .. } | ClientSessionState::IdentityMismatch { .. }
+                )
+            )
+    }
+
+    /// The launch screen's view model for this frame, if it is up.
+    fn launch_screen(&self) -> Option<crate::connect_window::LaunchScreenVm> {
+        let launch = self.launch_reconnect.as_ref()?;
+        let state = self.client_session.as_ref().map(|s| s.state());
+        crate::connect_window::launch_screen_vm(&launch.name, state.as_ref())
     }
 
     /// Settings→Network **Apply** (spec/05 §5.9): restarts the server with
@@ -11329,21 +11528,15 @@ impl MictraceApp {
                 crate::connect_window::ConnectAction::Disconnect => {
                     // Dropping the session is disconnecting (`ClientSession`'s
                     // own doc comment) — its `Drop` impl gracefully closes
-                    // the connection and tears down its runtime.
-                    self.client_session = None;
+                    // the connection and tears down its runtime. A manual
+                    // Disconnect forgets the server for launch reconnect
+                    // (spec/03 §3.7), except Dismiss on a launch reconnect's
+                    // terminal failure, which keeps it so the next launch
+                    // tries again.
+                    let keep = self.launch_reconnect_failed();
                     // Client mode ended: the local server comes back if it
                     // should be running (spec/03 §3.1).
-                    self.start_network_server();
-                    // Same stale-RF-history guard as `stop_audio`'s own doc
-                    // comment — an operator-initiated disconnect is just as
-                    // much an epoch boundary as a fresh reconnect (below in
-                    // `start_client_connect`), so the old rig's RF readings
-                    // must not linger into whatever connects next.
-                    self.telemetry_history.clear();
-                    // A Timeline window from the old session must not
-                    // restore its parked selection into the new one
-                    // (spec/05 §5.3).
-                    self.timeline_prior_selection = None;
+                    self.end_client_session(!keep);
                 }
             }
         }
@@ -11396,6 +11589,13 @@ impl MictraceApp {
         // window is already open by the time anything happens.
         self.show_connect_window = true;
         self.start_client_connect_from_manual_text(&format!("{host}:{port}"));
+        // A resolution (or identity) failure leaves no session, and nothing
+        // else re-evaluates once `pending_cli_connect` is taken: the error
+        // stays in the Connect window and the local server starts per the
+        // normal rules (TODO M4.22, closing M4.20's gap).
+        if self.client_session.is_none() {
+            self.start_network_server();
+        }
     }
 
     /// Builds a fresh `ClientSession` for `addr`, replacing (and thereby
@@ -11429,7 +11629,7 @@ impl MictraceApp {
         // doc comment), and each new `ClientSession` needs to own its own
         // identity. Re-reading the persisted keypair is a cheap file read +
         // self-sign, not a meaningful cost per connect click.
-        let identity = match mictrace_server::net::client::ClientIdentity::load_or_generate() {
+        let identity = match Self::load_client_identity() {
             Ok(identity) => identity,
             Err(err) => {
                 tracing::warn!(error = %err, "client TLS identity unavailable; cannot connect");
@@ -11463,6 +11663,7 @@ impl MictraceApp {
             // guards against for an entirely new connection instead).
             Ok(session) => {
                 self.client_session = Some(session);
+                self.launch_reconnect = None;
                 // Client mode never runs a local server (spec/03 §3.1
                 // "Server lifetime"): shut it down now — bounded blocking,
                 // the same tradeoff as the Disconnect arm's session drop.
@@ -14394,6 +14595,8 @@ impl MictraceApp {
         // `--connect=<host[:port]>` (TODO M4.8) -- a no-op after the first
         // frame it ever runs on (`pending_cli_connect` is `take()`n).
         self.apply_cli_connect();
+        // Launch reconnect upkeep (TODO M4.22).
+        self.poll_launch_reconnect();
         // Opens/closes the client-mode cpal output stream to track
         // `self.client_session`'s live state (TODO M4.8).
         self.poll_client_output();
@@ -14887,7 +15090,9 @@ impl MictraceApp {
             // Connect window has the full picture (pairing code entry,
             // Disconnect/Cancel), this is just enough to explain why the
             // grid below is empty/stale without opening it.
-            if client_mode {
+            // The launch reconnect screen owns the status line while it is up.
+            let launch_screen = self.launch_screen();
+            if client_mode && launch_screen.is_none() {
                 let state = self.client_session.as_ref().map(|s| s.state());
                 ui.colored_label(
                     match &state {
@@ -14966,7 +15171,13 @@ impl MictraceApp {
             // from `mic_check_channels()`/`mic_check_groups()`'s per-mode
             // resolution, and every action routes through the mode-aware
             // mic-check chokepoint.
-            if self.mic_check_mode {
+            if let Some(vm) = &launch_screen {
+                // "Connecting to <name>…" with Cancel (spec/05 §5.9, TODO
+                // M4.22), in place of the grid.
+                if let Some(action) = crate::connect_window::show_launch_screen(ui, vm) {
+                    self.apply_launch_action(action);
+                }
+            } else if self.mic_check_mode {
                 let vm = {
                     let channels = self.mic_check_channels();
                     let groups = self.mic_check_groups();
@@ -20372,7 +20583,7 @@ mod tests {
 
     /// An app that has "launched" its server: a throwaway identity and an
     /// in-memory paired store (never the user's real ones), then the same
-    /// `start_network_at_launch` call `main.rs` makes.
+    /// `start_at_launch` call `main.rs` makes.
     fn app_with_options(options: CliOptions) -> MictraceApp {
         let mut app = MictraceApp::new(
             &test_creation_context(),
@@ -20388,7 +20599,7 @@ mod tests {
         ));
         app.paired_clients =
             mictrace_server::net::pairing::PairedClientsStore::load_or_default_at(None);
-        app.start_network_at_launch();
+        app.start_at_launch();
         app
     }
 
@@ -20503,11 +20714,261 @@ mod tests {
             .expect("identity"),
         ));
         app.setup_wizard = Some(setup_wizard::SetupWizardState::new());
-        app.start_network_at_launch();
+        app.start_at_launch();
         assert!(app.network().is_none());
         app.setup_wizard = None;
         app.sync_network_after_wizard();
         assert!(app.network().is_some());
+    }
+
+    // --- launch reconnect (TODO M4.22) ---------------------------------------
+
+    /// A bare app (no launch decision made yet) with a throwaway server
+    /// identity.
+    fn bare_app(options: CliOptions) -> MictraceApp {
+        let mut app = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            options,
+        );
+        app.network_identity = Some(Arc::new(
+            mictrace_server::net::ServerIdentity::load_or_generate_at(&unique_test_identity_path(
+                "app-server-identity",
+            ))
+            .expect("build test server identity"),
+        ));
+        app.paired_clients =
+            mictrace_server::net::pairing::PairedClientsStore::load_or_default_at(None);
+        app
+    }
+
+    /// An external server with a fresh identity that already knows this
+    /// app's client identity; returns it with its fingerprint and loopback
+    /// address.
+    fn external_server_for_app() -> (mictrace_server::net::NetworkServer, String, SocketAddr) {
+        let identity = mictrace_server::net::ServerIdentity::load_or_generate_at(
+            &unique_test_identity_path("launch-external-server"),
+        )
+        .expect("identity");
+        let fingerprint = identity.fingerprint_hex();
+        let paired = mictrace_server::net::pairing::PairedClientsStore::load_or_default_at(None);
+        let client = MictraceApp::load_client_identity().expect("client identity");
+        paired.pair(
+            client.fingerprint_hex(),
+            "Launch Test".to_string(),
+            mictrace_proto::ClientKind::Desktop,
+        );
+        let server = mictrace_server::net::NetworkServer::spawn(
+            mictrace_server::net::NetworkConfig {
+                port: 0,
+                ..mictrace_server::net::NetworkConfig::default()
+            },
+            &identity,
+            "FOH",
+            16,
+            paired,
+        )
+        .expect("bind");
+        let addr = SocketAddr::new(
+            std::net::Ipv4Addr::LOCALHOST.into(),
+            server.local_addr().port(),
+        );
+        (server, fingerprint, addr)
+    }
+
+    fn dead_addr() -> SocketAddr {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("probe");
+        socket.local_addr().expect("addr")
+    }
+
+    fn pump_launch(app: &mut MictraceApp, cond: impl Fn(&MictraceApp) -> bool) -> bool {
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        loop {
+            app.poll_launch_reconnect();
+            if cond(app) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_flagged_record_starts_a_launch_reconnect_and_no_local_server() {
+        let (server, fingerprint, addr) = external_server_for_app();
+        let mut app = bare_app(cli_with_ephemeral_port());
+        app.client_tofu_store
+            .set_last_server(&fingerprint, addr, Some("FOH"));
+
+        app.start_at_launch();
+        assert!(
+            app.network().is_none(),
+            "no local server while reconnecting"
+        );
+        assert!(app.client_mode_active());
+        assert_eq!(
+            app.launch_screen().expect("launch screen").title,
+            "Connecting to FOH…"
+        );
+
+        assert!(
+            pump_launch(&mut app, |a| a.launch_reconnect.is_none()),
+            "launch reconnect must reach Connected"
+        );
+        assert!(matches!(
+            app.client_session.as_ref().expect("session").state(),
+            mictrace_server::net::client_session::ClientSessionState::Connected { .. }
+        ));
+        assert!(app.network().is_none());
+        server.shutdown();
+    }
+
+    #[test]
+    fn quitting_while_connected_keeps_the_flag() {
+        let (server, fingerprint, addr) = external_server_for_app();
+        let mut app = bare_app(cli_with_ephemeral_port());
+        let store = app.client_tofu_store.clone();
+        store.set_last_server(&fingerprint, addr, Some("FOH"));
+        app.start_at_launch();
+        assert!(pump_launch(&mut app, |a| a.launch_reconnect.is_none()));
+        drop(app);
+        assert!(store.auto_connect_target().is_some());
+        server.shutdown();
+    }
+
+    #[test]
+    fn cli_connect_overrides_the_record() {
+        let mut app = bare_app(CliOptions {
+            connect: Some(("192.0.2.1".to_string(), 48620)),
+            ..cli_with_ephemeral_port()
+        });
+        app.client_tofu_store
+            .set_last_server("aaaa", dead_addr(), Some("FOH"));
+        app.start_at_launch();
+        assert!(app.launch_reconnect.is_none());
+        assert!(app.client_session.is_none(), "apply_cli_connect owns it");
+        assert!(app.network().is_none());
+        assert!(
+            app.client_tofu_store.auto_connect_target().is_some(),
+            "the record is ignored, not cleared"
+        );
+    }
+
+    #[test]
+    fn cancel_clears_the_flag_and_starts_the_local_server() {
+        let mut app = bare_app(cli_with_ephemeral_port());
+        app.client_tofu_store
+            .set_last_server("aaaa", dead_addr(), Some("FOH"));
+        app.start_at_launch();
+        assert!(app.launch_reconnect.is_some());
+        assert!(app.network().is_none());
+
+        app.apply_launch_action(crate::connect_window::LaunchAction::Cancel);
+        assert!(app.launch_reconnect.is_none());
+        assert!(app.client_session.is_none());
+        assert!(app.client_tofu_store.auto_connect_target().is_none());
+        assert!(
+            app.network().is_some(),
+            "local server starts: {:?}",
+            app.network_error
+        );
+    }
+
+    #[test]
+    fn an_unflagged_record_starts_the_local_server_as_before() {
+        let mut app = bare_app(cli_with_ephemeral_port());
+        app.client_tofu_store
+            .set_last_server("aaaa", dead_addr(), Some("FOH"));
+        app.client_tofu_store.clear_auto_connect();
+        app.start_at_launch();
+        assert!(app.launch_reconnect.is_none());
+        assert!(app.network().is_some());
+    }
+
+    #[test]
+    fn the_first_run_wizard_defers_a_launch_reconnect() {
+        let mut app = bare_app(cli_with_ephemeral_port());
+        app.client_tofu_store
+            .set_last_server("aaaa", dead_addr(), Some("FOH"));
+        app.setup_wizard = Some(setup_wizard::SetupWizardState::new());
+        app.start_at_launch();
+        assert!(app.launch_reconnect.is_none());
+        assert!(app.client_session.is_none());
+        assert!(app.network().is_none());
+    }
+
+    #[test]
+    fn manual_disconnect_clears_the_flag() {
+        let (server, fingerprint, addr) = external_server_for_app();
+        let mut app = bare_app(cli_with_ephemeral_port());
+        app.client_tofu_store
+            .set_last_server(&fingerprint, addr, Some("FOH"));
+        app.start_at_launch();
+        assert!(pump_launch(&mut app, |a| a.launch_reconnect.is_none()));
+
+        app.pending_connect_actions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(crate::connect_window::ConnectAction::Disconnect);
+        app.apply_pending_connect_actions();
+        assert!(app.client_session.is_none());
+        assert!(app.client_tofu_store.auto_connect_target().is_none());
+        assert!(app.network().is_some(), "local server returns");
+        server.shutdown();
+    }
+
+    #[test]
+    fn an_identity_mismatch_is_shown_and_dismissing_it_keeps_the_flag() {
+        use mictrace_server::net::client_session::ClientSessionState;
+        // A server whose identity is not the saved one.
+        let (server, _real_fingerprint, addr) = external_server_for_app();
+        let mut app = bare_app(cli_with_ephemeral_port());
+        app.client_tofu_store
+            .set_last_server(&"0".repeat(64), addr, Some("FOH"));
+        app.start_at_launch();
+        assert!(pump_launch(&mut app, |a| a.launch_reconnect_failed()));
+        assert!(matches!(
+            app.client_session.as_ref().unwrap().state(),
+            ClientSessionState::IdentityMismatch { .. }
+        ));
+        let vm = app.launch_screen().expect("still on the launch screen");
+        assert!(vm.terminal);
+
+        app.apply_launch_action(crate::connect_window::LaunchAction::Dismiss);
+        assert!(app.client_session.is_none());
+        assert!(
+            app.client_tofu_store.auto_connect_target().is_some(),
+            "dismiss keeps the flag"
+        );
+        assert!(app.network().is_some());
+        server.shutdown();
+    }
+
+    #[test]
+    fn a_failed_cli_connect_resolution_ends_with_the_local_server_running() {
+        let mut app = bare_app(CliOptions {
+            connect: Some(("example.invalid".to_string(), 0)),
+            ..cli_with_ephemeral_port()
+        });
+        app.start_at_launch();
+        assert!(app.network().is_none(), "deferred to the --connect");
+        app.apply_cli_connect();
+        assert!(app.client_session.is_none());
+        assert!(
+            app.connect_error
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_some(),
+            "the error stays visible in the Connect window"
+        );
+        assert!(
+            app.network().is_some(),
+            "local server starts after the failed --connect: {:?}",
+            app.network_error
+        );
     }
 
     #[test]

@@ -5,7 +5,9 @@
 //! - [`TofuStore`]: the persisted `{fingerprint, name, last_connected}`
 //!   table (`tofu_servers.json`, same platform-config-dir + atomic-write
 //!   convention as [`crate::net::pairing::PairedClientsStore`] — see
-//!   [`crate::net::persist`]'s doc comment).
+//!   [`crate::net::persist`]'s doc comment), plus the single
+//!   [`LastServer`] record launch reconnect reads (spec/03 §3.7, TODO
+//!   M4.22).
 //! - [`TofuVerifier`]: a `rustls::client::danger::ServerCertVerifier` that
 //!   either *pins* against a caller-supplied expected fingerprint (a known
 //!   server's reconnect) or, when none is supplied, accepts whatever
@@ -25,6 +27,7 @@
 //! nothing in this module reaches into anything server-specific.
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -50,10 +53,34 @@ pub struct KnownServer {
     pub last_connected_unix_s: u64,
 }
 
+/// The one "last server" record (spec/03 §3.7 "Launch reconnect (client)",
+/// TODO M4.22): which server the app reconnects to at launch, where it last
+/// reached it, and whether launch reconnect is armed. At most one exists, so
+/// "only one server is ever flagged" holds by construction. Clearing it (a
+/// manual Disconnect, a cancelled launch reconnect) only drops
+/// `auto_connect`; the fingerprint and address stay as history.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LastServer {
+    pub fingerprint_hex: String,
+    /// `host:port` as a `SocketAddr` rendered to text — the address that
+    /// last reached `fingerprint_hex`.
+    pub address: String,
+    pub auto_connect: bool,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct PersistedFile {
     servers: Vec<KnownServer>,
+    /// Absent in files written before M4.22.
+    last_server: Option<LastServer>,
+}
+
+#[derive(Debug, Default)]
+struct Inner {
+    servers: HashMap<String, KnownServer>,
+    last_server: Option<LastServer>,
 }
 
 /// Shared handle (`Arc` inside, cheap `Clone`) — same shape as
@@ -63,7 +90,7 @@ struct PersistedFile {
 /// connection attempt.
 #[derive(Clone)]
 pub struct TofuStore {
-    inner: Arc<Mutex<HashMap<String, KnownServer>>>,
+    inner: Arc<Mutex<Inner>>,
     path: Option<PathBuf>,
 }
 
@@ -78,28 +105,38 @@ impl TofuStore {
             Some(p) => persist::read_json_or_default(p),
             None => PersistedFile::default(),
         };
-        let inner = file
-            .servers
-            .into_iter()
-            .map(|s| (s.fingerprint_hex.clone(), s))
-            .collect();
+        let inner = Inner {
+            servers: file
+                .servers
+                .into_iter()
+                .map(|s| (s.fingerprint_hex.clone(), s))
+                .collect(),
+            last_server: file.last_server,
+        };
         Self {
             inner: Arc::new(Mutex::new(inner)),
             path,
         }
     }
 
-    fn persist(&self, table: &HashMap<String, KnownServer>) {
+    fn persist(&self, inner: &Inner) {
         let Some(path) = &self.path else { return };
-        let mut servers: Vec<KnownServer> = table.values().cloned().collect();
+        let mut servers: Vec<KnownServer> = inner.servers.values().cloned().collect();
         servers.sort_by(|a, b| a.fingerprint_hex.cmp(&b.fingerprint_hex));
-        persist::write_json_atomic(path, &PersistedFile { servers });
+        persist::write_json_atomic(
+            path,
+            &PersistedFile {
+                servers,
+                last_server: inner.last_server.clone(),
+            },
+        );
     }
 
     pub fn get(&self, fingerprint_hex: &str) -> Option<KnownServer> {
         self.inner
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+            .servers
             .get(fingerprint_hex)
             .cloned()
     }
@@ -113,8 +150,8 @@ impl TofuStore {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let mut table = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        table.insert(
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.servers.insert(
             fingerprint_hex.clone(),
             KnownServer {
                 fingerprint_hex,
@@ -122,7 +159,66 @@ impl TofuStore {
                 last_connected_unix_s: now,
             },
         );
-        self.persist(&table);
+        self.persist(&inner);
+    }
+
+    /// A connection to `fingerprint_hex` reached `Connected` at `address`
+    /// (TODO M4.22): makes it *the* last server and arms launch reconnect,
+    /// un-flagging whichever server held the flag before. Also refreshes
+    /// the known-server entry (inserting one if the store had lost it), so
+    /// the launch screen can name the server; `name` of `None` (a manual
+    /// connect) keeps an existing name and otherwise falls back to the
+    /// address.
+    pub fn set_last_server(&self, fingerprint_hex: &str, address: SocketAddr, name: Option<&str>) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let entry = inner
+            .servers
+            .entry(fingerprint_hex.to_string())
+            .or_insert_with(|| KnownServer {
+                fingerprint_hex: fingerprint_hex.to_string(),
+                name: address.to_string(),
+                last_connected_unix_s: now,
+            });
+        if let Some(name) = name {
+            entry.name = name.to_string();
+        }
+        entry.last_connected_unix_s = now;
+        inner.last_server = Some(LastServer {
+            fingerprint_hex: fingerprint_hex.to_string(),
+            address: address.to_string(),
+            auto_connect: true,
+        });
+        self.persist(&inner);
+    }
+
+    /// Disarms launch reconnect (the operator disconnected or cancelled).
+    /// The record itself is kept; a later `Connected` re-arms it.
+    pub fn clear_auto_connect(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(last) = inner.last_server.as_mut() {
+            if last.auto_connect {
+                last.auto_connect = false;
+                self.persist(&inner);
+            }
+        }
+    }
+
+    /// The last-server record, flagged or not.
+    pub fn last_server(&self) -> Option<LastServer> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .last_server
+            .clone()
+    }
+
+    /// The record launch reconnect should act on: `Some` only while armed.
+    pub fn auto_connect_target(&self) -> Option<LastServer> {
+        self.last_server().filter(|last| last.auto_connect)
     }
 
     pub fn snapshot(&self) -> Vec<KnownServer> {
@@ -130,6 +226,7 @@ impl TofuStore {
             .inner
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+            .servers
             .values()
             .cloned()
             .collect();
@@ -176,6 +273,16 @@ impl TofuVerifier {
     /// *which* policy was chosen without driving a real TLS handshake.
     pub fn is_pinned(&self) -> bool {
         self.expected_fingerprint_hex.is_some()
+    }
+
+    /// `Some((expected, observed))` if this pinned verifier has seen a
+    /// certificate whose fingerprint is not the pin — how a failed
+    /// handshake is told apart from a server that merely did not answer
+    /// (TODO M4.22). Always `None` for trust-on-first-use.
+    pub fn pin_mismatch(&self) -> Option<(String, String)> {
+        let expected = self.expected_fingerprint_hex.as_ref()?;
+        let observed = self.observed_fingerprint_hex()?;
+        (*expected != observed).then(|| (expected.clone(), observed))
     }
 
     fn new(expected_fingerprint_hex: Option<String>) -> Self {
@@ -366,5 +473,119 @@ mod tests {
             .verify_server_cert(&cert, &[], &server_name, &[], now)
             .expect_err("a fingerprint mismatch must be a hard error, not a silent accept");
         assert!(matches!(err, rustls::Error::General(_)));
+    }
+
+    fn addr(port: u16) -> SocketAddr {
+        SocketAddr::from(([192, 168, 1, 50], port))
+    }
+
+    #[test]
+    fn an_old_format_file_without_address_or_flag_still_loads() {
+        let dir = temp_path("old-format");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tofu_servers.json");
+        std::fs::write(
+            &path,
+            r#"{"servers":[{"fingerprint_hex":"abc","name":"FOH","last_connected_unix_s":5}]}"#,
+        )
+        .unwrap();
+
+        let store = TofuStore::load_or_default_at(Some(path));
+        assert_eq!(store.get("abc").expect("loads").name, "FOH");
+        assert!(store.last_server().is_none());
+        assert!(store.auto_connect_target().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn last_server_lifecycle_set_clear_and_keep() {
+        let store = TofuStore::load_or_default_at(None);
+        assert!(store.auto_connect_target().is_none());
+
+        store.set_last_server("aaa", addr(1000), Some("FOH"));
+        let target = store.auto_connect_target().expect("armed after Connected");
+        assert_eq!(target.fingerprint_hex, "aaa");
+        assert_eq!(target.address, "192.168.1.50:1000");
+        assert_eq!(store.get("aaa").unwrap().name, "FOH");
+
+        // Failed attempts and quitting never touch the store: nothing to
+        // call, so the record is simply still armed.
+        assert!(store.auto_connect_target().is_some());
+
+        store.clear_auto_connect();
+        assert!(store.auto_connect_target().is_none());
+        let kept = store.last_server().expect("record kept, flag dropped");
+        assert_eq!(
+            (kept.fingerprint_hex.as_str(), kept.auto_connect),
+            ("aaa", false)
+        );
+
+        // A new Connected re-arms it, and a manual connect keeps the name.
+        store.set_last_server("aaa", addr(2000), None);
+        assert_eq!(store.get("aaa").unwrap().name, "FOH");
+        assert_eq!(
+            store.auto_connect_target().unwrap().address,
+            "192.168.1.50:2000"
+        );
+    }
+
+    #[test]
+    fn only_one_server_is_ever_flagged() {
+        let store = TofuStore::load_or_default_at(None);
+        store.set_last_server("aaa", addr(1000), Some("A"));
+        store.set_last_server("bbb", addr(2000), Some("B"));
+        let target = store.auto_connect_target().expect("armed");
+        assert_eq!(target.fingerprint_hex, "bbb");
+        // Both stay known for pinning; only B is the launch target.
+        assert!(store.get("aaa").is_some());
+        assert_eq!(store.last_server().unwrap().fingerprint_hex, "bbb");
+    }
+
+    #[test]
+    fn last_server_round_trips_through_disk_and_survives_remember() {
+        let dir = temp_path("last-server-roundtrip");
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("tofu_servers.json");
+
+        let store = TofuStore::load_or_default_at(Some(path.clone()));
+        store.set_last_server("aaa", addr(1000), Some("FOH"));
+        store.remember("bbb".into(), "Other".into());
+
+        let reloaded = TofuStore::load_or_default_at(Some(path.clone()));
+        assert_eq!(reloaded.auto_connect_target(), store.auto_connect_target());
+        reloaded.clear_auto_connect();
+
+        let again = TofuStore::load_or_default_at(Some(path));
+        assert!(again.auto_connect_target().is_none());
+        assert_eq!(again.last_server().unwrap().fingerprint_hex, "aaa");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pin_mismatch_reports_expected_and_observed_only_when_they_differ() {
+        let key_pair = rcgen::KeyPair::generate().expect("generate");
+        let cert = self_signed_cert(&key_pair);
+        let real = spki_fingerprint_hex(&cert).expect("fingerprint");
+        let server_name = ServerName::try_from("localhost").expect("server name");
+
+        let wrong = TofuVerifier::pinned("0".repeat(64));
+        assert!(wrong.pin_mismatch().is_none(), "nothing observed yet");
+        let _ = wrong.verify_server_cert(&cert, &[], &server_name, &[], UnixTime::now());
+        assert_eq!(wrong.pin_mismatch(), Some(("0".repeat(64), real.clone())));
+
+        let right = TofuVerifier::pinned(real);
+        right
+            .verify_server_cert(&cert, &[], &server_name, &[], UnixTime::now())
+            .expect("match");
+        assert!(right.pin_mismatch().is_none());
+
+        let first_use = TofuVerifier::trust_on_first_use();
+        first_use
+            .verify_server_cert(&cert, &[], &server_name, &[], UnixTime::now())
+            .expect("accepts");
+        assert!(first_use.pin_mismatch().is_none());
     }
 }
