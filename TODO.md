@@ -1579,7 +1579,7 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       streams carry no epoch tag. Tests: unit tests in `client_session.rs`/
       `clock_sync.rs`; loopback tests plus a raw-QUIC `FakePeer` in
       `tests/network.rs`. Implemented by Claude Sonnet 5.5 in a subagent (workflow).)_
-- [ ] **M4.19** Server: attach/detach audio session without restarting the server
+- [x] (2026-10-08) **M4.19** Server: attach/detach audio session without restarting the server
       (03 §3.1–§3.5, §3.7)
       - `NetworkServer::spawn` loses its session inputs (channel count, sample rate,
         clock, audio taps, replay readers, replay window); a session slot is attached
@@ -1600,6 +1600,39 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
         connection (`seq` continuity, fresh `Welcome` each time); a connect racing an
         attach (client gets exactly one consistent view).
       - Acceptance: tests above green; no change to RT threads.
+      _(`NetworkServer::spawn(config, identity, server_name, channel_count, paired)`
+      takes no session inputs; `attach_session(SessionInputs, StateSnapshot)` /
+      `detach_session(StateSnapshot)` swap the session in `net::session::SessionHub`
+      (one mutex over the session slot, a generation counter and a per-client slot
+      holding connection, audio `seq` and encoder handle). Attach starts the
+      broadcast task and a tap + encoder per connected client, detach takes the
+      session out under the lock, releases it, signals a `watch` stop and polls
+      `JoinHandle::is_finished` (500 ms grace, then abort and a second 500 ms) so no
+      datagram follows the stopped `Welcome`; both then enqueue `Welcome` +
+      `ReplayConfig` on each client's outbound queue from the caller's thread, using
+      the caller's snapshot (also published to the mailbox). A connection reads the
+      session state + generation, writes its first `Welcome`/`ReplayConfig`, then
+      `register`s under the same lock; a changed generation makes `register` enqueue
+      a correcting pair (`NetworkServer::late_welcome_count`). A client whose queue
+      cannot take the pair is closed with the new retryable code `RESYNC` = 5
+      (spec/03 §3.3 list, client `close_reason_message`; `send_event`'s
+      `PROTOCOL_VIOLATION` close would be terminal on the client). Datagram `seq`
+      lives in server-owned `BroadcastSeq` atomics and a per-connection
+      `Arc<AtomicU32>` for audio, so it survives detach/attach. History backfill
+      follows only a connection's first `Welcome` when audio runs (spec/03 §3.2
+      sentence corrected). `TelemetryPollerHandle::stop()` (the app calls it before
+      detach; works for the server-runtime and standalone variants);
+      `MdnsAnnounce::reannounce` flips `audio`, `NetworkServer::
+      set_announced_channel_count` is ready for M4.20. `NetworkServer::audio_taps()`
+      is now `Option`. Desktop: `poll_audio_start` spawns then attaches,
+      `stop_audio` stops the poller, detaches, shuts down; snapshot building is
+      `MictraceApp::build_network_snapshot`. Left for M4.20: server ownership,
+      wiring the card count to `set_announced_channel_count`, the Listen/Transport
+      no-session policy beyond the existing `None` taps, and
+      `SaveSnapshot`/`RecallSnapshot`. Tests: `tests/network.rs` "attach/detach"
+      section plus unit tests in `telemetry_poller.rs`, `mdns.rs`,
+      `client_session.rs`. Implemented by Claude Sonnet 5.5 in a subagent
+      (workflow).)_
 - [ ] **M4.20** Desktop: server owned by the app, not the audio session (03 §3.1, 05
       §5.9)
       - Server ownership moves from `AudioSession` to the app: started at launch when

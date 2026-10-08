@@ -1,11 +1,12 @@
 //! Meters/timeline datagram broadcast — T3 task (spec/03-network-protocol.md
 //! §3.2's table, TODO M4.7 wiring up the `METERS`/`TIMELINE` datagram kinds
-//! M4.6 reserved). One task per [`crate::net::NetworkServer`], started by
-//! [`crate::net::NetworkServer::spawn_meter_timeline_broadcast`] and torn
-//! down with its runtime — no explicit stop signal, the same lifecycle
-//! `net::audio_encode::run`'s per-client tasks get from their connection,
-//! just at the server level instead of per-client (this module's own
-//! [`run`] doc comment).
+//! M4.6 reserved). One task per attached audio session, started by
+//! [`crate::net::NetworkServer::attach_session`] (via `net::session`) and
+//! stopped cooperatively by the `stop` watch channel at detach (TODO M4.19);
+//! detach waits for it to finish, so no datagram leaves this task after the
+//! stopped `Welcome` is enqueued. Its datagram `seq` counters live outside
+//! the task ([`BroadcastSeq`]) so they keep increasing across a
+//! detach/attach (spec/03 §3.2: `seq` is monotonic per kind per connection).
 //!
 //! Every ~33 ms it broadcasts the freshest [`crate::engine_thread::
 //! LatestMeters`] snapshot as a `METERS` datagram, and every ~1 s the
@@ -55,6 +56,7 @@
 //! skipped range just reads as a flat silent gap on the client's ring
 //! (`net::client_audio::NetworkWaveforms`), never a replay.
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -63,6 +65,7 @@ use mictrace_proto::{
     datagram_kind, quantize_waveform_sample, DatagramHeader, MeterBatch, TimelineBatch,
     TimelineChannelPoint, WaveformBatch,
 };
+use tokio::sync::watch;
 use tokio::time::MissedTickBehavior;
 
 use crate::engine_thread::{LatestLtc, LatestMeters, LatestTimeline, LatestWaveforms};
@@ -166,6 +169,18 @@ fn quantize_column(column: WaveformColumn) -> (i8, i8) {
     )
 }
 
+/// The per-kind datagram `seq` counters of this module's broadcast task.
+/// Owned by the server rather than the task so a detach/attach cycle does
+/// not restart them at 0 (spec/03 §3.2: `seq` is monotonic per kind per
+/// connection; `DatagramHeader::is_stale` would otherwise drop a reconnected
+/// session's first datagrams as old).
+#[derive(Debug, Default)]
+pub(crate) struct BroadcastSeq {
+    meters: AtomicU32,
+    timeline: AtomicU32,
+    waveform: AtomicU32,
+}
+
 /// Encodes `batch` and broadcasts it under `kind` at `clock`, advancing
 /// `seq` (wrapping, per `DatagramHeader::is_stale`'s own contract) whether
 /// or not the send actually reached anyone — a per-kind sequence counter
@@ -175,7 +190,7 @@ fn quantize_column(column: WaveformColumn) -> (i8, i8) {
 fn broadcast_batch<T>(
     registry: &ClientRegistry,
     kind: u8,
-    seq: &mut u32,
+    seq: &AtomicU32,
     clock: u64,
     batch: &T,
     encode: impl FnOnce(&T) -> Result<Vec<u8>, mictrace_proto::ProtoError>,
@@ -187,16 +202,18 @@ fn broadcast_batch<T>(
             return;
         }
     };
-    let header = DatagramHeader::new(kind, *seq, clock);
+    let header = DatagramHeader::new(kind, seq.load(Ordering::Relaxed), clock);
     if let Err(err) = registry.broadcast_datagram(header, &payload) {
         tracing::debug!(kind, error = %err, "meters/timeline broadcast failed");
     }
-    *seq = seq.wrapping_add(1);
+    // `fetch_add` wraps on overflow; only this task ever writes it.
+    seq.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Runs until the tokio runtime it's spawned on shuts down — no separate
-/// stop signal (this module's own doc comment), matching this task's "tied
-/// to `NetworkServer`" lifecycle.
+/// Runs until `stop` changes (or its sender is dropped), or the tokio
+/// runtime it's spawned on shuts down. `seqs` outlives this task (see
+/// [`BroadcastSeq`]).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run(
     registry: ClientRegistry,
     meters: LatestMeters,
@@ -204,6 +221,8 @@ pub(crate) async fn run(
     waveforms: LatestWaveforms,
     ltc: LatestLtc,
     clock: Arc<dyn ClockSource>,
+    seqs: Arc<BroadcastSeq>,
+    mut stop: watch::Receiver<bool>,
 ) {
     // `Delay` is deliberate here, unlike `audio_encode`/`client_audio`'s
     // rate-critical `Burst` intervals: these sends are latest-wins
@@ -218,9 +237,6 @@ pub(crate) async fn run(
     let mut waveform_tick = tokio::time::interval(WAVEFORM_INTERVAL);
     waveform_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
-    let mut meters_seq: u32 = 0;
-    let mut timeline_seq: u32 = 0;
-    let mut waveform_seq: u32 = 0;
     // Last LTC reading actually sent, for change-dedup: at 24-30 fps a new
     // video frame lands at most once per ~33 ms, so the 30 Hz poll below
     // would otherwise re-send an identical reading roughly every other
@@ -237,6 +253,9 @@ pub(crate) async fn run(
 
     loop {
         tokio::select! {
+            // Fires on a detach's `send(true)` and, equally, when the
+            // sender is dropped: either way this session is over.
+            _ = stop.changed() => return,
             _ = meters_tick.tick() => {
                 if registry.is_empty() {
                     continue;
@@ -247,7 +266,7 @@ pub(crate) async fn run(
                 broadcast_batch(
                     &registry,
                     datagram_kind::METERS,
-                    &mut meters_seq,
+                    &seqs.meters,
                     clock.now(),
                     &batch,
                     MeterBatch::encode,
@@ -280,7 +299,7 @@ pub(crate) async fn run(
                 broadcast_batch(
                     &registry,
                     datagram_kind::TIMELINE,
-                    &mut timeline_seq,
+                    &seqs.timeline,
                     clock.now(),
                     &batch,
                     TimelineBatch::encode,
@@ -324,7 +343,7 @@ pub(crate) async fn run(
                     broadcast_batch(
                         &registry,
                         datagram_kind::WAVEFORM,
-                        &mut waveform_seq,
+                        &seqs.waveform,
                         clock.now(),
                         &batch,
                         WaveformBatch::encode,

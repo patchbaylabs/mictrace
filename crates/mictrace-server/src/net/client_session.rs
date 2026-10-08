@@ -662,6 +662,7 @@ fn describe_close_code(code: u64) -> Option<&'static str> {
         2 => Some("protocol violation"),
         3 => Some("pairing failed (wrong code entered too many times, timed out, or canceled by the server operator)"),
         4 => Some("this client was revoked by the server operator"),
+        5 => Some("the server asked this client to resynchronize (reconnecting)"),
         _ => None,
     }
 }
@@ -671,7 +672,9 @@ fn describe_close_code(code: u64) -> Option<&'static str> {
 /// (version too old / pairing failed / revoked); 2 (protocol violation) is
 /// grouped with them — it signals a build/protocol mismatch a retry can't
 /// fix, not a transient network blip. 0 (`SERVER_SHUTDOWN`, spec/03 §3.7's
-/// "server restart") and any other/unrecognized code are retryable.
+/// "server restart"), 5 (`RESYNC`, the server could not enqueue an
+/// audio-state `Welcome` for this client) and any other/unrecognized code
+/// are retryable.
 fn is_terminal_close_code(code: u64) -> bool {
     matches!(code, 1..=4)
 }
@@ -1440,7 +1443,22 @@ impl SessionHandles<'_> {
     /// Starts the datagram receive/jitter/decode task (TODO M4.6). Its
     /// jitter buffer, Opus decoder and per-kind last-seen `seq` state all
     /// live inside the task, so a fresh task is a fresh pipeline.
-    fn spawn_audio(&self, connection: &quinn::Connection) -> tokio::task::JoinHandle<()> {
+    ///
+    /// While audio is stopped the server sends no datagrams (spec/03 §3.3),
+    /// but one still in flight from the session that just ended can arrive
+    /// after the stopped `Welcome`. Left unread it would sit in the
+    /// connection's datagram buffer and be the first thing the *next*
+    /// session's pipeline reads, landing an old-epoch column index in the
+    /// fresh rings. So a stopped epoch runs a task that reads and discards.
+    fn spawn_audio(
+        &self,
+        connection: &quinn::Connection,
+        audio_running: bool,
+    ) -> tokio::task::JoinHandle<()> {
+        if !audio_running {
+            let connection = connection.clone();
+            return tokio::spawn(async move { while connection.read_datagram().await.is_ok() {} });
+        }
         tokio::spawn(client_audio::run(
             connection.clone(),
             self.audio_out.clone(),
@@ -1655,12 +1673,10 @@ async fn connected_loop(
                         // The old task must be gone before a new one reads
                         // datagrams from the same connection. A fresh task
                         // means a fresh jitter buffer, decoder and `seq`
-                        // trackers; no datagrams flow while stopped, so
-                        // none is started then.
+                        // trackers; a stopped epoch gets the discarding
+                        // task instead (`spawn_audio`'s doc comment).
                         stop_audio_task(&mut audio_task).await;
-                        if audio_running {
-                            audio_task = Some(handles.spawn_audio(connection));
-                        }
+                        audio_task = Some(handles.spawn_audio(connection, audio_running));
                         resend_listen_selection(send, last_listen_selection).await;
                     }
                     Ok(Some(Event::ReplayConfig { window_secs })) => {
@@ -1875,9 +1891,9 @@ async fn run_once(
     // own once `connection.closed()` resolves. A fresh task every attempt
     // (reconnect included) and every epoch (`connected_loop`'s mid-
     // connection `Welcome` arm) -- its own `net::jitter::JitterBuffer` is
-    // therefore fresh too. Not started while audio is stopped (no
-    // datagrams then, spec/03 §3.3).
-    let audio_task = audio_running.then(|| handles.spawn_audio(&connection));
+    // therefore fresh too. While audio is stopped it only discards
+    // (`spawn_audio`'s doc comment).
+    let audio_task = Some(handles.spawn_audio(&connection, audio_running));
 
     // One `accept_uni` loop per connection (spec/03 §3.2 "Replay bulk
     // transfer + history backfill", TODO M4.15), alongside the datagram
@@ -2512,6 +2528,13 @@ mod tests {
         for code in [1, 2, 3, 4] {
             assert!(is_terminal_close_code(code), "code {code} must be terminal");
         }
+    }
+
+    #[test]
+    fn resync_close_code_is_retryable_and_described() {
+        let resync = u64::from(crate::net::connection::close_code::RESYNC);
+        assert!(!is_terminal_close_code(resync));
+        assert!(close_reason_message(resync).contains("resynchronize"));
     }
 
     #[test]

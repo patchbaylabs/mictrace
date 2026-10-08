@@ -548,6 +548,28 @@ impl ClientRegistry {
     /// cleaned up the normal way once the connection task's `closed()` arm
     /// observes the close.
     pub fn send_event(&self, id: ClientId, event: Event) -> Result<(), NetworkError> {
+        self.send_event_or_close(
+            id,
+            event,
+            close_code::PROTOCOL_VIOLATION,
+            b"outbound queue overflow",
+        )
+    }
+
+    /// [`send_event`](Self::send_event), but a full queue closes the
+    /// connection with the caller's `code`/`reason` instead of
+    /// `PROTOCOL_VIOLATION`. The audio-state `Welcome` path
+    /// (`net::session`) uses this with `close_code::RESYNC`, which the
+    /// client treats as retryable: a client that could not be told about an
+    /// epoch change must reconnect for a fresh handshake, and
+    /// `PROTOCOL_VIOLATION` is terminal on the client.
+    pub(crate) fn send_event_or_close(
+        &self,
+        id: ClientId,
+        event: Event,
+        code: u32,
+        reason: &[u8],
+    ) -> Result<(), NetworkError> {
         let (sender, connection) = {
             let table = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             let Some(entry) = table.get(&id) else {
@@ -559,16 +581,40 @@ impl ClientRegistry {
             Ok(()) => Ok(()),
             Err(mpsc::error::TrySendError::Full(_)) => {
                 tracing::warn!(client = id, "outbound event queue full; closing connection");
-                connection.close(
-                    close_code::PROTOCOL_VIOLATION.into(),
-                    b"outbound queue overflow",
-                );
+                connection.close(code.into(), reason);
                 Err(NetworkError::SendQueueFull(id))
             }
             // The receiving half is gone -- the connection task already
             // exited (or is about to); nothing to close, this is the same
             // "already gone" race `UnknownClient` covers everywhere else.
             Err(mpsc::error::TrySendError::Closed(_)) => Err(NetworkError::UnknownClient(id)),
+        }
+    }
+
+    /// Free slots left in `id`'s outbound `Event` queue (`None` if it is
+    /// gone) — Diagnostics/test surface for a client that is not draining.
+    pub fn outbound_queue_free(&self, id: ClientId) -> Option<usize> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&id)
+            .map(|entry| entry.outbound_tx.capacity())
+    }
+
+    /// Asks every in-flight `ReplayAudio` stream task of `id` to cancel
+    /// cooperatively (`ReplayTask`'s doc comment) and forgets them — what
+    /// audio detach does so no replay stream outlives its session. Not
+    /// joined; each task resets its stream at its next checkpoint.
+    pub(crate) fn cancel_replay_tasks(&self, id: ClientId) {
+        let tasks: Vec<ReplayTask> = {
+            let mut table = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            match table.get_mut(&id) {
+                Some(entry) => entry.replay_tasks.drain().map(|(_, task)| task).collect(),
+                None => return,
+            }
+        };
+        for task in tasks {
+            task.cancel.store(true, Ordering::Relaxed);
         }
     }
 
