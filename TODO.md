@@ -1742,7 +1742,7 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       recovers_on_attach`. `DenialState`'s fields are private, so
       `client_controls` takes `mark_allowed: bool`. Implemented by Claude Sonnet
       5.5 in a subagent (workflow).)_
-- [ ] **M4.22** Launch reconnect to the last server (03 §3.7, 05 §5.9)
+- [x] (2026-10-08) **M4.22** Launch reconnect to the last server (03 §3.7, 05 §5.9)
       - Persist one "last server" record (certificate fingerprint, last working
         `host:port`, auto-connect flag) beside the TOFU known-server record; set on
         reaching Connected, cleared on manual Disconnect, kept when quitting while
@@ -1759,6 +1759,36 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       - Acceptance: tests for record lifecycle (set/clear/keep), `--connect` precedence,
         address-changed discovery via mDNS, identity mismatch, retry schedule, and
         Cancel.
+      _(Record: `TofuStore` gains one `last_server: {fingerprint_hex, address,
+      auto_connect}` beside `servers` in `tofu_servers.json` (`#[serde(default)]`, so
+      old files load with none); `set_last_server` upserts the known-server entry and
+      replaces the record (one flagged server by construction), `clear_auto_connect`
+      drops only the flag. Set by `run_once` every time a connection reaches
+      `Connected` (first connect, reconnect, mDNS-found, any entry point), cleared
+      only by the app's Disconnect action and Cancel; quitting, failed attempts and
+      terminal failures leave it. `ClientSession::connect_launch` is the launch
+      entry: pinned `TofuVerifier`, `retry_from_start` in `supervise` (manual
+      `connect` is untouched), `PairRequired` terminal ("Connect manually…"),
+      `ClientSessionState::IdentityMismatch {expected, observed}` (8-char prefixes,
+      from `TofuVerifier::pin_mismatch`) terminal. The two discovery paths race in
+      `dial_launch`: the saved address and any address passed to
+      `ClientSession::offer_address` (a `watch` channel), each with its own pinned
+      verifier; first success wins and the other future is dropped. Each attempt is
+      bounded by `LAUNCH_DIAL_TIMEOUT` (2 s; a dead UDP port otherwise hangs for
+      QUIC's 30 s idle timeout) then waits `reconnect_backoff`. The app
+      (`start_at_launch`, renamed from `start_network_at_launch`): wizard defers
+      everything, `--connect` wins, a flagged record starts `start_launch_reconnect`
+      (no local server), else M4.20. `poll_launch_reconnect` runs a
+      `connect_window::MdnsBrowser` and feeds `launch_address_for(rows, fingerprint)`
+      to the session; the grid is replaced by the "Connecting to <name>…" screen
+      (Cancel, or Dismiss on a terminal failure; both `outlined_button`) until
+      `Connected`. Cancel clears the flag; Dismiss keeps it. The wizard closing
+      starts the launch reconnect unless it just set up server mode. A failed
+      `--connect` resolution now starts the local server (closes M4.20's gap). Tests
+      use an in-memory `TofuStore` and a temp-dir client identity
+      (`load_client_identity`). The dead-port manual-connect test is `#[ignore]`d
+      (30 s); `manual_connect_that_fails_its_first_attempt_does_not_retry` covers the
+      branch. Implemented by Claude Sonnet 5.5 in a subagent (workflow).)_
 
 **Gate:** 07 §M4 acceptance (M4.10).
 

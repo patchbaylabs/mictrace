@@ -146,6 +146,10 @@ pub fn status_line(state: Option<&ClientSessionState>) -> String {
             last_error,
         }) => format!("Reconnecting… (attempt {attempt}, last error: {last_error})"),
         Some(ClientSessionState::Failed { reason }) => format!("Connection failed: {reason}"),
+        Some(ClientSessionState::IdentityMismatch { expected, observed }) => format!(
+            "Connection refused: a different server answered at the saved address \
+             (expected {expected}…, got {observed}…)"
+        ),
         Some(ClientSessionState::Closed) => "Disconnected.".to_string(),
     }
 }
@@ -292,7 +296,7 @@ pub fn show(
                 actions.push(ConnectAction::Disconnect);
             }
         }
-        Some(ClientSessionState::Failed { .. })
+        Some(ClientSessionState::Failed { .. } | ClientSessionState::IdentityMismatch { .. })
             if md3::outlined_button(ui, "Dismiss").clicked() =>
         {
             actions.push(ConnectAction::Disconnect);
@@ -301,6 +305,105 @@ pub fn show(
     }
 
     actions
+}
+
+/// Which address a launch reconnect should dial from the current mDNS rows
+/// (spec/03 §3.7, TODO M4.22): the first row (rows are name-sorted) that
+/// announces the saved fingerprint in its `cert` TXT and has an address.
+/// Comparison ignores hex case. `None` when the saved server is not (yet)
+/// visible, in which case only the saved address is dialed.
+pub fn launch_address_for(
+    rows: &[DiscoveredServerRow],
+    saved_fingerprint_hex: &str,
+) -> Option<SocketAddr> {
+    rows.iter()
+        .filter(|row| {
+            row.cert_fingerprint_hex
+                .as_deref()
+                .is_some_and(|cert| cert.eq_ignore_ascii_case(saved_fingerprint_hex))
+        })
+        .find_map(|row| row.addr)
+}
+
+/// What the "Connecting to <name>…" screen shows (spec/05 §5.9, TODO M4.22).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LaunchScreenVm {
+    pub title: String,
+    /// Secondary line: the last error while retrying, or the failure reason.
+    pub detail: Option<String>,
+    /// A terminal failure: the button is Dismiss (keeps the remembered
+    /// server) instead of Cancel (forgets it).
+    pub terminal: bool,
+}
+
+/// The operator's click on the launch screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchAction {
+    Cancel,
+    Dismiss,
+}
+
+/// `None` once the session is `Connected` (the screen is over).
+pub fn launch_screen_vm(name: &str, state: Option<&ClientSessionState>) -> Option<LaunchScreenVm> {
+    let connecting = |detail: Option<String>| LaunchScreenVm {
+        title: format!("Connecting to {name}…"),
+        detail,
+        terminal: false,
+    };
+    let failed = |detail: String| LaunchScreenVm {
+        title: format!("Could not reconnect to {name}"),
+        detail: Some(detail),
+        terminal: true,
+    };
+    match state {
+        Some(ClientSessionState::Connected { .. }) => None,
+        None | Some(ClientSessionState::Connecting) | Some(ClientSessionState::PairingRequired) => {
+            Some(connecting(None))
+        }
+        Some(ClientSessionState::Reconnecting {
+            attempt,
+            last_error,
+        }) => Some(connecting(Some(format!(
+            "Still trying (attempt {attempt}): {last_error}"
+        )))),
+        Some(ClientSessionState::Failed { reason }) => Some(failed(reason.clone())),
+        Some(ClientSessionState::IdentityMismatch { expected, observed }) => Some(failed(format!(
+            "A different server answered at the saved address (expected {expected}…, got \
+                 {observed}…). If the server was replaced, connect manually from the Connect \
+                 window."
+        ))),
+        Some(ClientSessionState::Closed) => Some(failed("Disconnected.".to_string())),
+    }
+}
+
+/// Renders the launch screen in place of the channel grid. One button, one
+/// widget kind (`outlined_button`) whether it reads Cancel or Dismiss, so
+/// its egui Id never changes across the toggle.
+pub fn show_launch_screen(ui: &mut egui::Ui, vm: &LaunchScreenVm) -> Option<LaunchAction> {
+    let mut action = None;
+    ui.vertical_centered(|ui| {
+        ui.add_space(ui.available_height() * 0.3);
+        ui.heading(&vm.title);
+        if let Some(detail) = &vm.detail {
+            let color = if vm.terminal {
+                theme::DANGER
+            } else {
+                theme::TEXT_DIM
+            };
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new(detail).color(color));
+        }
+        ui.add_space(16.0);
+        let label = if vm.terminal { "Dismiss" } else { "Cancel" };
+        if md3::outlined_button(ui, label).clicked() {
+            action = Some(if vm.terminal {
+                LaunchAction::Dismiss
+            } else {
+                LaunchAction::Cancel
+            });
+        }
+    });
+    action
 }
 
 /// Live mDNS browse (spec/03 §3.1) for `_mictrace._udp.local.`, meant to
@@ -412,6 +515,102 @@ mod tests {
             Some(mictrace_proto::PROTO_VER + 1)
         )));
         assert!(!row_has_version_mismatch(&row("C", None)));
+    }
+
+    fn cert_row(name: &str, cert: Option<&str>, addr: Option<&str>) -> DiscoveredServerRow {
+        DiscoveredServerRow {
+            cert_fingerprint_hex: cert.map(str::to_string),
+            addr: addr.map(|a| a.parse().unwrap()),
+            ..row(name, Some(mictrace_proto::PROTO_VER))
+        }
+    }
+
+    #[test]
+    fn launch_address_is_the_row_whose_cert_matches_the_saved_fingerprint() {
+        // The server moved: the saved address is gone, the announce shows the
+        // new one.
+        let rows = vec![
+            cert_row("A other", Some("ffff"), Some("10.0.0.9:48620")),
+            cert_row("B foh", Some("ABC123"), Some("10.0.0.7:48620")),
+        ];
+        assert_eq!(
+            launch_address_for(&rows, "abc123"),
+            Some("10.0.0.7:48620".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn launch_address_is_none_without_a_matching_or_addressed_row() {
+        assert_eq!(launch_address_for(&[], "abc123"), None);
+        let rows = vec![
+            cert_row("A", Some("ffff"), Some("10.0.0.9:48620")),
+            cert_row("B", None, Some("10.0.0.8:48620")),
+            cert_row("C", Some("abc123"), None),
+        ];
+        assert_eq!(launch_address_for(&rows, "abc123"), None);
+    }
+
+    #[test]
+    fn launch_address_skips_a_matching_row_with_no_address_for_one_with() {
+        let rows = vec![
+            cert_row("A", Some("abc123"), None),
+            cert_row("B", Some("abc123"), Some("10.0.0.7:48620")),
+        ];
+        assert_eq!(
+            launch_address_for(&rows, "abc123"),
+            Some("10.0.0.7:48620".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn launch_screen_vm_covers_progress_failure_mismatch_and_done() {
+        let connecting = launch_screen_vm("FOH", Some(&ClientSessionState::Connecting)).unwrap();
+        assert_eq!(connecting.title, "Connecting to FOH…");
+        assert!(!connecting.terminal);
+
+        let retrying = launch_screen_vm(
+            "FOH",
+            Some(&ClientSessionState::Reconnecting {
+                attempt: 3,
+                last_error: "no answer".into(),
+            }),
+        )
+        .unwrap();
+        assert!(!retrying.terminal);
+        assert!(retrying.detail.unwrap().contains("attempt 3"));
+
+        let failed = launch_screen_vm(
+            "FOH",
+            Some(&ClientSessionState::Failed {
+                reason: "revoked".into(),
+            }),
+        )
+        .unwrap();
+        assert!(failed.terminal);
+        assert_eq!(failed.detail.as_deref(), Some("revoked"));
+
+        let mismatch = launch_screen_vm(
+            "FOH",
+            Some(&ClientSessionState::IdentityMismatch {
+                expected: "aaaaaaaa".into(),
+                observed: "bbbbbbbb".into(),
+            }),
+        )
+        .unwrap();
+        assert!(mismatch.terminal);
+        assert!(mismatch.detail.unwrap().contains("different server"));
+
+        assert!(launch_screen_vm(
+            "FOH",
+            Some(&ClientSessionState::Connected {
+                server_name: None,
+                sample_rate: 48_000,
+                clock: 0,
+                audio_running: true,
+                link_lost: false,
+            })
+        )
+        .is_none());
     }
 
     #[test]
