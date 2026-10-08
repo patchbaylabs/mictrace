@@ -63,6 +63,23 @@ pub struct DiscoveredServerRow {
     pub channel_count: Option<u16>,
     pub proto_ver: Option<u16>,
     pub cert_fingerprint_hex: Option<String>,
+    /// The server's `audio` TXT key (spec/03 §3.1, TODO M4.17): `None` for an
+    /// older announce that doesn't carry it.
+    pub audio_running: Option<bool>,
+}
+
+/// The compact audio-state tag shown beside a discovered server's channel
+/// count (spec/05 §5.9, TODO M4.21): `None` — nothing shown at all — when the
+/// announce has no `audio` key. Pure so the three cases are testable without
+/// an `egui::Ui`.
+pub fn audio_indicator(row: &DiscoveredServerRow) -> Option<&'static str> {
+    row.audio_running.map(|running| {
+        if running {
+            "audio running"
+        } else {
+            "audio stopped"
+        }
+    })
 }
 
 /// spec/03 §3.3's "mDNS `ver` lets the client warn before connecting" —
@@ -112,11 +129,18 @@ pub fn status_line(state: Option<&ClientSessionState>) -> String {
         Some(ClientSessionState::Connected {
             server_name,
             sample_rate,
+            audio_running,
             ..
-        }) => format!(
-            "Connected to {} ({sample_rate} Hz)",
-            server_name.as_deref().unwrap_or("server")
-        ),
+        }) => {
+            let name = server_name.as_deref().unwrap_or("server");
+            // A stopped server reports `sample_rate: 0` (spec/03 §3.3): say
+            // so instead of printing "0 Hz".
+            if *audio_running && *sample_rate > 0 {
+                format!("Connected to {name} ({sample_rate} Hz)")
+            } else {
+                format!("Connected to {name} — audio stopped")
+            }
+        }
         Some(ClientSessionState::Reconnecting {
             attempt,
             last_error,
@@ -173,11 +197,23 @@ pub fn show(
                         Some(addr) => ui.label(addr.to_string()),
                         None => ui.label("(no address)"),
                     };
-                    ui.label(
-                        row.channel_count
-                            .map(|c| c.to_string())
-                            .unwrap_or_else(|| "?".to_string()),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            row.channel_count
+                                .map(|c| c.to_string())
+                                .unwrap_or_else(|| "?".to_string()),
+                        );
+                        if let Some(tag) = audio_indicator(row) {
+                            // Stopped is a normal state, not a fault: dim,
+                            // never a warning colour.
+                            let color = if row.audio_running == Some(true) {
+                                theme::OK
+                            } else {
+                                theme::TEXT_DIM
+                            };
+                            ui.label(egui::RichText::new(tag).small().color(color));
+                        }
+                    });
                     if row_has_version_mismatch(row) {
                         ui.colored_label(
                             theme::WARN,
@@ -314,6 +350,7 @@ impl MdnsBrowser {
                         channel_count: txt.channel_count,
                         proto_ver: txt.proto_ver,
                         cert_fingerprint_hex: txt.cert_fingerprint_hex,
+                        audio_running: txt.audio_running,
                     };
                     self.rows.insert(row.fullname.clone(), row);
                 }
@@ -360,6 +397,7 @@ mod tests {
             channel_count: Some(16),
             proto_ver,
             cert_fingerprint_hex: Some("abc123".to_string()),
+            audio_running: Some(true),
         }
     }
 
@@ -374,6 +412,17 @@ mod tests {
             Some(mictrace_proto::PROTO_VER + 1)
         )));
         assert!(!row_has_version_mismatch(&row("C", None)));
+    }
+
+    #[test]
+    fn audio_indicator_covers_running_stopped_and_unknown() {
+        let mut r = row("A", Some(mictrace_proto::PROTO_VER));
+        assert_eq!(audio_indicator(&r), Some("audio running"));
+        r.audio_running = Some(false);
+        assert_eq!(audio_indicator(&r), Some("audio stopped"));
+        // An older server's announce has no `audio` key: show nothing.
+        r.audio_running = None;
+        assert_eq!(audio_indicator(&r), None);
     }
 
     #[test]
@@ -440,6 +489,27 @@ mod tests {
                 link_lost: false,
             })),
             "Connected to FOH Server (48000 Hz)"
+        );
+        // Audio stopped: the server reports rate 0; never print "0 Hz".
+        assert_eq!(
+            status_line(Some(&ClientSessionState::Connected {
+                server_name: Some("FOH Server".to_string()),
+                sample_rate: 0,
+                clock: 0,
+                audio_running: false,
+                link_lost: false,
+            })),
+            "Connected to FOH Server — audio stopped"
+        );
+        assert_eq!(
+            status_line(Some(&ClientSessionState::Connected {
+                server_name: None,
+                sample_rate: 0,
+                clock: 0,
+                audio_running: false,
+                link_lost: false,
+            })),
+            "Connected to server — audio stopped"
         );
         assert_eq!(
             status_line(Some(&ClientSessionState::Connected {
