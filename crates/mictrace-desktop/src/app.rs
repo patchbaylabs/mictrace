@@ -122,6 +122,17 @@ const DIAGNOSTICS_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
 /// frame", the right choice (unlike the snapshot publish itself, which
 /// *does* run every frame).
 const HASH_BROADCAST_INTERVAL: Duration = Duration::from_secs(5);
+
+/// The Settings→Network values a running server was started with (TODO
+/// M4.20): what the live edits are compared against to decide whether Apply
+/// has anything to do. Port, listen interfaces and OSC settings are the only
+/// things that need a server restart (spec/03 §3.1, spec/05 §5.9).
+#[derive(Debug, Clone, PartialEq)]
+struct AppliedNetworkSettings {
+    port: u16,
+    listen: ListenSettings,
+    osc: network_settings::OscBridgeSettings,
+}
 /// How often `poll_autosave_at` rebuilds the `ShowFile` snapshot for its
 /// dirty compare. Coarser than the 2 s debounce itself would tolerate is
 /// pointless (a change could wait a whole extra interval before even
@@ -166,10 +177,10 @@ enum CommandOrigin {
 /// connected client via that connection's bounded outbound event queue
 /// (spec/03 §3.2, TODO M4.5). A free function (rather than a `MictraceApp`
 /// method) so call sites already holding a live `&mut AudioSession` borrow
-/// (`evaluate_alerts`) can pass `session.network.as_ref()` straight through
+/// (`evaluate_alerts`) can pass `self.network.as_ref()` straight through
 /// without re-borrowing `self` — a `self.broadcast_delta(..)` method call
 /// there would conflict with that still-live `&mut self.audio` borrow. A
-/// no-op when `network` is `None` (no session running, or its
+/// no-op when `network` is `None` (networking disabled, client mode, or the
 /// `NetworkServer` failed to bind).
 fn broadcast_delta_via_network(
     network: Option<&mictrace_server::net::NetworkServer>,
@@ -360,23 +371,21 @@ struct AudioSession {
     /// `mictrace_core::alerts::AlertEngine`'s identical counter). Starts at 1
     /// each session, alongside `marked_events` itself.
     next_marked_event_id: u64,
-    /// The session's QUIC server (spec/03-network-protocol.md, TODO M4.2) —
-    /// `None` when `--no-network` was passed or binding failed (see
-    /// `MictraceApp::network_error`; a network failure never blocks or
-    /// tears down an otherwise-healthy audio session). Started once
-    /// `sample_rate` is known (`poll_audio_start`, after `capture::start`
-    /// succeeds) since `Event::Welcome` needs it; shut down alongside
-    /// `capture`/`engine` in `stop_audio`.
-    network: Option<mictrace_server::net::NetworkServer>,
-    /// Last time `publish_network_state` broadcast a `DeltaPayload::StateHash`
-    /// (spec/03's state-hash desync check, TODO M4.5) — checked against
-    /// `HASH_BROADCAST_INTERVAL` every frame; the snapshot publish itself
-    /// (feeding a freshly-`Welcome`d client) runs every frame regardless.
-    last_hash_broadcast: Instant,
+    /// The session's sample rate (the negotiated device rate): what
+    /// `MictraceApp::session_inputs` re-attaches to a restarted server
+    /// (TODO M4.20).
+    sample_rate: u32,
+    /// The per-client audio taps the engine tick thread mixes into and the
+    /// server's per-connection encoders read from (TODO M4.6); kept so a
+    /// server restart (Settings→Network Apply) can re-attach this session.
+    audio_taps: mictrace_server::audio_stream::ClientAudioTaps,
+    /// The replay window (seconds) this session's rings were built with —
+    /// the `ReplayConfig` a re-attach advertises.
+    replay_window_secs: u32,
     /// The T3 telemetry-polling task's config handle (spec/04 §4.5, TODO
-    /// M5.4). Rides the QUIC server's tokio runtime when `network` is
-    /// `Some`, and a standalone runtime (`telemetry_runtime` below) when it
-    /// isn't — receiver telemetry never depends on client networking
+    /// M5.4). Rides the app's QUIC server's tokio runtime when
+    /// `MictraceApp::network` is `Some`, and a standalone runtime
+    /// (`telemetry_runtime` below) when it isn't — receiver telemetry never depends on client networking
     /// (X.60; it used to die with a failed bind or `--no-network`). `None`
     /// only when even the standalone runtime failed to build.
     /// `dispatch_command`'s `UpsertTelemetrySource`/
@@ -1289,12 +1298,9 @@ fn client_diagnostics_snapshot(
     output_error: Option<String>,
 ) -> ClientDiagnosticsVm {
     let state = session.state();
-    let sample_rate = match &state {
-        mictrace_server::net::client_session::ClientSessionState::Connected {
-            sample_rate, ..
-        } => Some(*sample_rate),
-        _ => None,
-    };
+    // Audio stopped (or not connected): no rate, so the estimate reads "—"
+    // (the Diagnostics text) rather than extrapolating from 0 Hz.
+    let sample_rate = crate::viewmodel::client_audio_rate(Some(&state));
     let clock_sync = session.clock_sync();
     ClientDiagnosticsVm {
         status_line: crate::connect_window::status_line(Some(&state)),
@@ -2775,22 +2781,54 @@ pub struct MictraceApp {
     /// Diagnostics next to the client list so a technician can see *why*
     /// no clients can ever connect, rather than just "0".
     network_identity_error: Option<String>,
-    /// `--port`/`--no-network` (`CliOptions`) — read at every `start_audio`
-    /// call so a `--no-network` launch never binds a socket at all.
-    network_port: u16,
+    /// The QUIC server (spec/03 §3.1 "Server lifetime", TODO M4.20): owned by
+    /// the app, not by an audio session. Runs whenever networking is enabled,
+    /// an identity loaded and the app is not in client mode
+    /// (`MictraceApp::network_eligible`); started at launch
+    /// (`start_at_launch`) and when client mode ends, stopped when
+    /// the operator connects out, on drop, and replaced by Settings→Network
+    /// Apply (`apply_network_settings`). `None` when it is not eligible to run
+    /// or its bind failed (`network_error`) — never affects audio. Read it
+    /// through `MictraceApp::network`.
+    network: Option<mictrace_server::net::NetworkServer>,
+    /// The settings `network` was last started with (or last attempted to
+    /// start with), compared against the live Settings→Network edits to tell
+    /// whether Apply has anything to do (`network_apply_view`).
+    network_applied: Option<AppliedNetworkSettings>,
+    /// Last time `publish_network_state` broadcast a `DeltaPayload::StateHash`
+    /// (spec/03's state-hash desync check, TODO M4.5) — checked against
+    /// `HASH_BROADCAST_INTERVAL` every frame; the snapshot publish itself
+    /// (feeding a freshly-`Welcome`d client) runs every frame regardless.
+    /// App-level since TODO M4.20: the hash goes out while audio is stopped
+    /// too.
+    last_hash_broadcast: Instant,
+    /// Handle used to build the server's repaint waker (`network_waker`):
+    /// the network runtime asks for a repaint when it has something the UI
+    /// thread must service, so an idle stopped UI still drains the inbox
+    /// and shows a pairing prompt.
+    repaint_ctx: egui::Context,
+    /// `--port` (`CliOptions`), edited live by Settings→Network's port field
+    /// and the setup wizard; takes effect only on Apply/start
+    /// (`network_applied`). `Arc<Mutex<>>` for the deferred Settings viewport,
+    /// like `network_listen`.
+    network_port: Arc<Mutex<u16>>,
+    /// `--no-network` (`CliOptions`): the only switch for networking — there
+    /// is no in-app enable/disable control — so a `--no-network` launch never
+    /// binds a socket at all.
     network_enabled: bool,
-    /// Set when a session's `NetworkServer::spawn` call fails (port in use,
-    /// permission denied) — audio still starts either way (TODO M4.2:
-    /// "Bind failure = a surfaced error ... never a panic," scoped here to
-    /// mean "never blocks audio," not "silently ignored").
+    /// Set when `NetworkServer::spawn` fails (port in use, permission
+    /// denied) — audio is unaffected either way (TODO M4.2: "Bind failure =
+    /// a surfaced error ... never a panic," scoped here to mean "never
+    /// blocks audio," not "silently ignored"). Cleared by the next
+    /// successful start or when networking stops being eligible. Shown in
+    /// Diagnostics and next to Settings→Network's Apply button.
     network_error: Option<String>,
     /// The durable paired-clients list (spec/03 §3.1/§3.6, TODO M4.3) —
     /// loaded once at startup like `network_identity`, so Settings→Network
-    /// can show/edit it whether or not a session (and therefore a live
-    /// `NetworkServer`) is currently running. A clone is handed to every
-    /// session's `NetworkServer::spawn` call for the pairing gate to
-    /// consult; edits from Settings→Network (`apply_pending_network_actions`)
-    /// go straight through this handle, session or no session.
+    /// can show/edit it whether or not a `NetworkServer` is currently
+    /// running. A clone is handed to every `NetworkServer::spawn` call for
+    /// the pairing gate to consult; edits from Settings→Network (`apply_pending_network_actions`)
+    /// go straight through this handle, server or no server.
     paired_clients: mictrace_server::net::pairing::PairedClientsStore,
     /// Settings→Network's queued Revoke/permission-edit/Cancel-pending
     /// clicks (`network_settings::NetworkAction`) — same "deferred viewport
@@ -2887,6 +2925,11 @@ pub struct MictraceApp {
     /// what the Connect window's manual-entry field already does, not a
     /// live setting anything re-reads.
     pending_cli_connect: Option<(String, u16)>,
+    /// A launch reconnect to the last server is in progress (TODO M4.22):
+    /// set by `start_launch_reconnect`, cleared when the session first
+    /// reaches `Connected`, or on Cancel/Dismiss/a manual connect. While set,
+    /// the main window shows the "Connecting to <name>…" screen.
+    launch_reconnect: Option<LaunchReconnect>,
     /// Whether a client-mode `cpal` output stream (`mictrace_server::
     /// client_output`) is currently open on this thread (TODO M4.8, design
     /// decision #3: "Stream lifecycle tied to the session — open on
@@ -2991,6 +3034,18 @@ fn active_channel_count(device_channel_count: u16, active_input_channels: Option
 /// (client mode) routes a selection over the wire
 /// (`set_client_selection`/`Command::Listen`); `false` (server mode) routes
 /// it through `SharedSelection` (`set_selection`).
+/// The launch reconnect screen's state (TODO M4.22).
+struct LaunchReconnect {
+    /// The saved server name shown in "Connecting to <name>…".
+    name: String,
+    fingerprint_hex: String,
+    /// The mDNS side of the race: the Connect window's browser
+    /// (`connect_window::MdnsBrowser`), owned here so it runs without the
+    /// window open. `None` if the daemon could not start (the saved address
+    /// is still dialed).
+    browser: Option<crate::connect_window::MdnsBrowser>,
+}
+
 fn selection_route_is_wire(client_mode_active: bool) -> bool {
     client_mode_active
 }
@@ -3632,20 +3687,24 @@ impl MictraceApp {
         // orthogonal concern. A missing/corrupt persisted file just starts
         // empty (`TofuStore::load_or_default`'s doc comment covers the same
         // self-healing rationale `PairedClientsStore`'s does).
+        // Tests never read or write the real platform config dir: they get an
+        // in-memory store (and replace it when they need a file).
+        #[cfg(not(test))]
         let client_tofu_store = mictrace_server::net::tofu::TofuStore::load_or_default();
+        #[cfg(test)]
+        let client_tofu_store = mictrace_server::net::tofu::TofuStore::load_or_default_at(None);
         // Probed once here purely to have something to show in the Connect
         // window before the operator's first connect attempt; the actual
         // identity used for each connection is freshly loaded again at
         // that point (`start_client_connect`'s doc comment covers why: it's
         // cheap, and avoids needing a `Clone` impl for a private-key type).
-        let client_identity_error =
-            match mictrace_server::net::client::ClientIdentity::load_or_generate() {
-                Ok(_) => None,
-                Err(err) => {
-                    tracing::warn!(error = %err, "failed to load/generate client TLS identity; outbound connections disabled");
-                    Some(err.to_string())
-                }
-            };
+        let client_identity_error = match Self::load_client_identity() {
+            Ok(_) => None,
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to load/generate client TLS identity; outbound connections disabled");
+                Some(err.to_string())
+            }
+        };
 
         Self {
             output_patch: Arc::new(Mutex::new(output_patch)),
@@ -3657,7 +3716,11 @@ impl MictraceApp {
             replay_window_secs: options.replay_window_secs,
             network_identity,
             network_identity_error,
-            network_port: options.network_port,
+            network: None,
+            network_applied: None,
+            last_hash_broadcast: Instant::now(),
+            repaint_ctx: cc.egui_ctx.clone(),
+            network_port: Arc::new(Mutex::new(options.network_port)),
             network_enabled: options.network_enabled,
             network_error: None,
             paired_clients,
@@ -3675,6 +3738,7 @@ impl MictraceApp {
             connect_error: Arc::new(Mutex::new(None)),
             pending_connect_actions: Arc::new(Mutex::new(Vec::new())),
             pending_cli_connect: options.connect.clone(),
+            launch_reconnect: None,
             client_output_open: false,
             client_output_attempted: false,
             client_output_error: None,
@@ -3977,6 +4041,17 @@ impl MictraceApp {
             WizardExit::Continue => self.setup_wizard = Some(wiz),
             WizardExit::Close => {
                 self.setup_wizard = None;
+                // The wizard deferred the launch decision (`start_at_launch`):
+                // a flagged last server reconnects now, unless the wizard
+                // just set this machine up as the server.
+                if !matches!(wiz.mode, Some(WizardMode::Server))
+                    && !self.client_mode_active()
+                    && self.pending_cli_connect.is_none()
+                    && self.network.is_none()
+                {
+                    self.start_launch_reconnect();
+                }
+                self.sync_network_after_wizard();
                 // Release the wizard's minimum-size floor (set in the
                 // `window_sized` block above) — zero means unconstrained,
                 // the same state the window launches in.
@@ -4500,19 +4575,22 @@ impl MictraceApp {
             md3::section_heading(ui, "Bind interfaces");
             ui.add_space(6.0);
             let interfaces = mictrace_server::net::interfaces::enumerate_interfaces();
-            let audio_running = self.audio.is_some();
             let mut listen = self
                 .network_listen
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            network_settings::show_listen_settings(ui, &mut listen, &interfaces, audio_running);
+            network_settings::show_listen_settings(ui, &mut listen, &interfaces);
             drop(listen);
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label("Port");
-                ui.add(egui::DragValue::new(&mut self.network_port).range(1..=65535));
+                let mut port = self.network_port.lock().unwrap_or_else(|p| p.into_inner());
+                ui.add(egui::DragValue::new(&mut *port).range(1..=65535));
             });
-            ui.small("`--port` at launch still overrides this.");
+            ui.small(
+                "`--port` at launch still overrides this. The server starts (or restarts) \
+                 when setup closes.",
+            );
         });
 
         ui.add_space(16.0);
@@ -5126,10 +5204,11 @@ impl MictraceApp {
             .network_listen
             .lock()
             .unwrap_or_else(|p| p.into_inner());
+        let port = *self.network_port.lock().unwrap_or_else(|p| p.into_inner());
         let bind = if listen.all_interfaces {
-            format!("All interfaces · :{}", self.network_port)
+            format!("All interfaces · :{port}")
         } else if listen.selected.is_empty() {
-            format!("No interfaces selected · :{}", self.network_port)
+            format!("No interfaces selected · :{port}")
         } else {
             format!(
                 "{} · :{}",
@@ -5139,7 +5218,7 @@ impl MictraceApp {
                     .map(|a| a.to_string())
                     .collect::<Vec<_>>()
                     .join(", "),
-                self.network_port
+                port
             )
         };
         drop(listen);
@@ -6097,156 +6176,12 @@ impl MictraceApp {
             return;
         }
 
-        self.network_error = None;
-        let network = if self.network_enabled {
-            match &self.network_identity {
-                Some(identity) => {
-                    // Settings→Network's "Listen on" picker
-                    // (`network_settings::ListenSettings`'s doc comment):
-                    // `all_interfaces` (the default) means an empty
-                    // `listen_addrs`, i.e. bind every interface exactly
-                    // like before this setting existed.
-                    let listen = self
-                        .network_listen
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner());
-                    let listen_addrs = if listen.all_interfaces {
-                        Vec::new()
-                    } else {
-                        listen.selected.clone()
-                    };
-                    drop(listen);
-                    // OSC bridge (spec/03 §3.8, TODO M5.15): `None` unless
-                    // explicitly enabled in Settings→Network — `NetworkServer::
-                    // spawn` binds it (or logs+continues on failure) alongside
-                    // the QUIC endpoints above, per the same "Listen on"
-                    // interface selection (`osc`'s own module doc comment on
-                    // why it binds a single socket rather than one per
-                    // address).
-                    let osc = {
-                        let osc_settings =
-                            self.network_osc.lock().unwrap_or_else(|p| p.into_inner());
-                        osc_settings
-                            .enabled
-                            .then(|| mictrace_server::net::osc::OscConfig {
-                                port: osc_settings.port,
-                                allowlist: osc_settings.allowlist.clone(),
-                                alert_targets: osc_settings.alert_targets.clone(),
-                            })
-                    };
-                    let config = mictrace_server::net::NetworkConfig {
-                        port: self.network_port,
-                        listen_addrs,
-                        osc,
-                        ..mictrace_server::net::NetworkConfig::default()
-                    };
-                    // TODO M4.7: the real engine tick sample clock (spec/03
-                    // §3.5) — `engine_thread::spawn`'s own `EngineClock`,
-                    // `net::mod.rs`'s `ClockSource` impl for it — replacing
-                    // the placeholder every `Welcome`/`Pong`/audio-datagram
-                    // clock value used to read. `sample_rate` is real (this
-                    // session's negotiated device rate) and always was.
-                    let clock: Arc<dyn mictrace_server::net::ClockSource> =
-                        Arc::new(engine_clock.clone());
-                    // No show/project-name concept exists yet (TODO M4.4's
-                    // scope note) — the mDNS `name` TXT record and instance
-                    // name are the machine hostname until one does.
-                    let server_name = mictrace_server::net::mdns::local_display_name();
-                    // Per-client replay transport (spec/03 §3.2, TODO
-                    // M4.14): one cross-thread-safe `ReplayReader` per
-                    // channel, opened from the same session-owned rings
-                    // `engine_thread::spawn`'s `replay_writers` write into
-                    // (`replay`'s own doc comment) — every connected
-                    // client's `audio_encode::run` task reads through this
-                    // shared table independently of the engine tick thread.
-                    // A channel whose ring failed to create (`open_reader`'s
-                    // `Err`) simply has no replay for any client, mirroring
-                    // the local operator's own per-channel replay-disabled
-                    // fallback.
-                    let replay_readers: Vec<Option<ReplayReader>> = (0..channel_count)
-                        .map(|ch| replay.open_reader(ch as u32).ok())
-                        .collect();
-                    match mictrace_server::net::NetworkServer::spawn(
-                        config,
-                        identity,
-                        &server_name,
-                        channel_count as u16,
-                        sample_rate,
-                        clock,
-                        self.paired_clients.clone(),
-                        audio_taps.clone(),
-                        replay_readers,
-                        replay_window_secs_u32,
-                    ) {
-                        Ok(server) => {
-                            // Meters/timeline/waveform datagram broadcast
-                            // (spec/03 §3.2, TODO M4.7 + M4.12): its own T3
-                            // task on the server's runtime, fed the *same*
-                            // `meters`/`timeline`/`waveforms` handles the
-                            // local UI reads — see `NetworkServer::
-                            // spawn_meter_timeline_broadcast`'s doc comment
-                            // for why this is a separate call rather than
-                            // folded into `spawn`.
-                            server.spawn_meter_timeline_broadcast(
-                                meters.clone(),
-                                timeline.clone(),
-                                waveforms.clone(),
-                                latest_ltc.clone(),
-                            );
-                            Some(server)
-                        }
-                        Err(err) => {
-                            tracing::warn!(error = %err, "QUIC server failed to start; session continues without networking");
-                            self.network_error = Some(err.to_string());
-                            None
-                        }
-                    }
-                }
-                None => None,
-            }
-        } else {
-            None
-        };
         // Telemetry poller (spec/04 §4.5, TODO M5.4): rides the QUIC
         // server's runtime when there is one, so connected clients get
         // their `Event::Telemetry` broadcasts — otherwise its own
-        // standalone runtime (`spawn_standalone`'s doc comment). Receiver
-        // telemetry is this machine polling receivers over its own TCP/UDP
-        // and owes nothing to whether clients can connect; it used to live
-        // inside the `Ok(server)` arm above, so a failed bind or
-        // `--no-network` silently killed receiver telemetry with it. Fed
-        // the project's *current* configured sources either way; bindings
-        // are the same shared `self.bindings` handle
-        // `dispatch_set_receiver_binding` edits live, so a binding change
-        // never needs to reach the poller through this handle at all.
-        let initial_sources = self
-            .telemetry_sources
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        let (telemetry_poller, latest_telemetry, telemetry_runtime) = match &network {
-            Some(server) => {
-                let (poller_handle, latest) =
-                    server.spawn_telemetry_poller(initial_sources, self.bindings.clone());
-                (Some(poller_handle), latest, None)
-            }
-            None => {
-                match telemetry_poller::spawn_standalone(initial_sources, self.bindings.clone()) {
-                    Ok((poller_handle, latest, runtime)) => {
-                        (Some(poller_handle), latest, Some(runtime))
-                    }
-                    Err(err) => {
-                        // Building a one-worker runtime only fails when the OS
-                        // can't spawn a thread — at which point telemetry is
-                        // the least of this session's problems. Degrade to the
-                        // old no-poller behavior rather than failing the
-                        // session.
-                        tracing::warn!(error = %err, "standalone telemetry runtime failed to build; session continues without receiver telemetry");
-                        (None, LatestTelemetry::default(), None)
-                    }
-                }
-            }
-        };
+        // standalone runtime (`spawn_session_telemetry`).
+        let (telemetry_poller, latest_telemetry, telemetry_runtime) =
+            self.spawn_session_telemetry();
 
         self.audio = Some(AudioSession {
             capture: host,
@@ -6274,12 +6209,513 @@ impl MictraceApp {
             marked_events: Vec::new(),
             fingerprint_accs: HashMap::new(),
             next_marked_event_id: 1,
-            network,
-            last_hash_broadcast: Instant::now(),
+            sample_rate,
+            audio_taps,
+            replay_window_secs: replay_window_secs_u32,
             telemetry_poller,
             telemetry_runtime,
             latest_telemetry,
         });
+        // Attach this session to the app's running server (TODO M4.19/M4.20):
+        // starts the meters/timeline/waveform datagram broadcast (spec/03
+        // §3.2) and the per-client taps/encoders, and re-sends `Welcome`
+        // with `audio_running: true` to clients that connected while audio
+        // was stopped. No server (networking off, client mode, bind failure)
+        // is not an error here.
+        if let (Some(network), Some(session)) = (self.network.as_ref(), self.audio.as_ref()) {
+            network.attach_session(Self::session_inputs(session), self.build_network_snapshot());
+        }
+    }
+
+    /// The server-side view of a live audio session (TODO M4.19/M4.20): the
+    /// shared latest-value handles the datagram broadcast reads, the
+    /// per-client taps, and one replay reader per channel opened from the
+    /// session's own rings (`ReplayStore::open_reader`; a channel whose ring
+    /// failed to create simply has no replay for any client). Used by
+    /// `poll_audio_start` and by `apply_network_settings` to re-attach a
+    /// session that kept running while the server restarted.
+    fn session_inputs(session: &AudioSession) -> mictrace_server::net::SessionInputs {
+        // The real engine tick sample clock (spec/03 §3.5, TODO M4.7).
+        let clock: Arc<dyn mictrace_server::net::ClockSource> =
+            Arc::new(session.engine_clock.clone());
+        let replay_readers: Vec<Option<ReplayReader>> = (0..session.channel_count)
+            .map(|ch| session.replay.open_reader(ch as u32).ok())
+            .collect();
+        mictrace_server::net::SessionInputs {
+            channel_count: session.channel_count as u16,
+            sample_rate: session.sample_rate,
+            clock,
+            audio_taps: session.audio_taps.clone(),
+            replay_readers,
+            replay_window_secs: session.replay_window_secs,
+            meters: session.meters.clone(),
+            timeline: session.timeline.clone(),
+            waveforms: session.waveforms.clone(),
+            ltc: session.ltc.clone(),
+        }
+    }
+
+    /// Starts a session's receiver-telemetry poller (spec/04 §4.5, TODO
+    /// M5.4): on the app's QUIC server's runtime when there is one, so
+    /// connected clients get their `Event::Telemetry` broadcasts — otherwise
+    /// on its own standalone runtime. Receiver telemetry is this machine
+    /// polling receivers over its own TCP/UDP and owes nothing to whether
+    /// clients can connect (X.60), so a failed bind or `--no-network` must
+    /// not kill it. Fed the project's *current* configured sources either
+    /// way; bindings are the same shared `self.bindings` handle
+    /// `dispatch_set_receiver_binding` edits live. Also called after a
+    /// server restart (`apply_network_settings`), since the old server's
+    /// runtime took its poller with it.
+    fn spawn_session_telemetry(
+        &self,
+    ) -> (
+        Option<TelemetryPollerHandle>,
+        LatestTelemetry,
+        Option<StandalonePollerRuntime>,
+    ) {
+        let initial_sources = self
+            .telemetry_sources
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        match self.network.as_ref() {
+            Some(server) => {
+                let (poller_handle, latest) =
+                    server.spawn_telemetry_poller(initial_sources, self.bindings.clone());
+                (Some(poller_handle), latest, None)
+            }
+            None => {
+                match telemetry_poller::spawn_standalone(initial_sources, self.bindings.clone()) {
+                    Ok((poller_handle, latest, runtime)) => {
+                        (Some(poller_handle), latest, Some(runtime))
+                    }
+                    Err(err) => {
+                        // Building a one-worker runtime only fails when the OS
+                        // can't spawn a thread — at which point telemetry is
+                        // the least of this session's problems. Degrade to the
+                        // old no-poller behavior rather than failing the
+                        // session.
+                        tracing::warn!(error = %err, "standalone telemetry runtime failed to build; session continues without receiver telemetry");
+                        (None, LatestTelemetry::default(), None)
+                    }
+                }
+            }
+        }
+    }
+
+    /// The app's QUIC server, if one is running (TODO M4.20) — `None` when
+    /// networking is disabled, the app is in client mode, or the bind failed
+    /// (`network_error`). Independent of whether an audio session exists.
+    fn network(&self) -> Option<&mictrace_server::net::NetworkServer> {
+        self.network.as_ref()
+    }
+
+    /// Whether the server should be running (spec/03 §3.1 "Server lifetime"):
+    /// networking enabled, a server identity loaded, and not in client mode.
+    /// A pending `--connect` counts as client mode (`cli.rs`: client mode
+    /// never starts a local server).
+    fn network_eligible(&self) -> bool {
+        self.network_enabled
+            && self.network_identity.is_some()
+            && !self.client_mode_active()
+            && self.pending_cli_connect.is_none()
+    }
+
+    /// The Settings→Network values as currently edited (not necessarily
+    /// what the running server was started with, `network_applied`).
+    fn current_network_settings(&self) -> AppliedNetworkSettings {
+        AppliedNetworkSettings {
+            port: *self.network_port.lock().unwrap_or_else(|p| p.into_inner()),
+            listen: self
+                .network_listen
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone(),
+            osc: self
+                .network_osc
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone(),
+        }
+    }
+
+    /// Whether Settings→Network has edits the running server does not have
+    /// yet (Apply enabled).
+    fn network_settings_pending(&self) -> bool {
+        self.network_applied.as_ref() != Some(&self.current_network_settings())
+    }
+
+    /// The configured channel-card count: the mDNS `chn` value (spec/03
+    /// §3.1), the same count `StateSnapshot.channels` carries — never a
+    /// running session's channel count.
+    fn configured_card_count(&self) -> u16 {
+        let count = self
+            .channels
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len();
+        count.min(u16::MAX as usize) as u16
+    }
+
+    /// The server's repaint waker (TODO M4.20): the network runtime calls it
+    /// when a command lands in the inbox, a pending pairing appears or goes
+    /// away, or a client registers/unregisters, so an idle UI (audio
+    /// stopped, no input) still services them. Repaints the root window and
+    /// the Settings/Connect/Diagnostics viewports that show that state; a
+    /// request for a viewport that is not open is ignored by egui.
+    fn network_waker(&self) -> mictrace_server::net::Waker {
+        let ctx = self.repaint_ctx.clone();
+        mictrace_server::net::Waker::new(Arc::new(move || {
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+            ctx.request_repaint_of(egui::ViewportId::from_hash_of("settings"));
+            ctx.request_repaint_of(egui::ViewportId::from_hash_of("diagnostics"));
+        }))
+    }
+
+    /// Starts the server if it should be running and is not (TODO M4.20).
+    /// Records what it was started with in `network_applied` even when the
+    /// bind fails, so a failed start is a retryable Apply rather than a
+    /// silent no-op. A bind failure sets `network_error` and nothing else;
+    /// a success clears it. Does not touch audio: a running session is
+    /// attached by the callers that need it (`poll_audio_start`,
+    /// `apply_network_settings`).
+    fn start_network_server(&mut self) {
+        if self.network.is_some() || !self.network_eligible() {
+            return;
+        }
+        let Some(identity) = self.network_identity.clone() else {
+            return;
+        };
+        let settings = self.current_network_settings();
+        self.network_applied = Some(settings.clone());
+        // `all_interfaces` (the default) means an empty `listen_addrs`, i.e.
+        // bind every interface (`network_settings::ListenSettings`'s doc
+        // comment).
+        let listen_addrs = if settings.listen.all_interfaces {
+            Vec::new()
+        } else {
+            settings.listen.selected.clone()
+        };
+        // OSC bridge (spec/03 §3.8, TODO M5.15): `None` unless explicitly
+        // enabled in Settings→Network — `NetworkServer::spawn` binds it (or
+        // logs+continues on failure) alongside the QUIC endpoints, per the
+        // same "Listen on" selection.
+        let osc = settings
+            .osc
+            .enabled
+            .then(|| mictrace_server::net::osc::OscConfig {
+                port: settings.osc.port,
+                allowlist: settings.osc.allowlist.clone(),
+                alert_targets: settings.osc.alert_targets.clone(),
+            });
+        let config = mictrace_server::net::NetworkConfig {
+            port: settings.port,
+            listen_addrs,
+            osc,
+            waker: self.network_waker(),
+            ..mictrace_server::net::NetworkConfig::default()
+        };
+        // No show/project-name concept exists yet (TODO M4.4's scope note) —
+        // the mDNS `name` TXT record and instance name are the machine
+        // hostname until one does.
+        let server_name = mictrace_server::net::mdns::local_display_name();
+        match mictrace_server::net::NetworkServer::spawn(
+            config,
+            &identity,
+            &server_name,
+            self.configured_card_count(),
+            self.paired_clients.clone(),
+        ) {
+            Ok(server) => {
+                // Seed the snapshot mailbox now: a client connecting before
+                // the next frame's `publish_network_state` would otherwise
+                // be `Welcome`d an empty snapshot and desync on the first
+                // `StateHash`.
+                server
+                    .latest_snapshot()
+                    .publish(self.build_network_snapshot());
+                self.network = Some(server);
+                self.network_error = None;
+                self.last_hash_broadcast = Instant::now();
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "QUIC server failed to start; continuing without networking");
+                self.network_error = Some(err.to_string());
+            }
+        }
+    }
+
+    /// Stops the server, if any (TODO M4.20): detaches the audio session
+    /// first when one is attached, then shuts down gracefully so every
+    /// connected client sees a clean close (spec/03 §3.7). Blocking and
+    /// bounded (`NetworkServer::shutdown`, `detach_session`) — called only on
+    /// Apply, on connecting out as a client, and at exit, never per frame.
+    /// The caller stops a session's telemetry poller first when the session
+    /// stays alive (`apply_network_settings`).
+    fn stop_network_server(&mut self) {
+        let Some(server) = self.network.take() else {
+            return;
+        };
+        if self.audio.is_some() {
+            server.detach_session(self.build_network_snapshot());
+        }
+        server.shutdown();
+    }
+
+    /// Launch-time start (spec/03 §3.1): called once from `main.rs` right
+    /// after construction, **not** from `new()` — same reason as
+    /// `activate_first_run_wizard_if_needed`: every unit test builds an app
+    /// through `new()` and must not bind a real port. Deferred while the
+    /// first-run setup wizard is up (`sync_network_after_wizard` starts it
+    /// when the wizard closes, with whatever port/interfaces it chose).
+    ///
+    /// Decision order (spec/03 §3.7 "Launch reconnect (client)", TODO M4.22):
+    /// the wizard defers everything; then `--connect` (already pending, so
+    /// the local server stays off and `apply_cli_connect` runs on the first
+    /// frame); then a flagged last-server record starts a launch reconnect
+    /// and no local server; otherwise the local server starts per M4.20.
+    pub fn start_at_launch(&mut self) {
+        if self.setup_wizard.is_some() || self.pending_cli_connect.is_some() {
+            return;
+        }
+        if self.start_launch_reconnect() {
+            return;
+        }
+        self.start_network_server();
+    }
+
+    /// This client's mutual-TLS identity. Tests use a per-process file in the
+    /// temp dir instead of the platform config dir.
+    fn load_client_identity(
+    ) -> Result<mictrace_server::net::client::ClientIdentity, mictrace_server::net::IdentityError>
+    {
+        #[cfg(not(test))]
+        {
+            mictrace_server::net::client::ClientIdentity::load_or_generate()
+        }
+        #[cfg(test)]
+        {
+            // Parallel tests must all see one key: generate it exactly once.
+            static GENERATE: std::sync::Once = std::sync::Once::new();
+            let path = std::env::temp_dir().join(format!(
+                "mictrace-test-{}-client-identity.pem",
+                std::process::id()
+            ));
+            GENERATE.call_once(|| {
+                let _ = mictrace_server::net::client::ClientIdentity::load_or_generate_at(&path);
+            });
+            mictrace_server::net::client::ClientIdentity::load_or_generate_at(&path)
+        }
+    }
+
+    /// Starts the pinned launch reconnect to the flagged last server, if
+    /// there is one and it can be started. `false` means nothing was started
+    /// and the caller falls back to the normal start-up.
+    fn start_launch_reconnect(&mut self) -> bool {
+        let Some(target) = self.client_tofu_store.auto_connect_target() else {
+            return false;
+        };
+        let Ok(addr) = target.address.parse::<SocketAddr>() else {
+            tracing::warn!("saved last-server address is unusable; starting normally");
+            return false;
+        };
+        let identity = match Self::load_client_identity() {
+            Ok(identity) => identity,
+            Err(err) => {
+                tracing::warn!(error = %err, "client TLS identity unavailable; no launch reconnect");
+                return false;
+            }
+        };
+        let name = self
+            .client_tofu_store
+            .get(&target.fingerprint_hex)
+            .map(|known| known.name)
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| target.address.clone());
+        match mictrace_server::net::client_session::ClientSession::connect_launch(
+            addr,
+            identity,
+            target.fingerprint_hex.clone(),
+            Some(self.client_tofu_store.clone()),
+            mictrace_server::net::mdns::local_display_name(),
+            Some(name.clone()),
+            mictrace_proto::PROTO_VER,
+        ) {
+            Ok(session) => {
+                self.client_session = Some(session);
+                self.stop_network_for_client_mode();
+                let browser = match crate::connect_window::MdnsBrowser::start() {
+                    Ok(browser) => Some(browser),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "mDNS browse unavailable for launch reconnect");
+                        None
+                    }
+                };
+                self.launch_reconnect = Some(LaunchReconnect {
+                    name,
+                    fingerprint_hex: target.fingerprint_hex,
+                    browser,
+                });
+                true
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "launch reconnect could not start");
+                false
+            }
+        }
+    }
+
+    /// Per-frame upkeep of a launch reconnect: ends the launch screen once
+    /// the session reaches `Connected`, and feeds the session any address
+    /// mDNS found for the saved fingerprint.
+    fn poll_launch_reconnect(&mut self) {
+        use mictrace_server::net::client_session::ClientSessionState;
+        let Some(launch) = self.launch_reconnect.as_mut() else {
+            return;
+        };
+        let Some(session) = self.client_session.as_ref() else {
+            self.launch_reconnect = None;
+            return;
+        };
+        if matches!(session.state(), ClientSessionState::Connected { .. }) {
+            self.launch_reconnect = None;
+            return;
+        }
+        if let Some(browser) = launch.browser.as_mut() {
+            browser.poll();
+            if let Some(addr) =
+                crate::connect_window::launch_address_for(&browser.rows(), &launch.fingerprint_hex)
+            {
+                session.offer_address(addr);
+            }
+        }
+        // Nothing else repaints an idle window while it retries.
+        self.repaint_ctx
+            .request_repaint_after(Duration::from_millis(250));
+    }
+
+    /// Ends the client session and returns to the normal start state: the
+    /// local server starts per M4.20's rules. `forget` clears the
+    /// auto-connect flag (a manual Disconnect, Cancel); `false` leaves it set
+    /// (dismissing a terminal launch failure). The session is dropped first,
+    /// so a `Connected` racing the drop cannot re-arm the flag afterwards.
+    fn end_client_session(&mut self, forget: bool) {
+        self.client_session = None;
+        self.launch_reconnect = None;
+        if forget {
+            self.client_tofu_store.clear_auto_connect();
+        }
+        self.start_network_server();
+        // Same stale-RF-history guard as `stop_audio`'s own doc comment — an
+        // operator-initiated disconnect is just as much an epoch boundary as
+        // a fresh reconnect (`start_client_connect`), so the old rig's RF
+        // readings must not linger into whatever connects next.
+        self.telemetry_history.clear();
+        // A Timeline window from the old session must not restore its parked
+        // selection into the new one (spec/05 §5.3).
+        self.timeline_prior_selection = None;
+    }
+
+    /// The launch screen's button: Cancel forgets the server, Dismiss (shown
+    /// for a terminal failure) keeps it so the next launch tries again.
+    fn apply_launch_action(&mut self, action: crate::connect_window::LaunchAction) {
+        self.end_client_session(action == crate::connect_window::LaunchAction::Cancel);
+    }
+
+    /// Whether the main window is showing a launch reconnect's terminal
+    /// failure rather than progress.
+    fn launch_reconnect_failed(&self) -> bool {
+        use mictrace_server::net::client_session::ClientSessionState;
+        self.launch_reconnect.is_some()
+            && matches!(
+                self.client_session.as_ref().map(|s| s.state()),
+                Some(
+                    ClientSessionState::Failed { .. } | ClientSessionState::IdentityMismatch { .. }
+                )
+            )
+    }
+
+    /// The launch screen's view model for this frame, if it is up.
+    fn launch_screen(&self) -> Option<crate::connect_window::LaunchScreenVm> {
+        let launch = self.launch_reconnect.as_ref()?;
+        let state = self.client_session.as_ref().map(|s| s.state());
+        crate::connect_window::launch_screen_vm(&launch.name, state.as_ref())
+    }
+
+    /// Settings→Network **Apply** (spec/05 §5.9): restarts the server with
+    /// the edited port/interfaces/OSC settings. If an audio session is
+    /// running it is detached, the server shut down, a new one spawned and
+    /// the session re-attached; the session's telemetry poller moves to the
+    /// new server's runtime (or a standalone one if the bind failed). Audio
+    /// is never interrupted, whatever the bind result. Connected clients
+    /// drop and reconnect through their normal path. Also the retry for a
+    /// failed bind.
+    fn apply_network_settings(&mut self) {
+        if !self.network_eligible() {
+            return;
+        }
+        if let Some(poller) = self
+            .audio
+            .as_ref()
+            .and_then(|session| session.telemetry_poller.as_ref())
+        {
+            poller.stop();
+        }
+        self.stop_network_server();
+        self.start_network_server();
+        if self.audio.is_some() {
+            let (telemetry_poller, latest_telemetry, telemetry_runtime) =
+                self.spawn_session_telemetry();
+            if let Some(session) = self.audio.as_mut() {
+                session.telemetry_poller = telemetry_poller;
+                session.latest_telemetry = latest_telemetry;
+                session.telemetry_runtime = telemetry_runtime;
+            }
+            if let (Some(network), Some(session)) = (self.network.as_ref(), self.audio.as_ref()) {
+                network
+                    .attach_session(Self::session_inputs(session), self.build_network_snapshot());
+            }
+        }
+    }
+
+    /// Called when the first-run/reopened setup wizard closes: the wizard's
+    /// Connection step edits port/interfaces without an Apply of its own, so
+    /// start the server (deferred at launch) or apply what it changed.
+    fn sync_network_after_wizard(&mut self) {
+        if self.network_eligible() && (self.network.is_none() || self.network_settings_pending()) {
+            self.apply_network_settings();
+        }
+    }
+
+    /// The operator connected out as a client (spec/03 §3.1): the local
+    /// server stops for as long as client mode lasts.
+    fn stop_network_for_client_mode(&mut self) {
+        self.stop_network_server();
+        self.network_error = None;
+        self.network_applied = None;
+    }
+
+    /// What Settings→Network renders next to its Apply button this frame.
+    fn network_apply_view(&self) -> network_settings::NetworkApplyView {
+        let eligible = self.network_eligible();
+        let note = if !self.network_enabled {
+            Some("Networking is disabled for this run (--no-network).".to_string())
+        } else if self.network_identity.is_none() {
+            Some("No server identity is available — see Diagnostics.".to_string())
+        } else if self.client_mode_active() || self.pending_cli_connect.is_some() {
+            Some(
+                "Client mode: the local server is stopped. It restarts when you disconnect."
+                    .to_string(),
+            )
+        } else {
+            None
+        };
+        network_settings::NetworkApplyView {
+            enabled: eligible && (self.network.is_none() || self.network_settings_pending()),
+            pending: eligible && self.network_settings_pending(),
+            error: self.network_error.clone(),
+            note,
+        }
     }
 
     fn stop_audio(&mut self) {
@@ -6288,19 +6724,24 @@ impl MictraceApp {
                 capture,
                 engine,
                 replay,
-                network,
+                telemetry_poller,
                 ..
             } = session;
             engine.stop();
             drop(capture);
             capture::stop_all_on_this_thread();
-            // Graceful QUIC close (every connected client sees a clean
-            // `ApplicationClosed` instead of a bare timeout, spec/03 §3.7) —
-            // blocking, bounded (`NetworkServer::shutdown`'s own doc
-            // comment), same convention as `capture::stop_all_on_this_thread`
-            // just above.
-            if let Some(network) = network {
-                network.shutdown();
+            // Receiver polling is session-scoped (spec/03 §3.3): stop it on
+            // either runtime before the session detaches.
+            if let Some(poller) = &telemetry_poller {
+                poller.stop();
+            }
+            if let Some(network) = self.network.as_ref() {
+                // Detach (TODO M4.19) stops the broadcast/encoder tasks and
+                // tells connected clients audio stopped, with a snapshot
+                // built now that no session exists (no alerts/marks). The
+                // server itself keeps running (TODO M4.20, spec/03 §3.1
+                // "Server lifetime") — clients stay connected.
+                network.detach_session(self.build_network_snapshot());
             }
             // Replay is RAM-resident and transient (spec/02 §2.3): it just
             // frees when `replay` (and any in-flight export worker's clone)
@@ -6316,7 +6757,6 @@ impl MictraceApp {
             {
                 tracing::warn!(error = %err, "could not spawn replay-free thread");
             }
-            self.network_error = None;
         }
         // No live session means no live waveforms to plot — close whatever
         // per-channel scrub window was open rather than leaving it showing
@@ -6504,12 +6944,12 @@ impl MictraceApp {
             // see `ConnectedTime`'s doc comment (`net/registry.rs`) for why
             // the accumulation itself never touches this refresh cadence at
             // all, unlike TODO X.38's pre-fix occupancy peak.
-            client_connected_seconds: session
+            client_connected_seconds: self
                 .network
                 .as_ref()
                 .map(|server| server.registry().connected_seconds())
                 .unwrap_or(0.0),
-            client_peak_concurrent: session
+            client_peak_concurrent: self
                 .network
                 .as_ref()
                 .map(|server| server.registry().peak_concurrent_clients())
@@ -6568,7 +7008,7 @@ impl MictraceApp {
         // "since reset" convention as everything else here — see
         // `ClientRegistry::reset_connected_time`'s doc comment for why a
         // currently-open span survives this rather than vanishing.
-        if let Some(server) = session.network.as_ref() {
+        if let Some(server) = self.network.as_ref() {
             server.registry().reset_connected_time();
         }
         self.occupancy_history.clear();
@@ -6659,6 +7099,59 @@ impl MictraceApp {
         self.client_session.is_some()
     }
 
+    /// `true` while this client is `Connected` to a server whose audio is
+    /// stopped (spec/03 §3.7, TODO M4.21) — the calm "Audio not running on
+    /// server" state. Always `false` in server mode and while the client is
+    /// connecting or reconnecting. Every session-bound client action checks
+    /// this (or [`client_controls`](Self::client_controls)) rather than
+    /// re-deriving it.
+    fn client_audio_stopped(&self) -> bool {
+        self.client_session
+            .as_ref()
+            .is_some_and(|s| crate::viewmodel::client_audio_stopped(Some(&s.state())))
+    }
+
+    /// Which session-bound client controls are enabled this frame
+    /// ([`crate::viewmodel::client_controls`]). With no client session (server
+    /// mode) everything reads enabled, so server-mode paths that share a
+    /// helper with client mode are unaffected.
+    fn client_controls(&self) -> crate::viewmodel::ClientControls {
+        use mictrace_server::net::client_session::ClientSessionState;
+        let Some(session) = &self.client_session else {
+            return crate::viewmodel::client_controls(false, true, true);
+        };
+        let (connected, audio_running) = match session.state() {
+            ClientSessionState::Connected { audio_running, .. } => (true, audio_running),
+            _ => (false, true),
+        };
+        crate::viewmodel::client_controls(
+            connected,
+            audio_running,
+            session.denial_state().mark_allowed(),
+        )
+    }
+
+    /// Per-frame housekeeping while a connected client's server has no audio
+    /// (TODO M4.21), the client counterpart of the window/selection cleanup
+    /// `stop_audio` does in server mode: the per-channel Timeline/waveform
+    /// window is **closed** (not left showing a frozen last frame) and
+    /// in-progress drag-select / parked-selection state is dropped, since it
+    /// references the old session's clock. Idempotent and stateless, so it
+    /// needs no transition tracking; the window stays closed after audio
+    /// restarts (the operator reopens it), like server mode after a restart.
+    fn reconcile_client_audio_stopped(&mut self) {
+        if !self.client_audio_stopped() {
+            return;
+        }
+        self.open_waveform_window = None;
+        self.timeline_drag
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        self.timeline_prior_selection = None;
+        self.telemetry_history.clear();
+    }
+
     /// Snapshots whichever telemetry holder is currently active — server
     /// mode's `AudioSession::latest_telemetry`, client mode's
     /// `ClientSession::network_telemetry` — matching the same mode branch
@@ -6729,7 +7222,17 @@ impl MictraceApp {
     /// `ClientSession` — this method isn't pure (it mutates `self.selection`
     /// and, in the wire case, sends over the network), so it's covered
     /// instead by loopback tests that exercise a real `ClientSession`.
+    ///
+    /// **Stopped server (TODO M4.21):** a connected client whose server has
+    /// no audio session does nothing here — neither a `Command::Listen` nor a
+    /// local ring change, so `self.selection` stays equal to the selection
+    /// the session layer remembers (`last_listen_selection`) and re-sends
+    /// after the next `Welcome`; on recovery the grid and the server agree
+    /// without any reconciliation.
     fn apply_selection(&mut self, selection: ListenSelection) {
+        if self.client_audio_stopped() {
+            return;
+        }
         if selection_route_is_wire(self.client_mode_active()) {
             self.set_client_selection(selection);
         } else {
@@ -6796,21 +7299,21 @@ impl MictraceApp {
 
     /// The sample rate/live-edge context [`apply_transport`](Self::apply_transport)
     /// and [`advance_client_transport`](Self::advance_client_transport) both
-    /// need, resolved once: `None` unless a client session exists and has
-    /// reached `Connected` (nothing to drive a transport mirror against
-    /// before then). `live_edge` is the `ClockEstimator`'s best current
+    /// need, resolved once: `None` unless a client session exists, has
+    /// reached `Connected` and the server's audio is running (nothing to
+    /// drive a transport mirror against before then, or while it is
+    /// stopped). `live_edge` is the `ClockEstimator`'s best current
     /// estimate of the server's sample clock (spec/03 §3.5), or `0` before
     /// the first `Pong` of this connection has landed — the same "reads as
     /// nothing yet" convention `ClockSync::server_clock_now_live` itself
     /// documents.
     fn client_transport_context(&self) -> Option<(u32, u64)> {
         let session = self.client_session.as_ref()?;
-        let mictrace_server::net::client_session::ClientSessionState::Connected {
-            sample_rate, ..
-        } = session.state()
-        else {
-            return None;
-        };
+        // The M4.21 audio gate: `None` unless `Connected` *and* the server's
+        // audio is running, so a stopped server (`sample_rate: 0`) never
+        // reaches `advance_client_transport`'s elapsed × rate or
+        // `apply_transport`'s `rate * 10`.
+        let sample_rate = crate::viewmodel::client_audio_rate(Some(&session.state()))?;
         let live_edge = session
             .clock_sync()
             .server_clock_now_live(sample_rate)
@@ -6938,9 +7441,7 @@ impl MictraceApp {
         id: mictrace_server::net::ClientId,
     ) -> Option<mictrace_server::net::pairing::Permissions> {
         let fingerprint = self
-            .audio
-            .as_ref()
-            .and_then(|s| s.network.as_ref())
+            .network()
             .map(|n| n.registry())
             .and_then(|registry| registry.fingerprint_of(id))?;
         self.paired_clients.get(&fingerprint).map(|c| c.permissions)
@@ -6965,7 +7466,7 @@ impl MictraceApp {
             ?command,
             "denied: client lacks the required permission"
         );
-        let Some(network) = self.audio.as_ref().and_then(|s| s.network.as_ref()) else {
+        let Some(network) = self.network() else {
             return;
         };
         let detail = denial_detail(permission).to_string();
@@ -6981,9 +7482,7 @@ impl MictraceApp {
         match origin {
             CommandOrigin::Server => alerts_panel::LOCAL_OPERATOR.to_string(),
             CommandOrigin::Client(id) => self
-                .audio
-                .as_ref()
-                .and_then(|s| s.network.as_ref())
+                .network()
                 .map(|n| n.registry())
                 .and_then(|registry| registry.snapshot().into_iter().find(|c| c.id == id))
                 .map(|c| c.name)
@@ -7102,6 +7601,11 @@ impl MictraceApp {
     ) {
         let actor = self.command_actor_name(origin);
         let Some(session) = &mut self.audio else {
+            tracing::debug!(
+                ?origin,
+                alert,
+                "AckAlert: no running session; ignoring (spec/03 §3.3)"
+            );
             return;
         };
         let Some(event) = apply_ack_alert(
@@ -7120,7 +7624,7 @@ impl MictraceApp {
             return;
         };
         broadcast_delta_via_network(
-            session.network.as_ref(),
+            self.network.as_ref(),
             mictrace_proto::DeltaPayload::AlertUpdated(mictrace_core::wire::alert_event_to_proto(
                 &event,
             )),
@@ -7160,6 +7664,11 @@ impl MictraceApp {
             .filter_map(|c| c.mic_link.map(|mic| (c.id, mic)))
             .collect();
         let Some(session) = &mut self.audio else {
+            tracing::debug!(
+                ?origin,
+                channel,
+                "MarkFault: no running session; ignoring (spec/03 §3.3)"
+            );
             return;
         };
         let at = session.transport_view.snapshot().live_edge;
@@ -7188,7 +7697,7 @@ impl MictraceApp {
             Ok(event) => {
                 let total = session.marked_events.len();
                 broadcast_delta_via_network(
-                    session.network.as_ref(),
+                    self.network.as_ref(),
                     mictrace_proto::DeltaPayload::MarkedEventAdded(
                         mictrace_core::wire::marked_event_to_proto(&event),
                     ),
@@ -7243,7 +7752,7 @@ impl MictraceApp {
                 let delta = self
                     .wire_photos
                     .channel_updated(self.project_dir().as_deref(), snapshot);
-                let network = self.audio.as_ref().and_then(|s| s.network.as_ref());
+                let network = self.network();
                 broadcast_delta_via_network(network, delta);
             }
             None => tracing::debug!(
@@ -7322,7 +7831,7 @@ impl MictraceApp {
                 let delta = self
                     .wire_photos
                     .decorate_delta(self.project_dir().as_deref(), delta);
-                let network = self.audio.as_ref().and_then(|s| s.network.as_ref());
+                let network = self.network();
                 broadcast_delta_via_network(network, delta);
             }
             None => tracing::debug!(
@@ -7368,7 +7877,7 @@ impl MictraceApp {
         };
         self.mic_check_was_complete = false;
         tracing::info!(?origin, ?scope, changed, "Mic check started (reset)");
-        let network = self.audio.as_ref().and_then(|s| s.network.as_ref());
+        let network = self.network();
         broadcast_delta_via_network(network, delta);
     }
 
@@ -7407,7 +7916,7 @@ impl MictraceApp {
                 .cloned()
                 .expect("just-inserted entry is present")
         };
-        let network = self.audio.as_ref().and_then(|s| s.network.as_ref());
+        let network = self.network();
         broadcast_delta_via_network(
             network,
             mictrace_proto::DeltaPayload::NotebookEntryAdded(
@@ -7465,7 +7974,7 @@ impl MictraceApp {
                 asset.notes.push(entry.id);
             }
         }
-        let network = self.audio.as_ref().and_then(|s| s.network.as_ref());
+        let network = self.network();
         broadcast_delta_via_network(
             network,
             mictrace_proto::DeltaPayload::NotebookEntryAdded(
@@ -7526,7 +8035,7 @@ impl MictraceApp {
                 binding,
             )
         };
-        let network = self.audio.as_ref().and_then(|s| s.network.as_ref());
+        let network = self.network();
         broadcast_delta_via_network(network, delta);
     }
 
@@ -7579,7 +8088,7 @@ impl MictraceApp {
         {
             poller.set_sources(updated_sources);
         }
-        let network = self.audio.as_ref().and_then(|s| s.network.as_ref());
+        let network = self.network();
         broadcast_delta_via_network(network, delta);
     }
 
@@ -7613,7 +8122,7 @@ impl MictraceApp {
         {
             poller.set_sources(updated_sources);
         }
-        let network = self.audio.as_ref().and_then(|s| s.network.as_ref());
+        let network = self.network();
         broadcast_delta_via_network(network, delta);
     }
 
@@ -7635,7 +8144,7 @@ impl MictraceApp {
             mictrace_server::net::group_commands::apply_create_group(&mut groups, name, core_color)
         };
         tracing::debug!(?origin, "CreateGroup applied");
-        let network = self.audio.as_ref().and_then(|s| s.network.as_ref());
+        let network = self.network();
         broadcast_delta_via_network(network, delta);
     }
 
@@ -7662,7 +8171,7 @@ impl MictraceApp {
         };
         match delta {
             Some(delta) => {
-                let network = self.audio.as_ref().and_then(|s| s.network.as_ref());
+                let network = self.network();
                 broadcast_delta_via_network(network, delta);
             }
             None => tracing::debug!(?origin, group, "UpdateGroup: unknown group id; ignoring"),
@@ -7689,7 +8198,7 @@ impl MictraceApp {
             .unwrap_or_else(|p| p.into_inner())
             .remove(&group);
         tracing::debug!(?origin, group, "RemoveGroup applied");
-        let network = self.audio.as_ref().and_then(|s| s.network.as_ref());
+        let network = self.network();
         broadcast_delta_via_network(network, delta);
     }
 
@@ -7712,7 +8221,7 @@ impl MictraceApp {
             )
         };
         tracing::debug!(?origin, channel, ?group, "SetChannelGroup applied");
-        let network = self.audio.as_ref().and_then(|s| s.network.as_ref());
+        let network = self.network();
         broadcast_delta_via_network(network, delta);
     }
 
@@ -7737,7 +8246,7 @@ impl MictraceApp {
         };
         match delta {
             Some(delta) => {
-                let network = self.audio.as_ref().and_then(|s| s.network.as_ref());
+                let network = self.network();
                 broadcast_delta_via_network(network, delta);
             }
             None => tracing::debug!(
@@ -7858,7 +8367,7 @@ impl MictraceApp {
                         library_guard.profile_for(entry.actor_link),
                     );
                     broadcast_delta_via_network(
-                        session.network.as_ref(),
+                        self.network.as_ref(),
                         self.wire_photos
                             .channel_updated(project_dir.as_deref(), channel_snapshot),
                     );
@@ -7905,13 +8414,12 @@ impl MictraceApp {
         let CommandOrigin::Client(id) = origin else {
             return;
         };
-        if let Some(taps) = self
-            .audio
-            .as_ref()
-            .and_then(|s| s.network.as_ref())
-            .map(|n| n.audio_taps())
-        {
-            taps.set_listen(id, &selection);
+        // No taps without an attached session: dropped (spec/03 §3.3
+        // "Commands with no audio session"; the client re-sends its
+        // selection after every `Welcome`).
+        match self.network().and_then(|n| n.audio_taps()) {
+            Some(taps) => taps.set_listen(id, &selection),
+            None => tracing::debug!(?origin, "Listen: no audio session; ignoring"),
         }
     }
 
@@ -7932,13 +8440,9 @@ impl MictraceApp {
         let CommandOrigin::Client(id) = origin else {
             return;
         };
-        if let Some(taps) = self
-            .audio
-            .as_ref()
-            .and_then(|s| s.network.as_ref())
-            .map(|n| n.audio_taps())
-        {
-            taps.queue_transport(id, cmd);
+        match self.network().and_then(|n| n.audio_taps()) {
+            Some(taps) => taps.queue_transport(id, cmd),
+            None => tracing::debug!(?origin, "Transport: no audio session; ignoring"),
         }
     }
 
@@ -7980,7 +8484,7 @@ impl MictraceApp {
         if ready.is_empty() {
             return;
         }
-        let Some(network) = self.audio.as_ref().and_then(|s| s.network.as_ref()) else {
+        let Some(network) = self.network() else {
             return;
         };
         for (client, photo_id, bytes) in ready {
@@ -7997,22 +8501,24 @@ impl MictraceApp {
         let CommandOrigin::Client(id) = origin else {
             return;
         };
-        if let Some(network) = self.audio.as_ref().and_then(|s| s.network.as_ref()) {
-            network.request_replay(id, channel, range.into());
+        match self.network() {
+            Some(network) if network.is_audio_attached() => {
+                network.request_replay(id, channel, range.into());
+            }
+            _ => tracing::debug!(
+                ?origin,
+                channel,
+                "RequestReplay: no audio session; ignoring"
+            ),
         }
     }
 
     /// Drains every `Command` a connected client sent this frame (spec/04
     /// §4.6, TODO M4.5) and dispatches each through the identical command
-    /// path the desktop app's own local UI uses. A no-op when no session
-    /// (and therefore no `NetworkServer`) is running.
+    /// path the desktop app's own local UI uses. Runs with or without an
+    /// audio session (TODO M4.20); a no-op only when there is no server.
     fn drain_inbound_commands(&mut self) {
-        let Some(inbox) = self
-            .audio
-            .as_ref()
-            .and_then(|s| s.network.as_ref())
-            .map(|n| n.command_inbox())
-        else {
+        let Some(inbox) = self.network().map(|n| n.command_inbox()) else {
             return;
         };
         for (client_id, command) in inbox.drain() {
@@ -8023,14 +8529,10 @@ impl MictraceApp {
     /// Drains every OSC event received this frame (spec/03 §3.8, TODO
     /// M5.15) — the OSC bridge's own analogue of
     /// [`drain_inbound_commands`](Self::drain_inbound_commands). A no-op
-    /// when no session is running or the bridge isn't configured/bound.
+    /// when there is no server or the bridge isn't configured/bound; runs
+    /// with or without an audio session.
     fn drain_inbound_osc_events(&mut self) {
-        let Some(bridge) = self
-            .audio
-            .as_ref()
-            .and_then(|s| s.network.as_ref())
-            .and_then(|n| n.osc_bridge())
-        else {
+        let Some(bridge) = self.network().and_then(|n| n.osc_bridge()) else {
             return;
         };
         for event in bridge.inbox().drain() {
@@ -8067,9 +8569,13 @@ impl MictraceApp {
             tracing::warn!(%peer, channel_raw, "OSC focus: invalid channel; dropping");
             return;
         }
-        let Some(count) = self.audio.as_ref().map(|s| s.channel_count) else {
-            return;
-        };
+        // The pin targets a channel card, so with no session the range is
+        // the configured card count rather than dropping the event.
+        let count = self
+            .audio
+            .as_ref()
+            .map(|s| s.channel_count)
+            .unwrap_or(self.configured_card_count() as usize);
         let channel = (channel_raw - 1) as mictrace_proto::ChannelId;
         if channel as usize >= count {
             tracing::warn!(%peer, channel_raw, "OSC focus: channel out of range; dropping");
@@ -8077,7 +8583,7 @@ impl MictraceApp {
         }
         let source = source.unwrap_or_default();
         self.apply_focus_pin(channel, source.clone());
-        let network = self.audio.as_ref().and_then(|s| s.network.as_ref());
+        let network = self.network();
         broadcast_delta_via_network(
             network,
             mictrace_proto::DeltaPayload::FocusChannel { channel, source },
@@ -8194,7 +8700,15 @@ impl MictraceApp {
         let Some(session) = &self.client_session else {
             return;
         };
+        // Last line of defence for TODO M4.21: whatever queued a
+        // session-bound command (a window closure racing the stop) it is
+        // dropped here while the server's audio is stopped. Everything else
+        // (state edits, photo requests) goes through.
+        let stopped = crate::viewmodel::client_audio_stopped(Some(&session.state()));
         for command in commands {
+            if stopped && crate::viewmodel::is_session_bound_command(&command) {
+                continue;
+            }
             session.send_command(command);
         }
     }
@@ -8226,10 +8740,17 @@ impl MictraceApp {
     /// frame regardless" shape as the rest of this method, just checking a
     /// different condition first.
     fn apply_pending_client_replay_exports(&mut self) {
+        // "Connected" here also means the server's audio is running: a stopped
+        // server (TODO M4.21) starts a new epoch that clears the session's
+        // `replay_exports` table, so a request in flight when audio stopped
+        // can never be answered either.
         let connected = self.client_session.as_ref().is_some_and(|session| {
             matches!(
                 session.state(),
-                mictrace_server::net::client_session::ClientSessionState::Connected { .. }
+                mictrace_server::net::client_session::ClientSessionState::Connected {
+                    audio_running: true,
+                    ..
+                }
             )
         });
         if !connected {
@@ -8240,7 +8761,11 @@ impl MictraceApp {
                     .unwrap_or_else(|p| p.into_inner()),
             );
             if !stale.is_empty() {
-                self.set_export_status("Export failed: disconnected before the server replied");
+                self.set_export_status(if self.client_audio_stopped() {
+                    "Export failed: audio stopped on the server before it replied"
+                } else {
+                    "Export failed: disconnected before the server replied"
+                });
             }
             return;
         }
@@ -8299,30 +8824,24 @@ impl MictraceApp {
             .copied()
             .map(mictrace_core::wire::patch_entry_to_proto)
             .collect();
-        let network = self.audio.as_ref().and_then(|s| s.network.as_ref());
+        let network = self.network();
         broadcast_delta_via_network(network, mictrace_proto::DeltaPayload::PatchChanged(entries));
     }
 
-    /// Publishes this frame's canonical `StateSnapshot` to the network layer
-    /// (feeds a freshly-`Welcome`d client's `Welcome.snapshot`) and, every
-    /// `HASH_BROADCAST_INTERVAL`, broadcasts a `DeltaPayload::StateHash`
-    /// clients use to detect desync (spec/03's state-hash desync check,
-    /// TODO M4.5). A no-op when no session (and therefore no
-    /// `NetworkServer`) is running.
-    ///
-    /// The snapshot rebuild itself runs every frame regardless of the hash
-    /// cadence — cheap at <=128 channels plus a realistic number of open
-    /// alerts/marks (`mictrace_core::wire::build_state_snapshot`/
-    /// `state_hash`'s own doc comment covers the cost reasoning in detail);
-    /// there's no reason to gate republishing the snapshot itself on a
-    /// timer the way the (heavier, SHA-256-hashing) hash broadcast is.
-    fn publish_network_state(&mut self) {
+    /// Builds the canonical `StateSnapshot` the network layer publishes: what
+    /// a connecting client's `Welcome` carries and what the periodic
+    /// `StateHash` hashes. Also used for the snapshot handed to
+    /// `NetworkServer::attach_session`/`detach_session`, so it works with no
+    /// audio session: alerts and marked events are session-scoped, hence empty
+    /// then (spec/03 §3.3 "Audio state rides `Welcome`").
+    fn build_network_snapshot(&self) -> mictrace_proto::StateSnapshot {
         let project_dir = self.project_dir();
-        let Some(session) = &mut self.audio else {
-            return;
-        };
-        let Some(network) = session.network.as_ref() else {
-            return;
+        let (alert_engine, marked_events) = match &self.audio {
+            Some(session) => (
+                Some(&session.alert_engine),
+                session.marked_events.as_slice(),
+            ),
+            None => (None, &[][..]),
         };
         let channels_guard = self.channels.lock().unwrap_or_else(|p| p.into_inner());
         let patch_guard = self.patch.lock().unwrap_or_else(|p| p.into_inner());
@@ -8353,8 +8872,8 @@ impl MictraceApp {
         let mut snapshot = mictrace_core::wire::build_state_snapshot(
             &channels_guard,
             &patch_guard,
-            session.alert_engine.open_events(),
-            &session.marked_events,
+            alert_engine.into_iter().flat_map(AlertEngine::open_events),
+            marked_events,
             &telemetry_sources_guard,
             &bindings_guard,
             &groups_guard,
@@ -8370,16 +8889,56 @@ impl MictraceApp {
         drop(actor_library_guard);
         self.wire_photos
             .decorate_state(project_dir.as_deref(), &mut snapshot);
+        snapshot
+    }
+
+    /// Publishes this frame's canonical `StateSnapshot` to the network layer
+    /// (feeds a freshly-`Welcome`d client's `Welcome.snapshot`) and, every
+    /// `HASH_BROADCAST_INTERVAL`, broadcasts a `DeltaPayload::StateHash`
+    /// clients use to detect desync (spec/03's state-hash desync check,
+    /// TODO M4.5). Runs whether or not audio is running (TODO M4.20: the
+    /// server outlives sessions, so a stopped app still serves connected
+    /// clients); a no-op when there is no server.
+    ///
+    /// The snapshot rebuild itself runs every frame regardless of the hash
+    /// cadence — cheap at <=128 channels plus a realistic number of open
+    /// alerts/marks (`mictrace_core::wire::build_state_snapshot`/
+    /// `state_hash`'s own doc comment covers the cost reasoning in detail);
+    /// there's no reason to gate republishing the snapshot itself on a
+    /// timer the way the (heavier, SHA-256-hashing) hash broadcast is.
+    ///
+    /// Also keeps the mDNS `chn` TXT value equal to the configured card
+    /// count (spec/03 §3.1) and, while clients are connected, asks egui for
+    /// a repaint when the next hash is due: with audio stopped the UI
+    /// otherwise sleeps and the hash would never go out. With no clients
+    /// connected nothing is requested, so an idle stopped app does not wake.
+    fn publish_network_state(&mut self) {
+        if self.network.is_none() {
+            return;
+        }
+        let snapshot = self.build_network_snapshot();
+        let Some(network) = self.network.as_ref() else {
+            return;
+        };
         network.latest_snapshot().publish(snapshot.clone());
+        let cards = snapshot.channels.len().min(u16::MAX as usize) as u16;
+        if cards != network.announced_channel_count() {
+            network.set_announced_channel_count(cards);
+        }
 
         let now = Instant::now();
-        if now.duration_since(session.last_hash_broadcast) >= HASH_BROADCAST_INTERVAL {
-            session.last_hash_broadcast = now;
+        if now.duration_since(self.last_hash_broadcast) >= HASH_BROADCAST_INTERVAL {
+            self.last_hash_broadcast = now;
             let hash = mictrace_core::wire::state_hash(&snapshot);
             broadcast_delta_via_network(
                 Some(network),
                 mictrace_proto::DeltaPayload::StateHash(hash),
             );
+        }
+        if !network.registry().is_empty() {
+            let due_in = HASH_BROADCAST_INTERVAL
+                .saturating_sub(Instant::now().duration_since(self.last_hash_broadcast));
+            self.repaint_ctx.request_repaint_after(due_in);
         }
     }
 
@@ -8532,7 +9091,7 @@ impl MictraceApp {
         let open_after: HashSet<u64> = session.alert_engine.open_events().map(|e| e.id).collect();
         for event in &fired {
             broadcast_delta_via_network(
-                session.network.as_ref(),
+                self.network.as_ref(),
                 mictrace_proto::DeltaPayload::AlertUpdated(
                     mictrace_core::wire::alert_event_to_proto(event),
                 ),
@@ -8544,7 +9103,7 @@ impl MictraceApp {
             // separate Active-status check is needed here. Never touches
             // the RT tick thread -- this whole function already runs on the
             // UI thread, once per frame.
-            if let Some(bridge) = session.network.as_ref().and_then(|n| n.osc_bridge()) {
+            if let Some(bridge) = self.network.as_ref().and_then(|n| n.osc_bridge()) {
                 bridge.send_alert(mictrace_server::net::osc::OutboundAlert {
                     kind: event.kind,
                     channel: event.channel,
@@ -8556,7 +9115,7 @@ impl MictraceApp {
         for cleared_id in open_before.difference(&open_after) {
             if let Some(event) = session.alert_engine.event(*cleared_id) {
                 broadcast_delta_via_network(
-                    session.network.as_ref(),
+                    self.network.as_ref(),
                     mictrace_proto::DeltaPayload::AlertUpdated(
                         mictrace_core::wire::alert_event_to_proto(event),
                     ),
@@ -8571,7 +9130,7 @@ impl MictraceApp {
         // clients the same way a fresh fire or a clear does.
         for event in session.alert_engine.drain_cause_revisions() {
             broadcast_delta_via_network(
-                session.network.as_ref(),
+                self.network.as_ref(),
                 mictrace_proto::DeltaPayload::AlertUpdated(
                     mictrace_core::wire::alert_event_to_proto(&event),
                 ),
@@ -9033,7 +9592,7 @@ impl MictraceApp {
             )
         };
         for snapshot in changed {
-            let network = self.audio.as_ref().and_then(|s| s.network.as_ref());
+            let network = self.network();
             broadcast_delta_via_network(
                 network,
                 self.wire_photos
@@ -9613,27 +10172,20 @@ impl MictraceApp {
         // — the outside-the-crate-friendly form, since this UI thread has
         // no access to the connection's own private reference instant;
         // see that method's doc comment) rather than a live tick-thread
-        // edge; `0`/a 48 kHz fallback before the first `Pong` ever lands
-        // (age then just reads as "just now" until a real estimate
-        // exists, never a panic or a nonsensical negative).
-        let (now, sample_rate) = self
-            .client_session
-            .as_ref()
-            .map(|session| {
-                let sample_rate = match session.state() {
-                    mictrace_server::net::client_session::ClientSessionState::Connected {
-                        sample_rate,
-                        ..
-                    } => sample_rate,
-                    _ => 48_000,
-                };
-                let now = session
-                    .clock_sync()
-                    .server_clock_now_live(sample_rate)
-                    .unwrap_or(0);
-                (now, sample_rate)
-            })
-            .unwrap_or((0, 48_000));
+        // edge; `0` before the first `Pong` ever lands (age then just
+        // reads as "just now" until a real estimate exists, never a panic
+        // or a nonsensical negative).
+        // While the server's audio is stopped there is no rate and no clock
+        // (`client_display_rate` is `None`): `build_network_alert_rows` then
+        // reports zero ages instead of computing them from an invented rate.
+        let clock = self.client_session.as_ref().and_then(|session| {
+            let sample_rate = crate::viewmodel::client_display_rate(Some(&session.state()))?;
+            let now = session
+                .clock_sync()
+                .server_clock_now_live(sample_rate)
+                .unwrap_or(0);
+            Some((now, sample_rate))
+        });
         // TODO M4.9's affordance-gating heuristic (`DenialState::
         // mark_allowed`'s own doc comment): optimistic (`true`) until this
         // connection's first mark denial, or if there's no session at all
@@ -9646,9 +10198,9 @@ impl MictraceApp {
         let rows = alerts_panel::build_network_alert_rows(
             &alerts,
             &channels,
-            now,
-            sample_rate,
+            clock,
             mark_allowed,
+            self.client_controls().ack,
         );
 
         let mut actions = Vec::new();
@@ -9687,6 +10239,13 @@ impl MictraceApp {
         let Some(session) = &self.client_session else {
             return;
         };
+        // Ack/Dismiss/Ack all and "▶ replay" are drawn disabled while the
+        // server has no audio session (TODO M4.21); a click that raced the
+        // stop is dropped here too. Close is the only action that still
+        // applies.
+        if self.client_audio_stopped() && !matches!(action, alerts_panel::AlertAction::Close) {
+            return;
+        }
         match action {
             alerts_panel::AlertAction::Ack(id) => {
                 session.send_command(mictrace_proto::Command::AckAlert {
@@ -10585,7 +11144,12 @@ impl MictraceApp {
             // alongside the other channel-count-independent commands rather
             // than falling through to the `channels.is_empty()` guard below.
             UiCommand::ToggleSoloMode => {
-                self.set_solo_mode_armed(!self.solo_mode_armed);
+                // Inert while a connected client's server has no audio
+                // (TODO M4.21): Solo mode only exists to change what card
+                // clicks do to the listen selection.
+                if !self.client_audio_stopped() {
+                    self.set_solo_mode_armed(!self.solo_mode_armed);
+                }
                 return;
             }
             // "⌥-click the toggle (or ⇧S) clears all solos" (spec/05 §5.2) —
@@ -10794,7 +11358,7 @@ impl MictraceApp {
             match action {
                 crate::network_settings::NetworkAction::Revoke(fingerprint_hex) => {
                     self.paired_clients.revoke(&fingerprint_hex);
-                    if let Some(server) = self.audio.as_ref().and_then(|s| s.network.as_ref()) {
+                    if let Some(server) = self.network() {
                         server.registry().close_by_fingerprint(
                             &fingerprint_hex,
                             mictrace_server::net::connection::close_code::REVOKED,
@@ -10811,9 +11375,12 @@ impl MictraceApp {
                         .set_permissions(&fingerprint_hex, mark, edit);
                 }
                 crate::network_settings::NetworkAction::CancelPending(id) => {
-                    if let Some(server) = self.audio.as_ref().and_then(|s| s.network.as_ref()) {
+                    if let Some(server) = self.network() {
                         server.pending_pairings().cancel(id);
                     }
+                }
+                crate::network_settings::NetworkAction::Apply => {
+                    self.apply_network_settings();
                 }
             }
         }
@@ -10961,18 +11528,15 @@ impl MictraceApp {
                 crate::connect_window::ConnectAction::Disconnect => {
                     // Dropping the session is disconnecting (`ClientSession`'s
                     // own doc comment) — its `Drop` impl gracefully closes
-                    // the connection and tears down its runtime.
-                    self.client_session = None;
-                    // Same stale-RF-history guard as `stop_audio`'s own doc
-                    // comment — an operator-initiated disconnect is just as
-                    // much an epoch boundary as a fresh reconnect (below in
-                    // `start_client_connect`), so the old rig's RF readings
-                    // must not linger into whatever connects next.
-                    self.telemetry_history.clear();
-                    // A Timeline window from the old session must not
-                    // restore its parked selection into the new one
-                    // (spec/05 §5.3).
-                    self.timeline_prior_selection = None;
+                    // the connection and tears down its runtime. A manual
+                    // Disconnect forgets the server for launch reconnect
+                    // (spec/03 §3.7), except Dismiss on a launch reconnect's
+                    // terminal failure, which keeps it so the next launch
+                    // tries again.
+                    let keep = self.launch_reconnect_failed();
+                    // Client mode ended: the local server comes back if it
+                    // should be running (spec/03 §3.1).
+                    self.end_client_session(!keep);
                 }
             }
         }
@@ -11025,6 +11589,13 @@ impl MictraceApp {
         // window is already open by the time anything happens.
         self.show_connect_window = true;
         self.start_client_connect_from_manual_text(&format!("{host}:{port}"));
+        // A resolution (or identity) failure leaves no session, and nothing
+        // else re-evaluates once `pending_cli_connect` is taken: the error
+        // stays in the Connect window and the local server starts per the
+        // normal rules (TODO M4.22, closing M4.20's gap).
+        if self.client_session.is_none() {
+            self.start_network_server();
+        }
     }
 
     /// Builds a fresh `ClientSession` for `addr`, replacing (and thereby
@@ -11058,7 +11629,7 @@ impl MictraceApp {
         // doc comment), and each new `ClientSession` needs to own its own
         // identity. Re-reading the persisted keypair is a cheap file read +
         // self-sign, not a meaningful cost per connect click.
-        let identity = match mictrace_server::net::client::ClientIdentity::load_or_generate() {
+        let identity = match Self::load_client_identity() {
             Ok(identity) => identity,
             Err(err) => {
                 tracing::warn!(error = %err, "client TLS identity unavailable; cannot connect");
@@ -11092,6 +11663,12 @@ impl MictraceApp {
             // guards against for an entirely new connection instead).
             Ok(session) => {
                 self.client_session = Some(session);
+                self.launch_reconnect = None;
+                // Client mode never runs a local server (spec/03 §3.1
+                // "Server lifetime"): shut it down now — bounded blocking,
+                // the same tradeoff as the Disconnect arm's session drop.
+                // No audio session is running here (guarded above).
+                self.stop_network_for_client_mode();
                 self.client_deny_toast = DenyToast::default();
                 // A stale replay-transport mirror from a previous connection
                 // attempt (a different server, or the same one after a
@@ -11154,6 +11731,12 @@ impl MictraceApp {
         now: f64,
         max_double_click_delay: f64,
     ) {
+        // A connected client whose server has no audio session (TODO M4.21)
+        // has nothing to listen to or inspect: card clicks are inert (the
+        // Timeline window would have no data, and selection is disabled).
+        if self.client_audio_stopped() {
+            return;
+        }
         if is_double_click {
             // Double-click always opens the Timeline Window, even while
             // Solo mode is armed (spec/05 §5.2: "an escape hatch so the
@@ -12878,10 +13461,13 @@ impl MictraceApp {
         let Some(session) = &self.client_session else {
             return;
         };
-        let mictrace_server::net::client_session::ClientSessionState::Connected {
-            sample_rate, ..
-        } = session.state()
-        else {
+        // The M4.21 audio gate: `Connected` *and* audio running. While the
+        // server's audio is stopped the window is not shown at all (the
+        // viewport simply isn't requested this frame, so egui closes it) and
+        // `reconcile_client_audio_stopped` has already cleared
+        // `open_waveform_window` — the same outcome as server mode's
+        // `stop_audio`, rather than a frozen last frame that looks live.
+        let Some(sample_rate) = crate::viewmodel::client_audio_rate(Some(&session.state())) else {
             return;
         };
         let live_edge = session
@@ -13120,8 +13706,10 @@ impl MictraceApp {
                             ui,
                             |ui| {
                                 ui.horizontal(|ui| {
+                                    // `sample_rate` is nonzero here: this window
+                                    // only exists while the server's audio runs.
                                     let secs = (selection.end - selection.start) as f64
-                                        / f64::from(sample_rate.max(1));
+                                        / f64::from(sample_rate);
                                     ui.small(format!("Selection: {secs:.1}s"));
                                     // spec/05 §5.3, TODO M4.15: pulls the
                                     // drag-selected range over the wire
@@ -13551,7 +14139,11 @@ impl MictraceApp {
 /// `stop_audio` call runs on).
 impl Drop for MictraceApp {
     fn drop(&mut self) {
+        // Detach the audio session (if any), then shut the server down
+        // (TODO M4.20: the server outlives sessions, so `stop_audio` no
+        // longer does it).
         self.stop_audio();
+        self.stop_network_server();
         // Client-mode output stream (TODO M4.8) — `self.client_session`'s
         // own `Drop` impl tears the connection down on the very next line
         // (a field drop, automatic), but the `cpal` stream itself lives in
@@ -14003,6 +14595,8 @@ impl MictraceApp {
         // `--connect=<host[:port]>` (TODO M4.8) -- a no-op after the first
         // frame it ever runs on (`pending_cli_connect` is `take()`n).
         self.apply_cli_connect();
+        // Launch reconnect upkeep (TODO M4.22).
+        self.poll_launch_reconnect();
         // Opens/closes the client-mode cpal output stream to track
         // `self.client_session`'s live state (TODO M4.8).
         self.poll_client_output();
@@ -14010,6 +14604,9 @@ impl MictraceApp {
         // between wire commands (spec/03 §3.2, TODO M4.14) — see
         // `advance_client_transport`'s doc comment.
         self.advance_client_transport();
+        // Before anything below can reopen a window or read a selection:
+        // a stopped server's per-channel window is closed (TODO M4.21).
+        self.reconcile_client_audio_stopped();
         self.poll_latency_test();
         if self.latency_test_requested.swap(false, Ordering::Relaxed) {
             self.run_latency_test();
@@ -14109,23 +14706,17 @@ impl MictraceApp {
                 .client_session
                 .as_ref()
                 .and_then(|s| s.network_meters().snapshot());
-            let (estimated_now, sample_rate) = self
+            // `None` while the server's audio is stopped: cards then render
+            // with empty meters and no stale treatment (TODO M4.21).
+            let audio_rate = self
                 .client_session
                 .as_ref()
-                .map(|session| {
-                    let sample_rate = match session.state() {
-                        mictrace_server::net::client_session::ClientSessionState::Connected {
-                            sample_rate,
-                            ..
-                        } => sample_rate,
-                        _ => 48_000,
-                    };
-                    (
-                        session.clock_sync().server_clock_now_live(sample_rate),
-                        sample_rate,
-                    )
-                })
-                .unwrap_or((None, 48_000));
+                .and_then(|s| crate::viewmodel::client_display_rate(Some(&s.state())));
+            let estimated_now = self
+                .client_session
+                .as_ref()
+                .zip(audio_rate)
+                .and_then(|(session, rate)| session.clock_sync().server_clock_now_live(rate));
             // Server mode's card telemetry rows come off `LatestTelemetry`
             // (`AudioSession`'s own field); client mode joins the same wire
             // `TelemetryUpdate` shape from `ClientSession::network_telemetry`
@@ -14153,7 +14744,7 @@ impl MictraceApp {
                 &channels,
                 meters.as_ref(),
                 estimated_now,
-                sample_rate,
+                audio_rate,
                 &self.selection,
                 &alert_tints,
                 &self.telemetry_now,
@@ -14306,11 +14897,20 @@ impl MictraceApp {
                         ListenSelection::Multi(trims) => trims.len(),
                         ListenSelection::None => 0,
                     };
-                    let solo_response = solo_button(ui, self.solo_mode_armed, solo_count)
-                        .on_hover_text(
-                            "Arm grid Solo mode (S) — card clicks toggle listen instead of \
-                             opening Timeline. ⌥-click or ⇧S clears all solos.",
-                        );
+                    // Disabled (not hidden, not swapped for another widget)
+                    // while a connected client's server has no audio session
+                    // (TODO M4.21).
+                    let solo_enabled = self.client_controls().listen;
+                    let solo_response = ui
+                        .add_enabled_ui(solo_enabled, |ui| {
+                            solo_button(ui, self.solo_mode_armed, solo_count)
+                                .on_hover_text(
+                                    "Arm grid Solo mode (S) — card clicks toggle listen instead \
+                                 of opening Timeline. ⌥-click or ⇧S clears all solos.",
+                                )
+                                .on_disabled_hover_text("Audio is not running on the server")
+                        })
+                        .inner;
                     if solo_response.clicked() {
                         // ⌥-click clears the listen selection without
                         // touching whether Solo mode is armed (spec/05 §5.2:
@@ -14490,7 +15090,9 @@ impl MictraceApp {
             // Connect window has the full picture (pairing code entry,
             // Disconnect/Cancel), this is just enough to explain why the
             // grid below is empty/stale without opening it.
-            if client_mode {
+            // The launch reconnect screen owns the status line while it is up.
+            let launch_screen = self.launch_screen();
+            if client_mode && launch_screen.is_none() {
                 let state = self.client_session.as_ref().map(|s| s.state());
                 ui.colored_label(
                     match &state {
@@ -14508,6 +15110,27 @@ impl MictraceApp {
                     },
                     crate::connect_window::status_line(state.as_ref()),
                 );
+                // Spec/05 §5.2 "Client-mode 'audio not running' state" (TODO
+                // M4.21): a calm, informational notice — not a fault, so no
+                // error/warning colour, no stale-dimming of the cards below.
+                // Drawn as a `md3::card` with dim body text, the same
+                // surface the Settings and setup-wizard notices use; it is
+                // simply not drawn once a running `Welcome` arrives.
+                if crate::viewmodel::client_audio_stopped(state.as_ref()) {
+                    md3::card(ui).show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new("Audio not running on server").color(theme::TEXT),
+                        );
+                        ui.label(
+                            egui::RichText::new(
+                                "Channels can still be edited. Listening, replay and \
+                                 alert actions return when the server starts audio.",
+                            )
+                            .small()
+                            .color(theme::TEXT_DIM),
+                        );
+                    });
+                }
                 if let Some(err) = &self.client_output_error {
                     ui.colored_label(theme::AMBER_ADVISORY, format!("⚠ no audio output: {err}"));
                 }
@@ -14548,7 +15171,13 @@ impl MictraceApp {
             // from `mic_check_channels()`/`mic_check_groups()`'s per-mode
             // resolution, and every action routes through the mode-aware
             // mic-check chokepoint.
-            if self.mic_check_mode {
+            if let Some(vm) = &launch_screen {
+                // "Connecting to <name>…" with Cancel (spec/05 §5.9, TODO
+                // M4.22), in place of the grid.
+                if let Some(action) = crate::connect_window::show_launch_screen(ui, vm) {
+                    self.apply_launch_action(action);
+                }
+            } else if self.mic_check_mode {
                 let vm = {
                     let channels = self.mic_check_channels();
                     let groups = self.mic_check_groups();
@@ -14866,17 +15495,17 @@ impl MictraceApp {
             let pending = self.pending_ui_commands.clone();
             // Settings→Network's three data sources (spec/05 §5.9,
             // TODO M4.3): the durable paired list is always available;
-            // pending pairing requests only exist while a session's
+            // pending pairing requests only exist while the app's
             // `NetworkServer` is actually running (an empty list otherwise,
             // not an error — there's nothing to be pending without a
             // listening server).
             let network_paired = self.paired_clients.snapshot();
             let network_pending = self
-                .audio
-                .as_ref()
-                .and_then(|session| session.network.as_ref())
+                .network()
                 .map(|server| server.pending_pairings().snapshot())
                 .unwrap_or_default();
+            let network_port = self.network_port.clone();
+            let network_apply = self.network_apply_view();
             let network_server_fingerprint = self
                 .network_identity
                 .as_ref()
@@ -15079,6 +15708,8 @@ impl MictraceApp {
                                             .duration_since(std::time::UNIX_EPOCH)
                                             .map(|d| d.as_secs())
                                             .unwrap_or(0);
+                                        let mut port_guard =
+                                            network_port.lock().unwrap_or_else(|p| p.into_inner());
                                         let mut listen_guard = network_listen
                                             .lock()
                                             .unwrap_or_else(|p| p.into_inner());
@@ -15095,13 +15726,15 @@ impl MictraceApp {
                                             &network_paired,
                                             network_server_fingerprint.as_deref(),
                                             now_unix_s,
+                                            &mut port_guard,
                                             &mut listen_guard,
                                             &interfaces,
-                                            audio_running,
                                             &mut osc_guard,
                                             osc_allowlist_input,
                                             osc_alert_target_input,
+                                            &network_apply,
                                         );
+                                        drop(port_guard);
                                         drop(listen_guard);
                                         drop(osc_guard);
                                         drop(osc_input_guard);
@@ -15507,11 +16140,7 @@ impl MictraceApp {
             // plain `Vec` snapshot off `ClientRegistry`, same
             // read-outside-the-runtime convention as every other
             // Diagnostics readout here (never holds a lock across a paint).
-            let network_clients = self
-                .audio
-                .as_ref()
-                .and_then(|session| session.network.as_ref())
-                .map(|server| server.registry().snapshot());
+            let network_clients = self.network().map(|server| server.registry().snapshot());
             let network_status = if !self.network_enabled {
                 Some("networking disabled (--no-network)".to_string())
             } else if let Some(err) = &self.network_identity_error {
@@ -15522,13 +16151,11 @@ impl MictraceApp {
                     .map(|err| format!("QUIC server failed to start: {err}"))
             };
             // mDNS announce status (spec/03 §3.1, TODO M4.4) — same
-            // "session-scoped, no session running is an honest status, not
-            // an error" convention as `network_clients` above.
-            let mdns_status = self
-                .audio
-                .as_ref()
-                .and_then(|session| session.network.as_ref())
-                .map(|server| server.mdns_status());
+            // "no server running is an honest status, not an error"
+            // convention as `network_clients` above. The server outlives
+            // audio sessions (TODO M4.20), so both read whenever networking
+            // is up.
+            let mdns_status = self.network().map(|server| server.mdns_status());
             // Snapshot rather than hand over the live `OccupancyHistory`
             // handle: this closure may repaint on its own timer independent
             // of `update()`'s next `refresh_diagnostics_stats()` call, and a
@@ -15836,7 +16463,7 @@ impl MictraceApp {
                                 }
                             }
                             None => {
-                                ui.label("Network clients: — (no session running)");
+                                ui.label("Network clients: — (server not running)");
                             }
                         }
                         if let Some(status) = &network_status {
@@ -15859,7 +16486,7 @@ impl MictraceApp {
                                 );
                             }
                             None => {
-                                ui.small("mDNS: — (no session running)");
+                                ui.small("mDNS: — (server not running)");
                             }
                         }
                         ui.separator();
@@ -18773,7 +19400,7 @@ mod tests {
         assert!(app.audio.is_none());
     }
 
-    /// M4.9's permission-gate resolution helper: without a running session
+    /// M4.9's permission-gate resolution helper: without a running server
     /// (no `NetworkServer`, therefore no registry to resolve a `ClientId`'s
     /// fingerprint against) this must read `None` — the fail-closed input
     /// `mictrace_server::net::permissions::check` denies everything above
@@ -19446,14 +20073,24 @@ mod tests {
             &server_identity,
             "M4.13 Test Server",
             16,
-            48_000,
-            clock,
             paired.clone(),
-            audio_taps,
-            Vec::new(),
-            300,
         )
         .expect("server must bind on an OS-chosen ephemeral port");
+        server.attach_session(
+            mictrace_server::net::SessionInputs {
+                channel_count: 16,
+                sample_rate: 48_000,
+                clock,
+                audio_taps,
+                replay_readers: Vec::new(),
+                replay_window_secs: 300,
+                meters: mictrace_server::engine_thread::LatestMeters::default(),
+                timeline: mictrace_server::engine_thread::LatestTimeline::new(1, 1),
+                waveforms: mictrace_server::engine_thread::LatestWaveforms::new(1, 1),
+                ltc: mictrace_server::engine_thread::LatestLtc::default(),
+            },
+            mictrace_proto::StateSnapshot::default(),
+        );
 
         let client_identity = mictrace_server::net::client::ClientIdentity::load_or_generate_at(
             &unique_test_identity_path("client-identity"),
@@ -19510,7 +20147,9 @@ mod tests {
     fn drain_listen_commands_into_audio_taps(server: &mictrace_server::net::NetworkServer) {
         for (client_id, command) in server.command_inbox().drain() {
             if let mictrace_proto::Command::Listen(selection) = command {
-                server.audio_taps().set_listen(client_id, &selection);
+                if let Some(taps) = server.audio_taps() {
+                    taps.set_listen(client_id, &selection);
+                }
             }
         }
     }
@@ -19566,7 +20205,9 @@ mod tests {
         );
         let client_id = wait_until_client_registered(&server);
         assert_eq!(
-            server.audio_taps().listen_selection(client_id),
+            server
+                .audio_taps()
+                .and_then(|taps| taps.listen_selection(client_id)),
             Some(mictrace_proto::ListenSelection::None),
             "sanity: freshly connected client starts unselected"
         );
@@ -19576,7 +20217,9 @@ mod tests {
         assert!(
             wait_until(TEST_TIMEOUT, || {
                 drain_listen_commands_into_audio_taps(&server);
-                server.audio_taps().listen_selection(client_id)
+                server
+                    .audio_taps()
+                    .and_then(|taps| taps.listen_selection(client_id))
                     == Some(mictrace_proto::ListenSelection::solo(5))
             }),
             "Command::Listen(Solo(5)) must reach the server's audio tap"
@@ -19619,7 +20262,9 @@ mod tests {
         app.handle_command(UiCommand::SoloChannel(2));
         assert!(wait_until(TEST_TIMEOUT, || {
             drain_listen_commands_into_audio_taps(&server);
-            server.audio_taps().listen_selection(client_id)
+            server
+                .audio_taps()
+                .and_then(|taps| taps.listen_selection(client_id))
                 == Some(mictrace_proto::ListenSelection::solo(2))
         }));
 
@@ -19628,7 +20273,9 @@ mod tests {
         assert!(
             wait_until(TEST_TIMEOUT, || {
                 drain_listen_commands_into_audio_taps(&server);
-                server.audio_taps().listen_selection(client_id)
+                server
+                    .audio_taps()
+                    .and_then(|taps| taps.listen_selection(client_id))
                     == Some(mictrace_proto::ListenSelection::None)
             }),
             "ClearAllSolos must reach the server as Command::Listen(None)"
@@ -19673,7 +20320,9 @@ mod tests {
         app.handle_moded_card_click(7, false, true, 0.0, 0.3);
         assert!(wait_until(TEST_TIMEOUT, || {
             drain_listen_commands_into_audio_taps(&server);
-            server.audio_taps().listen_selection(client_id)
+            server
+                .audio_taps()
+                .and_then(|taps| taps.listen_selection(client_id))
                 == Some(mictrace_proto::ListenSelection::solo(7))
         }));
 
@@ -19683,7 +20332,9 @@ mod tests {
             wait_until(TEST_TIMEOUT, || {
                 drain_listen_commands_into_audio_taps(&server);
                 matches!(
-                    server.audio_taps().listen_selection(client_id),
+                    server
+                .audio_taps()
+                .and_then(|taps| taps.listen_selection(client_id)),
                     Some(mictrace_proto::ListenSelection::Multi(ref trims))
                         if trims.len() == 2
                             && trims.iter().any(|(ch, _)| *ch == 7)
@@ -19910,5 +20561,994 @@ mod tests {
             assert!(Instant::now() < deadline, "client never registered");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    // --- app-owned server (TODO M4.20) ---------------------------------------
+    //
+    // These build a real `MictraceApp` with its own loopback `NetworkServer`
+    // (ephemeral port, in-memory paired store) and drive the per-frame network
+    // work (`drain_inbound_commands`, `publish_network_state`) by hand, exactly
+    // as `render_root` does each frame. No `AudioSession` is constructed: it
+    // needs a live `CaptureHost`, so attach-on-start / detach-on-stop through
+    // `poll_audio_start`/`stop_audio` are covered at the server level
+    // (`mictrace-server/tests/network.rs`'s attach/detach section) and by
+    // inspection, not here.
+
+    fn cli_with_ephemeral_port() -> CliOptions {
+        CliOptions {
+            network_port: 0,
+            ..CliOptions::default()
+        }
+    }
+
+    /// An app that has "launched" its server: a throwaway identity and an
+    /// in-memory paired store (never the user's real ones), then the same
+    /// `start_at_launch` call `main.rs` makes.
+    fn app_with_options(options: CliOptions) -> MictraceApp {
+        let mut app = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            options,
+        );
+        app.network_identity = Some(Arc::new(
+            mictrace_server::net::ServerIdentity::load_or_generate_at(&unique_test_identity_path(
+                "app-server-identity",
+            ))
+            .expect("build test server identity"),
+        ));
+        app.paired_clients =
+            mictrace_server::net::pairing::PairedClientsStore::load_or_default_at(None);
+        app.start_at_launch();
+        app
+    }
+
+    fn app_with_running_server() -> MictraceApp {
+        let app = app_with_options(cli_with_ephemeral_port());
+        assert!(
+            app.network().is_some(),
+            "server must start at launch: {:?}",
+            app.network_error
+        );
+        assert!(app.audio.is_none(), "no audio session in these tests");
+        app
+    }
+
+    /// A paired, connected `ClientSession` for `app`'s own server.
+    fn connect_client_to_app(
+        app: &MictraceApp,
+    ) -> mictrace_server::net::client_session::ClientSession {
+        let identity = mictrace_server::net::client::ClientIdentity::load_or_generate_at(
+            &unique_test_identity_path("app-client-identity"),
+        )
+        .expect("build test client identity");
+        app.paired_clients.pair(
+            identity.fingerprint_hex(),
+            "M4.20 Test Client".to_string(),
+            mictrace_proto::ClientKind::Desktop,
+        );
+        let session = connect_test_client_session(app.network().expect("server running"), identity);
+        assert!(
+            wait_until(TEST_TIMEOUT, || matches!(
+                session.state(),
+                mictrace_server::net::client_session::ClientSessionState::Connected { .. }
+            )),
+            "client must reach Connected while audio is stopped"
+        );
+        session
+    }
+
+    /// Runs the per-frame network work until `cond` holds or the timeout.
+    fn pump_until(app: &mut MictraceApp, cond: impl Fn(&MictraceApp) -> bool) -> bool {
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        loop {
+            app.drain_inbound_commands();
+            app.publish_network_state();
+            if cond(app) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn mirrored_channel(
+        session: &mictrace_server::net::client_session::ClientSession,
+        channel: u16,
+    ) -> Option<mictrace_proto::ChannelSnapshot> {
+        session
+            .mirror()?
+            .snapshot
+            .channels
+            .into_iter()
+            .find(|c| c.id == channel)
+    }
+
+    #[test]
+    fn server_runs_at_launch_without_an_audio_session() {
+        let app = app_with_running_server();
+        assert!(app.network_error.is_none());
+        assert!(!app.network().expect("server").is_audio_attached());
+        assert_eq!(
+            app.network().expect("server").announced_channel_count(),
+            app.configured_card_count(),
+            "mDNS chn is the configured card count"
+        );
+    }
+
+    #[test]
+    fn server_is_absent_when_networking_is_disabled() {
+        let app = app_with_options(CliOptions {
+            network_enabled: false,
+            ..cli_with_ephemeral_port()
+        });
+        assert!(app.network().is_none());
+        assert!(app.network_error.is_none());
+        assert!(!app.network_apply_view().enabled);
+    }
+
+    #[test]
+    fn server_is_absent_with_a_pending_cli_connect() {
+        let app = app_with_options(CliOptions {
+            connect: Some(("192.0.2.1".to_string(), 48620)),
+            network_enabled: true,
+            ..cli_with_ephemeral_port()
+        });
+        assert!(app.network().is_none(), "client mode never starts a server");
+    }
+
+    #[test]
+    fn server_start_waits_for_the_first_run_wizard() {
+        let mut app = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            cli_with_ephemeral_port(),
+        );
+        app.network_identity = Some(Arc::new(
+            mictrace_server::net::ServerIdentity::load_or_generate_at(&unique_test_identity_path(
+                "app-server-identity",
+            ))
+            .expect("identity"),
+        ));
+        app.setup_wizard = Some(setup_wizard::SetupWizardState::new());
+        app.start_at_launch();
+        assert!(app.network().is_none());
+        app.setup_wizard = None;
+        app.sync_network_after_wizard();
+        assert!(app.network().is_some());
+    }
+
+    // --- launch reconnect (TODO M4.22) ---------------------------------------
+
+    /// A bare app (no launch decision made yet) with a throwaway server
+    /// identity.
+    fn bare_app(options: CliOptions) -> MictraceApp {
+        let mut app = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            options,
+        );
+        app.network_identity = Some(Arc::new(
+            mictrace_server::net::ServerIdentity::load_or_generate_at(&unique_test_identity_path(
+                "app-server-identity",
+            ))
+            .expect("build test server identity"),
+        ));
+        app.paired_clients =
+            mictrace_server::net::pairing::PairedClientsStore::load_or_default_at(None);
+        app
+    }
+
+    /// An external server with a fresh identity that already knows this
+    /// app's client identity; returns it with its fingerprint and loopback
+    /// address.
+    fn external_server_for_app() -> (mictrace_server::net::NetworkServer, String, SocketAddr) {
+        let identity = mictrace_server::net::ServerIdentity::load_or_generate_at(
+            &unique_test_identity_path("launch-external-server"),
+        )
+        .expect("identity");
+        let fingerprint = identity.fingerprint_hex();
+        let paired = mictrace_server::net::pairing::PairedClientsStore::load_or_default_at(None);
+        let client = MictraceApp::load_client_identity().expect("client identity");
+        paired.pair(
+            client.fingerprint_hex(),
+            "Launch Test".to_string(),
+            mictrace_proto::ClientKind::Desktop,
+        );
+        let server = mictrace_server::net::NetworkServer::spawn(
+            mictrace_server::net::NetworkConfig {
+                port: 0,
+                ..mictrace_server::net::NetworkConfig::default()
+            },
+            &identity,
+            "FOH",
+            16,
+            paired,
+        )
+        .expect("bind");
+        let addr = SocketAddr::new(
+            std::net::Ipv4Addr::LOCALHOST.into(),
+            server.local_addr().port(),
+        );
+        (server, fingerprint, addr)
+    }
+
+    fn dead_addr() -> SocketAddr {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("probe");
+        socket.local_addr().expect("addr")
+    }
+
+    fn pump_launch(app: &mut MictraceApp, cond: impl Fn(&MictraceApp) -> bool) -> bool {
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        loop {
+            app.poll_launch_reconnect();
+            if cond(app) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_flagged_record_starts_a_launch_reconnect_and_no_local_server() {
+        let (server, fingerprint, addr) = external_server_for_app();
+        let mut app = bare_app(cli_with_ephemeral_port());
+        app.client_tofu_store
+            .set_last_server(&fingerprint, addr, Some("FOH"));
+
+        app.start_at_launch();
+        assert!(
+            app.network().is_none(),
+            "no local server while reconnecting"
+        );
+        assert!(app.client_mode_active());
+        assert_eq!(
+            app.launch_screen().expect("launch screen").title,
+            "Connecting to FOH…"
+        );
+
+        assert!(
+            pump_launch(&mut app, |a| a.launch_reconnect.is_none()),
+            "launch reconnect must reach Connected"
+        );
+        assert!(matches!(
+            app.client_session.as_ref().expect("session").state(),
+            mictrace_server::net::client_session::ClientSessionState::Connected { .. }
+        ));
+        assert!(app.network().is_none());
+        server.shutdown();
+    }
+
+    #[test]
+    fn quitting_while_connected_keeps_the_flag() {
+        let (server, fingerprint, addr) = external_server_for_app();
+        let mut app = bare_app(cli_with_ephemeral_port());
+        let store = app.client_tofu_store.clone();
+        store.set_last_server(&fingerprint, addr, Some("FOH"));
+        app.start_at_launch();
+        assert!(pump_launch(&mut app, |a| a.launch_reconnect.is_none()));
+        drop(app);
+        assert!(store.auto_connect_target().is_some());
+        server.shutdown();
+    }
+
+    #[test]
+    fn cli_connect_overrides_the_record() {
+        let mut app = bare_app(CliOptions {
+            connect: Some(("192.0.2.1".to_string(), 48620)),
+            ..cli_with_ephemeral_port()
+        });
+        app.client_tofu_store
+            .set_last_server("aaaa", dead_addr(), Some("FOH"));
+        app.start_at_launch();
+        assert!(app.launch_reconnect.is_none());
+        assert!(app.client_session.is_none(), "apply_cli_connect owns it");
+        assert!(app.network().is_none());
+        assert!(
+            app.client_tofu_store.auto_connect_target().is_some(),
+            "the record is ignored, not cleared"
+        );
+    }
+
+    #[test]
+    fn cancel_clears_the_flag_and_starts_the_local_server() {
+        let mut app = bare_app(cli_with_ephemeral_port());
+        app.client_tofu_store
+            .set_last_server("aaaa", dead_addr(), Some("FOH"));
+        app.start_at_launch();
+        assert!(app.launch_reconnect.is_some());
+        assert!(app.network().is_none());
+
+        app.apply_launch_action(crate::connect_window::LaunchAction::Cancel);
+        assert!(app.launch_reconnect.is_none());
+        assert!(app.client_session.is_none());
+        assert!(app.client_tofu_store.auto_connect_target().is_none());
+        assert!(
+            app.network().is_some(),
+            "local server starts: {:?}",
+            app.network_error
+        );
+    }
+
+    #[test]
+    fn an_unflagged_record_starts_the_local_server_as_before() {
+        let mut app = bare_app(cli_with_ephemeral_port());
+        app.client_tofu_store
+            .set_last_server("aaaa", dead_addr(), Some("FOH"));
+        app.client_tofu_store.clear_auto_connect();
+        app.start_at_launch();
+        assert!(app.launch_reconnect.is_none());
+        assert!(app.network().is_some());
+    }
+
+    #[test]
+    fn the_first_run_wizard_defers_a_launch_reconnect() {
+        let mut app = bare_app(cli_with_ephemeral_port());
+        app.client_tofu_store
+            .set_last_server("aaaa", dead_addr(), Some("FOH"));
+        app.setup_wizard = Some(setup_wizard::SetupWizardState::new());
+        app.start_at_launch();
+        assert!(app.launch_reconnect.is_none());
+        assert!(app.client_session.is_none());
+        assert!(app.network().is_none());
+    }
+
+    #[test]
+    fn manual_disconnect_clears_the_flag() {
+        let (server, fingerprint, addr) = external_server_for_app();
+        let mut app = bare_app(cli_with_ephemeral_port());
+        app.client_tofu_store
+            .set_last_server(&fingerprint, addr, Some("FOH"));
+        app.start_at_launch();
+        assert!(pump_launch(&mut app, |a| a.launch_reconnect.is_none()));
+
+        app.pending_connect_actions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(crate::connect_window::ConnectAction::Disconnect);
+        app.apply_pending_connect_actions();
+        assert!(app.client_session.is_none());
+        assert!(app.client_tofu_store.auto_connect_target().is_none());
+        assert!(app.network().is_some(), "local server returns");
+        server.shutdown();
+    }
+
+    #[test]
+    fn an_identity_mismatch_is_shown_and_dismissing_it_keeps_the_flag() {
+        use mictrace_server::net::client_session::ClientSessionState;
+        // A server whose identity is not the saved one.
+        let (server, _real_fingerprint, addr) = external_server_for_app();
+        let mut app = bare_app(cli_with_ephemeral_port());
+        app.client_tofu_store
+            .set_last_server(&"0".repeat(64), addr, Some("FOH"));
+        app.start_at_launch();
+        assert!(pump_launch(&mut app, |a| a.launch_reconnect_failed()));
+        assert!(matches!(
+            app.client_session.as_ref().unwrap().state(),
+            ClientSessionState::IdentityMismatch { .. }
+        ));
+        let vm = app.launch_screen().expect("still on the launch screen");
+        assert!(vm.terminal);
+
+        app.apply_launch_action(crate::connect_window::LaunchAction::Dismiss);
+        assert!(app.client_session.is_none());
+        assert!(
+            app.client_tofu_store.auto_connect_target().is_some(),
+            "dismiss keeps the flag"
+        );
+        assert!(app.network().is_some());
+        server.shutdown();
+    }
+
+    #[test]
+    fn a_failed_cli_connect_resolution_ends_with_the_local_server_running() {
+        let mut app = bare_app(CliOptions {
+            connect: Some(("example.invalid".to_string(), 0)),
+            ..cli_with_ephemeral_port()
+        });
+        app.start_at_launch();
+        assert!(app.network().is_none(), "deferred to the --connect");
+        app.apply_cli_connect();
+        assert!(app.client_session.is_none());
+        assert!(
+            app.connect_error
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_some(),
+            "the error stays visible in the Connect window"
+        );
+        assert!(
+            app.network().is_some(),
+            "local server starts after the failed --connect: {:?}",
+            app.network_error
+        );
+    }
+
+    #[test]
+    fn connecting_out_stops_the_server_and_disconnecting_restarts_it() {
+        let mut app = app_with_running_server();
+        let (other_server, other_identity) = spawn_test_server_and_pair_client();
+        let session = connect_test_client_session(&other_server, other_identity);
+        app.client_session = Some(session);
+        app.stop_network_for_client_mode();
+        assert!(app.network().is_none());
+        assert!(app.network_error.is_none());
+        assert!(!app.network_eligible(), "client mode is not eligible");
+
+        app.pending_connect_actions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(crate::connect_window::ConnectAction::Disconnect);
+        app.apply_pending_connect_actions();
+        assert!(app.client_session.is_none());
+        assert!(
+            app.network().is_some(),
+            "server restarts when client mode ends: {:?}",
+            app.network_error
+        );
+        other_server.shutdown();
+    }
+
+    #[test]
+    fn bind_failure_sets_the_error_and_apply_retries_it() {
+        // Occupy a UDP port so the server's bind fails.
+        let blocker = std::net::UdpSocket::bind("0.0.0.0:0").expect("bind blocker");
+        let busy_port = blocker.local_addr().expect("blocker addr").port();
+        let mut app = app_with_options(CliOptions {
+            network_port: busy_port,
+            ..CliOptions::default()
+        });
+        assert!(app.network().is_none());
+        assert!(
+            app.network_error.is_some(),
+            "a bind failure must be surfaced"
+        );
+        let view = app.network_apply_view();
+        assert!(view.enabled, "Apply doubles as the retry");
+        assert!(view.error.is_some());
+
+        drop(blocker);
+        app.apply_network_settings();
+        assert!(
+            app.network().is_some(),
+            "retry succeeds once the port is free: {:?}",
+            app.network_error
+        );
+        assert!(app.network_error.is_none(), "success clears the error");
+        assert!(!app.network_apply_view().enabled, "nothing pending now");
+    }
+
+    #[test]
+    fn network_edits_stay_pending_until_apply_and_apply_reconnects_clients() {
+        // A fixed free port so a restarted server is reachable at the same
+        // address the client already dials.
+        let probe = std::net::UdpSocket::bind("127.0.0.1:0").expect("probe");
+        let port = probe.local_addr().expect("probe addr").port();
+        drop(probe);
+        let mut app = app_with_options(CliOptions {
+            network_port: port,
+            ..CliOptions::default()
+        });
+        assert!(app.network().is_some(), "{:?}", app.network_error);
+        assert!(!app.network_settings_pending());
+        assert!(!app.network_apply_view().enabled);
+
+        let session = connect_client_to_app(&app);
+        assert!(wait_until(TEST_TIMEOUT, || {
+            app.network().is_some_and(|n| n.registry().len() == 1)
+        }));
+
+        // Edit the listen interfaces: pending, server untouched.
+        {
+            let mut listen = app.network_listen.lock().unwrap_or_else(|p| p.into_inner());
+            listen.all_interfaces = false;
+            listen.selected = vec![std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)];
+        }
+        assert!(app.network_settings_pending());
+        assert!(app.network_apply_view().enabled);
+        assert_eq!(
+            app.network().expect("server").registry().len(),
+            1,
+            "an edit alone must not restart the server"
+        );
+
+        app.apply_network_settings();
+        assert!(app.network().is_some(), "{:?}", app.network_error);
+        assert!(!app.network_settings_pending());
+        // The client was dropped with the old server and comes back through
+        // its normal reconnect path to the new one.
+        assert!(
+            wait_until(Duration::from_secs(10), || {
+                app.network().is_some_and(|n| n.registry().len() == 1)
+                    && matches!(
+                        session.state(),
+                        mictrace_server::net::client_session::ClientSessionState::Connected { .. }
+                    )
+            }),
+            "client must reconnect to the restarted server"
+        );
+    }
+
+    #[test]
+    fn stopped_app_applies_a_client_rename_and_the_delta_reaches_the_client() {
+        let mut app = app_with_running_server();
+        let session = connect_client_to_app(&app);
+        session.send_command(mictrace_proto::Command::EditChannel {
+            channel: 0,
+            patch: mictrace_proto::ChannelPatch::new(Some("Renamed while stopped".into())),
+        });
+        assert!(
+            pump_until(&mut app, |_| {
+                mirrored_channel(&session, 0).is_some_and(|c| c.name == "Renamed while stopped")
+            }),
+            "the rename must reach the connected client as a delta with audio stopped"
+        );
+        assert_eq!(
+            app.channels.lock().unwrap_or_else(|p| p.into_inner())[0].name,
+            "Renamed while stopped"
+        );
+    }
+
+    #[test]
+    fn stopped_app_applies_a_local_rename_and_broadcasts_it() {
+        let mut app = app_with_running_server();
+        let session = connect_client_to_app(&app);
+        app.dispatch_command(
+            CommandOrigin::Server,
+            mictrace_proto::Command::EditChannel {
+                channel: 1,
+                patch: mictrace_proto::ChannelPatch::new(Some("Operator rename".into())),
+            },
+        );
+        assert!(
+            wait_until(TEST_TIMEOUT, || {
+                mirrored_channel(&session, 1).is_some_and(|c| c.name == "Operator rename")
+            }),
+            "a server-origin edit while stopped must reach connected clients"
+        );
+    }
+
+    #[test]
+    fn stopped_app_applies_a_client_mic_check() {
+        let mut app = app_with_running_server();
+        let session = connect_client_to_app(&app);
+        session.send_command(mictrace_proto::Command::SetMicCheck {
+            channel: 0,
+            state: mictrace_proto::CheckState::Attention,
+        });
+        assert!(
+            pump_until(&mut app, |_| {
+                mirrored_channel(&session, 0)
+                    .is_some_and(|c| c.mic_check == mictrace_proto::CheckState::Attention)
+            }),
+            "SetMicCheck must apply and broadcast with no audio session"
+        );
+    }
+
+    #[test]
+    fn stopped_app_drops_session_bound_commands_without_changing_state() {
+        use mictrace_proto::Command;
+        let mut app = app_with_running_server();
+        let session = connect_client_to_app(&app);
+        let client_id = wait_until_client_registered(app.network().expect("server"));
+        let before = mictrace_core::wire::state_hash(&app.build_network_snapshot());
+        let origin = CommandOrigin::Client(client_id);
+        for command in [
+            Command::Listen(mictrace_proto::ListenSelection::solo(2)),
+            Command::Transport(mictrace_proto::TransportCommand::TogglePlay),
+            Command::RequestReplay {
+                channel: 0,
+                range: mictrace_proto::TimeRange { start: 0, end: 480 },
+            },
+            Command::MarkFault {
+                channel: 0,
+                range: mictrace_proto::TimeRange { start: 0, end: 480 },
+                class: None,
+                note: None,
+            },
+            Command::AckAlert {
+                alert: 1,
+                verdict: mictrace_proto::AckVerdict::Ack,
+            },
+        ] {
+            app.dispatch_command(origin, command);
+        }
+        assert_eq!(
+            mictrace_core::wire::state_hash(&app.build_network_snapshot()),
+            before,
+            "session-bound commands must not change state"
+        );
+        assert!(app.audio.is_none());
+        assert!(app.network().expect("server").audio_taps().is_none());
+        assert!(matches!(
+            session.state(),
+            mictrace_server::net::client_session::ClientSessionState::Connected { .. }
+        ));
+    }
+
+    /// `SaveSnapshot`/`RecallSnapshot` capture/restore per-channel alert
+    /// overrides that live only in the session's `AlertEngine`, so with no
+    /// session they are dropped (spec/03 §3.3).
+    #[test]
+    fn stopped_app_drops_save_and_recall_snapshot() {
+        use mictrace_proto::Command;
+        let mut app = app_with_running_server();
+        app.dispatch_command(
+            CommandOrigin::Server,
+            Command::CreateGroup {
+                name: "Vox".into(),
+                color: mictrace_proto::GroupColor::new(200, 40, 40, 255),
+            },
+        );
+        let group = app.groups.lock().unwrap_or_else(|p| p.into_inner())[0].id;
+        app.dispatch_command(
+            CommandOrigin::Server,
+            Command::SetChannelGroup {
+                channel: 0,
+                group: Some(group),
+            },
+        );
+        app.dispatch_command(
+            CommandOrigin::Server,
+            Command::SaveSnapshot {
+                group,
+                name: "Act 1".into(),
+            },
+        );
+        assert!(
+            app.snapshots
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_empty(),
+            "SaveSnapshot with no session must not store a snapshot"
+        );
+
+        // A pre-existing snapshot (as loaded from a show file) is not
+        // recalled either.
+        let snapshot = {
+            let groups = app.groups.lock().unwrap_or_else(|p| p.into_inner());
+            let channels = app.channels.lock().unwrap_or_else(|p| p.into_inner());
+            mictrace_core::groups::take_snapshot(
+                1,
+                &groups,
+                &channels,
+                &mictrace_core::alerts::AlertConfig::default(),
+                group,
+                "Act 1".into(),
+                mictrace_core::groups::MicCheckResetPolicy::default(),
+            )
+            .expect("group exists")
+        };
+        app.snapshots
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(snapshot);
+        app.dispatch_command(
+            CommandOrigin::Server,
+            Command::EditChannel {
+                channel: 0,
+                patch: mictrace_proto::ChannelPatch::new(Some("Changed after snapshot".into())),
+            },
+        );
+        app.dispatch_command(
+            CommandOrigin::Server,
+            Command::RecallSnapshot { snapshot: 1 },
+        );
+        assert_eq!(
+            app.channels.lock().unwrap_or_else(|p| p.into_inner())[0].name,
+            "Changed after snapshot",
+            "RecallSnapshot with no session must not restore names"
+        );
+    }
+
+    /// A rename made on the server while stopped must reach a client both as
+    /// a delta and through the periodic `StateHash`, which then matches the
+    /// client's mirror: no desync-triggered reconnect.
+    #[test]
+    fn state_hash_is_broadcast_with_no_session_and_matches_the_mirror() {
+        let mut app = app_with_running_server();
+        let session = connect_client_to_app(&app);
+        app.dispatch_command(
+            CommandOrigin::Server,
+            mictrace_proto::Command::EditChannel {
+                channel: 0,
+                patch: mictrace_proto::ChannelPatch::new(Some("In sync".into())),
+            },
+        );
+        assert!(wait_until(TEST_TIMEOUT, || {
+            mirrored_channel(&session, 0).is_some_and(|c| c.name == "In sync")
+        }));
+        for _ in 0..3 {
+            app.last_hash_broadcast = Instant::now() - HASH_BROADCAST_INTERVAL;
+            app.publish_network_state();
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(
+                !session.mirror().is_some_and(|m| m.desynced),
+                "a matching hash must not desync the client"
+            );
+            assert!(matches!(
+                session.state(),
+                mictrace_server::net::client_session::ClientSessionState::Connected { .. }
+            ));
+        }
+    }
+
+    /// Negative control for the test above: a state change that is *not*
+    /// broadcast as a delta makes the next hash mismatch, which only
+    /// happens if the hash really goes out with no audio session.
+    #[test]
+    fn state_hash_with_no_session_detects_a_silent_divergence() {
+        let mut app = app_with_running_server();
+        let session = connect_client_to_app(&app);
+        app.channels.lock().unwrap_or_else(|p| p.into_inner())[0].name =
+            "Diverged without a delta".to_string();
+        app.last_hash_broadcast = Instant::now() - HASH_BROADCAST_INTERVAL;
+        app.publish_network_state();
+        // The client drops the connection and re-seeds from a fresh
+        // `Welcome` (spec/03 §3.3), which carries the diverged name.
+        assert!(
+            wait_until(TEST_TIMEOUT, || {
+                mirrored_channel(&session, 0).is_some_and(|c| c.name == "Diverged without a delta")
+            }),
+            "the mismatching hash must force a resync"
+        );
+    }
+
+    #[test]
+    fn announced_chn_follows_the_card_count() {
+        let mut app = app_with_running_server();
+        let cards = app.configured_card_count();
+        *app.channels.lock().unwrap_or_else(|p| p.into_inner()) = build_channel_entries(cards + 3);
+        app.publish_network_state();
+        assert_eq!(
+            app.network().expect("server").announced_channel_count(),
+            cards + 3
+        );
+    }
+
+    /// With no client connected the stopped app asks egui for no repaint at
+    /// all; with one idle client it asks for one when the next `StateHash`
+    /// is due.
+    #[test]
+    fn idle_repaint_requests_are_none_without_clients_and_bounded_with_one() {
+        /// Publishes, runs an egui pass and reads the repaint delay it asks
+        /// for. A waker-driven repaint shows as `ZERO` for one pass, so keep
+        /// going until the delay settles.
+        fn settled_repaint_delay(app: &mut MictraceApp) -> Duration {
+            let mut delay = Duration::ZERO;
+            for _ in 0..50 {
+                // Inside the pass, like `render_root` calls it.
+                let ctx = app.repaint_ctx.clone();
+                let output = ctx.run_ui(egui::RawInput::default(), |_| {
+                    app.publish_network_state();
+                });
+                delay = output
+                    .viewport_output
+                    .get(&egui::ViewportId::ROOT)
+                    .map_or(Duration::MAX, |v| v.repaint_delay);
+                if delay > Duration::ZERO {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            delay
+        }
+        let mut app = app_with_running_server();
+        assert_eq!(settled_repaint_delay(&mut app), Duration::MAX);
+
+        let _session = connect_client_to_app(&app);
+        assert!(wait_until(TEST_TIMEOUT, || {
+            app.network().is_some_and(|n| !n.registry().is_empty())
+        }));
+        let delay = settled_repaint_delay(&mut app);
+        assert!(
+            delay > Duration::ZERO && delay <= HASH_BROADCAST_INTERVAL,
+            "one idle client: wake at most every hash interval, got {delay:?}"
+        );
+    }
+    // --- client stopped-audio UI (TODO M4.21) --------------------------------
+
+    fn test_session_inputs() -> mictrace_server::net::SessionInputs {
+        mictrace_server::net::SessionInputs {
+            channel_count: 16,
+            sample_rate: 48_000,
+            clock: Arc::new(mictrace_server::net::PlaceholderClock::default()),
+            audio_taps: mictrace_server::audio_stream::ClientAudioTaps::new(240),
+            replay_readers: Vec::new(),
+            replay_window_secs: 300,
+            meters: mictrace_server::engine_thread::LatestMeters::default(),
+            timeline: mictrace_server::engine_thread::LatestTimeline::new(1, 1),
+            waveforms: mictrace_server::engine_thread::LatestWaveforms::new(1, 1),
+            ltc: mictrace_server::engine_thread::LatestLtc::default(),
+        }
+    }
+
+    /// A client connected to a server with no audio session is in the stopped
+    /// state and sends none of the session-bound commands when their actions
+    /// are invoked; attach brings it back to running with the remembered
+    /// listen selection active again; detach stops it again. The session
+    /// stays `Connected` throughout (spec/03 §3.7).
+    #[test]
+    fn client_stopped_state_blocks_session_bound_commands_and_recovers_on_attach() {
+        use mictrace_proto::Command;
+        use mictrace_server::net::client_session::ClientSessionState;
+
+        let host = app_with_running_server();
+        let server = host.network().expect("server running");
+        server.attach_session(
+            test_session_inputs(),
+            mictrace_proto::StateSnapshot::default(),
+        );
+        let session = connect_client_to_app(&host);
+        let client_id = wait_until_client_registered(server);
+
+        let mut app = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            CliOptions::default(),
+        );
+        app.client_session = Some(session);
+        // Every poll below also asserts the connection never left `Connected`.
+        let state_is = |app: &MictraceApp, running: bool| {
+            let state = app.client_session.as_ref().expect("session").state();
+            assert!(
+                matches!(state, ClientSessionState::Connected { .. }),
+                "audio stop/start must never leave Connected, got {state:?}"
+            );
+            matches!(
+                state,
+                ClientSessionState::Connected { audio_running, .. } if audio_running == running
+            )
+        };
+        let server_listen = || {
+            drain_listen_commands_into_audio_taps(server);
+            server
+                .audio_taps()
+                .and_then(|taps| taps.listen_selection(client_id))
+        };
+
+        // Running: the controls are all on and a solo reaches the server.
+        assert!(wait_until(TEST_TIMEOUT, || state_is(&app, true)));
+        assert!(!app.client_audio_stopped());
+        assert!(app.client_controls().listen && app.client_controls().transport);
+        assert!(app.client_transport_context().is_some());
+        app.handle_command(UiCommand::SoloChannel(5));
+        assert!(wait_until(TEST_TIMEOUT, || server_listen()
+            == Some(mictrace_proto::ListenSelection::solo(5))));
+
+        // Audio stops: still connected, now in the stopped state.
+        server.detach_session(mictrace_proto::StateSnapshot::default());
+        assert!(wait_until(TEST_TIMEOUT, || state_is(&app, false)));
+        assert!(app.client_audio_stopped());
+        let controls = app.client_controls();
+        assert!(!controls.listen && !controls.transport && !controls.replay_export);
+        assert!(!controls.mark && !controls.ack);
+        assert_eq!(app.client_transport_context(), None);
+        match app.client_session.as_ref().expect("session").state() {
+            ClientSessionState::Connected { sample_rate, .. } => assert_eq!(sample_rate, 0),
+            other => panic!("expected Connected, got {other:?}"),
+        }
+        // The session layer's own re-send of the remembered selection after
+        // the stopped `Welcome` may still be in flight; let it land so the
+        // actions below are what the barrier check sees.
+        let seen = std::cell::RefCell::new(Vec::<Command>::new());
+        std::thread::sleep(Duration::from_millis(100));
+        let _ = server.command_inbox().drain();
+
+        // Invoke every session-bound action.
+        app.open_waveform_window = Some(3);
+        app.handle_command(UiCommand::SoloChannel(9));
+        app.handle_command(UiCommand::ClearAllSolos);
+        app.handle_command(UiCommand::ClearSelection);
+        app.handle_command(UiCommand::ToggleSoloMode);
+        assert!(!app.solo_mode_armed, "Solo mode must not arm while stopped");
+        app.handle_moded_card_click(4, false, true, 0.0, 0.3);
+        app.handle_moded_card_click(4, true, true, 0.0, 0.3);
+        app.handle_command(UiCommand::TransportTogglePlay);
+        app.handle_command(UiCommand::TransportLive);
+        app.handle_command(UiCommand::TransportJumpBack10s);
+        app.handle_command(UiCommand::TransportJumpForward10s);
+        app.handle_command(UiCommand::TransportSeek(1_000));
+        app.apply_network_alert_action(alerts_panel::AlertAction::Ack(1));
+        app.apply_network_alert_action(alerts_panel::AlertAction::Dismiss(1));
+        app.apply_network_alert_action(alerts_panel::AlertAction::AckAll(vec![1, 2]));
+        app.apply_network_alert_action(alerts_panel::AlertAction::ReplayJump { channel: 2, at: 0 });
+        {
+            let mut queue = app
+                .pending_client_commands
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            queue.push(Command::MarkFault {
+                channel: 0,
+                range: mictrace_proto::TimeRange::new(0, 480),
+                class: None,
+                note: None,
+            });
+            queue.push(Command::RequestReplay {
+                channel: 0,
+                range: mictrace_proto::TimeRange::new(0, 480),
+            });
+            queue.push(Command::Listen(mictrace_proto::ListenSelection::solo(9)));
+        }
+        app.apply_pending_client_commands();
+        app.reconcile_client_audio_stopped();
+        assert_eq!(app.open_waveform_window, None, "the Timeline window closes");
+        assert_eq!(
+            app.selection,
+            ListenSelection::solo(5),
+            "selection untouched"
+        );
+
+        // A state-editing command sent afterwards is the ordering barrier:
+        // one ordered control stream, so everything before it has arrived.
+        app.client_session
+            .as_ref()
+            .expect("session")
+            .send_command(Command::SetMicCheck {
+                channel: 0,
+                state: mictrace_proto::CheckState::Attention,
+            });
+        assert!(
+            wait_until(TEST_TIMEOUT, || {
+                let mut seen = seen.borrow_mut();
+                seen.extend(server.command_inbox().drain().into_iter().map(|(_, c)| c));
+                seen.iter()
+                    .any(|c| matches!(c, Command::SetMicCheck { .. }))
+            }),
+            "state-editing commands still go out while stopped"
+        );
+        let seen = seen.borrow();
+        let leaked: Vec<&Command> = seen
+            .iter()
+            .filter(|c| crate::viewmodel::is_session_bound_command(c))
+            // The one allowed exception: the session layer's own re-send of
+            // the remembered selection (solo 5) after a `Welcome`.
+            .filter(|c| {
+                !matches!(c, Command::Listen(sel)
+                    if *sel == mictrace_proto::ListenSelection::solo(5))
+            })
+            .collect();
+        assert!(
+            leaked.is_empty(),
+            "no session-bound command may be sent while stopped, saw {leaked:?}"
+        );
+
+        // Audio starts again: running, and the remembered selection is active
+        // on the server again without the operator touching anything.
+        server.attach_session(
+            test_session_inputs(),
+            mictrace_proto::StateSnapshot::default(),
+        );
+        assert!(wait_until(TEST_TIMEOUT, || state_is(&app, true)));
+        assert!(!app.client_audio_stopped());
+        assert!(app.client_controls().listen && app.client_controls().ack);
+        assert!(
+            wait_until(TEST_TIMEOUT, || server_listen()
+                == Some(mictrace_proto::ListenSelection::solo(5))),
+            "the remembered listen selection must be re-sent after the running Welcome"
+        );
+        assert_eq!(
+            app.selection,
+            ListenSelection::solo(5),
+            "the grid shows the selection the server now has"
+        );
+        // Controls work again.
+        app.handle_command(UiCommand::SoloChannel(7));
+        assert!(wait_until(TEST_TIMEOUT, || server_listen()
+            == Some(mictrace_proto::ListenSelection::solo(7))));
+        assert_eq!(app.selection, ListenSelection::solo(7));
+
+        // And stopped once more.
+        server.detach_session(mictrace_proto::StateSnapshot::default());
+        assert!(wait_until(TEST_TIMEOUT, || state_is(&app, false)));
+        assert!(app.client_audio_stopped());
     }
 }

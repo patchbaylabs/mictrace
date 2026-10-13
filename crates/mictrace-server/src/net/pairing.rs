@@ -302,9 +302,19 @@ struct PendingEntry {
 pub struct PendingPairings {
     inner: Arc<Mutex<HashMap<u64, PendingEntry>>>,
     next_id: Arc<AtomicU64>,
+    waker: crate::net::waker::Waker,
 }
 
 impl PendingPairings {
+    /// A table that calls `waker` whenever an entry is added or removed
+    /// (TODO M4.20).
+    pub(crate) fn with_waker(waker: crate::net::waker::Waker) -> Self {
+        Self {
+            waker,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn insert(
         &self,
         name: String,
@@ -328,6 +338,7 @@ impl PendingPairings {
                 cancel: cancel_tx,
             },
         );
+        self.waker.wake();
         (id, cancel_rx)
     }
 
@@ -337,10 +348,14 @@ impl PendingPairings {
     /// `net::connection`'s pairing gate, which always calls this on every
     /// exit from that wait.
     pub(crate) fn remove(&self, id: u64) {
-        self.inner
+        let removed = self
+            .inner
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(&id);
+        if removed.is_some() {
+            self.waker.wake();
+        }
     }
 
     /// A point-in-time snapshot for display, sorted by id (arrival order).
@@ -362,13 +377,14 @@ impl PendingPairings {
     /// receiving half of the channel is already gone and this is a
     /// harmless no-op — there's nothing left to cancel.
     pub fn cancel(&self, id: u64) {
-        if let Some(entry) = self
+        let removed = self
             .inner
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .remove(&id)
-        {
+            .remove(&id);
+        if let Some(entry) = removed {
             let _ = entry.cancel.send(());
+            self.waker.wake();
         }
     }
 }

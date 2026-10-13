@@ -37,7 +37,7 @@ use mictrace_server::net::pairing::PairedClientsStore;
 use mictrace_server::net::tofu::{TofuStore, TofuVerifier};
 use mictrace_server::net::{
     permissions, ClockSource, IdentityError, NetworkConfig, NetworkServer, PlaceholderClock,
-    ServerIdentity,
+    ServerIdentity, SessionInputs,
 };
 
 /// Generous relative to a loopback round trip; only ever hit if something
@@ -108,6 +108,17 @@ fn start_test_server_with_audio_taps_clock_and_replay(
     replay_readers: Vec<Option<mictrace_engine::replay::ReplayReader>>,
     replay_window_secs: u32,
 ) -> NetworkServer {
+    let server = start_test_server_without_session(paired);
+    server.attach_session(
+        stub_session_inputs(audio_taps, clock, replay_readers, replay_window_secs),
+        StateSnapshot::default(),
+    );
+    server
+}
+
+/// A server with no audio session attached (TODO M4.19): what a freshly
+/// launched app looks like before Start audio.
+fn start_test_server_without_session(paired: PairedClientsStore) -> NetworkServer {
     let identity = fresh_identity().expect("build test identity");
     NetworkServer::spawn(
         NetworkConfig {
@@ -117,14 +128,32 @@ fn start_test_server_with_audio_taps_clock_and_replay(
         &identity,
         "Test Server",
         16,
-        48_000,
-        clock,
         paired,
+    )
+    .expect("server must bind on an OS-chosen ephemeral port")
+}
+
+/// `SessionInputs` with throwaway `Latest*` handles — for tests that only
+/// care about the handshake/audio path, not live meter data. (The broadcast
+/// task still runs, publishing empty batches.)
+fn stub_session_inputs(
+    audio_taps: ClientAudioTaps,
+    clock: Arc<dyn ClockSource>,
+    replay_readers: Vec<Option<mictrace_engine::replay::ReplayReader>>,
+    replay_window_secs: u32,
+) -> SessionInputs {
+    SessionInputs {
+        channel_count: 16,
+        sample_rate: 48_000,
+        clock,
         audio_taps,
         replay_readers,
         replay_window_secs,
-    )
-    .expect("server must bind on an OS-chosen ephemeral port")
+        meters: mictrace_server::engine_thread::LatestMeters::default(),
+        timeline: mictrace_server::engine_thread::LatestTimeline::new(1, 1),
+        waveforms: mictrace_server::engine_thread::LatestWaveforms::new(1, 1),
+        ltc: mictrace_server::engine_thread::LatestLtc::default(),
+    }
 }
 
 /// Generates a fresh client identity, pre-pairs it into `store` with kind-
@@ -280,12 +309,7 @@ async fn listen_addrs_binds_one_endpoint_per_address_and_both_accept_clients() {
         &identity,
         "Test Server",
         16,
-        48_000,
-        Arc::new(PlaceholderClock::default()),
         store.clone(),
-        ClientAudioTaps::new(240),
-        Vec::new(),
-        300,
     )
     .expect("server must bind both loopback addresses");
 
@@ -469,15 +493,24 @@ async fn a_clients_listen_selection_can_be_stored_and_read_back_from_its_audio_t
 
     let client_id = wait_for_registered_client(&server).await;
     assert_eq!(
-        server.audio_taps().listen_selection(client_id),
+        server
+            .audio_taps()
+            .expect("session attached")
+            .listen_selection(client_id),
         Some(mictrace_proto::ListenSelection::None),
         "a freshly connected client starts with the default (no) selection"
     );
 
     let selection = mictrace_proto::ListenSelection::solo(7);
-    server.audio_taps().set_listen(client_id, &selection);
+    server
+        .audio_taps()
+        .expect("session attached")
+        .set_listen(client_id, &selection);
     assert_eq!(
-        server.audio_taps().listen_selection(client_id),
+        server
+            .audio_taps()
+            .expect("session attached")
+            .listen_selection(client_id),
         Some(selection)
     );
 
@@ -882,14 +915,13 @@ fn start_test_server_with_fingerprint(paired: PairedClientsStore) -> (NetworkSer
         &identity,
         "Test Server",
         16,
-        48_000,
-        clock,
         paired,
-        ClientAudioTaps::new(240),
-        Vec::new(),
-        300,
     )
     .expect("server must bind on an OS-chosen ephemeral port");
+    server.attach_session(
+        stub_session_inputs(ClientAudioTaps::new(240), clock, Vec::new(), 300),
+        StateSnapshot::default(),
+    );
     (server, fingerprint)
 }
 
@@ -1232,6 +1264,7 @@ async fn audio_streams_end_to_end_from_a_synthetic_engine_feed_to_a_real_client_
     let client_id = wait_for_registered_client(&server).await;
     server
         .audio_taps()
+        .expect("session attached")
         .set_listen(client_id, &mictrace_proto::ListenSelection::solo(0));
 
     // Wait (bounded) for real decoded, non-silent PCM to show up in the
@@ -1396,6 +1429,7 @@ async fn client_transport_seek_replays_a_known_pattern_then_live_returns_to_the_
     let client_id = wait_for_registered_client(&server).await;
     server
         .audio_taps()
+        .expect("session attached")
         .set_listen(client_id, &mictrace_proto::ListenSelection::solo(0));
 
     // Wait until the live edge is well past the tone (i.e. into the 880 Hz
@@ -1429,6 +1463,7 @@ async fn client_transport_seek_replays_a_known_pattern_then_live_returns_to_the_
     // own ~85 ms of headroom).
     let overruns_before_seek = server
         .audio_taps()
+        .expect("session attached")
         .ring_overruns(client_id)
         .expect("tap must still be registered");
     assert_eq!(
@@ -1440,6 +1475,7 @@ async fn client_transport_seek_replays_a_known_pattern_then_live_returns_to_the_
     // inside both the replay window and the tone itself).
     server
         .audio_taps()
+        .expect("session attached")
         .queue_transport(client_id, mictrace_proto::TransportCommand::Seek(48_000));
 
     let deadline = Instant::now() + TEST_TIMEOUT;
@@ -1464,6 +1500,7 @@ async fn client_transport_seek_replays_a_known_pattern_then_live_returns_to_the_
     tokio::time::sleep(Duration::from_millis(300)).await;
     let overruns_during_replay = server
         .audio_taps()
+        .expect("session attached")
         .ring_overruns(client_id)
         .expect("tap must still be registered");
     assert_eq!(
@@ -1477,6 +1514,7 @@ async fn client_transport_seek_replays_a_known_pattern_then_live_returns_to_the_
     // of whatever the ring happened to pin on.
     server
         .audio_taps()
+        .expect("session attached")
         .queue_transport(client_id, mictrace_proto::TransportCommand::Live);
 
     // Drain past the ~40 ms fade window, then confirm the client is hearing
@@ -1505,6 +1543,7 @@ async fn client_transport_seek_replays_a_known_pattern_then_live_returns_to_the_
     // which this counter catches directly.
     let overruns_after_live = server
         .audio_taps()
+        .expect("session attached")
         .ring_overruns(client_id)
         .expect("tap must still be registered");
     assert_eq!(
@@ -1903,11 +1942,18 @@ async fn meters_and_timeline_broadcast_reach_a_connected_client_session() {
     );
 
     let clock: Arc<dyn ClockSource> = Arc::new(engine_clock);
-    let server = start_test_server_with_audio_taps_and_clock(store.clone(), audio_taps, clock);
-    // The T3 broadcast task (TODO M4.7 + M4.12) -- separate call from
-    // `spawn` itself, per `NetworkServer::spawn_meter_timeline_broadcast`'s
-    // doc comment.
-    server.spawn_meter_timeline_broadcast(meters, timeline, waveforms, latest_ltc);
+    let server = start_test_server_without_session(store.clone());
+    // The T3 broadcast task (TODO M4.7 + M4.12) starts at attach.
+    server.attach_session(
+        SessionInputs {
+            meters,
+            timeline,
+            waveforms,
+            ltc: latest_ltc,
+            ..stub_session_inputs(audio_taps, clock, Vec::new(), 300)
+        },
+        StateSnapshot::default(),
+    );
 
     let session = ClientSession::connect(
         loopback_addr(&server),
@@ -2003,7 +2049,7 @@ async fn meters_and_timeline_broadcast_reach_a_connected_client_session() {
 }
 
 /// TODO M4.12, spec/03 §3.2 "Waveform streaming": same real
-/// `engine_thread` + `NetworkServer` + `spawn_meter_timeline_broadcast` +
+/// `engine_thread` + `NetworkServer` + `attach_session` +
 /// `ClientSession` rig as
 /// `meters_and_timeline_broadcast_reach_a_connected_client_session` above,
 /// this time confirming the client's received `NetworkWaveforms` columns
@@ -2060,8 +2106,17 @@ async fn waveform_broadcast_reaches_a_connected_client_session_index_aligned() {
     );
 
     let clock: Arc<dyn ClockSource> = Arc::new(engine_clock);
-    let server = start_test_server_with_audio_taps_and_clock(store.clone(), audio_taps, clock);
-    server.spawn_meter_timeline_broadcast(meters, timeline, waveforms.clone(), latest_ltc);
+    let server = start_test_server_without_session(store.clone());
+    server.attach_session(
+        SessionInputs {
+            meters,
+            timeline,
+            waveforms: waveforms.clone(),
+            ltc: latest_ltc,
+            ..stub_session_inputs(audio_taps, clock, Vec::new(), 300)
+        },
+        StateSnapshot::default(),
+    );
 
     let session = ClientSession::connect(
         loopback_addr(&server),
@@ -2200,6 +2255,7 @@ async fn audio_datagram_clock_is_monotonic_and_advances_about_one_frame_per_send
     let client_id = wait_for_registered_client(&server).await;
     server
         .audio_taps()
+        .expect("session attached")
         .set_listen(client_id, &mictrace_proto::ListenSelection::solo(0));
 
     // Collect a run of consecutive AUDIO datagram clocks. Anything read
@@ -2277,7 +2333,10 @@ async fn audio_datagram_clock_is_monotonic_and_advances_about_one_frame_per_send
 fn apply_inbound_listen_commands(server: &NetworkServer) {
     for (client_id, command) in server.command_inbox().drain() {
         if let Command::Listen(selection) = command {
-            server.audio_taps().set_listen(client_id, &selection);
+            server
+                .audio_taps()
+                .expect("session attached")
+                .set_listen(client_id, &selection);
         }
     }
 }
@@ -2311,14 +2370,13 @@ async fn reconnect_after_server_restart_reaches_connected_and_restores_selection
         &identity,
         "Test Server",
         16,
-        48_000,
-        clock,
         store.clone(),
-        ClientAudioTaps::new(240),
-        Vec::new(),
-        300,
     )
     .expect("server1 must bind on an OS-chosen ephemeral port");
+    server1.attach_session(
+        stub_session_inputs(ClientAudioTaps::new(240), clock, Vec::new(), 300),
+        StateSnapshot::default(),
+    );
     let port = server1.local_addr().port();
 
     let tofu_store = TofuStore::load_or_default_at(None);
@@ -2345,7 +2403,11 @@ async fn reconnect_after_server_restart_reaches_connected_and_restores_selection
     let client1_id = wait_for_registered_client(&server1).await;
     wait_until(TEST_TIMEOUT, || {
         apply_inbound_listen_commands(&server1);
-        server1.audio_taps().listen_selection(client1_id) == Some(selection.clone())
+        server1
+            .audio_taps()
+            .expect("session attached")
+            .listen_selection(client1_id)
+            == Some(selection.clone())
     })
     .await;
 
@@ -2372,14 +2434,13 @@ async fn reconnect_after_server_restart_reaches_connected_and_restores_selection
         &identity,
         "Test Server",
         16,
-        48_000,
-        clock2,
         store,
-        ClientAudioTaps::new(240),
-        Vec::new(),
-        300,
     )
     .expect("server2 must rebind the same port");
+    server2.attach_session(
+        stub_session_inputs(ClientAudioTaps::new(240), clock2, Vec::new(), 300),
+        StateSnapshot::default(),
+    );
 
     // Generous relative to spec/07 §M4's "< 3 s" acceptance -- CI boxes can
     // be slow, and this is a real backoff (250 ms) + a real QUIC handshake,
@@ -2417,7 +2478,11 @@ async fn reconnect_after_server_restart_reaches_connected_and_restores_selection
     let client2_id = wait_for_registered_client(&server2).await;
     wait_until(TEST_TIMEOUT, || {
         apply_inbound_listen_commands(&server2);
-        server2.audio_taps().listen_selection(client2_id) == Some(selection.clone())
+        server2
+            .audio_taps()
+            .expect("session attached")
+            .listen_selection(client2_id)
+            == Some(selection.clone())
     })
     .await;
 
@@ -2434,7 +2499,7 @@ async fn reconnect_after_server_restart_reaches_connected_and_restores_selection
 /// `NetworkWaveforms`/the clock estimator so stale pre-restart data can
 /// never be mistaken for the new epoch's. Feeds real meter/timeline/
 /// waveform data to the client before the restart (via a real
-/// `engine_thread` + `spawn_meter_timeline_broadcast`, same rig
+/// `engine_thread` + `attach_session`, same rig
 /// `meters_and_timeline_broadcast_reach_a_connected_client_session` uses),
 /// confirms it actually arrived, then restarts the server *without* wiring
 /// up a new broadcast task on the second one — so if the reset didn't
@@ -2502,16 +2567,20 @@ async fn reconnect_resets_meters_timeline_and_clock_estimator_to_a_fresh_epoch()
         &identity,
         "Test Server",
         16,
-        48_000,
-        clock,
         port_hint_store,
-        audio_taps,
-        Vec::new(),
-        300,
     )
     .expect("server1 must bind on an OS-chosen ephemeral port");
     let port = server1.local_addr().port();
-    server1.spawn_meter_timeline_broadcast(meters, timeline, waveforms, latest_ltc);
+    server1.attach_session(
+        SessionInputs {
+            meters,
+            timeline,
+            waveforms,
+            ltc: latest_ltc,
+            ..stub_session_inputs(audio_taps, clock, Vec::new(), 300)
+        },
+        StateSnapshot::default(),
+    );
 
     let tofu_store = TofuStore::load_or_default_at(None);
     let verifier = Arc::new(resolve_verifier(None, &tofu_store));
@@ -2566,7 +2635,6 @@ async fn reconnect_resets_meters_timeline_and_clock_estimator_to_a_fresh_epoch()
         .await
         .expect("server1 shutdown must not panic");
 
-    let clock2: Arc<dyn ClockSource> = Arc::new(PlaceholderClock::default());
     let server2 = NetworkServer::spawn(
         NetworkConfig {
             port,
@@ -2575,16 +2643,11 @@ async fn reconnect_resets_meters_timeline_and_clock_estimator_to_a_fresh_epoch()
         &identity,
         "Test Server",
         16,
-        48_000,
-        clock2,
         store,
-        ClientAudioTaps::new(240),
-        Vec::new(),
-        300,
     )
     .expect("server2 must rebind the same port");
-    // Deliberately no `spawn_meter_timeline_broadcast` on `server2` -- see
-    // this test's own doc comment.
+    // Deliberately no `attach_session` on `server2` (it was never given
+    // meter/timeline handles) -- see this test's own doc comment.
 
     wait_for_state(&session, |s| {
         matches!(s, ClientSessionState::Connected { .. })
@@ -3372,11 +3435,19 @@ async fn history_backfill_populates_a_late_joining_clients_rings_with_pre_connec
     );
 
     let clock: Arc<dyn ClockSource> = Arc::new(engine_clock);
-    let server = start_test_server_with_audio_taps_and_clock(store.clone(), audio_taps, clock);
-    // Unblocks `HistorySources` (this crate's own doc comment on that type)
-    // *before* any client ever connects -- required for a connecting
-    // client's `Welcome` to trigger a real backfill at all.
-    server.spawn_meter_timeline_broadcast(meters, timeline, waveforms, latest_ltc);
+    let server = start_test_server_without_session(store.clone());
+    // Attaching the session *before* any client connects is required for a
+    // connecting client's first `Welcome` to trigger a real backfill.
+    server.attach_session(
+        SessionInputs {
+            meters,
+            timeline,
+            waveforms,
+            ltc: latest_ltc,
+            ..stub_session_inputs(audio_taps, clock, Vec::new(), 300)
+        },
+        StateSnapshot::default(),
+    );
 
     // Let real history accumulate with nobody connected -- long enough that
     // `net::broadcast`'s WAVEFORM/TIMELINE catch-up would, if it were the
@@ -3706,6 +3777,1493 @@ async fn mic_check_by_two_clients_simultaneously_stays_consistent() {
             .await
             .expect("ClientSession drop must not panic");
     }
+    tokio::task::spawn_blocking(move || server.shutdown())
+        .await
+        .expect("shutdown must not panic");
+}
+
+// --- M4.18 loopback tests: mid-connection Welcome, stopped state ----------
+//
+// These inject the re-sent `Welcome`/`ReplayConfig` pairs the spec
+// describes through `ClientRegistry::send_event`, which enqueues onto the
+// client's real control stream exactly like a server-built event would. The
+// server's own attach/detach path (TODO M4.19) is covered in the
+// "attach/detach" section further down.
+
+/// Connects a `ClientSession` to `server` as a pre-paired client and waits
+/// for `Connected`, returning the session and the client's registry id.
+async fn connect_session(
+    server: &NetworkServer,
+    store: &PairedClientsStore,
+) -> (ClientSession, mictrace_server::net::ClientId) {
+    let identity = paired_client_identity(store, "Epoch Tester", ClientKind::Desktop);
+    let tofu_store = TofuStore::load_or_default_at(None);
+    let verifier = Arc::new(resolve_verifier(None, &tofu_store));
+    let session = ClientSession::connect(
+        loopback_addr(server),
+        identity,
+        verifier,
+        Some(tofu_store),
+        "Epoch Tester".into(),
+        Some("Test Server".into()),
+        PROTO_VER,
+    )
+    .expect("build client session");
+    wait_for_state(&session, |s| {
+        matches!(s, ClientSessionState::Connected { .. })
+    })
+    .await;
+    let id = wait_for_registered_client(server).await;
+    (session, id)
+}
+
+/// Sends a `METERS` datagram with sequence `seq`, repeatedly until the
+/// client's `NetworkMeters` publishes one (datagrams are unreliable and the
+/// client's pipeline task may be a beat behind a just-injected `Welcome`).
+async fn deliver_meters_datagram(
+    server: &NetworkServer,
+    id: mictrace_server::net::ClientId,
+    session: &ClientSession,
+    seq: u32,
+) {
+    let payload = mictrace_proto::MeterBatch::new(vec![mictrace_proto::MeterFrame {
+        channel: 1,
+        rms_db: -20.0,
+        peak_db: -10.0,
+        clip: false,
+    }])
+    .encode()
+    .expect("encode meter batch");
+    let meters = session.network_meters();
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        while meters.snapshot().is_none() {
+            let _ = server.registry().send_datagram(
+                id,
+                DatagramHeader::new(datagram_kind::METERS, seq, 1_000),
+                &payload,
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the METERS datagram must reach the client");
+}
+
+fn welcome_event(
+    snapshot: StateSnapshot,
+    sample_rate: u32,
+    clock: u64,
+    audio_running: bool,
+) -> Event {
+    Event::Welcome {
+        snapshot,
+        sample_rate,
+        clock,
+        audio_running,
+    }
+}
+
+/// spec/03 §3.3 "Audio state rides `Welcome`": a `Welcome` re-sent on the
+/// live connection is a new epoch in both directions (running -> stopped,
+/// stopped -> running). The session stays `Connected` with updated fields,
+/// session-scoped stores are cleared, the mirror is re-seeded, and the
+/// datagram pipeline restarts fresh (a low `seq` after a high one is
+/// accepted again).
+#[tokio::test]
+async fn resent_welcome_resets_the_epoch_in_both_directions() {
+    let store = PairedClientsStore::load_or_default_at(None);
+    let server = start_test_server(store.clone());
+    let (session, id) = connect_session(&server, &store).await;
+    match wait_for_state(&session, |s| {
+        matches!(
+            s,
+            ClientSessionState::Connected {
+                audio_running: true,
+                ..
+            }
+        )
+    })
+    .await
+    {
+        ClientSessionState::Connected {
+            server_name,
+            sample_rate,
+            link_lost,
+            ..
+        } => {
+            assert_eq!(server_name.as_deref(), Some("Test Server"));
+            assert_eq!(sample_rate, 48_000);
+            assert!(!link_lost);
+        }
+        other => panic!("expected Connected, got {other:?}"),
+    }
+
+    // Seed epoch-scoped state: a mirror delta, a denial, a meter batch (high
+    // `seq`, so only a fresh tracker accepts the low one used later).
+    let registry = server.registry();
+    registry.broadcast_event(Event::Delta(
+        StateDelta::encode(&DeltaPayload::ChannelUpdated(ChannelSnapshot::new(
+            9,
+            "Old epoch".into(),
+            CheckState::Unchecked,
+        )))
+        .expect("encode delta"),
+    ));
+    registry
+        .send_event(
+            id,
+            Event::Denied {
+                permission: DeniedPermission::Mark,
+                detail: "old epoch".into(),
+            },
+        )
+        .expect("send Denied");
+    wait_until(TEST_TIMEOUT, || {
+        session.denial_state().denial_count == 1
+            && session
+                .mirror()
+                .is_some_and(|m| m.snapshot.channels.iter().any(|c| c.id == 9))
+    })
+    .await;
+    deliver_meters_datagram(&server, id, &session, 1_000).await;
+    assert_eq!(session.replay_window_secs(), Some(300));
+
+    // running -> stopped.
+    registry
+        .send_event(id, welcome_event(sample_snapshot("Stopped"), 0, 0, false))
+        .expect("send stopped Welcome");
+    registry
+        .send_event(id, Event::ReplayConfig { window_secs: 0 })
+        .expect("send ReplayConfig 0");
+    wait_until(TEST_TIMEOUT, || session.replay_window_secs() == Some(0)).await;
+    assert_eq!(
+        session.state(),
+        ClientSessionState::Connected {
+            server_name: Some("Test Server".into()),
+            sample_rate: 0,
+            clock: 0,
+            audio_running: false,
+            link_lost: false,
+        }
+    );
+    let mirror = session.mirror().expect("mirror re-seeded");
+    assert_eq!(mirror.snapshot, sample_snapshot("Stopped"));
+    assert!(!mirror.desynced);
+    assert_eq!(session.network_meters().snapshot(), None);
+    assert_eq!(session.denial_state().denial_count, 0);
+    assert!(session.network_ltc().snapshot().is_none());
+    assert!(session.network_telemetry().snapshot().is_empty());
+
+    // stopped -> running, with a different clock.
+    registry
+        .send_event(
+            id,
+            welcome_event(StateSnapshot::default(), 44_100, 777, true),
+        )
+        .expect("send running Welcome");
+    registry
+        .send_event(id, Event::ReplayConfig { window_secs: 120 })
+        .expect("send ReplayConfig 120");
+    wait_until(TEST_TIMEOUT, || session.replay_window_secs() == Some(120)).await;
+    assert_eq!(
+        session.state(),
+        ClientSessionState::Connected {
+            server_name: Some("Test Server".into()),
+            sample_rate: 44_100,
+            clock: 777,
+            audio_running: true,
+            link_lost: false,
+        }
+    );
+    assert_eq!(
+        session.mirror().expect("mirror").snapshot,
+        StateSnapshot::default()
+    );
+
+    // The restarted pipeline accepts a `seq` far below the pre-restart one
+    // (fresh last-seen trackers) and the old task is not competing for
+    // datagrams (this would flake or hang if two tasks raced `read_datagram`
+    // and the loser's state dropped the packet).
+    deliver_meters_datagram(&server, id, &session, 5).await;
+
+    tokio::task::spawn_blocking(move || drop(session))
+        .await
+        .expect("ClientSession drop must not panic");
+    tokio::task::spawn_blocking(move || server.shutdown())
+        .await
+        .expect("shutdown must not panic");
+}
+
+/// The last listen selection is re-sent after a re-sent `Welcome`
+/// (spec/03 §3.3), observable as a second `Listen` in the server's command
+/// inbox.
+#[tokio::test]
+async fn listen_selection_is_resent_after_a_resent_welcome() {
+    let store = PairedClientsStore::load_or_default_at(None);
+    let server = start_test_server(store.clone());
+    let (session, id) = connect_session(&server, &store).await;
+
+    let selection = mictrace_proto::ListenSelection::solo(11);
+    session.send_command(Command::Listen(selection.clone()));
+
+    let seen = std::sync::atomic::AtomicUsize::new(0);
+    let count_listens = || {
+        for (_, command) in server.command_inbox().drain() {
+            if matches!(&command, Command::Listen(s) if *s == selection) {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        seen.load(std::sync::atomic::Ordering::SeqCst)
+    };
+    wait_until(TEST_TIMEOUT, || count_listens() == 1).await;
+
+    server
+        .registry()
+        .send_event(id, welcome_event(sample_snapshot("Stopped"), 0, 0, false))
+        .expect("send Welcome");
+    wait_until(TEST_TIMEOUT, || count_listens() == 2).await;
+
+    tokio::task::spawn_blocking(move || drop(session))
+        .await
+        .expect("ClientSession drop must not panic");
+    tokio::task::spawn_blocking(move || server.shutdown())
+        .await
+        .expect("shutdown must not panic");
+}
+
+// --- attach/detach an audio session while clients stay connected (M4.19) ---
+
+/// `SessionInputs` for a stub session whose sample clock reads
+/// `clock_value` and whose taps table is fresh (each session gets its own).
+fn running_inputs(clock_value: u64) -> SessionInputs {
+    let clock: Arc<dyn ClockSource> = Arc::new(move || clock_value);
+    stub_session_inputs(ClientAudioTaps::new(240), clock, Vec::new(), 300)
+}
+
+type DatagramLog = Arc<Mutex<Vec<DatagramHeader>>>;
+
+/// Logs the header of every datagram `connection` receives, in arrival order.
+fn spawn_datagram_log(connection: quinn::Connection) -> DatagramLog {
+    let log: DatagramLog = Arc::default();
+    let writer = log.clone();
+    tokio::spawn(async move {
+        while let Ok(datagram) = connection.read_datagram().await {
+            if let Ok((header, _)) = decode_datagram(&datagram) {
+                writer.lock().unwrap().push(header);
+            }
+        }
+    });
+    log
+}
+
+/// `kind`'s `seq` values logged at or after index `from`.
+fn logged_seqs(log: &DatagramLog, kind: u8, from: usize) -> Vec<u32> {
+    log.lock()
+        .unwrap()
+        .iter()
+        .skip(from)
+        .filter(|h| h.kind == kind)
+        .map(|h| h.seq)
+        .collect()
+}
+
+/// What a `Welcome` + `ReplayConfig` pair told the client.
+#[derive(Debug, PartialEq)]
+struct Epoch {
+    sample_rate: u32,
+    clock: u64,
+    audio_running: bool,
+    replay_window_secs: u32,
+}
+
+/// A bare-bones client over the raw control stream, so tests see exactly
+/// which `Welcome`s arrive and which datagrams follow them.
+struct RawClient {
+    _endpoint: quinn::Endpoint,
+    connection: quinn::Connection,
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
+    decoder: FrameDecoder,
+    datagrams: DatagramLog,
+}
+
+impl RawClient {
+    async fn connect(server: &NetworkServer, store: &PairedClientsStore) -> Self {
+        let identity = paired_client_identity(store, "Raw Tester", ClientKind::Desktop);
+        let (endpoint, connection) = connect(loopback_addr(server), &identity).await;
+        let (mut send, recv) = connection.open_bi().await.expect("open control stream");
+        send_command(
+            &mut send,
+            &Command::Hello {
+                proto_ver: PROTO_VER,
+                name: "Raw Tester".into(),
+                kind: ClientKind::Desktop,
+            },
+        )
+        .await;
+        let datagrams = spawn_datagram_log(connection.clone());
+        Self {
+            _endpoint: endpoint,
+            connection,
+            send,
+            recv,
+            decoder: FrameDecoder::new(),
+            datagrams,
+        }
+    }
+
+    async fn next_event(&mut self) -> Event {
+        recv_event(&mut self.recv, &mut self.decoder)
+            .await
+            .expect("control stream must stay open")
+    }
+
+    /// Reads (skipping unrelated events) up to and including the next
+    /// `Welcome` and the `ReplayConfig` after it.
+    async fn next_epoch(&mut self) -> (Epoch, StateSnapshot) {
+        let (snapshot, sample_rate, clock, audio_running) = loop {
+            if let Event::Welcome {
+                snapshot,
+                sample_rate,
+                clock,
+                audio_running,
+            } = self.next_event().await
+            {
+                break (snapshot, sample_rate, clock, audio_running);
+            }
+        };
+        let replay_window_secs = loop {
+            match self.next_event().await {
+                Event::ReplayConfig { window_secs } => break window_secs,
+                Event::Welcome { .. } => panic!("Welcome not followed by ReplayConfig"),
+                _ => {}
+            }
+        };
+        (
+            Epoch {
+                sample_rate,
+                clock,
+                audio_running,
+                replay_window_secs,
+            },
+            snapshot,
+        )
+    }
+
+    /// Reads until a `Pong` for `t`, returning its `server_clock`.
+    async fn ping(&mut self, t: u64) -> u64 {
+        send_command(&mut self.send, &Command::Ping { t }).await;
+        loop {
+            if let Event::Pong {
+                t: echoed,
+                server_clock,
+            } = self.next_event().await
+            {
+                assert_eq!(echoed, t);
+                return server_clock;
+            }
+        }
+    }
+
+    fn is_open(&self) -> bool {
+        self.connection.close_reason().is_none()
+    }
+}
+
+const STOPPED: Epoch = Epoch {
+    sample_rate: 0,
+    clock: 0,
+    audio_running: false,
+    replay_window_secs: 0,
+};
+
+fn running(clock: u64) -> Epoch {
+    Epoch {
+        sample_rate: 48_000,
+        clock,
+        audio_running: true,
+        replay_window_secs: 300,
+    }
+}
+
+async fn shutdown(server: NetworkServer) {
+    tokio::task::spawn_blocking(move || server.shutdown())
+        .await
+        .expect("shutdown must not panic");
+}
+
+/// A client that connects and pairs while no session is attached is told
+/// audio is stopped, and nothing session-bound is ever sent to it.
+#[tokio::test]
+async fn connect_before_audio_gets_a_stopped_welcome_and_no_datagrams() {
+    let store = PairedClientsStore::load_or_default_at(None);
+    let server = start_test_server_without_session(store.clone());
+    assert!(!server.is_audio_attached());
+    assert!(server.audio_taps().is_none());
+
+    let mut client = RawClient::connect(&server, &store).await;
+    let (epoch, _) = client.next_epoch().await;
+    assert_eq!(epoch, STOPPED);
+    let id = wait_for_registered_client(&server).await;
+
+    assert_eq!(
+        client.ping(7).await,
+        0,
+        "Pong.server_clock is 0 while stopped"
+    );
+    assert_eq!(server.audio_encoder_count(), 0);
+
+    // `RequestReplay` is a no-op with no session: no uni stream follows.
+    server.request_replay(id, 0, 0..100);
+    // Negative checks need a bounded wait: nothing may arrive in it.
+    let uni =
+        tokio::time::timeout(Duration::from_millis(300), client.connection.accept_uni()).await;
+    assert!(uni.is_err(), "no backfill or replay stream while stopped");
+    assert!(
+        client.datagrams.lock().unwrap().is_empty(),
+        "no datagrams while stopped"
+    );
+
+    shutdown(server).await;
+}
+
+/// Attaching with a client already connected: same connection, the client's
+/// state flips to running with the real rate, meters arrive, a tap exists for
+/// it, and the `Listen` it re-sends takes effect.
+#[tokio::test]
+async fn attach_updates_a_connected_client_in_place() {
+    let store = PairedClientsStore::load_or_default_at(None);
+    let server = start_test_server_without_session(store.clone());
+    let (session, id) = connect_session(&server, &store).await;
+    match session.state() {
+        ClientSessionState::Connected {
+            audio_running,
+            sample_rate,
+            ..
+        } => assert!(!audio_running && sample_rate == 0),
+        other => panic!("expected Connected, got {other:?}"),
+    }
+    assert_eq!(session.replay_window_secs(), Some(0));
+
+    // Sent while stopped: the server only queues it for the app, which
+    // drops session-bound commands (spec/03 §3.3).
+    let selection = mictrace_proto::ListenSelection::solo(3);
+    session.send_command(Command::Listen(selection.clone()));
+    wait_until(TEST_TIMEOUT, || !server.command_inbox().drain().is_empty()).await;
+
+    let inputs = running_inputs(1_000_000);
+    let taps = inputs.audio_taps.clone();
+    server.attach_session(inputs, sample_snapshot("Attached"));
+
+    wait_until(TEST_TIMEOUT, || {
+        matches!(
+            session.state(),
+            ClientSessionState::Connected {
+                audio_running: true,
+                sample_rate: 48_000,
+                ..
+            }
+        )
+    })
+    .await;
+    wait_until(TEST_TIMEOUT, || session.replay_window_secs() == Some(300)).await;
+    assert_eq!(
+        session.mirror().expect("mirror").snapshot,
+        sample_snapshot("Attached"),
+        "the re-sent Welcome carries the snapshot passed to attach"
+    );
+    assert_eq!(server.registry().len(), 1, "same connection, no reconnect");
+    assert_eq!(server.registry().snapshot()[0].id, id);
+    assert_eq!(taps.len(), 1, "a tap exists for the connected client");
+    assert_eq!(server.audio_encoder_count(), 1);
+
+    // Meters arrive on the same connection.
+    let meters = session.network_meters();
+    wait_until(TEST_TIMEOUT, || meters.snapshot().is_some()).await;
+
+    // The client re-sends its selection after the new Welcome and it lands
+    // on the new tap.
+    wait_until(TEST_TIMEOUT, || {
+        apply_inbound_listen_commands(&server);
+        taps.listen_selection(id) == Some(selection.clone())
+    })
+    .await;
+
+    tokio::task::spawn_blocking(move || drop(session))
+        .await
+        .expect("ClientSession drop must not panic");
+    shutdown(server).await;
+}
+
+/// Detaching: the client stays connected and is told audio stopped, datagrams
+/// stop, the tap is gone, pings are still answered (with clock 0).
+#[tokio::test]
+async fn detach_stops_datagrams_but_keeps_the_client_connected() {
+    let store = PairedClientsStore::load_or_default_at(None);
+    let server = start_test_server_without_session(store.clone());
+    let mut client = RawClient::connect(&server, &store).await;
+    assert_eq!(client.next_epoch().await.0, STOPPED);
+    wait_for_registered_client(&server).await;
+
+    let inputs = running_inputs(555);
+    let taps = inputs.audio_taps.clone();
+    server.attach_session(inputs, sample_snapshot("Attached"));
+    let (epoch, snapshot) = client.next_epoch().await;
+    assert_eq!(epoch, running(555));
+    assert_eq!(snapshot, sample_snapshot("Attached"));
+    wait_until(TEST_TIMEOUT, || {
+        !logged_seqs(&client.datagrams, datagram_kind::METERS, 0).is_empty()
+            && !logged_seqs(&client.datagrams, datagram_kind::AUDIO, 0).is_empty()
+    })
+    .await;
+
+    server.detach_session(sample_snapshot("Detached"));
+    assert!(!server.is_audio_attached());
+    assert_eq!(server.audio_encoder_count(), 0);
+    assert_eq!(taps.len(), 0, "taps are removed at detach");
+    let (epoch, snapshot) = client.next_epoch().await;
+    assert_eq!(epoch, STOPPED);
+    assert_eq!(snapshot, sample_snapshot("Detached"));
+
+    // Datagrams the server sent before the stopped `Welcome` was enqueued
+    // may still be in flight to the client; let them land, then require
+    // silence. (Negative check, so a bounded wait.)
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let settled = client.datagrams.lock().unwrap().len();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        client.datagrams.lock().unwrap().len(),
+        settled,
+        "no datagrams after detach"
+    );
+
+    assert!(client.is_open(), "the client stays connected");
+    assert_eq!(client.ping(9).await, 0);
+    assert_eq!(server.registry().len(), 1);
+
+    shutdown(server).await;
+}
+
+/// stop/start/stop on one connection: a fresh `Welcome` each time, one
+/// encoder per client while attached, and every datagram kind's `seq` keeps
+/// increasing across the cycle instead of restarting at 0.
+#[tokio::test]
+async fn stop_start_stop_cycle_keeps_seq_monotonic_with_one_encoder() {
+    let store = PairedClientsStore::load_or_default_at(None);
+    let server = start_test_server_without_session(store.clone());
+    let mut client = RawClient::connect(&server, &store).await;
+    assert_eq!(client.next_epoch().await.0, STOPPED);
+    wait_for_registered_client(&server).await;
+
+    let kinds = [datagram_kind::METERS, datagram_kind::AUDIO];
+    let mut phase_start = 0usize;
+    let mut last_max = [None::<u32>; 2];
+    for round in 0..3u64 {
+        let clock = 1_000 + round;
+        server.attach_session(running_inputs(clock), StateSnapshot::default());
+        assert_eq!(client.next_epoch().await.0, running(clock));
+        assert_eq!(server.audio_encoder_count(), 1, "exactly one encoder");
+        wait_until(TEST_TIMEOUT, || {
+            kinds
+                .iter()
+                .all(|k| logged_seqs(&client.datagrams, *k, phase_start).len() >= 3)
+        })
+        .await;
+
+        server.detach_session(StateSnapshot::default());
+        assert_eq!(client.next_epoch().await.0, STOPPED);
+        assert_eq!(server.audio_encoder_count(), 0);
+        // Let in-flight datagrams from before the stopped `Welcome` land.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        for (i, kind) in kinds.iter().enumerate() {
+            let seqs = logged_seqs(&client.datagrams, *kind, phase_start);
+            assert!(
+                seqs.windows(2).all(|w| w[0] < w[1]),
+                "kind {kind} seq must increase within a session: {seqs:?}"
+            );
+            if let (Some(prev), Some(first)) = (last_max[i], seqs.first()) {
+                assert!(
+                    *first > prev,
+                    "kind {kind} seq restarted after re-attach: {first} <= {prev}"
+                );
+            }
+            last_max[i] = seqs.last().copied().or(last_max[i]);
+        }
+        phase_start = client.datagrams.lock().unwrap().len();
+    }
+    assert!(client.is_open());
+    shutdown(server).await;
+}
+
+/// A connection finishing its handshake as audio starts or stops ends with
+/// its last `Welcome` matching the server's real state, a tap/encoder iff a
+/// session is attached, and never two encoders.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connect_racing_attach_and_detach_ends_consistent() {
+    let store = PairedClientsStore::load_or_default_at(None);
+    let server = Arc::new(start_test_server_without_session(store.clone()));
+    // A big history makes a connect that saw "running" spend longer between
+    // reading the session state and registering, widening the detach race.
+    let big_inputs = || SessionInputs {
+        waveforms: mictrace_server::engine_thread::LatestWaveforms::new(128, 60),
+        timeline: mictrace_server::engine_thread::LatestTimeline::new(128, 60),
+        ..running_inputs(42)
+    };
+
+    for round in 0..80u64 {
+        let attach_race = round % 2 == 0;
+        // Start from the opposite state of the one the race produces.
+        let taps = if attach_race {
+            None
+        } else {
+            let inputs = big_inputs();
+            let taps = inputs.audio_taps.clone();
+            server.attach_session(inputs, StateSnapshot::default());
+            Some(taps)
+        };
+
+        let racing_inputs = big_inputs();
+        let attach_taps = racing_inputs.audio_taps.clone();
+        let connecting = {
+            let server = server.clone();
+            let store = store.clone();
+            tokio::spawn(async move { RawClient::connect(&server, &store).await })
+        };
+        // Sweep the change across the handshake.
+        tokio::time::sleep(Duration::from_micros(150 * (round / 2 % 20))).await;
+        if attach_race {
+            server.attach_session(racing_inputs, StateSnapshot::default());
+        } else {
+            server.detach_session(StateSnapshot::default());
+        }
+        let mut client = connecting.await.expect("connect task");
+        let id = wait_for_registered_client(&server).await;
+
+        // Barrier: `is_audio_attached` takes the same lock registration
+        // holds, so once it returns this client's registration (and any
+        // correcting `Welcome`) is enqueued. Then a sentinel on the same
+        // queue marks the end of everything the client will be sent.
+        let attached = server.is_audio_attached();
+        assert_eq!(attached, attach_race);
+        server
+            .registry()
+            .send_event(
+                id,
+                Event::Denied {
+                    permission: DeniedPermission::Mark,
+                    detail: "sentinel".into(),
+                },
+            )
+            .expect("sentinel");
+
+        let mut last_welcome = None;
+        loop {
+            match client.next_event().await {
+                Event::Welcome { audio_running, .. } => last_welcome = Some(audio_running),
+                Event::Denied { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(
+            last_welcome,
+            Some(attached),
+            "round {round}: the client's last Welcome must match the server"
+        );
+        assert_eq!(server.audio_encoder_count(), usize::from(attached));
+        if attached {
+            assert_eq!(attach_taps.len(), 1, "round {round}: one tap");
+            wait_until(TEST_TIMEOUT, || {
+                !logged_seqs(&client.datagrams, datagram_kind::AUDIO, 0).is_empty()
+            })
+            .await;
+            server.detach_session(StateSnapshot::default());
+        } else if let Some(taps) = taps {
+            assert_eq!(taps.len(), 0, "round {round}: no tap while detached");
+        }
+
+        // Disconnect and wait for the registry to empty before the next round.
+        client.connection.close(0u32.into(), b"round done");
+        wait_until(TEST_TIMEOUT, || server.registry().is_empty()).await;
+    }
+
+    let server = Arc::into_inner(server).expect("no other server handles");
+    shutdown(server).await;
+}
+
+/// Sends large events at `id` until its outbound queue has no free slot,
+/// without overflowing it (an overflow would close the connection with
+/// `PROTOCOL_VIOLATION`). The client must not be reading its control stream,
+/// so flow control stalls the server's writes and the queue stays full;
+/// until the stall sets in, the control task keeps draining, so this tops the
+/// queue up until it is still full after a pause.
+async fn fill_outbound_queue(server: &NetworkServer, id: mictrace_server::net::ClientId) {
+    let big = Event::Delta(
+        StateDelta::encode(&DeltaPayload::ChannelUpdated(ChannelSnapshot::new(
+            9,
+            "x".repeat(60_000),
+            CheckState::Unchecked,
+        )))
+        .expect("encode delta"),
+    );
+    loop {
+        while server.registry().outbound_queue_free(id).expect("client") > 0 {
+            server
+                .registry()
+                .send_event(id, big.clone())
+                .expect("queue below capacity");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if server.registry().outbound_queue_free(id) == Some(0) {
+            return;
+        }
+    }
+}
+
+/// Waits for `connection` to be closed by the server and returns the
+/// application close code.
+async fn closed_with_code(connection: &quinn::Connection) -> u64 {
+    match tokio::time::timeout(TEST_TIMEOUT, connection.closed())
+        .await
+        .expect("the server must close this connection")
+    {
+        quinn::ConnectionError::ApplicationClosed(close) => close.error_code.into_inner(),
+        other => panic!("expected an application close, got {other:?}"),
+    }
+}
+
+/// A client whose queue cannot take the `Welcome` at attach is closed with a
+/// retryable code (so it reconnects) while other clients are unaffected, and
+/// a reconnect lands in the correct (running) state.
+#[tokio::test]
+async fn full_outbound_queue_at_attach_closes_the_client_with_resync() {
+    let store = PairedClientsStore::load_or_default_at(None);
+    let server = start_test_server_without_session(store.clone());
+    let mut healthy = RawClient::connect(&server, &store).await;
+    assert_eq!(healthy.next_epoch().await.0, STOPPED);
+    let stalled = RawClient::connect(&server, &store).await; // never reads
+    let stalled_id = loop {
+        let clients = server.registry().snapshot();
+        if clients.len() == 2 {
+            break clients[1].id;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    fill_outbound_queue(&server, stalled_id).await;
+
+    server.attach_session(running_inputs(77), StateSnapshot::default());
+
+    let code = closed_with_code(&stalled.connection).await;
+    assert_eq!(
+        code,
+        u64::from(mictrace_server::net::connection::close_code::RESYNC)
+    );
+    assert_eq!(healthy.next_epoch().await.0, running(77));
+    assert!(healthy.is_open());
+
+    // Its replacement connection gets a fresh handshake matching the server.
+    wait_until(TEST_TIMEOUT, || server.registry().len() == 1).await;
+    let mut again = RawClient::connect(&server, &store).await;
+    assert_eq!(again.next_epoch().await.0, running(77));
+    wait_until(TEST_TIMEOUT, || server.audio_encoder_count() == 2).await;
+    shutdown(server).await;
+}
+
+/// Same at detach: the stalled client is closed with `RESYNC`, and the
+/// encoder/tap bookkeeping for it is cleaned up.
+#[tokio::test]
+async fn full_outbound_queue_at_detach_closes_the_client_with_resync() {
+    let store = PairedClientsStore::load_or_default_at(None);
+    let server = start_test_server_without_session(store.clone());
+    server.attach_session(running_inputs(77), StateSnapshot::default());
+    let stalled = RawClient::connect(&server, &store).await; // never reads
+    let stalled_id = wait_for_registered_client(&server).await;
+    wait_until(TEST_TIMEOUT, || server.audio_encoder_count() == 1).await;
+    fill_outbound_queue(&server, stalled_id).await;
+
+    server.detach_session(StateSnapshot::default());
+
+    let code = closed_with_code(&stalled.connection).await;
+    assert_eq!(
+        code,
+        u64::from(mictrace_server::net::connection::close_code::RESYNC)
+    );
+    wait_until(TEST_TIMEOUT, || server.registry().is_empty()).await;
+    assert_eq!(server.audio_encoder_count(), 0);
+
+    let mut again = RawClient::connect(&server, &store).await;
+    assert_eq!(again.next_epoch().await.0, STOPPED);
+    shutdown(server).await;
+}
+
+// --- fake raw-QUIC server (a peer that speaks the control stream by hand) --
+
+struct FakePeer {
+    endpoint: quinn::Endpoint,
+    addr: SocketAddr,
+}
+
+impl FakePeer {
+    fn start() -> Self {
+        let config = fresh_identity()
+            .expect("fake peer identity")
+            .quinn_server_config()
+            .expect("fake peer server config");
+        let endpoint =
+            quinn::Endpoint::server(config, SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+                .expect("bind fake peer");
+        let addr = endpoint.local_addr().expect("fake peer addr");
+        Self { endpoint, addr }
+    }
+
+    /// Accepts the next connection and its control stream, reads `Hello`.
+    async fn accept(&self) -> (quinn::Connection, quinn::SendStream, quinn::RecvStream) {
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            let incoming = self.endpoint.accept().await.expect("endpoint open");
+            let connection = incoming.await.expect("handshake");
+            let (send, mut recv) = connection.accept_bi().await.expect("control stream");
+            let mut decoder = FrameDecoder::new();
+            let hello = fake_recv_command(&mut recv, &mut decoder).await;
+            assert!(matches!(hello, Command::Hello { .. }), "got {hello:?}");
+            (connection, send, recv)
+        })
+        .await
+        .expect("fake peer must receive a Hello")
+    }
+}
+
+async fn fake_recv_command(recv: &mut quinn::RecvStream, decoder: &mut FrameDecoder) -> Command {
+    loop {
+        if let Some(frame) = decoder.next_frame().expect("frame") {
+            return Command::decode(&frame).expect("decode command");
+        }
+        let mut buf = [0u8; 4096];
+        let n = recv
+            .read(&mut buf)
+            .await
+            .expect("read")
+            .expect("stream open");
+        decoder.push(&buf[..n]);
+    }
+}
+
+async fn fake_send_event(send: &mut quinn::SendStream, event: &Event) {
+    let framed = encode_frame(&event.encode().expect("encode event")).expect("frame event");
+    send.write_all(&framed).await.expect("write event");
+}
+
+fn start_client_to(addr: SocketAddr) -> ClientSession {
+    let tofu_store = TofuStore::load_or_default_at(None);
+    let verifier = Arc::new(resolve_verifier(None, &tofu_store));
+    ClientSession::connect(
+        addr,
+        fresh_client_identity(),
+        verifier,
+        Some(tofu_store),
+        "Fake Peer Tester".into(),
+        None,
+        PROTO_VER,
+    )
+    .expect("build client session")
+}
+
+/// `Pong` while audio is stopped: the heartbeat is answered (no
+/// `link_lost`), but the Pong's `server_clock` never reaches the clock
+/// estimator. A non-zero `server_clock` is sent deliberately, so a client
+/// that wrongly fed it in would visibly grow an estimate. A `Denied` event
+/// after the `Pong` is the ordering marker: the control stream is ordered,
+/// so once it is observed the `Pong` has been processed.
+#[tokio::test]
+async fn pong_while_stopped_keeps_link_healthy_and_clock_estimate_empty() {
+    let peer = FakePeer::start();
+    let session = start_client_to(peer.addr);
+    let (connection, mut send, mut recv) = peer.accept().await;
+
+    fake_send_event(
+        &mut send,
+        &welcome_event(StateSnapshot::default(), 0, 0, false),
+    )
+    .await;
+    fake_send_event(&mut send, &Event::ReplayConfig { window_secs: 0 }).await;
+    wait_for_state(&session, |s| {
+        matches!(
+            s,
+            ClientSessionState::Connected {
+                audio_running: false,
+                sample_rate: 0,
+                ..
+            }
+        )
+    })
+    .await;
+
+    // The client pings immediately on entering its steady state.
+    let mut decoder = FrameDecoder::new();
+    let t = loop {
+        if let Command::Ping { t } = fake_recv_command(&mut recv, &mut decoder).await {
+            break t;
+        }
+    };
+    fake_send_event(
+        &mut send,
+        &Event::Pong {
+            t,
+            server_clock: 12_345,
+        },
+    )
+    .await;
+    fake_send_event(
+        &mut send,
+        &Event::Denied {
+            permission: DeniedPermission::Mark,
+            detail: "marker".into(),
+        },
+    )
+    .await;
+    wait_until(TEST_TIMEOUT, || session.denial_state().denial_count == 1).await;
+
+    assert!(session.clock_sync().rtt_stats().is_none());
+    assert_eq!(session.clock_sync().server_clock_now_live(48_000), None);
+    assert!(matches!(
+        session.state(),
+        ClientSessionState::Connected {
+            link_lost: false,
+            audio_running: false,
+            ..
+        }
+    ));
+
+    drop((send, recv));
+    connection.close(0u32.into(), b"test done");
+    tokio::task::spawn_blocking(move || drop(session))
+        .await
+        .expect("ClientSession drop must not panic");
+}
+
+/// The 13-byte v3-shaped `Welcome` (no trailing `audio_running`), as pinned
+/// by `mictrace-proto`'s `WELCOME_V3_BYTES`.
+const WELCOME_V3_BYTES: [u8; 13] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 247, 2, 1];
+
+async fn fake_send_v3_welcome(send: &mut quinn::SendStream) {
+    let framed = encode_frame(&WELCOME_V3_BYTES).expect("frame v3 welcome");
+    send.write_all(&framed).await.expect("write v3 welcome");
+}
+
+fn assert_older_server_failure(state: ClientSessionState) {
+    match state {
+        ClientSessionState::Failed { reason } => assert!(
+            reason.contains("older, incompatible version"),
+            "expected the older-server reason, got: {reason}"
+        ),
+        other => panic!("expected Failed, got {other:?}"),
+    }
+}
+
+/// v4 client against a v3 server's `Welcome`: a distinct, terminal failure.
+#[tokio::test]
+async fn v3_shaped_welcome_fails_with_a_server_is_older_error() {
+    let peer = FakePeer::start();
+    let session = start_client_to(peer.addr);
+    let (connection, mut send, _recv) = peer.accept().await;
+    fake_send_v3_welcome(&mut send).await;
+
+    let state = wait_for_state(&session, |s| matches!(s, ClientSessionState::Failed { .. })).await;
+    assert_older_server_failure(state);
+
+    connection.close(0u32.into(), b"test done");
+    tokio::task::spawn_blocking(move || drop(session))
+        .await
+        .expect("ClientSession drop must not panic");
+}
+
+/// Same, but on a session that had already reached `Connected` once (so an
+/// ordinary retryable failure *would* enter the reconnect loop): the server
+/// comes back as an older version, and the client must go straight to
+/// `Failed` and never dial again.
+#[tokio::test]
+async fn older_server_after_a_reconnect_is_terminal_and_never_retried() {
+    let peer = FakePeer::start();
+    let session = start_client_to(peer.addr);
+    let (connection, mut send, _recv) = peer.accept().await;
+    fake_send_event(
+        &mut send,
+        &welcome_event(StateSnapshot::default(), 48_000, 1, true),
+    )
+    .await;
+    fake_send_event(&mut send, &Event::ReplayConfig { window_secs: 300 }).await;
+    wait_for_state(&session, |s| {
+        matches!(s, ClientSessionState::Connected { .. })
+    })
+    .await;
+
+    // "Restart" as an older server: drop the connection (retryable, code 0)
+    // and answer the reconnect with a v3 `Welcome`.
+    connection.close(0u32.into(), b"restarting");
+    let (connection2, mut send2, _recv2) = peer.accept().await;
+    fake_send_v3_welcome(&mut send2).await;
+
+    let state = wait_for_state(&session, |s| matches!(s, ClientSessionState::Failed { .. })).await;
+    assert_older_server_failure(state);
+
+    // No further attempt: the longest backoff is 1 s; wait past it. (This is
+    // the one negative check in the file, so it has to be a bounded wait.)
+    let retried = tokio::time::timeout(Duration::from_millis(1_500), peer.endpoint.accept()).await;
+    assert!(retried.is_err(), "the client must not dial again");
+    assert!(matches!(session.state(), ClientSessionState::Failed { .. }));
+
+    connection2.close(0u32.into(), b"test done");
+    tokio::task::spawn_blocking(move || drop(session))
+        .await
+        .expect("ClientSession drop must not panic");
+}
+
+// --- Waker (TODO M4.20) ---------------------------------------------------
+
+/// The optional `NetworkConfig::waker` fires on every event the UI thread
+/// has to service: a pending pairing added and removed, a client registered,
+/// a command landing in the inbox, and a client unregistering.
+#[tokio::test]
+async fn waker_fires_on_pairing_registration_inbox_push_and_disconnect() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let wakes = Arc::new(AtomicU64::new(0));
+    let waker = {
+        let wakes = wakes.clone();
+        mictrace_server::net::Waker::new(Arc::new(move || {
+            wakes.fetch_add(1, Ordering::SeqCst);
+        }))
+    };
+    let store = PairedClientsStore::load_or_default_at(None);
+    let identity = fresh_identity().expect("build test identity");
+    let server = NetworkServer::spawn(
+        NetworkConfig {
+            port: 0,
+            waker,
+            ..NetworkConfig::default()
+        },
+        &identity,
+        "Test Server",
+        16,
+        store.clone(),
+    )
+    .expect("server must bind");
+    let seen = || wakes.load(Ordering::SeqCst);
+
+    let client_identity = fresh_client_identity();
+    let (endpoint, connection) = connect(loopback_addr(&server), &client_identity).await;
+    let (mut send, mut recv) = connection.open_bi().await.expect("open control stream");
+    let mut decoder = FrameDecoder::new();
+    send_command(
+        &mut send,
+        &Command::Hello {
+            proto_ver: PROTO_VER,
+            name: "Waker Tester".into(),
+            kind: ClientKind::Desktop,
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_event(&mut recv, &mut decoder).await,
+        Some(Event::PairRequired)
+    ));
+
+    // Pending pairing added.
+    let code = wait_for_pending_code(&server).await;
+    assert!(seen() >= 1, "pending-pairing add must wake");
+
+    // Pairing resolves: the pending entry is removed, then the client
+    // registers; both wake.
+    let before = seen();
+    send_command(&mut send, &Command::Pair { code }).await;
+    assert!(matches!(
+        recv_event(&mut recv, &mut decoder).await,
+        Some(Event::Welcome { .. })
+    ));
+    wait_for_registered_client(&server).await;
+    wait_until(TEST_TIMEOUT, || seen() >= before + 2).await;
+
+    // Inbox push.
+    let before = seen();
+    send_command(
+        &mut send,
+        &Command::SetMicCheck {
+            channel: 0,
+            state: CheckState::Attention,
+        },
+    )
+    .await;
+    wait_until(TEST_TIMEOUT, || seen() > before).await;
+    assert_eq!(server.command_inbox().drain().len(), 1);
+
+    // Unregister.
+    let before = seen();
+    drop((send, recv, connection));
+    endpoint.close(0u32.into(), b"client going away");
+    endpoint.wait_idle().await;
+    wait_until(TEST_TIMEOUT, || server.registry().is_empty()).await;
+    wait_until(TEST_TIMEOUT, || seen() > before).await;
+
+    tokio::task::spawn_blocking(move || server.shutdown())
+        .await
+        .expect("shutdown must not panic");
+}
+
+/// A pending pairing the operator cancels also wakes (Cancel button path).
+#[tokio::test]
+async fn waker_fires_when_the_operator_cancels_a_pending_pairing() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let wakes = Arc::new(AtomicU64::new(0));
+    let waker = {
+        let wakes = wakes.clone();
+        mictrace_server::net::Waker::new(Arc::new(move || {
+            wakes.fetch_add(1, Ordering::SeqCst);
+        }))
+    };
+    let identity = fresh_identity().expect("build test identity");
+    let server = NetworkServer::spawn(
+        NetworkConfig {
+            port: 0,
+            waker,
+            ..NetworkConfig::default()
+        },
+        &identity,
+        "Test Server",
+        16,
+        PairedClientsStore::load_or_default_at(None),
+    )
+    .expect("server must bind");
+
+    let client_identity = fresh_client_identity();
+    let (endpoint, connection) = connect(loopback_addr(&server), &client_identity).await;
+    let (mut send, mut recv) = connection.open_bi().await.expect("open control stream");
+    let mut decoder = FrameDecoder::new();
+    send_command(
+        &mut send,
+        &Command::Hello {
+            proto_ver: PROTO_VER,
+            name: "Cancelled".into(),
+            kind: ClientKind::Desktop,
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_event(&mut recv, &mut decoder).await,
+        Some(Event::PairRequired)
+    ));
+    wait_for_pending_code(&server).await;
+    let id = server.pending_pairings().snapshot()[0].id;
+    let before = wakes.load(Ordering::SeqCst);
+    server.pending_pairings().cancel(id);
+    wait_until(TEST_TIMEOUT, || wakes.load(Ordering::SeqCst) > before).await;
+    wait_until(TEST_TIMEOUT, || {
+        server.pending_pairings().snapshot().is_empty()
+    })
+    .await;
+
+    drop((send, recv, connection));
+    endpoint.close(0u32.into(), b"test done");
+    tokio::task::spawn_blocking(move || server.shutdown())
+        .await
+        .expect("shutdown must not panic");
+}
+
+/// `attach_session` must not change the announced `chn` (the configured card
+/// count, spec/03 §3.1) to the session's channel count.
+#[test]
+fn attach_session_does_not_override_the_announced_card_count() {
+    let server = start_test_server_without_session(PairedClientsStore::load_or_default_at(None));
+    let mut inputs = stub_session_inputs(
+        ClientAudioTaps::new(240),
+        Arc::new(PlaceholderClock::default()),
+        Vec::new(),
+        300,
+    );
+    inputs.channel_count = 4;
+    server.attach_session(inputs, StateSnapshot::default());
+    assert_eq!(server.announced_channel_count(), 16);
+    server.set_announced_channel_count(24);
+    assert_eq!(server.announced_channel_count(), 24);
+    server.shutdown();
+}
+
+// ---------------------------------------------------------------------------
+// Launch reconnect (TODO M4.22, spec/03 §3.7)
+// ---------------------------------------------------------------------------
+
+/// A UDP port nothing is listening on right now: bind, read the port, drop.
+fn free_udp_port() -> u16 {
+    let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind probe socket");
+    socket.local_addr().expect("probe addr").port()
+}
+
+fn loopback(port: u16) -> SocketAddr {
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
+}
+
+/// A server with a known identity on a chosen port (`0` = ephemeral), no
+/// audio session.
+fn start_server_with_identity(
+    identity: &ServerIdentity,
+    port: u16,
+    paired: PairedClientsStore,
+) -> NetworkServer {
+    NetworkServer::spawn(
+        NetworkConfig {
+            port,
+            ..NetworkConfig::default()
+        },
+        identity,
+        "Launch Server",
+        16,
+        paired,
+    )
+    .expect("server must bind")
+}
+
+fn launch_session(
+    addr: SocketAddr,
+    client: ClientIdentity,
+    fingerprint: &str,
+    tofu: &TofuStore,
+) -> ClientSession {
+    ClientSession::connect_launch(
+        addr,
+        client,
+        fingerprint.to_string(),
+        Some(tofu.clone()),
+        "Test Client".into(),
+        Some("Launch Server".into()),
+        PROTO_VER,
+    )
+    .expect("build launch session")
+}
+
+async fn drop_session(session: ClientSession) {
+    tokio::task::spawn_blocking(move || drop(session))
+        .await
+        .expect("ClientSession drop must not panic");
+}
+
+/// A launch attempt against a port with nothing listening keeps retrying
+/// (state `Reconnecting`, attempt counting up) instead of failing once, and
+/// connects as soon as a server with the pinned identity appears there. The
+/// connect arms the last-server flag.
+#[tokio::test]
+async fn launch_reconnect_retries_a_dead_port_until_the_server_appears() {
+    let paired = PairedClientsStore::load_or_default_at(None);
+    let client = paired_client_identity(&paired, "Test Client", ClientKind::Desktop);
+    let identity = fresh_identity().expect("identity");
+    let fingerprint = identity.fingerprint_hex();
+    let port = free_udp_port();
+    let tofu = TofuStore::load_or_default_at(None);
+
+    let session = launch_session(loopback(port), client, &fingerprint, &tofu);
+    let state = wait_for_state(&session, |s| {
+        matches!(s, ClientSessionState::Reconnecting { .. })
+    })
+    .await;
+    assert!(matches!(state, ClientSessionState::Reconnecting { .. }));
+    assert!(
+        tofu.auto_connect_target().is_none(),
+        "a failed attempt must not touch the record"
+    );
+
+    let server = start_server_with_identity(&identity, port, paired);
+    wait_for_state(&session, |s| {
+        matches!(s, ClientSessionState::Connected { .. })
+    })
+    .await;
+    let target = tofu.auto_connect_target().expect("Connected arms the flag");
+    assert_eq!(target.fingerprint_hex, fingerprint);
+    assert_eq!(target.address, loopback(port).to_string());
+
+    drop_session(session).await;
+    assert!(
+        tofu.auto_connect_target().is_some(),
+        "dropping the session (quitting) keeps the flag"
+    );
+    tokio::task::spawn_blocking(move || server.shutdown())
+        .await
+        .expect("shutdown must not panic");
+}
+
+/// Unchanged behaviour: a manually started connect against the same kind of
+/// dead port fails once and stops (no `Reconnecting`). Ignored by default:
+/// with nothing listening QUIC only gives up at its 30 s idle timeout.
+/// `manual_connect_that_fails_its_first_attempt_does_not_retry` covers the
+/// same branch quickly.
+#[tokio::test]
+#[ignore = "waits out QUIC's 30 s idle timeout"]
+async fn manual_connect_to_a_dead_port_still_fails_once_without_retrying() {
+    let client = fresh_client_identity();
+    let tofu = TofuStore::load_or_default_at(None);
+    let session = ClientSession::connect(
+        loopback(free_udp_port()),
+        client,
+        Arc::new(resolve_verifier(None, &tofu)),
+        Some(tofu),
+        "Test Client".into(),
+        None,
+        PROTO_VER,
+    )
+    .expect("build session");
+
+    let deadline = Instant::now() + Duration::from_secs(40);
+    loop {
+        match session.state() {
+            ClientSessionState::Failed { .. } => break,
+            ClientSessionState::Reconnecting { .. } => panic!("manual connect must not retry"),
+            _ => {}
+        }
+        assert!(Instant::now() < deadline, "manual connect never failed");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop_session(session).await;
+}
+
+/// A different identity at the saved address: reported as an identity
+/// mismatch, no pairing prompt, retrying stops.
+#[tokio::test]
+async fn launch_reconnect_identity_mismatch_is_terminal_and_never_prompts_pairing() {
+    let paired = PairedClientsStore::load_or_default_at(None);
+    let impostor = fresh_identity().expect("identity");
+    let server = start_server_with_identity(&impostor, 0, paired);
+    let saved_fingerprint = fresh_identity().expect("identity").fingerprint_hex();
+    let tofu = TofuStore::load_or_default_at(None);
+
+    let session = launch_session(
+        loopback_addr(&server),
+        fresh_client_identity(),
+        &saved_fingerprint,
+        &tofu,
+    );
+    let state = wait_for_state(&session, |s| {
+        matches!(
+            s,
+            ClientSessionState::PairingRequired | ClientSessionState::IdentityMismatch { .. }
+        ) || matches!(s, ClientSessionState::Connected { .. })
+    })
+    .await;
+    match state {
+        ClientSessionState::IdentityMismatch { expected, observed } => {
+            assert_eq!(expected, saved_fingerprint[..8]);
+            assert_eq!(observed, impostor.fingerprint_hex()[..8]);
+        }
+        other => panic!("expected IdentityMismatch, got {other:?}"),
+    }
+    // Retrying has stopped: the state stays put and the server never saw a
+    // pairing request.
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    assert!(matches!(
+        session.state(),
+        ClientSessionState::IdentityMismatch { .. }
+    ));
+    assert!(server.pending_pairings().snapshot().is_empty());
+    assert!(tofu.auto_connect_target().is_none());
+
+    drop_session(session).await;
+    tokio::task::spawn_blocking(move || server.shutdown())
+        .await
+        .expect("shutdown must not panic");
+}
+
+/// The server no longer knows this client: `PairRequired` is terminal in
+/// launch mode, with the "connect manually" message and no pairing state.
+#[tokio::test]
+async fn launch_reconnect_pair_required_is_terminal_with_a_connect_manually_message() {
+    let identity = fresh_identity().expect("identity");
+    let fingerprint = identity.fingerprint_hex();
+    let server =
+        start_server_with_identity(&identity, 0, PairedClientsStore::load_or_default_at(None));
+    let tofu = TofuStore::load_or_default_at(None);
+
+    let session = launch_session(
+        loopback_addr(&server),
+        fresh_client_identity(),
+        &fingerprint,
+        &tofu,
+    );
+    let state = wait_for_state(&session, |s| {
+        !matches!(
+            s,
+            ClientSessionState::Connecting | ClientSessionState::Reconnecting { .. }
+        )
+    })
+    .await;
+    match state {
+        ClientSessionState::Failed { reason } => {
+            assert!(reason.contains("Connect manually"), "got: {reason}")
+        }
+        other => panic!("expected Failed, got {other:?}"),
+    }
+    assert!(tofu.auto_connect_target().is_none());
+
+    drop_session(session).await;
+    tokio::task::spawn_blocking(move || server.shutdown())
+        .await
+        .expect("shutdown must not panic");
+}
+
+/// The address-changed case: the saved address is dead, mDNS (here:
+/// `offer_address`) supplies the server's real one, and the dial there wins.
+/// The record then holds the address that worked.
+#[tokio::test]
+async fn launch_reconnect_connects_via_an_offered_address_when_the_saved_one_is_dead() {
+    let paired = PairedClientsStore::load_or_default_at(None);
+    let client = paired_client_identity(&paired, "Test Client", ClientKind::Desktop);
+    let identity = fresh_identity().expect("identity");
+    let fingerprint = identity.fingerprint_hex();
+    let server = start_server_with_identity(&identity, 0, paired);
+    let tofu = TofuStore::load_or_default_at(None);
+
+    let session = launch_session(loopback(free_udp_port()), client, &fingerprint, &tofu);
+    session.offer_address(loopback_addr(&server));
+    wait_for_state(&session, |s| {
+        matches!(s, ClientSessionState::Connected { .. })
+    })
+    .await;
+    assert_eq!(
+        tofu.auto_connect_target().expect("armed").address,
+        loopback_addr(&server).to_string()
+    );
+
+    drop_session(session).await;
+    tokio::task::spawn_blocking(move || server.shutdown())
+        .await
+        .expect("shutdown must not panic");
+}
+
+/// Fast companion to the ignored dead-port test: a manual connect whose
+/// first attempt fails (a pinned verifier meeting another identity) ends in
+/// `Failed` and never enters `Reconnecting` — today's behaviour, unchanged
+/// by the launch path.
+#[tokio::test]
+async fn manual_connect_that_fails_its_first_attempt_does_not_retry() {
+    let identity = fresh_identity().expect("identity");
+    let server =
+        start_server_with_identity(&identity, 0, PairedClientsStore::load_or_default_at(None));
+    let tofu = TofuStore::load_or_default_at(None);
+    let session = ClientSession::connect(
+        loopback_addr(&server),
+        fresh_client_identity(),
+        Arc::new(TofuVerifier::pinned("0".repeat(64))),
+        Some(tofu),
+        "Test Client".into(),
+        None,
+        PROTO_VER,
+    )
+    .expect("build session");
+
+    wait_for_state(&session, |s| matches!(s, ClientSessionState::Failed { .. })).await;
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    assert!(
+        matches!(session.state(), ClientSessionState::Failed { .. }),
+        "no retry after a manual first failure, got {:?}",
+        session.state()
+    );
+
+    drop_session(session).await;
     tokio::task::spawn_blocking(move || server.shutdown())
         .await
         .expect("shutdown must not panic");

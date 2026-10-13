@@ -65,7 +65,11 @@ pub use types::*;
 ///   [`ChannelSnapshot::spare`]. Same postcard story as v2: both add a field
 ///   to a struct that rides inside `StateSnapshot`/`ChannelUpdated`, shifting
 ///   everything after it.
-pub const PROTO_VER: u16 = 3;
+/// - **4** — [`Event::Welcome::audio_running`] (TODO M4.17): the server is up
+///   whether or not audio is. Same postcard story as v2 and v3: the added
+///   trailing byte changes `Welcome`'s encoding, so a v3 peer cannot decode
+///   it.
+pub const PROTO_VER: u16 = 4;
 
 pub fn crate_name() -> &'static str {
     env!("CARGO_PKG_NAME")
@@ -85,9 +89,6 @@ mod tests {
     /// checklist in `PROTO_VER`'s own doc comment on the way past.
     #[test]
     fn proto_ver_is_pinned() {
-        assert_eq!(
-            PROTO_VER, 3,
-            "bumped for ActorProfileEntry::photo_id + ChannelSnapshot::spare"
-        );
+        assert_eq!(PROTO_VER, 4, "bumped for Event::Welcome::audio_running");
     }
 }

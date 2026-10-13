@@ -39,6 +39,15 @@
 //! mismatch sets it, so a desync becomes "drop + reconnect for a fresh
 //! snapshot" rather than a flag nothing ever clears.
 //!
+//! ## Launch reconnect (TODO M4.22, spec/03 §3.7)
+//! [`ClientSession::connect_launch`] is the one entry point that differs: it
+//! pins the saved fingerprint (never trust-on-first-use), dials the saved
+//! address while [`ClientSession::offer_address`] may add an mDNS-found one
+//! (first to reach the server wins, the other dial is dropped), retries from
+//! the very first attempt on the same backoff, and treats `PairRequired`
+//! and a different identity as terminal. Every other entry point behaves as
+//! before.
+//!
 //! ## Scope cut (TODO M4.4, updated at M4.8; narrowed at X.49)
 //! `Event::Alert` is still just logged — rendering it is
 //! `mictrace-desktop`'s job (TODO M4.8's client-mode grid/alerts panel
@@ -57,7 +66,7 @@ use mictrace_proto::{
     ListenSelection,
 };
 use thiserror::Error;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::MissedTickBehavior;
 
 use crate::net::client::{self, ClientIdentity};
@@ -143,6 +152,16 @@ impl ClockSync {
                 server_clock,
                 sample_rate,
             );
+    }
+
+    /// A `Pong` arrived but carries no usable clock (audio stopped,
+    /// `server_clock == 0`): clears the missed-heartbeat count only.
+    fn record_heartbeat_ack(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .estimator
+            .on_heartbeat_ack();
     }
 
     fn record_missed_pong(&self) {
@@ -561,8 +580,16 @@ pub enum ClientSessionState {
         /// name, just what the operator was shown when they chose to
         /// connect.
         server_name: Option<String>,
+        /// The server's audio sample rate, or `0` while `audio_running` is
+        /// false (spec/03 §3.3 "Values while audio is stopped") — a
+        /// meaningless value then, so consumers must never divide by it.
         sample_rate: u32,
         clock: u64,
+        /// `Event::Welcome::audio_running` (spec/03 §3.3, TODO M4.18): whether
+        /// the server currently has an audio session. Updated in place
+        /// (state stays `Connected`) whenever the server re-sends `Welcome`
+        /// on this live connection because audio started or stopped.
+        audio_running: bool,
         /// Set once 3 consecutive heartbeat `Ping`s have gone unanswered
         /// (spec/03 §3.7, TODO M4.7 — `net::clock_sync::
         /// MISSED_PONG_LINK_LOST_THRESHOLD`). As of TODO M4.8 this is no
@@ -596,6 +623,14 @@ pub enum ClientSessionState {
     /// comment).
     Failed {
         reason: String,
+    },
+    /// Launch reconnect only (TODO M4.22): the server at the dialed address
+    /// presented a different certificate than the pinned one. Terminal and
+    /// distinct from `Failed` so the UI can say "a different server answered"
+    /// rather than "nothing answered". Both fields are fingerprint prefixes.
+    IdentityMismatch {
+        expected: String,
+        observed: String,
     },
     /// Ended cleanly — the operator disconnected (dropping the
     /// `ClientSession`, see its `Drop` impl) or the server closed with
@@ -644,6 +679,7 @@ fn describe_close_code(code: u64) -> Option<&'static str> {
         2 => Some("protocol violation"),
         3 => Some("pairing failed (wrong code entered too many times, timed out, or canceled by the server operator)"),
         4 => Some("this client was revoked by the server operator"),
+        5 => Some("the server asked this client to resynchronize (reconnecting)"),
         _ => None,
     }
 }
@@ -653,7 +689,9 @@ fn describe_close_code(code: u64) -> Option<&'static str> {
 /// (version too old / pairing failed / revoked); 2 (protocol violation) is
 /// grouped with them — it signals a build/protocol mismatch a retry can't
 /// fix, not a transient network blip. 0 (`SERVER_SHUTDOWN`, spec/03 §3.7's
-/// "server restart") and any other/unrecognized code are retryable.
+/// "server restart"), 5 (`RESYNC`, the server could not enqueue an
+/// audio-state `Welcome` for this client) and any other/unrecognized code
+/// are retryable.
 fn is_terminal_close_code(code: u64) -> bool {
     matches!(code, 1..=4)
 }
@@ -856,6 +894,20 @@ pub struct ClientSession {
     /// same eager-allocation shape as `clock_sync`/`denial`, reset on every
     /// reconnect.
     replay_window: ReplayWindow,
+    /// Launch reconnect only (TODO M4.22): where [`offer_address`]
+    /// (Self::offer_address) publishes an mDNS-found address to the supervisor.
+    launch_addr_tx: Option<watch::Sender<Option<SocketAddr>>>,
+}
+
+/// What distinguishes a launch reconnect (TODO M4.22) inside the supervisor.
+struct LaunchSpec {
+    /// The pinned server identity.
+    fingerprint_hex: String,
+    /// The address dialed on every attempt; moves to whichever address last
+    /// reached the server.
+    saved_addr: SocketAddr,
+    /// An address found by mDNS, if any.
+    discovered: watch::Receiver<Option<SocketAddr>>,
 }
 
 impl ClientSession {
@@ -892,6 +944,84 @@ impl ClientSession {
         display_name: String,
         target_label: Option<String>,
         proto_ver: u16,
+    ) -> Result<Self, ClientSessionError> {
+        Self::spawn(
+            addr,
+            identity,
+            verifier,
+            tofu_store,
+            display_name,
+            target_label,
+            proto_ver,
+            None,
+        )
+    }
+
+    /// Launch reconnect to the last server (TODO M4.22, spec/03 §3.7). Always
+    /// pinned to `fingerprint_hex`: a different identity at `addr` fails the
+    /// handshake ([`ClientSessionState::IdentityMismatch`]), never falls back
+    /// to trust-on-first-use and never shows a pairing prompt (`PairRequired`
+    /// is terminal here). Dials `addr`, plus any address passed to
+    /// [`offer_address`](Self::offer_address); the first to reach the server
+    /// wins and the other dial is dropped. Retries from the first attempt on
+    /// the reconnect backoff until `Connected` or the session is dropped;
+    /// terminal refusals (version, revoked, pairing, mismatch) still stop it.
+    /// `target_label` is the server's saved name.
+    pub fn connect_launch(
+        addr: SocketAddr,
+        identity: ClientIdentity,
+        fingerprint_hex: String,
+        tofu_store: Option<TofuStore>,
+        display_name: String,
+        target_label: Option<String>,
+        proto_ver: u16,
+    ) -> Result<Self, ClientSessionError> {
+        let (tx, rx) = watch::channel(None);
+        let launch = LaunchSpec {
+            fingerprint_hex: fingerprint_hex.clone(),
+            saved_addr: addr,
+            discovered: rx,
+        };
+        let mut session = Self::spawn(
+            addr,
+            identity,
+            Arc::new(TofuVerifier::pinned(fingerprint_hex)),
+            tofu_store,
+            display_name,
+            target_label,
+            proto_ver,
+            Some(launch),
+        )?;
+        session.launch_addr_tx = Some(tx);
+        Ok(session)
+    }
+
+    /// Launch reconnect only: tells the supervisor a server announcing the
+    /// pinned fingerprint was found at `addr` (the mDNS side of the race).
+    /// Idempotent; a no-op on any other kind of session.
+    pub fn offer_address(&self, addr: SocketAddr) {
+        if let Some(tx) = &self.launch_addr_tx {
+            tx.send_if_modified(|current| {
+                if *current == Some(addr) {
+                    false
+                } else {
+                    *current = Some(addr);
+                    true
+                }
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn(
+        addr: SocketAddr,
+        identity: ClientIdentity,
+        verifier: Arc<TofuVerifier>,
+        tofu_store: Option<TofuStore>,
+        display_name: String,
+        target_label: Option<String>,
+        proto_ver: u16,
+        launch: Option<LaunchSpec>,
     ) -> Result<Self, ClientSessionError> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -959,6 +1089,7 @@ impl ClientSession {
             pair_rx,
             command_rx,
             cancel_rx,
+            launch,
         ));
 
         Ok(Self {
@@ -981,6 +1112,7 @@ impl ClientSession {
             clock_sync,
             denial,
             replay_window,
+            launch_addr_tx: None,
         })
     }
 
@@ -1176,6 +1308,7 @@ enum AttemptOutcome {
     Connected {
         sample_rate: u32,
         clock: u64,
+        audio_running: bool,
         /// `Welcome`'s full snapshot (TODO M4.5) — seeds this attempt's
         /// [`ClientMirror`].
         snapshot: mictrace_proto::StateSnapshot,
@@ -1202,6 +1335,9 @@ enum AttemptOutcome {
     /// A terminal refusal (`is_terminal_close_code`) — never retried,
     /// regardless of whether this session had ever reached `Connected`.
     Terminal { reason: String },
+    /// Launch reconnect only: a pinned handshake met a different identity.
+    /// Never retried. Fields are fingerprint prefixes.
+    IdentityMismatch { expected: String, observed: String },
     /// Everything else: a clean server shutdown (close code 0, spec/03
     /// §3.7's "server restart"), any other/unrecognized close code, a raw
     /// connection/read error, or this attempt's own proactive close
@@ -1256,6 +1392,132 @@ fn outcome_for_read_error(
     }
 }
 
+/// Shown when a launch reconnect meets `PairRequired` (TODO M4.22).
+const LAUNCH_PAIR_REQUIRED_MESSAGE: &str = "The server no longer recognizes this client (it was \
+    unpaired or revoked there). Connect manually from the Connect window to pair again.";
+
+/// How long one launch-reconnect attempt waits for the server to answer a
+/// dial before the backoff takes over. A dead UDP port gives no refusal, so
+/// without this a single attempt would hang for QUIC's idle timeout.
+const LAUNCH_DIAL_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// First 8 hex chars of a fingerprint — the only form ever shown or put in a
+/// state snapshot (`network_settings::fingerprint_prefix`'s convention).
+fn fingerprint_prefix(fingerprint_hex: &str) -> String {
+    fingerprint_hex.chars().take(8).collect()
+}
+
+/// Why a launch dial gave up (TODO M4.22).
+enum LaunchDialError {
+    Mismatch { expected: String, observed: String },
+    Failed(String),
+    Cancelled,
+}
+
+type DialResult = Result<(quinn::Endpoint, quinn::Connection), client::ConnectError>;
+
+/// One pinned dial. Its own verifier, so two racing dials never share
+/// `observed` state and a mismatch is attributed to the right one.
+async fn dial_pinned(
+    addr: SocketAddr,
+    fingerprint_hex: &str,
+    identity: &ClientIdentity,
+) -> (SocketAddr, DialResult, Option<(String, String)>) {
+    let verifier = Arc::new(TofuVerifier::pinned(fingerprint_hex.to_string()));
+    let result = client::connect_with_verifier(addr, identity, verifier.clone()).await;
+    (addr, result, verifier.pin_mismatch())
+}
+
+type BoxedDial<'a> = std::pin::Pin<
+    Box<
+        dyn std::future::Future<Output = (SocketAddr, DialResult, Option<(String, String)>)>
+            + Send
+            + 'a,
+    >,
+>;
+
+async fn poll_dial(
+    slot: &mut Option<BoxedDial<'_>>,
+) -> (SocketAddr, DialResult, Option<(String, String)>) {
+    match slot {
+        Some(dial) => dial.await,
+        None => std::future::pending().await,
+    }
+}
+
+/// The race (spec/03 §3.7): dial the saved address, and also any address
+/// `discovered` offers, whichever completes first wins and the other future
+/// is dropped (which abandons its handshake). A mismatch on either is
+/// terminal. Bounded by [`LAUNCH_DIAL_TIMEOUT`] and cancellable.
+async fn dial_launch(
+    launch: &mut LaunchSpec,
+    identity: &ClientIdentity,
+    cancel_rx: &mut oneshot::Receiver<()>,
+) -> Result<(quinn::Endpoint, quinn::Connection, SocketAddr), LaunchDialError> {
+    let fingerprint = launch.fingerprint_hex.clone();
+    let saved = launch.saved_addr;
+    let mut saved_dial: Option<BoxedDial<'_>> =
+        Some(Box::pin(dial_pinned(saved, &fingerprint, identity)));
+    let mut found_dial: Option<BoxedDial<'_>> = None;
+    let mut found_addr: Option<SocketAddr> = None;
+    let mut watch_open = true;
+    let mut last_error = String::new();
+    let deadline = tokio::time::sleep(LAUNCH_DIAL_TIMEOUT);
+    tokio::pin!(deadline);
+
+    loop {
+        let offered = *launch.discovered.borrow_and_update();
+        if let Some(addr) = offered {
+            if addr != saved && found_addr != Some(addr) {
+                found_dial = Some(Box::pin(dial_pinned(addr, &fingerprint, identity)));
+                found_addr = Some(addr);
+            }
+        }
+        if saved_dial.is_none() && found_dial.is_none() {
+            return Err(LaunchDialError::Failed(last_error));
+        }
+
+        let finished = tokio::select! {
+            done = poll_dial(&mut saved_dial) => {
+                saved_dial = None;
+                done
+            }
+            done = poll_dial(&mut found_dial) => {
+                found_dial = None;
+                done
+            }
+            changed = launch.discovered.changed(), if watch_open => {
+                watch_open = changed.is_ok();
+                continue;
+            }
+            _ = &mut deadline => {
+                return Err(LaunchDialError::Failed(format!(
+                    "no answer from {saved} within {} s",
+                    LAUNCH_DIAL_TIMEOUT.as_secs()
+                )));
+            }
+            _ = &mut *cancel_rx => return Err(LaunchDialError::Cancelled),
+        };
+        let (addr, result, mismatch) = finished;
+        match result {
+            Ok((endpoint, connection)) => {
+                // Dropping the other slot abandons the losing dial.
+                launch.saved_addr = addr;
+                return Ok((endpoint, connection, addr));
+            }
+            Err(err) => {
+                if let Some((expected, observed)) = mismatch {
+                    return Err(LaunchDialError::Mismatch {
+                        expected: fingerprint_prefix(&expected),
+                        observed: fingerprint_prefix(&observed),
+                    });
+                }
+                last_error = err.to_string();
+            }
+        }
+    }
+}
+
 /// Waits for `Welcome`, handling an intervening `PairRequired` (spec/03
 /// §3.1) by publishing `ClientSessionState::PairingRequired` and relaying
 /// whatever code the operator submits via `pair_rx` as `Command::Pair`.
@@ -1274,22 +1536,28 @@ async fn establish(
     pair_rx: &mut mpsc::UnboundedReceiver<String>,
     cancel_rx: &mut oneshot::Receiver<()>,
     state: &Arc<Mutex<ClientSessionState>>,
+    launch: bool,
 ) -> AttemptOutcome {
     let mut pairing = false;
     // Set the moment `Welcome` lands; `establish` keeps looping (instead of
     // returning immediately) until `Event::ReplayConfig` also arrives —
     // `AttemptOutcome::Connected`'s own doc comment explains why this
     // ordering matters to `run_once`.
-    let mut welcome: Option<(u32, u64, mictrace_proto::StateSnapshot)> = None;
+    let mut welcome: Option<(u32, u64, bool, mictrace_proto::StateSnapshot)> = None;
     loop {
         tokio::select! {
             frame = read_event(recv, decoder) => {
                 match frame {
-                    Ok(Some(Event::Welcome { snapshot, sample_rate, clock })) => {
-                        welcome = Some((sample_rate, clock, snapshot));
+                    Ok(Some(Event::Welcome {
+                        snapshot,
+                        sample_rate,
+                        clock,
+                        audio_running,
+                    })) => {
+                        welcome = Some((sample_rate, clock, audio_running, snapshot));
                     }
                     Ok(Some(Event::ReplayConfig { window_secs })) => {
-                        let Some((sample_rate, clock, snapshot)) = welcome else {
+                        let Some((sample_rate, clock, audio_running, snapshot)) = welcome else {
                             // Out-of-order relative to the server's own
                             // send order (`net::connection`'s doc comment:
                             // always Welcome, then ReplayConfig) -- forward-
@@ -1301,9 +1569,18 @@ async fn establish(
                         return AttemptOutcome::Connected {
                             sample_rate,
                             clock,
+                            audio_running,
                             snapshot,
                             first_pairing: pairing,
                             replay_window_secs: window_secs,
+                        };
+                    }
+                    // Launch reconnect never shows a pairing prompt (spec/03
+                    // §3.7): the server no longer knows this client.
+                    Ok(Some(Event::PairRequired)) if launch => {
+                        close_and_wait(connection, 0, b"launch reconnect: not paired").await;
+                        return AttemptOutcome::Terminal {
+                            reason: LAUNCH_PAIR_REQUIRED_MESSAGE.to_string(),
                         };
                     }
                     Ok(Some(Event::PairRequired)) => {
@@ -1319,6 +1596,19 @@ async fn establish(
                     Ok(None) => {
                         return AttemptOutcome::Retryable {
                             reason: "server closed the control stream before completing the handshake".to_string(),
+                        };
+                    }
+                    // spec/03 §3.3 "v4 client, v3 server": the older server's
+                    // `Welcome` lacks the trailing `audio_running` byte, so it
+                    // fails to decode. Not a transient fault -- retrying
+                    // reconnects to the same server and fails identically.
+                    Err(ControlStreamError::Decode(err)) if welcome.is_none() => {
+                        tracing::warn!(error = %err, "server frame failed to decode before Welcome");
+                        return AttemptOutcome::Terminal {
+                            reason: format!(
+                                "the server is running an older, incompatible version of mictrace \
+                                 (its handshake could not be decoded: {err}); update the server"
+                            ),
                         };
                     }
                     Err(err) => return outcome_for_read_error(connection, err),
@@ -1343,6 +1633,143 @@ async fn establish(
     }
 }
 
+/// Every session-scoped store one connection's epoch reset touches, plus
+/// the handles the datagram pipeline needs (TODO M4.18). Borrowed from
+/// `supervise`'s owned handles for one `run_once`; shared by the first
+/// `Welcome` (`run_once`) and any re-sent one (`connected_loop`) so the two
+/// paths cannot drift apart.
+#[derive(Clone, Copy)]
+struct SessionHandles<'a> {
+    mirror: &'a Arc<Mutex<Option<ClientMirror>>>,
+    audio_out: &'a AudioOut,
+    audio_stats: &'a AudioStats,
+    network_meters: &'a NetworkMeters,
+    network_timeline: &'a NetworkTimeline,
+    network_waveforms: &'a NetworkWaveforms,
+    network_telemetry: &'a NetworkTelemetry,
+    network_ltc: &'a NetworkLtc,
+    replay_exports: &'a ReplayExports,
+    actor_photos: &'a ActorPhotos,
+    clock_sync: &'a ClockSync,
+    denial: &'a DenialTracker,
+    replay_window: &'a ReplayWindow,
+}
+
+impl SessionHandles<'_> {
+    /// Epoch reset (TODO M4.8, this module's doc comment; spec/03 §3.3
+    /// "Audio state rides `Welcome`"): every `Welcome` -- first connect,
+    /// reconnect, or one re-sent on a live connection when audio
+    /// starts/stops -- is a new epoch, so stale data from the previous one
+    /// (mirror, meters, timeline, clock estimate, ...) must never linger and
+    /// mix with the new one. A no-op the very first time (everything is
+    /// already at its default). Leaves the history rings' capacity alone:
+    /// [`apply_replay_config`](Self::apply_replay_config) sets it.
+    fn reset_epoch(&self, snapshot: mictrace_proto::StateSnapshot) {
+        *self.mirror.lock().unwrap_or_else(|p| p.into_inner()) = Some(ClientMirror::seed(snapshot));
+        self.network_meters.reset();
+        self.network_timeline.reset();
+        self.network_waveforms.reset();
+        self.network_telemetry.reset();
+        self.network_ltc.reset();
+        self.replay_exports.reset();
+        self.actor_photos.reset_pending();
+        self.audio_stats.reset();
+        self.clock_sync.reset();
+        self.denial.reset();
+        self.replay_window.reset();
+    }
+
+    /// spec/03 §3.2, TODO M4.14: size the history rings to the server's
+    /// actual replay window. `window_secs == 0` (audio stopped, spec/03
+    /// §3.3) is fine: `resize` clamps both rings to a capacity of 1.
+    fn apply_replay_config(&self, window_secs: u32) {
+        self.replay_window.set(window_secs);
+        self.network_timeline.resize(window_secs as usize);
+        self.network_waveforms
+            .resize((window_secs as usize) * (WAVEFORM_COLUMNS_PER_SEC as usize));
+    }
+
+    /// Starts the datagram receive/jitter/decode task (TODO M4.6). Its
+    /// jitter buffer, Opus decoder and per-kind last-seen `seq` state all
+    /// live inside the task, so a fresh task is a fresh pipeline.
+    ///
+    /// While audio is stopped the server sends no datagrams (spec/03 §3.3),
+    /// but one still in flight from the session that just ended can arrive
+    /// after the stopped `Welcome`. Left unread it would sit in the
+    /// connection's datagram buffer and be the first thing the *next*
+    /// session's pipeline reads, landing an old-epoch column index in the
+    /// fresh rings. So a stopped epoch runs a task that reads and discards.
+    fn spawn_audio(
+        &self,
+        connection: &quinn::Connection,
+        audio_running: bool,
+    ) -> tokio::task::JoinHandle<()> {
+        if !audio_running {
+            let connection = connection.clone();
+            return tokio::spawn(async move { while connection.read_datagram().await.is_ok() {} });
+        }
+        tokio::spawn(client_audio::run(
+            connection.clone(),
+            self.audio_out.clone(),
+            self.audio_stats.clone(),
+            self.network_meters.clone(),
+            self.network_timeline.clone(),
+            self.network_waveforms.clone(),
+        ))
+    }
+}
+
+/// Stops the datagram task, if any, and waits until it has actually been
+/// dropped, so two tasks never both `read_datagram` on one connection.
+async fn stop_audio_task(task: &mut Option<tokio::task::JoinHandle<()>>) {
+    if let Some(handle) = task.take() {
+        handle.abort();
+        // Resolves (with a cancelled `JoinError`) only once the task's
+        // future has been dropped.
+        let _ = handle.await;
+    }
+}
+
+/// Re-sends the remembered listen selection, if any (TODO M4.8's
+/// restore-selection; TODO M4.18: after every `Welcome`, spec/03 §3.3). A
+/// send failure just means the connection is already on its way out.
+async fn resend_listen_selection(
+    send: &mut quinn::SendStream,
+    last_listen_selection: &Option<ListenSelection>,
+) {
+    if let Some(selection) = last_listen_selection.clone() {
+        if let Err(err) = send_command(send, &Command::Listen(selection)).await {
+            tracing::debug!(error = %err, "failed to resend the listen selection after Welcome");
+        }
+    }
+}
+
+/// Updates a live `Connected` state in place for a re-sent `Welcome`,
+/// keeping `server_name` and never moving to another state (it is not a
+/// reconnect). `link_lost` clears: the clock estimator's missed-heartbeat
+/// count was reset with the epoch.
+fn update_connected_audio(
+    state: &Arc<Mutex<ClientSessionState>>,
+    new_sample_rate: u32,
+    new_clock: u64,
+    new_audio_running: bool,
+) {
+    let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
+    if let ClientSessionState::Connected {
+        sample_rate,
+        clock,
+        audio_running,
+        link_lost,
+        ..
+    } = &mut *guard
+    {
+        *sample_rate = new_sample_rate;
+        *clock = new_clock;
+        *audio_running = new_audio_running;
+        *link_lost = false;
+    }
+}
+
 /// The post-`Welcome` steady-state loop for one connection attempt: sends
 /// the spec/03 §3.7 heartbeat, applies `Event::Delta`s to `mirror`, feeds
 /// `Event::Pong` into `clock_sync`, and drains operator-originated
@@ -1360,20 +1787,27 @@ async fn connected_loop(
     decoder: &mut FrameDecoder,
     connection: &quinn::Connection,
     state: &Arc<Mutex<ClientSessionState>>,
-    mirror: &Arc<Mutex<Option<ClientMirror>>>,
-    clock_sync: &ClockSync,
-    denial: &DenialTracker,
-    network_timeline: &NetworkTimeline,
-    network_waveforms: &NetworkWaveforms,
-    network_telemetry: &NetworkTelemetry,
-    network_ltc: &NetworkLtc,
-    replay_window: &ReplayWindow,
-    sample_rate: u32,
+    handles: SessionHandles<'_>,
+    mut audio_task: Option<tokio::task::JoinHandle<()>>,
+    mut sample_rate: u32,
+    mut audio_running: bool,
     started: Instant,
     command_rx: &mut mpsc::UnboundedReceiver<Command>,
     last_listen_selection: &mut Option<ListenSelection>,
     cancel_rx: &mut oneshot::Receiver<()>,
 ) -> AttemptOutcome {
+    let SessionHandles {
+        mirror,
+        clock_sync,
+        denial,
+        network_telemetry,
+        network_ltc,
+        ..
+    } = handles;
+    // A `Pong` whose `Ping` was sent before the latest `Welcome` was
+    // processed may carry a clock from the previous epoch, so only later
+    // pings feed the clock estimate (TODO M4.18).
+    let mut epoch_floor_micros: u64 = 0;
     // One interval, reused for both purposes (`HEARTBEAT_INTERVAL`'s own
     // doc comment). Only one Ping is ever in flight at a time: if the timer
     // fires again before the last one's Pong arrived, that's a miss
@@ -1457,29 +1891,49 @@ async fn connected_loop(
                         if pending_ping == Some(t) {
                             pending_ping = None;
                         }
-                        clock_sync.record_pong(t, now, server_clock, sample_rate);
+                        // Heartbeat bookkeeping and the clock sample are
+                        // separate: while audio is stopped `server_clock`
+                        // is 0 (spec/03 §3.3) and must not reach the
+                        // estimator, but the Pong still proves the link
+                        // is alive.
+                        if audio_running && sample_rate > 0 && t >= epoch_floor_micros {
+                            clock_sync.record_pong(t, now, server_clock, sample_rate);
+                        } else {
+                            clock_sync.record_heartbeat_ack();
+                        }
                         set_link_lost(state, clock_sync.link_lost());
                     }
                     Ok(Some(Event::Denied { permission, detail })) => {
                         tracing::info!(?permission, %detail, "server denied our last command");
                         denial.record(permission, detail);
                     }
+                    Ok(Some(Event::Welcome { snapshot, sample_rate: new_sample_rate, clock, audio_running: new_audio_running })) => {
+                        // The server re-sends `Welcome` on this live
+                        // connection whenever its audio starts or stops
+                        // (spec/03 §3.3, TODO M4.18). A new epoch exactly
+                        // like a reconnect's, but the connection, the
+                        // `Connected` state and the control stream carry on.
+                        tracing::debug!(sample_rate = new_sample_rate, audio_running = new_audio_running, "mid-connection Welcome; new epoch");
+                        handles.reset_epoch(snapshot);
+                        epoch_floor_micros = local_micros(started);
+                        sample_rate = new_sample_rate;
+                        audio_running = new_audio_running;
+                        update_connected_audio(state, new_sample_rate, clock, new_audio_running);
+                        // The old task must be gone before a new one reads
+                        // datagrams from the same connection. A fresh task
+                        // means a fresh jitter buffer, decoder and `seq`
+                        // trackers; a stopped epoch gets the discarding
+                        // task instead (`spawn_audio`'s doc comment).
+                        stop_audio_task(&mut audio_task).await;
+                        audio_task = Some(handles.spawn_audio(connection, audio_running));
+                        resend_listen_selection(send, last_listen_selection).await;
+                    }
                     Ok(Some(Event::ReplayConfig { window_secs })) => {
-                        // Normally unreachable: `establish` now waits for
-                        // this event right after `Welcome` and applies the
-                        // resize itself, before `client_audio::run_uni` (the
-                        // backfill receiver) is ever spawned -- TODO M4.15's
-                        // own regression fix, `AttemptOutcome::Connected`'s
-                        // doc comment. Handled here too, defensively, only
-                        // in case a future server ever re-sends this event
-                        // mid-session: re-resizing *would* clear whatever
-                        // history has accumulated since, so this is
-                        // deliberately not the steady-state path.
-                        tracing::debug!(window_secs, "unexpected mid-session ReplayConfig; resizing anyway");
-                        replay_window.set(window_secs);
-                        network_timeline.resize(window_secs as usize);
-                        network_waveforms
-                            .resize((window_secs as usize) * (WAVEFORM_COLUMNS_PER_SEC as usize));
+                        // Follows every mid-connection `Welcome` (spec/03
+                        // §3.3); the first one is consumed by `establish`.
+                        // Resizing clears the history rings, which the
+                        // epoch reset just emptied anyway.
+                        handles.apply_replay_config(window_secs);
                     }
                     Ok(Some(Event::Telemetry(updates))) => {
                         // Latest-wins, over the reliable control stream
@@ -1550,14 +2004,35 @@ async fn run_once(
     command_rx: &mut mpsc::UnboundedReceiver<Command>,
     last_listen_selection: &mut Option<ListenSelection>,
     cancel_rx: &mut oneshot::Receiver<()>,
+    launch: &mut Option<LaunchSpec>,
 ) -> (bool, AttemptOutcome) {
     // One fixed monotonic reference point for this one attempt
     // (`local_micros`'s own doc comment) -- both the heartbeat send times
     // and the Pong-arrival times below are measured from this.
     let started = Instant::now();
-    let (endpoint, connection) =
+    let (endpoint, connection, addr, connected_fingerprint) = if let Some(launch) = launch.as_mut()
+    {
+        match dial_launch(launch, identity, cancel_rx).await {
+            Ok((endpoint, connection, addr)) => (
+                endpoint,
+                connection,
+                addr,
+                Some(launch.fingerprint_hex.clone()),
+            ),
+            Err(LaunchDialError::Mismatch { expected, observed }) => {
+                return (
+                    false,
+                    AttemptOutcome::IdentityMismatch { expected, observed },
+                )
+            }
+            Err(LaunchDialError::Failed(reason)) => {
+                return (false, AttemptOutcome::Retryable { reason })
+            }
+            Err(LaunchDialError::Cancelled) => return (false, AttemptOutcome::OperatorDisconnect),
+        }
+    } else {
         match client::connect_with_verifier(addr, identity, verifier.clone()).await {
-            Ok(pair) => pair,
+            Ok((endpoint, connection)) => (endpoint, connection, addr, None),
             Err(err) => {
                 return (
                     false,
@@ -1566,7 +2041,9 @@ async fn run_once(
                     },
                 )
             }
-        };
+        }
+    };
+    let launch_mode = launch.is_some();
 
     let (mut send, mut recv) = match connection.open_bi().await {
         Ok(pair) => pair,
@@ -1608,13 +2085,30 @@ async fn run_once(
         pair_rx,
         cancel_rx,
         state,
+        launch_mode,
     )
     .await;
 
-    let (sample_rate, clock) = match outcome {
+    let handles = SessionHandles {
+        mirror,
+        audio_out,
+        audio_stats,
+        network_meters,
+        network_timeline,
+        network_waveforms,
+        network_telemetry,
+        network_ltc,
+        replay_exports,
+        actor_photos,
+        clock_sync,
+        denial,
+        replay_window,
+    };
+    let (sample_rate, clock, audio_running) = match outcome {
         AttemptOutcome::Connected {
             sample_rate,
             clock,
+            audio_running,
             snapshot,
             first_pairing,
             replay_window_secs,
@@ -1627,45 +2121,19 @@ async fn run_once(
                     store.remember(fingerprint, label);
                 }
             }
-            // Epoch reset (TODO M4.8, this module's doc comment): every
-            // fresh Welcome -- first connect or reconnect alike -- means a
-            // new sample-clock epoch server-side, so stale data from a
-            // *previous* attempt (a prior mirror/meters/timeline/clock
-            // estimate) must never linger and mix with the new one. A
-            // no-op the very first time (everything's already at its
-            // default); load-bearing on a reconnect.
-            *mirror.lock().unwrap_or_else(|p| p.into_inner()) = Some(ClientMirror::seed(snapshot));
-            network_meters.reset();
-            network_timeline.reset();
-            network_waveforms.reset();
-            network_telemetry.reset();
-            network_ltc.reset();
-            replay_exports.reset();
-            actor_photos.reset_pending();
-            audio_stats.reset();
-            clock_sync.reset();
-            denial.reset();
-            replay_window.reset();
-            // spec/03 §3.2, TODO M4.14: size the history rings to the
-            // server's actual replay window instead of the pre-
-            // `ReplayConfig` fixed-const fallback (`NetworkTimeline`/
-            // `NetworkWaveforms`'s own doc comments) -- applied here,
-            // before `client_audio::run_uni` is ever spawned below, so a
-            // `HistoryBackfill` that finishes decoding fast can never race
-            // this resize's own `.clear()` (TODO M4.15's own regression:
-            // `establish` now waits for `Event::ReplayConfig` right after
-            // `Welcome` for exactly this ordering guarantee, its own doc
-            // comment).
-            replay_window.set(replay_window_secs);
-            network_timeline.resize(replay_window_secs as usize);
-            network_waveforms
-                .resize((replay_window_secs as usize) * (WAVEFORM_COLUMNS_PER_SEC as usize));
+            handles.reset_epoch(snapshot);
+            // Sized here, before `client_audio::run_uni` is ever spawned
+            // below, so a `HistoryBackfill` that finishes decoding fast can
+            // never race this resize's own `.clear()` (TODO M4.15's own
+            // regression: `establish` waits for `Event::ReplayConfig` right
+            // after `Welcome` for exactly this ordering guarantee).
+            handles.apply_replay_config(replay_window_secs);
             // Mirrors this attempt's `started` reference (this module's
             // "started" doc comments) so `ClockSync::server_clock_now_live`
             // stays usable from outside this module for the (this
             // module's own) heartbeat exchanges' duration.
             clock_sync.set_started(started);
-            (sample_rate, clock)
+            (sample_rate, clock, audio_running)
         }
         other => return (false, other),
     };
@@ -1676,23 +2144,28 @@ async fn run_once(
             server_name: target_label.clone(),
             sample_rate,
             clock,
+            audio_running,
             link_lost: false,
         },
     );
+
+    // Arm launch reconnect for this server (TODO M4.22): every time a
+    // connection reaches `Connected`, a reconnect and an mDNS-found address
+    // included. A launch session knows the identity it pinned; any other
+    // session uses what the handshake observed.
+    if let (Some(store), Some(fingerprint)) = (
+        tofu_store,
+        connected_fingerprint.or_else(|| verifier.observed_fingerprint_hex()),
+    ) {
+        store.set_last_server(&fingerprint, addr, target_label.as_deref());
+    }
 
     // Restore the last operator-chosen listen selection across a reconnect
     // gap (TODO M4.8's "restores selection < 3 s" acceptance, spec/07 §M4)
     // -- sent immediately after Welcome, before anything else, so the
     // server's per-client audio tap picks it back up as soon as possible.
-    // `None` on the very first connect (nothing to restore yet); a send
-    // failure here just means this attempt is already on its way out
-    // (`connected_loop`'s first read/close will report why), not fatal on
-    // its own.
-    if let Some(selection) = last_listen_selection.clone() {
-        if let Err(err) = send_command(&mut send, &Command::Listen(selection)).await {
-            tracing::debug!(error = %err, "failed to resend the listen selection after (re)connecting");
-        }
-    }
+    // `None` on the very first connect (nothing to restore yet).
+    resend_listen_selection(&mut send, last_listen_selection).await;
 
     // Audio receive/jitter/decode pipeline (spec/03 §3.4, TODO M4.6): its
     // own task, on this same connection, from `Connected` onward -- it
@@ -1700,17 +2173,11 @@ async fn run_once(
     // `connected_loop` reads `Event`s off), so it can't share that loop's
     // `tokio::select!` without starving one side or the other. Ends on its
     // own once `connection.closed()` resolves. A fresh task every attempt
-    // (reconnect included) -- its own `net::jitter::JitterBuffer` is
-    // therefore fresh too, part of TODO M4.8's epoch reset (this module's
-    // doc comment).
-    tokio::spawn(client_audio::run(
-        connection.clone(),
-        audio_out.clone(),
-        audio_stats.clone(),
-        network_meters.clone(),
-        network_timeline.clone(),
-        network_waveforms.clone(),
-    ));
+    // (reconnect included) and every epoch (`connected_loop`'s mid-
+    // connection `Welcome` arm) -- its own `net::jitter::JitterBuffer` is
+    // therefore fresh too. While audio is stopped it only discards
+    // (`spawn_audio`'s doc comment).
+    let audio_task = Some(handles.spawn_audio(&connection, audio_running));
 
     // One `accept_uni` loop per connection (spec/03 §3.2 "Replay bulk
     // transfer + history backfill", TODO M4.15), alongside the datagram
@@ -1732,15 +2199,10 @@ async fn run_once(
         &mut decoder,
         &connection,
         state,
-        mirror,
-        clock_sync,
-        denial,
-        network_timeline,
-        network_waveforms,
-        network_telemetry,
-        network_ltc,
-        replay_window,
+        handles,
+        audio_task,
         sample_rate,
+        audio_running,
         started,
         command_rx,
         last_listen_selection,
@@ -1763,8 +2225,11 @@ async fn run_once(
 ///   old / pairing failed / revoked / protocol violation, `describe_close_
 ///   code`/`is_terminal_close_code`): stop immediately,
 ///   `ClientSessionState::Failed`. Also never retried.
+/// - `AttemptOutcome::IdentityMismatch` (launch reconnect only): stop,
+///   `ClientSessionState::IdentityMismatch`.
 /// - `AttemptOutcome::Retryable` **and this session has never reached
-///   `Connected`**: the very first connect attempt failed (bad host,
+///   `Connected`** (and is not a launch reconnect, which retries from the
+///   start, TODO M4.22): the very first connect attempt failed (bad host,
 ///   unreachable server, a version-refusal-shaped-but-not-quite case, …) —
 ///   surfaced as `Failed` and stops, matching this module's pre-M4.8
 ///   connect-failure behavior (and its own tests): a technician typing the
@@ -1806,7 +2271,11 @@ async fn supervise(
     mut pair_rx: mpsc::UnboundedReceiver<String>,
     mut command_rx: mpsc::UnboundedReceiver<Command>,
     mut cancel_rx: oneshot::Receiver<()>,
+    mut launch: Option<LaunchSpec>,
 ) {
+    // A launch reconnect retries from its very first attempt (TODO M4.22);
+    // every other session only once it has reached `Connected`.
+    let retry_from_start = launch.is_some();
     let mut ever_connected = false;
     let mut last_listen_selection: Option<ListenSelection> = None;
     let mut reconnect_attempt: u32 = 0;
@@ -1838,6 +2307,7 @@ async fn supervise(
             &mut command_rx,
             &mut last_listen_selection,
             &mut cancel_rx,
+            &mut launch,
         )
         .await;
         if reached_connected {
@@ -1874,8 +2344,15 @@ async fn supervise(
                 set_state(&state, ClientSessionState::Failed { reason });
                 return;
             }
+            AttemptOutcome::IdentityMismatch { expected, observed } => {
+                set_state(
+                    &state,
+                    ClientSessionState::IdentityMismatch { expected, observed },
+                );
+                return;
+            }
             AttemptOutcome::Retryable { reason } => {
-                if !ever_connected {
+                if !ever_connected && !retry_from_start {
                     set_state(&state, ClientSessionState::Failed { reason });
                     return;
                 }
@@ -1926,6 +2403,11 @@ enum ControlStreamError {
     Read(#[from] quinn::ReadError),
     #[error("control-stream frame error: {0}")]
     Frame(#[from] mictrace_proto::ProtoError),
+    /// A complete, well-framed `Event` whose payload failed to decode
+    /// (kept apart from `Frame` so `establish` can recognise an older
+    /// server's `Welcome`).
+    #[error("control-stream event decode error: {0}")]
+    Decode(mictrace_proto::ProtoError),
 }
 
 async fn send_command(
@@ -1948,7 +2430,7 @@ async fn read_event(
     loop {
         if let Some(frame) = decoder.next_frame().map_err(ControlStreamError::Frame)? {
             return Ok(Some(
-                Event::decode(&frame).map_err(ControlStreamError::Frame)?,
+                Event::decode(&frame).map_err(ControlStreamError::Decode)?,
             ));
         }
         let mut buf = [0u8; READ_BUF_SIZE];
@@ -2348,6 +2830,13 @@ mod tests {
     }
 
     #[test]
+    fn resync_close_code_is_retryable_and_described() {
+        let resync = u64::from(crate::net::connection::close_code::RESYNC);
+        assert!(!is_terminal_close_code(resync));
+        assert!(close_reason_message(resync).contains("resynchronize"));
+    }
+
+    #[test]
     fn is_terminal_close_code_is_false_for_shutdown_and_unknown_codes() {
         assert!(!is_terminal_close_code(0));
         assert!(!is_terminal_close_code(99));
@@ -2515,6 +3004,88 @@ mod tests {
             DenialState::default(),
             "reset must clear the count/message/both affordance flags back to a brand-new connection's state"
         );
+    }
+
+    fn connected_state(sample_rate: u32, audio_running: bool) -> ClientSessionState {
+        ClientSessionState::Connected {
+            server_name: Some("FOH".into()),
+            sample_rate,
+            clock: 5,
+            audio_running,
+            link_lost: true,
+        }
+    }
+
+    /// A re-sent `Welcome` updates the live state in place: new audio
+    /// fields, `server_name` kept, `link_lost` cleared, still `Connected`.
+    #[test]
+    fn update_connected_audio_rewrites_fields_in_place_keeping_server_name() {
+        let state = Arc::new(Mutex::new(connected_state(48_000, true)));
+        update_connected_audio(&state, 0, 0, false);
+        assert_eq!(
+            *state.lock().unwrap(),
+            ClientSessionState::Connected {
+                server_name: Some("FOH".into()),
+                sample_rate: 0,
+                clock: 0,
+                audio_running: false,
+                link_lost: false,
+            }
+        );
+    }
+
+    /// Never resurrects a connection that has since moved on.
+    #[test]
+    fn update_connected_audio_leaves_other_states_alone() {
+        let state = Arc::new(Mutex::new(ClientSessionState::Closed));
+        update_connected_audio(&state, 48_000, 1, true);
+        assert_eq!(*state.lock().unwrap(), ClientSessionState::Closed);
+    }
+
+    /// `ReplayConfig { window_secs: 0 }` (audio stopped) must not panic or
+    /// size anything absurdly, and the epoch reset must re-seed the mirror
+    /// and clear the window.
+    #[test]
+    fn session_handles_reset_epoch_and_zero_replay_window() {
+        let mirror = Arc::new(Mutex::new(None));
+        let (audio_out, audio_stats, meters, timeline, waveforms, exports, photos) =
+            client_audio::new_handles();
+        let (telemetry, ltc, clock_sync, denial, window) = (
+            NetworkTelemetry::default(),
+            NetworkLtc::default(),
+            ClockSync::default(),
+            DenialTracker::default(),
+            ReplayWindow::default(),
+        );
+        let handles = SessionHandles {
+            mirror: &mirror,
+            audio_out: &audio_out,
+            audio_stats: &audio_stats,
+            network_meters: &meters,
+            network_timeline: &timeline,
+            network_waveforms: &waveforms,
+            network_telemetry: &telemetry,
+            network_ltc: &ltc,
+            replay_exports: &exports,
+            actor_photos: &photos,
+            clock_sync: &clock_sync,
+            denial: &denial,
+            replay_window: &window,
+        };
+        handles.apply_replay_config(300);
+        assert_eq!(window.get(), Some(300));
+        denial.record(DeniedPermission::Mark, "no".into());
+        clock_sync.record_pong(0, 1_000, 500, 48_000);
+        assert!(clock_sync.rtt_stats().is_some());
+
+        handles.reset_epoch(mictrace_proto::StateSnapshot::default());
+        assert_eq!(window.get(), None);
+        assert_eq!(denial.snapshot(), DenialState::default());
+        assert!(clock_sync.rtt_stats().is_none());
+        assert!(mirror.lock().unwrap().is_some());
+
+        handles.apply_replay_config(0);
+        assert_eq!(window.get(), Some(0));
     }
 
     #[test]

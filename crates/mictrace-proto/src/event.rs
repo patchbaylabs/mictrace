@@ -22,10 +22,19 @@ pub enum Event {
     /// at the moment of the snapshot — the epoch a client's replay/timeline
     /// requests are relative to until the next `Welcome` (spec/03 §3.7's
     /// "epoch id in `Welcome`" reconnect guard).
+    ///
+    /// `audio_running` (v4, TODO M4.17) is whether the server currently has a
+    /// live audio session; when `false`, `sample_rate`/`clock` are
+    /// meaningless (spec/03 §3.3's "Values while audio is stopped"). The
+    /// server re-sends a fresh `Welcome` on the same connection every time
+    /// audio starts or stops (spec/03 §3.3, "Audio state rides `Welcome`"),
+    /// each one a new epoch. Trailing field, so a v3 peer cannot decode a v4
+    /// `Welcome` (and vice versa): `PROTO_VER` 3 → 4.
     Welcome {
         snapshot: StateSnapshot,
         sample_rate: u32,
         clock: u64,
+        audio_running: bool,
     },
     Delta(StateDelta),
     /// 30 Hz, datagram (spec/03 §3.2).
@@ -161,6 +170,7 @@ mod tests {
             snapshot: sample_snapshot(),
             sample_rate: 48_000,
             clock: 1_000_000,
+            audio_running: true,
         });
     }
 

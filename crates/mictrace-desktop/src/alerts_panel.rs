@@ -471,6 +471,23 @@ pub struct AlertRowVm {
     /// `ReplayStore`/`AlertEngine`, server-mode-only concepts, same
     /// precedent `fd_capture` above already follows for `ExportFdCapture`).
     pub contribute_allowed: bool,
+    /// Whether the session-bound row buttons ("▶ replay", ack, dismiss) are
+    /// enabled (TODO M4.21). `false` on a client whose server has no audio
+    /// session: they are drawn disabled, not hidden, and the panel's "Ack
+    /// all" follows. Orthogonal to `ackable`, which still *hides* Ack/Dismiss
+    /// for a resolved alert or a mark-denied connection. Always `true` in
+    /// server mode.
+    pub actions_enabled: bool,
+}
+
+/// An alert/mark age from a sample count at `sample_rate`. A zero rate (a
+/// client whose server's audio is stopped) has no elapsed time to report:
+/// `Duration::ZERO`, rather than a rate invented to keep the division going.
+fn age_from_samples(samples: u64, sample_rate: u32) -> Duration {
+    if sample_rate == 0 {
+        return Duration::ZERO;
+    }
+    Duration::from_secs_f64(samples as f64 / f64::from(sample_rate))
 }
 
 /// Builds the panel's rows from the engine's open (non-`Cleared`) events,
@@ -494,7 +511,7 @@ pub fn build_alert_rows<'a>(
                 .map(|c| format!("Ch {} — {}", c.id + 1, c.name))
                 .unwrap_or_else(|| format!("Ch {}", event.channel + 1));
             let age_samples = now.saturating_sub(event.at);
-            let age = Duration::from_secs_f64(age_samples as f64 / f64::from(sample_rate.max(1)));
+            let age = age_from_samples(age_samples, sample_rate);
             AlertRowVm {
                 id: event.id,
                 kind_label: kind_label(event.kind),
@@ -510,6 +527,7 @@ pub fn build_alert_rows<'a>(
                 replay_at: event.replay_range.start,
                 fd_capture: fd_captures.get(&event.id).copied(),
                 contribute_allowed,
+                actions_enabled: true,
             }
         })
         .collect();
@@ -540,10 +558,14 @@ pub fn build_alert_rows<'a>(
 pub fn build_network_alert_rows(
     alerts: &[mictrace_proto::AlertEvent],
     channels: &[mictrace_proto::ChannelSnapshot],
-    now: SampleTime,
-    sample_rate: u32,
+    clock: Option<(SampleTime, u32)>,
     mark_allowed: bool,
+    actions_enabled: bool,
 ) -> Vec<AlertRowVm> {
+    // `clock` is `(estimated server now, sample rate)`, present only while the
+    // server's audio is running (`viewmodel::client_audio_rate`). Without it
+    // there is no clock to age against: rows read as just-now (zero age).
+    let (now, sample_rate) = clock.unwrap_or((0, 0));
     let core_events: Vec<mictrace_core::alerts::AlertEvent> = alerts
         .iter()
         .filter_map(mictrace_core::wire::alert_event_from_proto)
@@ -566,10 +588,11 @@ pub fn build_network_alert_rows(
         &HashMap::new(),
         false,
     );
-    if !mark_allowed {
-        for row in &mut rows {
+    for row in &mut rows {
+        if !mark_allowed {
             row.ackable = false;
         }
+        row.actions_enabled = actions_enabled;
     }
     rows
 }
@@ -611,7 +634,7 @@ pub fn build_mark_rows(
                 .map(|c| format!("Ch {} — {}", c.id + 1, c.name))
                 .unwrap_or_else(|| format!("Ch {}", mark.channel + 1));
             let age_samples = now.saturating_sub(mark.at);
-            let age = Duration::from_secs_f64(age_samples as f64 / f64::from(sample_rate.max(1)));
+            let age = age_from_samples(age_samples, sample_rate);
             MarkRowVm {
                 id: mark.id,
                 channel: u32::from(mark.channel),
@@ -782,7 +805,10 @@ fn show_alert_rows(
             // buttons on screen at once.
             if md3::filled_button(ui, "Yes").clicked() {
                 actions.push(AlertAction::AckAll(
-                    rows.iter().filter(|r| r.ackable).map(|r| r.id).collect(),
+                    rows.iter()
+                        .filter(|r| r.ackable && r.actions_enabled)
+                        .map(|r| r.id)
+                        .collect(),
                 ));
                 *ack_all_confirm = false;
             }
@@ -791,7 +817,7 @@ fn show_alert_rows(
             }
         } else {
             let mut clicked = false;
-            ui.add_enabled_ui(rows.iter().any(|r| r.ackable), |ui| {
+            ui.add_enabled_ui(rows.iter().any(|r| r.ackable && r.actions_enabled), |ui| {
                 clicked = md3::filled_button(ui, "Ack all").clicked();
             });
             if clicked {
@@ -857,20 +883,26 @@ fn show_alert_rows(
                         });
                     }
                     ui.horizontal(|ui| {
-                        if md3::text_button(ui, "▶ replay").clicked() {
-                            actions.push(AlertAction::ReplayJump {
-                                channel: row.channel,
-                                at: row.replay_at,
-                            });
-                        }
-                        if row.ackable {
-                            if md3::text_button(ui, "ack").clicked() {
-                                actions.push(AlertAction::Ack(row.id));
+                        // Session-bound (they send `Listen`/`AckAlert`): drawn
+                        // disabled, not hidden, while the server has no audio
+                        // session (TODO M4.21). One `add_enabled_ui` scope, so
+                        // the widget ids don't change when it toggles.
+                        ui.add_enabled_ui(row.actions_enabled, |ui| {
+                            if md3::text_button(ui, "▶ replay").clicked() {
+                                actions.push(AlertAction::ReplayJump {
+                                    channel: row.channel,
+                                    at: row.replay_at,
+                                });
                             }
-                            if md3::text_button(ui, "dismiss").clicked() {
-                                actions.push(AlertAction::Dismiss(row.id));
+                            if row.ackable {
+                                if md3::text_button(ui, "ack").clicked() {
+                                    actions.push(AlertAction::Ack(row.id));
+                                }
+                                if md3::text_button(ui, "dismiss").clicked() {
+                                    actions.push(AlertAction::Dismiss(row.id));
+                                }
                             }
-                        }
+                        });
                         // spec/08 §8.6, spec/05 §5.8: the alert-side
                         // [Contribute…] entry point (TODO M5.14) — opens
                         // the consent-gated *.mtfixture export dialog.
@@ -1358,7 +1390,8 @@ mod tests {
             2,
             mictrace_proto::AlertStatus::Active,
         )];
-        let rows = build_network_alert_rows(&wire, &wire_channels(), 480_000, 48_000, true);
+        let rows =
+            build_network_alert_rows(&wire, &wire_channels(), Some((480_000, 48_000)), true, true);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id, 9);
         assert!(rows[0].channel_label.contains("Ben"));
@@ -1385,7 +1418,7 @@ mod tests {
                 mictrace_proto::AlertStatus::Active,
             ),
         ];
-        let rows = build_network_alert_rows(&wire, &wire_channels(), 0, 48_000, true);
+        let rows = build_network_alert_rows(&wire, &wire_channels(), Some((0, 48_000)), true, true);
         assert_eq!(rows[0].id, 5);
         assert_eq!(rows[1].id, 1);
     }
@@ -1416,7 +1449,7 @@ mod tests {
                 mictrace_proto::AlertStatus::Active,
             ),
         ];
-        let rows = build_network_alert_rows(&wire, &wire_channels(), 0, 48_000, true);
+        let rows = build_network_alert_rows(&wire, &wire_channels(), Some((0, 48_000)), true, true);
         let ids: Vec<u64> = rows.iter().map(|r| r.id).collect();
         assert_eq!(
             ids,
@@ -1461,13 +1494,44 @@ mod tests {
             2,
             mictrace_proto::AlertStatus::Active,
         )];
-        let allowed = build_network_alert_rows(&wire, &wire_channels(), 0, 48_000, true);
+        let allowed =
+            build_network_alert_rows(&wire, &wire_channels(), Some((0, 48_000)), true, true);
         assert!(allowed[0].ackable, "sanity: allowed when mark is granted");
 
-        let denied = build_network_alert_rows(&wire, &wire_channels(), 0, 48_000, false);
+        let denied =
+            build_network_alert_rows(&wire, &wire_channels(), Some((0, 48_000)), false, true);
         assert!(
             !denied[0].ackable,
             "must hide ack/dismiss once mark is denied"
         );
+    }
+
+    /// TODO M4.21: with the server's audio stopped there is no clock. Rows
+    /// still list (the mirror may carry alerts), with zero age rather than an
+    /// age computed from an invented 1 Hz rate, and with their session-bound
+    /// buttons disabled.
+    #[test]
+    fn build_network_alert_rows_without_a_clock_has_zero_age_and_disabled_actions() {
+        let wire = vec![wire_alert(
+            1,
+            mictrace_proto::AlertKind::Peak,
+            2,
+            mictrace_proto::AlertStatus::Active,
+        )];
+        let rows = build_network_alert_rows(&wire, &wire_channels(), None, true, false);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].age, Duration::ZERO);
+        assert!(!rows[0].actions_enabled);
+        // Still ackable (not hidden): the button is drawn disabled.
+        assert!(rows[0].ackable);
+        let running =
+            build_network_alert_rows(&wire, &wire_channels(), Some((0, 48_000)), true, true);
+        assert!(running[0].actions_enabled);
+    }
+
+    #[test]
+    fn age_from_samples_is_zero_at_a_zero_rate_and_unchanged_otherwise() {
+        assert_eq!(age_from_samples(1_000_000, 0), Duration::ZERO);
+        assert_eq!(age_from_samples(480_000, 48_000), Duration::from_secs(10));
     }
 }

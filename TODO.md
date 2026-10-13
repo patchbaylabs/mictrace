@@ -1034,7 +1034,10 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       convention as a bind failure. `name` = machine hostname
       (`sysinfo::System::host_name`, already a dep) — no show/project-name
       concept exists in core yet; doc-noted scope cut, as is no live TXT
-      re-announce when the channel count changes mid-session.
+      re-announce when the channel count changes mid-session
+      (superseded by spec/03 §3.1 and M4.20: `chn` is the configured card count
+      and the TXT record is re-registered on audio start/stop and card-count
+      change).
       New `net/client_session.rs` (deliberately M4.8's foundation):
       `ClientSession` owns its own tokio runtime as an opaque UI-thread
       handle (the `NetworkServer` shape), drives Hello → (PairRequired →
@@ -1511,11 +1514,281 @@ gate — FD quality is an ongoing, non-gating track; see §Cross-cutting X.11.)
       persisted in the show file alongside `AudioSettings` (machine-specific
       like a device name — re-validated against a live enumeration every
       render rather than trusted blindly). Wired into `NetworkConfig` at
-      session-start. Tests: `interfaces::enumerate_interfaces` never panics;
+      session-start (superseded by M4.20: the server now lives for the whole
+      app run and these settings take effect through an explicit Apply that
+      restarts it). Tests: `interfaces::enumerate_interfaces` never panics;
       a new loopback integration test binds both an IPv4 and an IPv6
       loopback address via `listen_addrs` and confirms a client can connect
       through either. Implemented by Claude Sonnet 5 in an interactive
       session (workflow).)_
+
+- [x] (2026-10-08) **M4.17** Proto v4: `Event::Welcome.audio_running` (03 §3.1, §3.3)
+      - `Event::Welcome` gains a trailing `audio_running: bool`; `PROTO_VER` 3 → 4 with
+        the history entry in 03 §3.3; the version pin test updated.
+      - Golden bytes for `Welcome` (both `audio_running` values) added to
+        `crates/mictrace-proto/tests/wire_compat.rs`; the existing `Welcome` golden is
+        regenerated and the diff reviewed as the intended wire break.
+      - mDNS TXT: `audio` key (`1`/`0`) built by `build_txt_properties` and parsed by
+        `parse_txt` (absent key parses as unknown, not as `0`); `chn` documented as the
+        configured card count; unit tests for build, parse, garbage, and an older
+        announce without `audio`.
+      - Server sends `audio_running: true` with the real `sample_rate`/`clock` for now
+        (behavior otherwise unchanged); a v3 client is refused with close code 1.
+      - Acceptance: `cargo test --workspace` green; engine/proto dependency ban list
+        still clean.
+      _(Wire change only; no behaviour change yet. `Welcome` gains a trailing
+      `audio_running`, `PROTO_VER` 4. Server always sends `true`; the client
+      destructures it as `audio_running: _` until M4.18. mDNS `build_txt_properties`/
+      `MdnsAnnounce::start` take `audio_running`; `DiscoveredTxt.audio_running` is
+      `Option<bool>` (absent/garbage = `None`). `NetworkServer::spawn` passes `true`
+      until M4.20. No `Welcome` golden existed before, so two were added (running /
+      stopped) plus a v3-shaped-bytes-fail-to-decode test. Implemented by Claude
+      Sonnet 5.5 in a subagent (workflow).)_
+- [x] (2026-10-08) **M4.18** Client session: mid-connection `Welcome` and stopped state (03 §3.3,
+      §3.7)
+      - A `Welcome` arriving on an established connection runs the same epoch reset as
+        a reconnect: mirror re-seeded; meters, timeline, waveforms, telemetry, LTC,
+        clock-sync estimate, replay window, in-flight replay exports and
+        permission-denial state discarded.
+      - The datagram/jitter pipeline restarts per epoch (jitter buffer, per-kind
+        last-seen `seq` tracking must not reject the continuing server `seq`, decoder
+        state); the listen selection is re-sent after every `Welcome`.
+      - `audio_running` exposed in the `Connected` state snapshot; `Pong` is ignored by
+        the clock estimator while `audio_running` is false (`server_clock == 0`), and
+        nothing divides by `sample_rate` when it is 0.
+      - A v4 client against a v3 server reports a non-retryable "server is older"
+        error (no retry loop), covered by a test using a v3-shaped `Welcome`.
+      - Acceptance: loopback tests for epoch reset on a re-sent `Welcome` (both
+        directions), listen re-send, `Pong` ignored while stopped, and older-server
+        error.
+      _(Client side only; the real server still sends one `Welcome` (M4.19), so the
+      tests inject re-sent `Welcome`/`ReplayConfig` pairs via `ClientRegistry::send_event`.
+      `ClientSessionState::Connected` gains `audio_running`. The epoch reset is one
+      `SessionHandles::reset_epoch`, shared by `run_once` and `connected_loop`'s new
+      `Event::Welcome` arm, which also updates the state in place (never leaves
+      `Connected`), aborts and awaits the old datagram task before spawning a fresh
+      `client_audio::run` (none while stopped), and re-sends the listen selection.
+      `ReplayConfig` is now the normal mid-connection path; `window_secs: 0` is safe
+      (`resize` clamps to 1). `Pong` splits heartbeat from clock sample:
+      `ClockEstimator::on_heartbeat_ack` while stopped, and for pings sent before the
+      latest `Welcome`; `on_pong`/`server_clock_now` treat `sample_rate == 0` as "no
+      sample"/`None` instead of `.max(1)`. A frame that fails to decode before any
+      `Welcome` (`ControlStreamError::Decode`) is `AttemptOutcome::Terminal` ("older,
+      incompatible version"). Not prevented: an old-epoch uni stream (replay export or
+      backfill) accepted after the reset still lands in the fresh stores, since
+      streams carry no epoch tag. Tests: unit tests in `client_session.rs`/
+      `clock_sync.rs`; loopback tests plus a raw-QUIC `FakePeer` in
+      `tests/network.rs`. Implemented by Claude Sonnet 5.5 in a subagent (workflow).)_
+- [x] (2026-10-08) **M4.19** Server: attach/detach audio session without restarting the server
+      (03 §3.1–§3.5, §3.7)
+      - `NetworkServer::spawn` loses its session inputs (channel count, sample rate,
+        clock, audio taps, replay readers, replay window); a session slot is attached
+        at audio start and detached at stop.
+      - Per-client taps and Opus encoders are created for already-connected clients at
+        attach and torn down at detach; clients connecting while attached get them as
+        today. Datagram `seq` stays monotonic per kind per connection across
+        detach/attach.
+      - The re-sent `Welcome` (and the `ReplayConfig`/backfill that follow when audio
+        runs) is built and enqueued in the same UI frame as the freshly published
+        snapshot, so its position relative to `StateDelta`s is correct; a client whose
+        outbound queue cannot take the `Welcome` is closed so it reconnects.
+      - While detached: `Welcome { 0, 0, false }`, `ReplayConfig { 0 }`, no backfill, no
+        datagrams, `Pong.server_clock == 0`; the telemetry poller gets a stop handle and
+        stops at detach.
+      - Integration tests in `crates/mictrace-server/tests/network.rs`: connect while
+        stopped; attach with a client connected; detach; a stop/start/stop cycle on one
+        connection (`seq` continuity, fresh `Welcome` each time); a connect racing an
+        attach (client gets exactly one consistent view).
+      - Acceptance: tests above green; no change to RT threads.
+      _(`NetworkServer::spawn(config, identity, server_name, channel_count, paired)`
+      takes no session inputs; `attach_session(SessionInputs, StateSnapshot)` /
+      `detach_session(StateSnapshot)` swap the session in `net::session::SessionHub`
+      (one mutex over the session slot, a generation counter and a per-client slot
+      holding connection, audio `seq` and encoder handle). Attach starts the
+      broadcast task and a tap + encoder per connected client, detach takes the
+      session out under the lock, releases it, signals a `watch` stop and polls
+      `JoinHandle::is_finished` (500 ms grace, then abort and a second 500 ms) so no
+      datagram follows the stopped `Welcome`; both then enqueue `Welcome` +
+      `ReplayConfig` on each client's outbound queue from the caller's thread, using
+      the caller's snapshot (also published to the mailbox). A connection reads the
+      session state + generation, writes its first `Welcome`/`ReplayConfig`, then
+      `register`s under the same lock; a changed generation makes `register` enqueue
+      a correcting pair (`NetworkServer::late_welcome_count`). A client whose queue
+      cannot take the pair is closed with the new retryable code `RESYNC` = 5
+      (spec/03 §3.3 list, client `close_reason_message`; `send_event`'s
+      `PROTOCOL_VIOLATION` close would be terminal on the client). Datagram `seq`
+      lives in server-owned `BroadcastSeq` atomics and a per-connection
+      `Arc<AtomicU32>` for audio, so it survives detach/attach. History backfill
+      follows only a connection's first `Welcome` when audio runs (spec/03 §3.2
+      sentence corrected). `TelemetryPollerHandle::stop()` (the app calls it before
+      detach; works for the server-runtime and standalone variants);
+      `MdnsAnnounce::reannounce` flips `audio`, `NetworkServer::
+      set_announced_channel_count` is ready for M4.20. `NetworkServer::audio_taps()`
+      is now `Option`. Desktop: `poll_audio_start` spawns then attaches,
+      `stop_audio` stops the poller, detaches, shuts down; snapshot building is
+      `MictraceApp::build_network_snapshot`. Left for M4.20: server ownership,
+      wiring the card count to `set_announced_channel_count`, the Listen/Transport
+      no-session policy beyond the existing `None` taps, and
+      `SaveSnapshot`/`RecallSnapshot`. Tests: `tests/network.rs` "attach/detach"
+      section plus unit tests in `telemetry_poller.rs`, `mdns.rs`,
+      `client_session.rs`. Implemented by Claude Sonnet 5.5 in a subagent
+      (workflow).)_
+- [x] (2026-10-08) **M4.20** Desktop: server owned by the app, not the audio session (03 §3.1, 05
+      §5.9)
+      - Server ownership moves from `AudioSession` to the app: started at launch when
+        networking is enabled, an identity exists and the app is not in client mode;
+        stopped on disabling networking, on connecting out as a client, and at exit.
+        `poll_audio_start` attaches, `stop_audio` detaches.
+      - Settings→Network Apply restarts the server for port/interface/OSC changes;
+        connected clients reconnect; a bind failure is surfaced and never affects
+        audio.
+      - Per-frame inbox drain, snapshot publish and state-hash broadcast run
+        independent of audio; a repaint waker keeps an idle stopped UI servicing
+        clients (pairing, commands) without polling at full rate.
+      - Command dispatch with no session per 03 §3.3: state-editing commands apply and
+        broadcast; session-bound commands (`Listen`, `Transport`, `RequestReplay`,
+        `MarkFault`, `AckAlert`) are dropped with a debug log. **Audit** `SaveSnapshot`/
+        `RecallSnapshot`, which return early without an audio session today, decide the
+        behavior, and record it in 03 §3.3 (currently marked open).
+      - mDNS TXT re-registered on audio start, audio stop and card-count change.
+      - Acceptance: a client discovers, pairs and edits a channel name before Start
+        audio; Start/Stop audio re-sends `Welcome` to it; changing the port via Apply
+        drops and reconnects it.
+      _(`MictraceApp::network` replaces `AudioSession.network` (accessor `network()`);
+      `start_network_server`/`stop_network_server` are the only spawn/shutdown sites.
+      Starts: `start_network_at_launch` (called from `main.rs`, not `new()`, so tests
+      never bind a port; deferred while the first-run wizard is up and run by
+      `sync_network_after_wizard` when it closes), the Disconnect action, and Apply.
+      Stops: `start_client_connect` success, Apply, and `Drop` (after `stop_audio`).
+      Eligible = enabled, identity loaded, not client mode, no pending `--connect`. A
+      failed `--connect` resolve leaves no server (nothing re-evaluates after
+      `pending_cli_connect` is taken); M4.22 reworks launch connect. `poll_audio_start`
+      attaches (`session_inputs` builds `SessionInputs` from a live session, which now
+      stores `sample_rate`/`audio_taps`/`replay_window_secs`); `stop_audio` detaches
+      only. `last_hash_broadcast` moved to the app; the snapshot mailbox is also seeded
+      at spawn so an early client is not `Welcome`d an empty snapshot. **`chn`
+      finding:** `attach_session` overwrote the announced `chn` with the session's
+      channel count; it no longer does, and `publish_network_state` calls
+      `set_announced_channel_count` when the card count changes. Settings→Network gains
+      a port field and an Apply button (`NetworkAction::Apply`, one `filled_button`
+      kind, disabled via `add_enabled_ui`); port/interfaces/OSC edits are compared
+      with `network_applied` and stay pending until Apply, which detaches, shuts down,
+      respawns, re-attaches the running session and moves its telemetry poller to the
+      new runtime; a bind failure shows beside the button and Apply retries it. The
+      old "applies next session start" banners are gone. There is no in-app
+      networking enable/disable control (`--no-network` only). Repaint waker:
+      `NetworkConfig::waker` (`net::waker::Waker`, an `Arc<dyn Fn() + Send + Sync>`),
+      called after the lock is released from inbox push, pending-pairing insert/
+      remove/cancel and registry insert/remove; the app passes a closure that calls
+      `request_repaint_of` for the root, Settings and Diagnostics viewports. While
+      clients are connected `publish_network_state` calls `request_repaint_after` for
+      the next `StateHash`; with none connected it requests nothing. **No-session
+      commands:** `EditChannel`, `SetMicCheck`, `ResetMicCheck`, `AddNote`, group
+      commands, `SetReceiverBinding`, telemetry-source commands and
+      `RequestActorPhoto` apply and broadcast; `Listen`, `Transport`, `RequestReplay`,
+      `MarkFault` and `AckAlert` are dropped with `tracing::debug!`. **`SaveSnapshot`/
+      `RecallSnapshot` decision: dropped too** (debug log, no state change), because
+      they capture and restore per-channel alert-threshold overrides that live only in
+      the session's `AlertEngine`; applying only the name half would make the command
+      mean something else than with audio running (03 §3.3 updated). OSC `/focus` with
+      no session ranges over the card count. Tests: `app.rs` `app-owned server`
+      section (real loopback server and client, no `AudioSession`: attach/detach
+      through `poll_audio_start`/`stop_audio` could not be faked there and are covered
+      by the M4.19 server tests), `tests/network.rs` waker and `chn` tests.
+      Implemented by Claude Sonnet 5.5 in a subagent (workflow).)_
+- [x] (2026-10-08) **M4.21** Desktop client UI: stopped state and Connect window indicator (05 §5.2,
+      §5.9)
+      - Banner "audio not running on server", empty meters with no error styling, and
+        disabled session-bound controls (solo/listen, transport/scrub, replay export,
+        Mark, Ack/Dismiss) while `audio_running` is false; state-editing controls stay
+        enabled; automatic recovery on the running `Welcome`.
+      - The Connect window lists each discovered server's audio state from the `audio`
+        TXT key (nothing shown for an older announce).
+      - Acceptance: view-model tests for stopped/running transitions and control
+        enablement; connection and listen selection survive a stop/start cycle.
+      _(One gate in `viewmodel.rs`: `client_audio_rate(state) -> Option<u32>` is
+      `Some` only while `Connected` with `audio_running` and a nonzero rate;
+      `client_audio_stopped` is `Connected` with audio off;
+      `client_display_rate` is `None` when stopped and otherwise keeps the old
+      48 kHz placeholder for the connecting/reconnecting states (so a dropped
+      link still reads stale). Users: `client_transport_context` (so
+      `advance_client_transport` and `apply_transport` never see rate 0),
+      `client_diagnostics_snapshot`, the client Timeline window,
+      `render_network_alerts_panel` and the card grid
+      (`build_network_channel_cards` now takes `audio_rate: Option<u32>`, `None`
+      means nothing is stale). Zero-rate guards, no invented rate:
+      `network_meters_stale`, `behind_label` (`--:--`), `build_transport_strip`
+      (idle, not LIVE), `scrub_seek_sample`, `export_range`, `marker_fraction`,
+      and `alerts_panel`'s age helper (zero age; `build_network_alert_rows` takes
+      `Option<(now, rate)>`). `connect_window::status_line` reads "Connected to X
+      — audio stopped"; the discovered-server row adds an `audio running`/`audio
+      stopped` tag beside the channel count from `DiscoveredTxt.audio_running`
+      (nothing for `None`). Banner: a `md3::card` "Audio not running on server" under
+      the client status line, dim text, no error colour. Controls:
+      `viewmodel::client_controls(connected, audio_running, mark_allowed)` →
+      `ClientControls`; `apply_selection`, `handle_moded_card_click`, the `S`
+      Solo-mode toggle, `apply_transport`, `apply_network_alert_action` and
+      `apply_pending_client_commands` (drops the five session-bound commands) are
+      inert while stopped, so every keyboard shortcut is too; the toolbar Solo
+      button and the alert row/“Ack all” buttons are drawn disabled
+      (`add_enabled_ui`, `AlertRowVm::actions_enabled`). The client Timeline/
+      waveform window is **closed** while stopped (like `stop_audio`):
+      `reconcile_client_audio_stopped` clears `open_waveform_window`, drag
+      state, the parked selection and RF history each frame; it stays closed
+      after audio restarts. No selection state changes while stopped, so the grid
+      agrees with the session layer's remembered/re-sent selection on recovery.
+      Tests: `viewmodel.rs`, `connect_window.rs`, `alerts_panel.rs`, and the
+      `app.rs` loopback `client_stopped_state_blocks_session_bound_commands_and_
+      recovers_on_attach`. `DenialState`'s fields are private, so
+      `client_controls` takes `mark_allowed: bool`. Implemented by Claude Sonnet
+      5.5 in a subagent (workflow).)_
+- [x] (2026-10-08) **M4.22** Launch reconnect to the last server (03 §3.7, 05 §5.9)
+      - Persist one "last server" record (certificate fingerprint, last working
+        `host:port`, auto-connect flag) beside the TOFU known-server record; set on
+        reaching Connected, cleared on manual Disconnect, kept when quitting while
+        connected or reconnecting.
+      - Launch: `--connect` wins; else a flagged record skips starting the local server
+        and starts a connect pinned to the fingerprint, dialing the saved address while
+        browsing mDNS for a matching `cert`; first to reach the server wins. Identity
+        mismatch fails the handshake with no pairing prompt, stops retrying and is
+        reported. Retries on the 250 ms / 500 ms / 1 s-capped backoff until connected or
+        cancelled; manually started connects keep today's no-retry-on-first-failure
+        behavior.
+      - "Connecting to <name>…" screen with Cancel (clears the flag, returns to the
+        normal start screen).
+      - Acceptance: tests for record lifecycle (set/clear/keep), `--connect` precedence,
+        address-changed discovery via mDNS, identity mismatch, retry schedule, and
+        Cancel.
+      _(Record: `TofuStore` gains one `last_server: {fingerprint_hex, address,
+      auto_connect}` beside `servers` in `tofu_servers.json` (`#[serde(default)]`, so
+      old files load with none); `set_last_server` upserts the known-server entry and
+      replaces the record (one flagged server by construction), `clear_auto_connect`
+      drops only the flag. Set by `run_once` every time a connection reaches
+      `Connected` (first connect, reconnect, mDNS-found, any entry point), cleared
+      only by the app's Disconnect action and Cancel; quitting, failed attempts and
+      terminal failures leave it. `ClientSession::connect_launch` is the launch
+      entry: pinned `TofuVerifier`, `retry_from_start` in `supervise` (manual
+      `connect` is untouched), `PairRequired` terminal ("Connect manually…"),
+      `ClientSessionState::IdentityMismatch {expected, observed}` (8-char prefixes,
+      from `TofuVerifier::pin_mismatch`) terminal. The two discovery paths race in
+      `dial_launch`: the saved address and any address passed to
+      `ClientSession::offer_address` (a `watch` channel), each with its own pinned
+      verifier; first success wins and the other future is dropped. Each attempt is
+      bounded by `LAUNCH_DIAL_TIMEOUT` (2 s; a dead UDP port otherwise hangs for
+      QUIC's 30 s idle timeout) then waits `reconnect_backoff`. The app
+      (`start_at_launch`, renamed from `start_network_at_launch`): wizard defers
+      everything, `--connect` wins, a flagged record starts `start_launch_reconnect`
+      (no local server), else M4.20. `poll_launch_reconnect` runs a
+      `connect_window::MdnsBrowser` and feeds `launch_address_for(rows, fingerprint)`
+      to the session; the grid is replaced by the "Connecting to <name>…" screen
+      (Cancel, or Dismiss on a terminal failure; both `outlined_button`) until
+      `Connected`. Cancel clears the flag; Dismiss keeps it. The wizard closing
+      starts the launch reconnect unless it just set up server mode. A failed
+      `--connect` resolution now starts the local server (closes M4.20's gap). Tests
+      use an in-memory `TofuStore` and a temp-dir client identity
+      (`load_client_identity`). The dead-port manual-connect test is `#[ignore]`d
+      (30 s); `manual_connect_that_fails_its_first_attempt_does_not_retry` covers the
+      branch. Implemented by Claude Sonnet 5.5 in a subagent (workflow).)_
 
 **Gate:** 07 §M4 acceptance (M4.10).
 

@@ -98,7 +98,13 @@ impl ClockEstimator {
         sample_rate: u32,
     ) {
         self.missed_pongs = 0;
-        let sample_rate = f64::from(sample_rate.max(1));
+        if sample_rate == 0 {
+            // Audio stopped (spec/03 §3.3): `server_clock` is meaningless,
+            // so it is not an estimate sample -- the reply still counts as
+            // a heartbeat.
+            return;
+        }
+        let sample_rate = f64::from(sample_rate);
         let rtt_micros = now_local_micros.saturating_sub(sent_local_micros) as f64;
         // spec/03 §3.5's symmetric-latency assumption: the server read its
         // clock at the exchange's midpoint.
@@ -134,6 +140,13 @@ impl ClockEstimator {
         }
     }
 
+    /// A `Pong` arrived whose `server_clock` must not be used (audio is
+    /// stopped, spec/03 §3.3): resets the missed-pong counter without
+    /// touching the clock/RTT estimate.
+    pub fn on_heartbeat_ack(&mut self) {
+        self.missed_pongs = 0;
+    }
+
     /// A heartbeat's `Ping` went unanswered before the next one fired
     /// (spec/03 §3.7's missed-heartbeat counting). Three in a row ⇒
     /// [`link_lost`](Self::link_lost).
@@ -147,13 +160,17 @@ impl ClockEstimator {
 
     /// Extrapolates the server's sample clock at local monotonic time
     /// `local_now_micros` from the latest blended anchor, at `sample_rate`
-    /// samples/sec — `None` until at least one `Pong` has ever landed.
+    /// samples/sec — `None` until at least one `Pong` has ever landed, or if
+    /// `sample_rate` is 0 (audio stopped; no rate to extrapolate with).
     /// Clamped at zero (a `local_now_micros` before the anchor, e.g. a
     /// slightly-out-of-order caller, reads as "the earliest known instant"
     /// rather than an underflowed huge value).
     pub fn server_clock_now(&self, local_now_micros: u64, sample_rate: u32) -> Option<u64> {
         let state = self.state.as_ref()?;
-        let sample_rate = f64::from(sample_rate.max(1));
+        if sample_rate == 0 {
+            return None;
+        }
+        let sample_rate = f64::from(sample_rate);
         let elapsed_micros = local_now_micros as f64 - state.anchor_local_micros;
         let samples = state.anchor_server_samples + elapsed_micros * sample_rate / 1_000_000.0;
         Some(samples.max(0.0).round() as u64)
@@ -415,5 +432,47 @@ mod tests {
         estimator.on_missed_pong(); // must saturate, not wrap or panic
         assert_eq!(estimator.missed_pongs, u32::MAX);
         assert!(estimator.link_lost());
+    }
+
+    /// Audio stopped (spec/03 §3.3): a `Pong` with `sample_rate == 0` still
+    /// answers the heartbeat but must not create or move the estimate.
+    #[test]
+    fn pong_with_zero_sample_rate_clears_misses_but_adds_no_sample() {
+        let mut estimator = ClockEstimator::new();
+        estimator.on_missed_pong();
+        estimator.on_missed_pong();
+        estimator.on_pong(1_000, 2_000, 0, 0);
+        assert!(!estimator.link_lost());
+        assert_eq!(estimator.rtt_stats(), None);
+        estimator.on_missed_pong();
+        estimator.on_missed_pong();
+        assert!(!estimator.link_lost(), "the earlier misses must be cleared");
+
+        // And it does not disturb an existing estimate either.
+        estimator.on_pong(1_000_000, 1_020_000, 500_000, SAMPLE_RATE);
+        let before = estimator.rtt_stats();
+        estimator.on_pong(3_000_000, 3_000_100, 0, 0);
+        assert_eq!(estimator.rtt_stats(), before);
+    }
+
+    #[test]
+    fn heartbeat_ack_resets_misses_without_touching_the_estimate() {
+        let mut estimator = ClockEstimator::new();
+        for _ in 0..MISSED_PONG_LINK_LOST_THRESHOLD {
+            estimator.on_missed_pong();
+        }
+        assert!(estimator.link_lost());
+        estimator.on_heartbeat_ack();
+        assert!(!estimator.link_lost());
+        assert_eq!(estimator.rtt_stats(), None);
+        assert_eq!(estimator.server_clock_now(1_000, SAMPLE_RATE), None);
+    }
+
+    #[test]
+    fn server_clock_now_is_none_for_a_zero_sample_rate() {
+        let mut estimator = ClockEstimator::new();
+        estimator.on_pong(1_000_000, 1_020_000, 500_000, SAMPLE_RATE);
+        assert!(estimator.server_clock_now(1_010_000, SAMPLE_RATE).is_some());
+        assert_eq!(estimator.server_clock_now(1_010_000, 0), None);
     }
 }
