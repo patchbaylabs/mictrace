@@ -2507,6 +2507,11 @@ pub struct MictraceApp {
     /// Toggling this off never touches `selection` itself (spec: "the mode
     /// changes what clicks do, never what you hear").
     solo_mode_armed: bool,
+    /// Test seam: makes [`MictraceApp::solo_available`] read `true` without a
+    /// real audio session (building one needs a device). Always `false` in
+    /// production builds, where the field doesn't exist.
+    #[cfg(test)]
+    force_solo_available: bool,
     /// Set on every armed transition (off→on) and cleared by the next card
     /// click; drives [`apply_solo_mode_click`]'s "first click after arming
     /// is exclusive, every click after that is additive" rule (spec/05
@@ -3945,6 +3950,8 @@ impl MictraceApp {
             shared_selection: SharedSelection::default(),
             focused_index: 0,
             solo_mode_armed: false,
+            #[cfg(test)]
+            force_solo_available: false,
             solo_awaiting_first_click: false,
             pending_solo_click: None,
             mic_check_mode: false,
@@ -7275,6 +7282,51 @@ impl MictraceApp {
             audio_running,
             session.denial_state().mark_allowed(),
         )
+    }
+
+    /// Whether listening (Solo) can mean anything right now: server mode
+    /// needs a running audio session; client mode needs the connected
+    /// server's audio to be running ([`client_controls`](Self::client_controls)'s
+    /// `listen`, which stays on across a reconnect so queued listen commands
+    /// aren't thrown away). Without audio there is nothing to hear, so the
+    /// Solo controls are disabled and [`reconcile_solo_for_audio_stopped`]
+    /// (Self::reconcile_solo_for_audio_stopped) drops any leftover state.
+    fn solo_available(&self) -> bool {
+        #[cfg(test)]
+        if self.force_solo_available {
+            return true;
+        }
+        if self.client_mode_active() {
+            self.client_controls().listen
+        } else {
+            self.audio.is_some()
+        }
+    }
+
+    /// Per-frame: when audio isn't running (stopped locally, or a connected
+    /// server stopped it) clear every solo and disarm Solo mode, so nothing
+    /// stale survives into the next session and the toolbar reads idle.
+    /// Idempotent and stateless, like [`reconcile_client_audio_stopped`]
+    /// (Self::reconcile_client_audio_stopped). In client mode the selection
+    /// is cleared locally *without* a `Command::Listen`: the server has no
+    /// session to hold a tap, and it starts its next session with no listen
+    /// selection, so there is nothing to transmit (a deliberate exception to
+    /// [`apply_selection`](Self::apply_selection)'s chokepoint, which refuses
+    /// while the server's audio is stopped).
+    fn reconcile_solo_for_audio_stopped(&mut self) {
+        if self.solo_available() {
+            return;
+        }
+        if self.selection != ListenSelection::None {
+            if self.client_mode_active() {
+                self.selection = ListenSelection::None;
+            } else {
+                self.set_selection(ListenSelection::None);
+            }
+        }
+        if self.solo_mode_armed {
+            self.set_solo_mode_armed(false);
+        }
     }
 
     /// Per-frame housekeeping while a connected client's server has no audio
@@ -11293,7 +11345,7 @@ impl MictraceApp {
                 // Inert while a connected client's server has no audio
                 // (TODO M4.21): Solo mode only exists to change what card
                 // clicks do to the listen selection.
-                if !self.client_audio_stopped() {
+                if self.solo_available() {
                     self.set_solo_mode_armed(!self.solo_mode_armed);
                 }
                 return;
@@ -14782,6 +14834,9 @@ impl MictraceApp {
         // Before anything below can reopen a window or read a selection:
         // a stopped server's per-channel window is closed (TODO M4.21).
         self.reconcile_client_audio_stopped();
+        // Likewise Solo: no audio (either side) means no solos and no armed
+        // mode.
+        self.reconcile_solo_for_audio_stopped();
         self.poll_latency_test();
         if self.latency_test_requested.swap(false, Ordering::Relaxed) {
             self.run_latency_test();
@@ -15073,9 +15128,11 @@ impl MictraceApp {
                         ListenSelection::None => 0,
                     };
                     // Disabled (not hidden, not swapped for another widget)
-                    // while a connected client's server has no audio session
-                    // (TODO M4.21).
-                    let solo_enabled = self.client_controls().listen;
+                    // whenever there is no audio to listen to: no local
+                    // session in server mode, or a connected client's server
+                    // with none (TODO M4.21). `reconcile_solo_for_audio_stopped`
+                    // clears solos and disarms in the same condition.
+                    let solo_enabled = self.solo_available();
                     let solo_response = ui
                         .add_enabled_ui(solo_enabled, |ui| {
                             solo_button(ui, self.solo_mode_armed, solo_count)
@@ -15083,7 +15140,11 @@ impl MictraceApp {
                                     "Arm grid Solo mode (S) — card clicks toggle listen instead \
                                  of opening Timeline. ⌥-click or ⇧S clears all solos.",
                                 )
-                                .on_disabled_hover_text("Audio is not running on the server")
+                                .on_disabled_hover_text(if self.client_mode_active() {
+                                    "Audio is not running on the server"
+                                } else {
+                                    "Start audio to use Solo"
+                                })
                         })
                         .inner;
                     if solo_response.clicked() {
@@ -16850,6 +16911,9 @@ mod tests {
             LogRing::default(),
             CliOptions::default(),
         );
+        // Solo is disabled without audio; the id-stability test is about the
+        // widget, not the audio gate.
+        app.force_solo_available = true;
         let ctx = egui::Context::default();
         ctx.set_visuals(egui::Visuals::dark());
         ctx.all_styles_mut(|style| style.debug.warn_if_rect_changes_id = true);
@@ -20230,6 +20294,37 @@ mod tests {
     /// item 4: "armed state is per-screen, not shared state") — it must
     /// behave identically regardless of client/server mode, since nothing
     /// about it depends on `client_mode_active()`.
+    /// Without audio (server mode, no session) Solo can't be armed from the
+    /// keyboard, and any leftover solos/armed state are dropped by the
+    /// per-frame reconcile — the Solo button disengages.
+    #[test]
+    fn no_audio_clears_solos_and_disarms_solo_mode() {
+        let mut app = MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            CliOptions::default(),
+        );
+        assert!(!app.solo_available(), "no session -> no solo");
+        app.handle_command(UiCommand::ToggleSoloMode);
+        assert!(!app.solo_mode_armed, "S is inert without audio");
+
+        // Simulate state left over from a session that just stopped.
+        app.set_solo_mode_armed(true);
+        app.set_selection(ListenSelection::solo(3));
+        app.reconcile_solo_for_audio_stopped();
+        assert_eq!(app.selection, ListenSelection::None);
+        assert!(!app.solo_mode_armed);
+
+        // With audio available the reconcile leaves everything alone.
+        app.force_solo_available = true;
+        app.set_solo_mode_armed(true);
+        app.set_selection(ListenSelection::solo(3));
+        app.reconcile_solo_for_audio_stopped();
+        assert_eq!(app.selection, ListenSelection::solo(3));
+        assert!(app.solo_mode_armed);
+    }
+
     #[test]
     fn set_solo_mode_armed_resets_awaiting_first_click_the_same_way_every_time() {
         let mut app = MictraceApp::new(
