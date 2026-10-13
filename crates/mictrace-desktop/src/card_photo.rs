@@ -390,11 +390,18 @@ pub fn paint(
     }
     match texture {
         Some(texture) => {
-            painter.image(
-                texture.id(),
-                rect,
-                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
-                egui::Color32::from_white_alpha(alpha),
+            // A textured rounded rect rather than `painter.image`, whose
+            // square corners poked out past the card's rounded ones.
+            painter.add(
+                egui::epaint::RectShape::filled(
+                    rect,
+                    theme::RADIUS_CARD,
+                    egui::Color32::from_white_alpha(alpha),
+                )
+                .with_texture(
+                    texture.id(),
+                    egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                ),
             );
         }
         None => paint_initials_placeholder(painter, rect, actor_name, channel_name, alpha),
@@ -423,7 +430,7 @@ fn paint_initials_placeholder(
     }
     painter.rect_filled(
         rect,
-        4.0,
+        theme::RADIUS_CARD,
         theme::with_alpha(theme::PHOTO_PLACEHOLDER_BG, alpha),
     );
     painter.text(
@@ -460,7 +467,16 @@ fn paint_scrim(painter: &egui::Painter, rect: egui::Rect) {
                 rect.top() + rect.height() * t0 + band_height + 0.5,
             ),
         );
-        painter.rect_filled(band, 0.0, egui::Color32::from_black_alpha(alpha));
+        // The first/last bands carry the card's rounded corners so the
+        // scrim doesn't poke out past them.
+        let r = theme::RADIUS_CARD;
+        let rounding = egui::CornerRadius {
+            nw: if i == 0 { r } else { 0 },
+            ne: if i == 0 { r } else { 0 },
+            sw: if i + 1 == SCRIM_BANDS { r } else { 0 },
+            se: if i + 1 == SCRIM_BANDS { r } else { 0 },
+        };
+        painter.rect_filled(band, rounding, egui::Color32::from_black_alpha(alpha));
     }
 }
 

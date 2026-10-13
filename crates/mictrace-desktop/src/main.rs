@@ -124,6 +124,7 @@ fn main() -> eframe::Result<()> {
             // every unit test builds an app through `new()` and must not
             // bind a real port. Deferred while the first-run wizard is up.
             app.start_at_launch();
+            app.start_audio_if_configured_on_launch();
             Ok(Box::new(app))
         }),
     )

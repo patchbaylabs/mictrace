@@ -2772,6 +2772,9 @@ pub struct MictraceApp {
     /// call `&mut self` methods, so it mutates through this lock instead.
     /// Persisted in the show file (`ShowFile::alert_sound_settings`).
     alert_sound_settings: Arc<Mutex<AlertSoundSettings>>,
+    /// Set by Settings→Alerts' Play button; `evaluate_alerts` plays the
+    /// chime at the configured level on its next pass.
+    pending_sound_preview: Arc<Mutex<Option<AlertKind>>>,
     /// Global alert thresholds (spec/04 §4.3's `AlertThresholds`), all six
     /// fields edited from Settings→Alerts (`settings::show_alerts`).
     /// `fd_score`'s default (60) is a placeholder pending real calibration
@@ -3993,6 +3996,7 @@ impl MictraceApp {
             )),
             pending_contribute_actions: Arc::new(Mutex::new(Vec::new())),
             alert_sound_settings: Arc::new(Mutex::new(alert_sound_settings)),
+            pending_sound_preview: Arc::new(Mutex::new(None)),
             alert_thresholds: Arc::new(Mutex::new(alert_thresholds)),
             alert_group_overrides: Arc::new(Mutex::new(alert_group_overrides)),
             alert_ack_all_confirm: false,
@@ -4052,6 +4056,20 @@ impl MictraceApp {
             return;
         }
         self.setup_wizard = Some(setup_wizard::SetupWizardState::new());
+    }
+
+    /// Starts audio if the reopened show file has "Start audio on launch"
+    /// enabled. Called once from `main.rs`, not `new()`, for the same
+    /// test-isolation reason as `activate_first_run_wizard_if_needed`.
+    pub fn start_audio_if_configured_on_launch(&mut self) {
+        let enabled = self
+            .audio_settings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .start_audio_on_launch;
+        if enabled && self.pending_cli_connect.is_none() {
+            self.start_audio();
+        }
     }
 
     /// Reopens the setup wizard at Welcome (its menu-bar "Setup wizard…"
@@ -9195,6 +9213,11 @@ impl MictraceApp {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner()),
             );
+        session.alert_engine.config_mut().disabled_kinds = self
+            .alert_sound_settings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .disabled_kinds();
         let now = Instant::now();
         let dt_s = now.duration_since(session.alert_last_eval).as_secs_f32();
         session.alert_last_eval = now;
@@ -9358,6 +9381,25 @@ impl MictraceApp {
         }
         session.fd_captures.advance(&session.alert_engine);
 
+        // Settings→Alerts' Play button: audition a kind's chime at its
+        // configured level (same path as a live alert's chime below).
+        let preview = self
+            .pending_sound_preview
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(kind) = preview {
+            let level = self
+                .alert_sound_settings
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .level_for(kind);
+            let samples = alerts_panel::chime_samples(kind, level, sample_rate);
+            if !samples.is_empty() {
+                session.pending_impulse.queue_chime(&samples);
+            }
+        }
+
         if fired.is_empty() {
             return;
         }
@@ -9378,7 +9420,7 @@ impl MictraceApp {
         if let Some(&(kind, level)) = sounds.last() {
             let samples = alerts_panel::chime_samples(kind, level, sample_rate);
             if !samples.is_empty() {
-                session.pending_impulse.queue(&samples);
+                session.pending_impulse.queue_chime(&samples);
             }
         }
     }
@@ -15737,6 +15779,7 @@ impl MictraceApp {
             let devices = self.devices.clone();
             let audio_settings = self.audio_settings.clone();
             let alert_sound_settings = self.alert_sound_settings.clone();
+            let pending_sound_preview = self.pending_sound_preview.clone();
             let alert_thresholds = self.alert_thresholds.clone();
             // Read for the Alerts section's per-group override matrix
             // (rows come from the live group list) and its override map —
@@ -15954,7 +15997,18 @@ impl MictraceApp {
                                             &mut thresholds_guard,
                                             &groups_guard,
                                             &mut overrides_guard,
+                                            &mut pending_sound_preview
+                                                .lock()
+                                                .unwrap_or_else(|p| p.into_inner()),
+                                            audio_running,
                                         );
+                                        if pending_sound_preview
+                                            .lock()
+                                            .unwrap_or_else(|p| p.into_inner())
+                                            .is_some()
+                                        {
+                                            ctx.request_repaint_of(egui::ViewportId::ROOT);
+                                        }
                                     }
                                     settings::SettingsSection::Network => {
                                         let now_unix_s = std::time::SystemTime::now()
