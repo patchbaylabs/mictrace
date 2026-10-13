@@ -83,12 +83,10 @@ impl SoundLevel {
     }
 }
 
-/// Per-kind sound preference (spec/05 §5.8). Only Peak/FD/Silence get a
-/// control — `Battery`/`LowRf` are evaluated now (TODO M5.5) but
-/// deliberately stay silent: spec/05 §5.2 gives them "badge icons" instead
-/// of the card flash/tint the audio-domain kinds get, matching this
-/// existing "quieter, at-a-glance" treatment rather than adding a fourth
-/// chime. Those two always read `Off` and are never consulted.
+/// Per-kind alert preferences: sound level (spec/05 §5.8) plus an on/off
+/// switch that disables the kind entirely (no alert, tint, badge or sound).
+/// Battery/RF default to `Off` sound — they move at telemetry pace, not
+/// audio-emergency pace — but can be given a chime here like any other kind.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct AlertSoundSettings {
     pub peak: SoundLevel,
@@ -96,17 +94,43 @@ pub struct AlertSoundSettings {
     #[serde(alias = "scp")]
     pub fd: SoundLevel,
     pub silence: SoundLevel,
+    #[serde(default = "default_quiet")]
+    pub battery: SoundLevel,
+    #[serde(default = "default_quiet")]
+    pub rf: SoundLevel,
+    /// Bitmask of kinds disabled outright, bit = [`kind_bit`]. Zero (the
+    /// default) keeps every kind enabled.
+    #[serde(default)]
+    pub disabled_mask: u8,
+}
+
+fn default_quiet() -> SoundLevel {
+    SoundLevel::Off
+}
+
+fn kind_bit(kind: AlertKind) -> u8 {
+    1 << match kind {
+        AlertKind::Peak => 0,
+        AlertKind::Fd => 1,
+        AlertKind::Silence => 2,
+        AlertKind::Battery => 3,
+        AlertKind::LowRf => 4,
+    }
 }
 
 impl Default for AlertSoundSettings {
     fn default() -> Self {
         // Peak defaults Loud since it's the safety-critical clip/overload
-        // case; the other two default to a less intrusive Soft. Arbitrary,
-        // documented placeholders — not spec-mandated defaults.
+        // case; FD/Silence default to a less intrusive Soft; Battery/RF stay
+        // silent as before. Arbitrary, documented placeholders — not
+        // spec-mandated defaults.
         Self {
             peak: SoundLevel::Loud,
             fd: SoundLevel::Soft,
             silence: SoundLevel::Soft,
+            battery: SoundLevel::Off,
+            rf: SoundLevel::Off,
+            disabled_mask: 0,
         }
     }
 }
@@ -117,7 +141,8 @@ impl AlertSoundSettings {
             AlertKind::Peak => self.peak,
             AlertKind::Fd => self.fd,
             AlertKind::Silence => self.silence,
-            AlertKind::Battery | AlertKind::LowRf => SoundLevel::Off,
+            AlertKind::Battery => self.battery,
+            AlertKind::LowRf => self.rf,
         }
     }
 
@@ -126,8 +151,35 @@ impl AlertSoundSettings {
             AlertKind::Peak => self.peak = level,
             AlertKind::Fd => self.fd = level,
             AlertKind::Silence => self.silence = level,
-            AlertKind::Battery | AlertKind::LowRf => {}
+            AlertKind::Battery => self.battery = level,
+            AlertKind::LowRf => self.rf = level,
         }
+    }
+
+    pub fn enabled_for(self, kind: AlertKind) -> bool {
+        self.disabled_mask & kind_bit(kind) == 0
+    }
+
+    pub fn set_enabled_for(&mut self, kind: AlertKind, enabled: bool) {
+        if enabled {
+            self.disabled_mask &= !kind_bit(kind);
+        } else {
+            self.disabled_mask |= kind_bit(kind);
+        }
+    }
+
+    /// The disabled kinds as the set `AlertConfig::disabled_kinds` wants.
+    pub fn disabled_kinds(self) -> std::collections::HashSet<AlertKind> {
+        [
+            AlertKind::Peak,
+            AlertKind::Fd,
+            AlertKind::Silence,
+            AlertKind::Battery,
+            AlertKind::LowRf,
+        ]
+        .into_iter()
+        .filter(|k| !self.enabled_for(*k))
+        .collect()
     }
 }
 
@@ -138,8 +190,27 @@ fn base_frequency_hz(kind: AlertKind) -> f32 {
         AlertKind::Peak => 880.0,
         AlertKind::Fd => 660.0,
         AlertKind::Silence => 440.0,
-        AlertKind::Battery | AlertKind::LowRf => 550.0,
+        AlertKind::Battery => 550.0,
+        AlertKind::LowRf => 520.0,
     }
+}
+
+/// Plain-language description of what `kind` sounds like at `level`, shown
+/// beside the Settings preview button.
+pub fn chime_description(kind: AlertKind, level: SoundLevel) -> String {
+    if level == SoundLevel::Off {
+        return "silent".to_owned();
+    }
+    let shape = if kind == AlertKind::Peak {
+        "double beep"
+    } else {
+        "single beep"
+    };
+    format!(
+        "{} {shape}, {:.0} Hz",
+        level.label().to_lowercase(),
+        base_frequency_hz(kind)
+    )
 }
 
 const CHIME_DURATION_S: f32 = 0.18;
@@ -983,11 +1054,12 @@ mod tests {
     }
 
     #[test]
-    fn sound_settings_level_for_routes_by_kind_and_battery_lowrf_are_always_off() {
+    fn sound_settings_level_for_routes_by_kind() {
         let mut settings = AlertSoundSettings {
             peak: SoundLevel::Loud,
             fd: SoundLevel::Off,
             silence: SoundLevel::Soft,
+            ..AlertSoundSettings::default()
         };
         assert_eq!(settings.level_for(AlertKind::Peak), SoundLevel::Loud);
         assert_eq!(settings.level_for(AlertKind::Fd), SoundLevel::Off);
@@ -997,9 +1069,24 @@ mod tests {
 
         settings.set_level_for(AlertKind::Fd, SoundLevel::Loud);
         assert_eq!(settings.level_for(AlertKind::Fd), SoundLevel::Loud);
-        // Battery/LowRf have no backing field -- setting them is a silent no-op.
         settings.set_level_for(AlertKind::Battery, SoundLevel::Loud);
-        assert_eq!(settings.level_for(AlertKind::Battery), SoundLevel::Off);
+        assert_eq!(settings.level_for(AlertKind::Battery), SoundLevel::Loud);
+        settings.set_level_for(AlertKind::LowRf, SoundLevel::Soft);
+        assert_eq!(settings.level_for(AlertKind::LowRf), SoundLevel::Soft);
+    }
+
+    #[test]
+    fn per_kind_enable_toggles_independently() {
+        let mut settings = AlertSoundSettings::default();
+        assert!(settings.disabled_kinds().is_empty());
+        settings.set_enabled_for(AlertKind::Silence, false);
+        settings.set_enabled_for(AlertKind::Battery, false);
+        assert!(!settings.enabled_for(AlertKind::Silence));
+        assert!(settings.enabled_for(AlertKind::Peak));
+        assert_eq!(settings.disabled_kinds().len(), 2);
+        settings.set_enabled_for(AlertKind::Silence, true);
+        assert!(settings.enabled_for(AlertKind::Silence));
+        assert!(!settings.enabled_for(AlertKind::Battery));
     }
 
     /// Show files saved before the SCP -> FD rename persisted this struct
@@ -1048,6 +1135,7 @@ mod tests {
             peak: SoundLevel::Loud,
             fd: SoundLevel::Off,
             silence: SoundLevel::Soft,
+            ..AlertSoundSettings::default()
         };
         let fired = [
             event(0, AlertKind::Peak, 1, 0, -0.5),

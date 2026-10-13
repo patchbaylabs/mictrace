@@ -87,7 +87,8 @@ CREATE TABLE IF NOT EXISTS audio_settings (
     input_device TEXT,
     output_device TEXT,
     buffer_frames INTEGER,
-    active_input_channels INTEGER
+    active_input_channels INTEGER,
+    start_audio_on_launch INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS alert_thresholds (
@@ -114,7 +115,10 @@ CREATE TABLE IF NOT EXISTS alert_sound_settings (
     id INTEGER PRIMARY KEY CHECK (id = 0),
     peak TEXT NOT NULL,
     fd TEXT NOT NULL,
-    silence TEXT NOT NULL
+    silence TEXT NOT NULL,
+    battery TEXT NOT NULL DEFAULT 'Off',
+    rf TEXT NOT NULL DEFAULT 'Off',
+    disabled_mask INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS network_listen (
@@ -153,7 +157,31 @@ CREATE TABLE IF NOT EXISTS appearance_settings (
 "#;
 
 fn ensure_desktop_schema(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute_batch(DESKTOP_SCHEMA_SQL)
+    conn.execute_batch(DESKTOP_SCHEMA_SQL)?;
+    // Show files written before `start_audio_on_launch` existed.
+    let has_column = conn
+        .prepare("SELECT 1 FROM pragma_table_info('audio_settings') WHERE name = 'start_audio_on_launch'")?
+        .exists([])?;
+    if !has_column {
+        conn.execute(
+            "ALTER TABLE audio_settings ADD COLUMN start_audio_on_launch INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    // Show files written before Battery/RF sound and per-kind disable existed.
+    let has_column = conn
+        .prepare(
+            "SELECT 1 FROM pragma_table_info('alert_sound_settings') WHERE name = 'disabled_mask'",
+        )?
+        .exists([])?;
+    if !has_column {
+        conn.execute_batch(
+            "ALTER TABLE alert_sound_settings ADD COLUMN battery TEXT NOT NULL DEFAULT 'Off';
+             ALTER TABLE alert_sound_settings ADD COLUMN rf TEXT NOT NULL DEFAULT 'Off';
+             ALTER TABLE alert_sound_settings ADD COLUMN disabled_mask INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    Ok(())
 }
 
 fn unknown_variant(context: &str, value: &str) -> rusqlite::Error {
@@ -290,13 +318,15 @@ fn read_alert_thresholds_row(row: &rusqlite::Row) -> rusqlite::Result<AlertThres
 fn write_desktop_settings(show: &ShowFile, conn: &Connection) -> rusqlite::Result<()> {
     conn.execute(
         "INSERT OR REPLACE INTO audio_settings
-            (id, input_device, output_device, buffer_frames, active_input_channels)
-         VALUES (0, ?1, ?2, ?3, ?4)",
+            (id, input_device, output_device, buffer_frames, active_input_channels,
+             start_audio_on_launch)
+         VALUES (0, ?1, ?2, ?3, ?4, ?5)",
         params![
             show.audio_settings.input_device,
             show.audio_settings.output_device,
             show.audio_settings.buffer_frames.map(|v| v as i64),
             show.audio_settings.active_input_channels.map(|v| v as i64),
+            show.audio_settings.start_audio_on_launch,
         ],
     )?;
 
@@ -308,11 +338,15 @@ fn write_desktop_settings(show: &ShowFile, conn: &Connection) -> rusqlite::Resul
     }
 
     conn.execute(
-        "INSERT OR REPLACE INTO alert_sound_settings (id, peak, fd, silence) VALUES (0, ?1, ?2, ?3)",
+        "INSERT OR REPLACE INTO alert_sound_settings
+            (id, peak, fd, silence, battery, rf, disabled_mask) VALUES (0, ?1, ?2, ?3, ?4, ?5, ?6)",
         params![
             sound_level_text(show.alert_sound_settings.peak),
             sound_level_text(show.alert_sound_settings.fd),
             sound_level_text(show.alert_sound_settings.silence),
+            sound_level_text(show.alert_sound_settings.battery),
+            sound_level_text(show.alert_sound_settings.rf),
+            show.alert_sound_settings.disabled_mask,
         ],
     )?;
 
@@ -365,7 +399,8 @@ fn write_desktop_settings(show: &ShowFile, conn: &Connection) -> rusqlite::Resul
 fn read_desktop_settings(conn: &Connection) -> rusqlite::Result<ShowFileSettings> {
     let audio_settings = conn
         .query_row(
-            "SELECT input_device, output_device, buffer_frames, active_input_channels
+            "SELECT input_device, output_device, buffer_frames, active_input_channels,
+                    start_audio_on_launch
              FROM audio_settings WHERE id = 0",
             [],
             |row| {
@@ -374,6 +409,7 @@ fn read_desktop_settings(conn: &Connection) -> rusqlite::Result<ShowFileSettings
                     output_device: row.get(1)?,
                     buffer_frames: row.get::<_, Option<i64>>(2)?.map(|v| v as u32),
                     active_input_channels: row.get::<_, Option<i64>>(3)?.map(|v| v as u16),
+                    start_audio_on_launch: row.get(4)?,
                 })
             },
         )
@@ -408,22 +444,29 @@ fn read_desktop_settings(conn: &Connection) -> rusqlite::Result<ShowFileSettings
 
     let alert_sound_settings = conn
         .query_row(
-            "SELECT peak, fd, silence FROM alert_sound_settings WHERE id = 0",
+            "SELECT peak, fd, silence, battery, rf, disabled_mask
+             FROM alert_sound_settings WHERE id = 0",
             [],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, u8>(5)?,
                 ))
             },
         )
         .optional()?;
     let alert_sound_settings = match alert_sound_settings {
-        Some((peak, fd, silence)) => AlertSoundSettings {
+        Some((peak, fd, silence, battery, rf, disabled_mask)) => AlertSoundSettings {
             peak: sound_level_from_text(&peak)?,
             fd: sound_level_from_text(&fd)?,
             silence: sound_level_from_text(&silence)?,
+            battery: sound_level_from_text(&battery)?,
+            rf: sound_level_from_text(&rf)?,
+            disabled_mask,
         },
         None => AlertSoundSettings::default(),
     };

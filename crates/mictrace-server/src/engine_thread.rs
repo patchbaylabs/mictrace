@@ -1095,20 +1095,56 @@ impl LatestTransport {
 /// `output.push_frame` calls (see `spawn`) keeps the single-producer
 /// invariant intact and — as a side effect — naturally paces the impulse
 /// across ticks instead of dumping it all at once.
+///
+/// Alert chimes ride alongside it on a second, *additive* queue
+/// ([`Self::queue_chime`]): a chime is summed onto the live monitor mix
+/// rather than replacing it (replacing cut the mix to zero for the chime's
+/// length, a step discontinuity at both edges that sounded like a click on
+/// the monitored mics), and a chime requested while another is still
+/// playing is appended after it instead of truncating it mid-waveform
+/// (every chime fades to zero at its ends, so back-to-back chimes stay
+/// continuous).
 #[derive(Clone, Default)]
-pub struct PendingImpulse(Arc<Mutex<VecDeque<f32>>>);
+pub struct PendingImpulse {
+    impulse: Arc<Mutex<VecDeque<f32>>>,
+    chime: Arc<Mutex<VecDeque<f32>>>,
+}
+
+/// Upper bound on queued chime samples (~0.6 s at 48 kHz) so mashing a
+/// preview button can't build an ever-growing backlog; requests past it
+/// are dropped.
+const MAX_QUEUED_CHIME_SAMPLES: usize = 28_800;
 
 impl PendingImpulse {
+    /// Queues an alert chime to be mixed onto the output after anything
+    /// already queued; dropped if the backlog is already at the cap.
+    pub fn queue_chime(&self, samples: &[f32]) {
+        let mut buf = self.chime.lock().unwrap_or_else(|p| p.into_inner());
+        if buf.len() + samples.len() <= MAX_QUEUED_CHIME_SAMPLES {
+            buf.extend(samples.iter().copied());
+        }
+    }
+
+    fn take_chime(&self) -> Option<f32> {
+        self.chime
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pop_front()
+    }
+
     /// Queues `samples` for the tick thread to write out, replacing any
     /// impulse still in flight (a fresh test supersedes a stale one).
     pub fn queue(&self, samples: &[f32]) {
-        let mut buf = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let mut buf = self.impulse.lock().unwrap_or_else(|p| p.into_inner());
         buf.clear();
         buf.extend(samples.iter().copied());
     }
 
     fn take_next(&self) -> Option<f32> {
-        self.0.lock().unwrap_or_else(|p| p.into_inner()).pop_front()
+        self.impulse
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pop_front()
     }
 }
 
@@ -1676,7 +1712,13 @@ pub fn spawn(
                 for &frame in mix {
                     match pending_impulse_for_thread.take_next() {
                         Some(sample) => output.push_frame([sample, sample]),
-                        None => output.push_frame(frame),
+                        None => match pending_impulse_for_thread.take_chime() {
+                            Some(c) => output.push_frame([
+                                (frame[0] + c).clamp(-1.0, 1.0),
+                                (frame[1] + c).clamp(-1.0, 1.0),
+                            ]),
+                            None => output.push_frame(frame),
+                        },
                     }
                 }
 
@@ -2134,6 +2176,23 @@ mod tests {
         assert_eq!(pending.take_next(), Some(9.0));
         assert_eq!(pending.take_next(), Some(9.0));
         assert_eq!(pending.take_next(), None);
+    }
+
+    #[test]
+    fn pending_chime_appends_instead_of_truncating_and_is_capped() {
+        let pending = PendingImpulse::default();
+        pending.queue_chime(&[1.0, 2.0]);
+        pending.take_chime(); // mid-chime
+        pending.queue_chime(&[3.0]);
+        assert_eq!(pending.take_chime(), Some(2.0));
+        assert_eq!(pending.take_chime(), Some(3.0));
+        assert_eq!(pending.take_chime(), None);
+        pending.queue_chime(&vec![0.0; MAX_QUEUED_CHIME_SAMPLES]);
+        pending.queue_chime(&[1.0]); // over the cap: dropped
+        assert_eq!(
+            pending.chime.lock().unwrap().len(),
+            MAX_QUEUED_CHIME_SAMPLES
+        );
     }
 
     fn column(min: f32, max: f32) -> WaveformColumn {

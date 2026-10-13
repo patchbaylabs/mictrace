@@ -27,7 +27,7 @@ use mictrace_core::groups::{Group, GroupId};
 use mictrace_server::device::{DeviceInfo, DeviceKind};
 use serde::{Deserialize, Serialize};
 
-use crate::alerts_panel::AlertSoundSettings;
+use crate::alerts_panel::{self, AlertSoundSettings, SoundLevel};
 use crate::card_photo::{AppearanceSettings, PhotoStyle, PHOTO_OPACITY_RANGE};
 use crate::channel_card::CardZoom;
 use crate::theme;
@@ -160,6 +160,9 @@ pub struct AudioSettings {
     /// but unused Dante channel does today. Clamped to the device's actual
     /// channel count at stream-open time, same as `buffer_frames`.
     pub active_input_channels: Option<u16>,
+    /// Start capture automatically when the app launches (after the last
+    /// show file is reopened). Saved in the show file; off by default.
+    pub start_audio_on_launch: bool,
 }
 
 /// Channel count of the input device Settings→Audio has selected (or the
@@ -297,6 +300,14 @@ pub fn show(
         });
 
     ui.separator();
+    md3::section_heading(ui, "Startup");
+    ui.add(md3::switch(
+        &mut settings.start_audio_on_launch,
+        "Start audio on launch",
+    ))
+    .on_hover_text("Start audio automatically when mictrace reopens this show file");
+
+    ui.separator();
     md3::section_heading(ui, "I/O buffer size");
     let mut auto = settings.buffer_frames.is_none();
     // Immediate on/off state, not a multi-select from a list -- MD3 switch,
@@ -391,12 +402,8 @@ pub fn show(
 /// each kind's sound preference (spec/05 §5.8's "Alert sound configurable
 /// per kind (off / soft / loud)") sits next to its own threshold sliders,
 /// so tuning one kind's behavior stays in one place instead of split
-/// across a "Sound" section and a separate thresholds section. Battery/RF
-/// have threshold sliders but no sound row: `AlertSoundSettings` only
-/// carries the three original kinds and `alerts_panel`'s chime table
-/// hardcodes them `Off` -- they're telemetry-paced (2 Hz), not
-/// audio-emergency-paced, so they surface on cards and in the panel
-/// without a chime.
+/// across a "Sound" section and a separate thresholds section. Every
+/// kind also gets an "Alerts enabled" switch that turns it off entirely.
 /// This used to live as a "Sound" collapsible section inside the Alerts
 /// sidebar panel itself (`alerts_panel::show`, landed with M3.12) but moved
 /// here so every settings screen lives in one window (spec/05 §5.9 groups
@@ -411,9 +418,11 @@ pub fn show_alerts(
     thresholds: &mut AlertThresholds,
     groups: &[Group],
     group_overrides: &mut HashMap<GroupId, AlertThresholds>,
+    preview: &mut Option<AlertKind>,
+    audio_running: bool,
 ) {
     md3::section_heading(ui, "Peak");
-    sound_row(ui, sound_settings, AlertKind::Peak);
+    sound_row(ui, sound_settings, preview, audio_running, AlertKind::Peak);
     ui.add(md3::slider(&mut thresholds.peak_dbfs, PEAK_DBFS_RANGE).text("threshold (dBFS)"));
     ui.label(
         "A channel fires Peak the moment a block's true peak reaches this level. The \
@@ -423,7 +432,7 @@ pub fn show_alerts(
 
     ui.separator();
     md3::section_heading(ui, "FD");
-    sound_row(ui, sound_settings, AlertKind::Fd);
+    sound_row(ui, sound_settings, preview, audio_running, AlertKind::Fd);
     ui.add(md3::slider(&mut thresholds.fd_score, 0..=100).text("threshold (score)"));
     ui.label(
         "The shipped default (60) is a placeholder pending real calibration against a \
@@ -436,7 +445,13 @@ pub fn show_alerts(
 
     ui.separator();
     md3::section_heading(ui, "Silence");
-    sound_row(ui, sound_settings, AlertKind::Silence);
+    sound_row(
+        ui,
+        sound_settings,
+        preview,
+        audio_running,
+        AlertKind::Silence,
+    );
     ui.add(
         md3::slider(&mut thresholds.silence_dbfs, SILENCE_DBFS_RANGE).text("trigger level (dBFS)"),
     );
@@ -452,16 +467,24 @@ pub fn show_alerts(
 
     ui.separator();
     md3::section_heading(ui, "Battery");
+    sound_row(
+        ui,
+        sound_settings,
+        preview,
+        audio_running,
+        AlertKind::Battery,
+    );
     ui.add(md3::slider(&mut thresholds.battery_min, BATTERY_MIN_RANGE).text("minimum (%)"));
     ui.label(
         "Fires when a channel's bound receiver reports battery at or below this. Only \
          channels with a receiver binding (Settings\u{2192}Telemetry) evaluate it. \
-         Battery and RF alerts surface on cards and in the alerts panel without a sound \
-         cue \u{2014} they move at telemetry pace, not audio-emergency pace.",
+         Battery and RF alerts are silent by default \u{2014} they move at telemetry \
+         pace, not audio-emergency pace \u{2014} but can be given a sound above.",
     );
 
     ui.separator();
     md3::section_heading(ui, "RF");
+    sound_row(ui, sound_settings, preview, audio_running, AlertKind::LowRf);
     ui.add(md3::slider(&mut thresholds.rf_min_dbm, RF_MIN_DBM_RANGE).text("minimum (dBm)"));
     ui.label(
         "Fires when the bound receiver's RF level sits at or below this \u{2014} the \
@@ -570,13 +593,45 @@ fn set_group_override(
 /// value chip (its label *is* the current setting) rather than a
 /// one-shot command, so it wants a visible boundary a borderless
 /// [`md3::text_button`] wouldn't give it (X.39).
-fn sound_row(ui: &mut egui::Ui, sound_settings: &mut AlertSoundSettings, kind: AlertKind) {
-    ui.horizontal(|ui| {
-        ui.label("Sound");
-        let level = sound_settings.level_for(kind);
-        if md3::outlined_button(ui, level.label()).clicked() {
-            sound_settings.set_level_for(kind, level.cycle());
-        }
+fn sound_row(
+    ui: &mut egui::Ui,
+    sound_settings: &mut AlertSoundSettings,
+    preview: &mut Option<AlertKind>,
+    audio_running: bool,
+    kind: AlertKind,
+) {
+    let mut enabled = sound_settings.enabled_for(kind);
+    if ui
+        .add(md3::switch(&mut enabled, "Alerts enabled"))
+        .on_hover_text("Off disables this alert kind entirely: no alerts, tints, badges or sound")
+        .changed()
+    {
+        sound_settings.set_enabled_for(kind, enabled);
+    }
+    ui.add_enabled_ui(enabled, |ui| {
+        ui.horizontal(|ui| {
+            ui.label("Sound");
+            let level = sound_settings.level_for(kind);
+            if md3::outlined_button(ui, level.label()).clicked() {
+                sound_settings.set_level_for(kind, level.cycle());
+            }
+            let level = sound_settings.level_for(kind);
+            let can_play = audio_running && level != SoundLevel::Off;
+            if ui
+                .add_enabled(can_play, |ui: &mut egui::Ui| {
+                    md3::outlined_button(ui, "\u{25B6} Play")
+                })
+                .on_hover_text(if audio_running {
+                    "Play this alert's sound at the selected level"
+                } else {
+                    "Start audio to preview alert sounds"
+                })
+                .clicked()
+            {
+                *preview = Some(kind);
+            }
+            ui.weak(alerts_panel::chime_description(kind, level));
+        });
     });
 }
 
