@@ -1248,6 +1248,8 @@ struct DiagnosticsStats {
     /// correlatable rather than merely countable. `None` before any pass.
     drift_last_pass_end: Option<u64>,
     drift_correcting: bool,
+    /// The drift controller's current clock-ratio estimate (TODO X.30), ppm.
+    drift_estimated_ppm: f32,
     /// Needed to render the sample counts above as seconds/timecode.
     sample_rate: u32,
     /// How long the *current audio session* has been running, in raw
@@ -1776,7 +1778,7 @@ fn diagnostics_report(
                 let _ = writeln!(out, "  {detail}");
             }
             if stats.drift_correcting {
-                let _ = writeln!(out, "  (correcting right now)");
+                let _ = writeln!(out, "  (recovering a backlog right now)");
             }
             let _ = writeln!(
                 out,
@@ -1804,16 +1806,22 @@ fn diagnostics_report(
 /// "nothing has happened" when nothing has, rather than three zeroes an
 /// operator has to interpret.
 fn drift_summary_line(stats: &DiagnosticsStats) -> String {
-    if stats.drift_passes == 0 && !stats.drift_correcting {
-        return "Input drift corrections: none this session".to_string();
+    if stats.drift_samples_discarded == 0 && !stats.drift_correcting {
+        return "Input drift correction: none this session".to_string();
     }
+    // Since TODO X.30 most removals are routine clock-drift tracking, not
+    // latency recovery — one resampled sample every second or so — so the
+    // total is reported as such, and "passes" only counts backlog-recovery
+    // episodes (a stall or startup backlog).
     let seconds = stats.drift_samples_discarded as f32 / stats.sample_rate.max(1) as f32;
     format!(
-        "Input drift corrections: {} pass{} · {} samples resampled ({:.1}s of latency recovered)",
-        stats.drift_passes,
-        if stats.drift_passes == 1 { "" } else { "es" },
+        "Input drift: tracking ~{:.1} ppm · {} samples resampled ({:.2}s total) · \
+         {} backlog recover{}",
+        stats.drift_estimated_ppm,
         stats.drift_samples_discarded,
         seconds,
+        stats.drift_passes,
+        if stats.drift_passes == 1 { "y" } else { "ies" },
     )
 }
 
@@ -1823,9 +1831,9 @@ fn drift_summary_line(stats: &DiagnosticsStats) -> String {
 fn drift_detail_line(stats: &DiagnosticsStats) -> Option<String> {
     let end = stats.drift_last_pass_end?;
     Some(format!(
-        "Last pass ended {} (engine clock) · {} samples. Passes resample real captured \
-         audio (Catmull-Rom cubic, TODO X.27), one sample removed per 5ms tick — worth \
-         checking against FD alerts near that time.",
+        "Last backlog recovery ended {} (engine clock) · {} samples. Recovery resamples \
+         real captured audio (Catmull-Rom cubic, TODO X.27), one sample removed per 5ms \
+         tick — worth checking against FD alerts near that time.",
         format_engine_clock(end, stats.sample_rate),
         stats.drift_last_pass_samples,
     ))
@@ -7062,6 +7070,7 @@ impl MictraceApp {
             drift_last_pass_samples: drift.last_pass_samples(),
             drift_last_pass_end: drift.last_pass_end(),
             drift_correcting: drift.is_correcting(),
+            drift_estimated_ppm: drift.estimated_drift_ppm(),
             sample_rate: session.capture.sample_rate(),
             session_uptime_samples: session.engine_clock.samples(),
         });
@@ -16559,7 +16568,7 @@ impl MictraceApp {
                                 if stats.drift_correcting {
                                     ui.colored_label(
                                         theme::AMBER_ADVISORY,
-                                        "⟳ correcting now — input backlog is being \
+                                        "⟳ recovering backlog — input latency is being \
                                          walked back down to nominal",
                                     );
                                 }
@@ -18050,6 +18059,7 @@ mod tests {
             drift_last_pass_samples: last_pass,
             drift_last_pass_end: last_end,
             drift_correcting: correcting,
+            drift_estimated_ppm: 0.0,
             sample_rate: 48_000,
             // A session's uptime is always at least as long as its last
             // completed pass's end stamp -- reusing that here keeps this
@@ -18064,7 +18074,7 @@ mod tests {
         let stats = drift_stats_fixture(0, 0, 0, None, false);
         assert_eq!(
             drift_summary_line(&stats),
-            "Input drift corrections: none this session",
+            "Input drift correction: none this session",
             "three zeroes would make an operator work out that nothing happened"
         );
         assert!(
@@ -18078,13 +18088,21 @@ mod tests {
         // 5424 samples at 48kHz = 0.113s -- one full 8192-ring recovery.
         let stats = drift_stats_fixture(2, 5424, 2712, None, false);
         let line = drift_summary_line(&stats);
-        assert!(line.contains("2 passes"), "got {line}");
+        assert!(line.contains("2 backlog recoveries"), "got {line}");
         assert!(line.contains("5424 samples"), "got {line}");
-        assert!(line.contains("0.1s"), "recovered latency shown: {line}");
+        assert!(line.contains("0.11s total"), "total shown: {line}");
 
-        // Singular, because "1 passes" reads like a bug report.
+        // Singular, because "1 recoveries" reads like a bug report.
         let one = drift_summary_line(&drift_stats_fixture(1, 240, 240, None, false));
-        assert!(one.contains("1 pass ·"), "got {one}");
+        assert!(one.ends_with("1 backlog recovery"), "got {one}");
+
+        // The controller's estimate is surfaced (TODO X.30), even with no
+        // recovery episodes — the steady-state case.
+        let mut steady = drift_stats_fixture(0, 12, 0, None, false);
+        steady.drift_estimated_ppm = 12.46;
+        let line = drift_summary_line(&steady);
+        assert!(line.contains("~12.5 ppm"), "got {line}");
+        assert!(line.contains("0 backlog recoveries"), "got {line}");
     }
 
     #[test]
@@ -18123,7 +18141,8 @@ mod tests {
         );
         assert!(report.contains("App RAM (RSS): 1268.4 MB"), "{report}");
         assert!(
-            report.contains("Input drift corrections: 1 pass"),
+            report.contains("Input drift: tracking ~0.0 ppm")
+                && report.contains("1 backlog recovery"),
             "{report}"
         );
         assert!(report.contains("01:02:03.500"), "{report}");

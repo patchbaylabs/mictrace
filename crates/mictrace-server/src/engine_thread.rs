@@ -907,6 +907,9 @@ struct DriftStatsInner {
     /// `Option`, since these have to be plain atomics.
     last_pass_end: AtomicU64,
     correcting: AtomicBool,
+    /// The controller's drift estimate in ppm (TODO X.30), as `f32` bits —
+    /// plain atomics only, like everything else here.
+    estimated_ppm_bits: AtomicU32,
     /// Passes that have *finished* (unlatched) since the last reset —
     /// incremented once, in [`DriftStats::record_pass_end`], on the same
     /// tick that call is made. Deliberately distinct from `passes` (which
@@ -929,6 +932,7 @@ impl Default for DriftStatsInner {
             last_pass_samples: AtomicU64::new(0),
             last_pass_end: AtomicU64::new(NO_PASS_YET),
             correcting: AtomicBool::new(false),
+            estimated_ppm_bits: AtomicU32::new(0),
             completed_passes: AtomicU64::new(0),
         }
     }
@@ -949,6 +953,17 @@ impl DriftStats {
         self.0
             .correcting
             .store(compensator.is_correcting(), Ordering::Relaxed);
+        self.0.estimated_ppm_bits.store(
+            compensator.estimated_drift_ppm().to_bits(),
+            Ordering::Relaxed,
+        );
+    }
+
+    /// The controller's current input-clock drift estimate, in ppm (TODO
+    /// X.30). Positive = input device producing faster than the tick thread
+    /// drains. Estimated from input occupancy only.
+    pub fn estimated_drift_ppm(&self) -> f32 {
+        f32::from_bits(self.0.estimated_ppm_bits.load(Ordering::Relaxed))
     }
 
     /// Called by the tick thread on the tick a pass finishes, with the engine

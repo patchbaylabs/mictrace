@@ -3220,8 +3220,10 @@ correction mechanism, and the tick loop's scheduling behaviour.
 
      **Not done:** the before/after number this entry asks for (re-run the
       loopback test on a *patched* ring, or report occupancy alongside the
-      round-trip figure) needs hardware, and the estimated-drift figure is not
-      yet surfaced in Diagnostics. The gains (`KP`=0.0025/tick/sample,
+      round-trip figure) needs hardware. The Diagnostics panel and copied dump
+      now carry `Input drift: tracking ~N ppm · M samples resampled · P backlog
+      recoveries` (the controller's estimate via `DriftStats::
+      estimated_drift_ppm`), so a dump yields the clock ratio directly. The gains (`KP`=0.0025/tick/sample,
       `KI`=KP²/4) are derived for critical damping, not tuned on a field
       soak — the next real-hardware dump should confirm occupancy sits flat
       near 720 samples (15 ms).)\_
