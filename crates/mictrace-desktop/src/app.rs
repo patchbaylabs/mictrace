@@ -1561,33 +1561,72 @@ fn settings_button(ui: &mut egui::Ui, open: bool) -> egui::Response {
     resp
 }
 
-/// Renders `history` (oldest → newest, values in `0.0..=1.0`) as a small
+/// Vertical range for the occupancy sparkline, as a fraction of ring
+/// capacity. Since TODO X.30 the engine holds occupancy at a ~3-block
+/// setpoint (~9% of an 8192-sample ring), so a fixed 0–100% axis would draw
+/// the healthy state as a flat line hugging the bottom and make a real stall
+/// excursion a few pixels tall. Scales to the larger of the history's peak
+/// (+15% headroom) and three times the setpoint, capped at the full ring.
+fn occupancy_sparkline_scale(history: &[f32], setpoint_frac: f32) -> f32 {
+    let peak = history.iter().copied().fold(0.0f32, f32::max);
+    (peak * 1.15).max(setpoint_frac * 3.0).clamp(0.01, 1.0)
+}
+
+/// The engine's drift-controller setpoint (`INPUT_DRIFT_TARGET_BLOCKS`
+/// blocks) as a fraction of an input ring — the level a healthy session sits
+/// at.
+fn occupancy_setpoint_frac(sample_rate: u32) -> f32 {
+    let block_len = (sample_rate as usize * TICK_BLOCK_MS / 1000).max(1);
+    let setpoint = block_len * mictrace_engine::ring::INPUT_DRIFT_TARGET_BLOCKS;
+    setpoint as f32 / mictrace_engine::ring::DEFAULT_CAPACITY_FRAMES as f32
+}
+
+/// Renders `history` (oldest → newest, fractions of ring capacity) as a small
 /// filled sparkline — a coarse but immediate "is a backlog building and
 /// staying elevated" view that a bare cumulative xrun counter can't give
-/// (see `patched_input_occupancy_frac`'s doc comment). No plotting crate in
-/// this dependency-light desktop app; a hand-rolled polyline is simpler than
-/// pulling one in for a single sparkline.
-fn draw_occupancy_sparkline(ui: &mut egui::Ui, history: &[f32]) {
+/// (see `patched_input_occupancy_frac`'s doc comment). The axis auto-scales
+/// (`occupancy_sparkline_scale`) and a thin line marks the controller's
+/// setpoint, so "flat on the line" reads as healthy and a stall reads as a
+/// bump above it. No plotting crate in this dependency-light desktop app; a
+/// hand-rolled polyline is simpler than pulling one in for a single
+/// sparkline.
+fn draw_occupancy_sparkline(ui: &mut egui::Ui, history: &[f32], sample_rate: u32) {
     let height = 28.0;
     let width = ui.available_width().max(1.0);
+    let setpoint_frac = occupancy_setpoint_frac(sample_rate);
+    let scale = occupancy_sparkline_scale(history, setpoint_frac);
     let (rect, _response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
     let painter = ui.painter();
     painter.rect_filled(rect, 2.0, ui.visuals().extreme_bg_color);
-    if history.len() < 2 {
-        return;
+    let y_of = |frac: f32| rect.bottom() - (frac / scale).clamp(0.0, 1.0) * rect.height();
+    let setpoint_y = y_of(setpoint_frac);
+    painter.line_segment(
+        [
+            egui::pos2(rect.left(), setpoint_y),
+            egui::pos2(rect.right(), setpoint_y),
+        ],
+        egui::Stroke::new(1.0, ui.visuals().weak_text_color()),
+    );
+    if history.len() >= 2 {
+        let points: Vec<egui::Pos2> = history
+            .iter()
+            .enumerate()
+            .map(|(i, &frac)| {
+                let x = rect.left() + (i as f32 / (history.len() - 1) as f32) * rect.width();
+                egui::pos2(x, y_of(frac))
+            })
+            .collect();
+        painter.add(egui::Shape::line(
+            points,
+            egui::Stroke::new(1.5, theme::OCCUPANCY_SPARKLINE),
+        ));
     }
-    let points: Vec<egui::Pos2> = history
-        .iter()
-        .enumerate()
-        .map(|(i, &frac)| {
-            let x = rect.left() + (i as f32 / (history.len() - 1) as f32) * rect.width();
-            let y = rect.bottom() - frac.clamp(0.0, 1.0) * rect.height();
-            egui::pos2(x, y)
-        })
-        .collect();
-    painter.add(egui::Shape::line(
-        points,
-        egui::Stroke::new(1.5, theme::OCCUPANCY_SPARKLINE),
+    let ms_per_frac =
+        mictrace_engine::ring::DEFAULT_CAPACITY_FRAMES as f32 * 1000.0 / sample_rate.max(1) as f32;
+    ui.small(format!(
+        "Graph: 0–{:.0} ms · line = {:.0} ms target",
+        scale * ms_per_frac,
+        setpoint_frac * ms_per_frac,
     ));
 }
 
@@ -1653,9 +1692,9 @@ fn patched_input_xruns(rings: &[Arc<SampleRing>], patch: &Patch, channel_count: 
 /// This exists because the tick loop only ever pops one fixed-size block per
 /// tick (`tick.rs::run_with`'s `ring.pop_into(buf)`), so backlog accumulates
 /// rather than being drained faster than it arrived. `InputDriftCompensator`
-/// (X.8) now walks that backlog back down once it passes the high watermark,
-/// so occupancy no longer sticks wherever drift or a stall left it until the
-/// stream is restarted — but surfacing occupancy (current + history, see
+/// (X.8/X.30) continuously holds that backlog at a ~3-block setpoint and
+/// walks a stall's excess back down, so occupancy no longer sticks wherever
+/// drift or a stall left it until the stream is restarted — but surfacing occupancy (current + history, see
 /// `OccupancyHistory`) is still what makes a backlog visible while it builds,
 /// and the cumulative xrun counter alone only tells you about one *once it
 /// overflows the ring*, not that a smaller, still-elevated backlog is quietly
@@ -16499,7 +16538,7 @@ impl MictraceApp {
                                      line below for the drift estimate and whether that has \
                                      happened.",
                                 );
-                                draw_occupancy_sparkline(ui, &occupancy_history);
+                                draw_occupancy_sparkline(ui, &occupancy_history, stats.sample_rate);
                                 ui.label(format!(
                                     "I/O buffer size: in {} / out {} (Settings→Audio controls \
                                      what's requested)",
@@ -18386,6 +18425,22 @@ mod tests {
         patch.set(0, 0);
         patch.set(1, 5);
         assert_eq!(patched_input_occupancy_frac(&rings, &patch, 1), 0.25);
+    }
+
+    #[test]
+    fn occupancy_sparkline_scales_to_the_setpoint_not_the_whole_ring() {
+        let setpoint = occupancy_setpoint_frac(48_000); // 720 / 8192
+        assert!((setpoint - 720.0 / 8192.0).abs() < 1e-6);
+        // Healthy: hugging the setpoint -> axis a few times the setpoint,
+        // nowhere near 100%, so a bump is visible.
+        let healthy = occupancy_sparkline_scale(&[setpoint; 50], setpoint);
+        assert!(healthy < 0.4, "got {healthy}");
+        // A stall excursion widens the axis to contain it.
+        let stalled = occupancy_sparkline_scale(&[setpoint, 0.5, setpoint], setpoint);
+        assert!((0.5..=1.0).contains(&stalled), "got {stalled}");
+        // Never zero (empty history) and never past the full ring.
+        assert!(occupancy_sparkline_scale(&[], setpoint) > 0.0);
+        assert_eq!(occupancy_sparkline_scale(&[1.0], setpoint), 1.0);
     }
 
     #[test]
