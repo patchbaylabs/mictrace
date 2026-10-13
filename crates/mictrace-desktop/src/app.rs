@@ -3330,8 +3330,63 @@ fn paint_alert_markers(
 /// Height of the RF lane's quality ribbon, and the gap between it and the
 /// dBm plot above it — see [`paint_rf_lane`] for why quality was moved out
 /// from behind the traces into a strip of its own.
-const RF_QUALITY_RIBBON_H: f32 = 7.0;
-const RF_QUALITY_RIBBON_GAP: f32 = 3.0;
+///
+/// The ribbon is a lane in its own right — own background, separated from
+/// the plot by an unpainted gap — because as a strip sharing the plot's
+/// background it read as the bottom of the dBm plot rather than as a second
+/// measurement. The gap is deliberately wider than the `lane_gap` between
+/// the other lanes: the ribbon is short enough that at 4 px it still looked
+/// attached to the plot.
+const RF_QUALITY_RIBBON_H: f32 = 14.0;
+const RF_QUALITY_RIBBON_GAP: f32 = 10.0;
+/// Vertical inset of the coloured quality band inside the ribbon's own
+/// background, so the lane's edge stays visible around it.
+const RF_QUALITY_BAND_INSET: f32 = 3.0;
+
+/// Width of the Timeline window's left gutter, where each lane names itself
+/// ("LEVEL", "FD", "RF", "QUAL"). Outside the lanes rather than painted over
+/// them: the lanes' own left edge already carries the scale ends, and the RF
+/// quality ribbon is too short to hold a label of its own at all — which is
+/// exactly the strip nobody could identify.
+const TIMELINE_GUTTER_W: f32 = 40.0;
+
+/// Split a Timeline lane's allocated rect into `(gutter, lane)`. Every lane
+/// goes through this so they all share one left edge — the level lane's
+/// crosshair, the selection bands and the RF lane's time axis only line up
+/// because each lane maps time across the same x range.
+fn split_timeline_gutter(full: egui::Rect) -> (egui::Rect, egui::Rect) {
+    let split = (full.left() + TIMELINE_GUTTER_W).min(full.right());
+    (
+        egui::Rect::from_min_max(full.min, egui::pos2(split, full.bottom())),
+        egui::Rect::from_min_max(egui::pos2(split, full.top()), full.max),
+    )
+}
+
+/// Height the Timeline window's lane stack takes beyond the lanes and their
+/// explicit gaps: egui's own item spacing between the five stacked pieces
+/// (three lanes, two gaps), plus a little room under the RF lane. Without
+/// it the level lane claimed all the spare height, the stack overflowed the
+/// window by exactly this much, and the bottom of the RF lane — the quality
+/// ribbon and its "QUAL" label — was clipped.
+fn timeline_stack_overhead(ui: &egui::Ui) -> f32 {
+    4.0 * ui.spacing().item_spacing.y + TIMELINE_BOTTOM_PAD
+}
+
+/// Clear space under the RF lane, so the "QUAL" gutter label (taller than
+/// the ribbon it names) isn't flush against the window edge.
+const TIMELINE_BOTTOM_PAD: f32 = 6.0;
+
+/// One lane-name label in the Timeline gutter, right-aligned against the
+/// lane it names and vertically centred on `y`.
+fn paint_gutter_label(painter: &egui::Painter, gutter: egui::Rect, y: f32, text: &str) {
+    painter.text(
+        egui::pos2(gutter.right() - 5.0, y),
+        egui::Align2::RIGHT_CENTER,
+        text,
+        theme::mono(9.0),
+        theme::TIMELINE_LANE_LABEL,
+    );
+}
 
 /// The RF lane's quality ribbon as contiguous `(x0, x1, quality)` spans,
 /// each sample filling the horizontal span up to the next one and runs of
@@ -3412,7 +3467,7 @@ fn paint_rf_lane(
     now: Instant,
     rf_min_dbm: Option<i16>,
 ) {
-    painter.rect_filled(rect, 2.0, theme::TIMELINE_SUBLANE_BG);
+    let (gutter, rect) = split_timeline_gutter(rect);
     // Quality ribbon pinned to the bottom edge, dBm plot above it. Clamped
     // so a lane squeezed shorter than the ribbon still paints something
     // sane instead of an inverted rect.
@@ -3430,6 +3485,14 @@ fn paint_rf_lane(
             (ribbon.top() - RF_QUALITY_RIBBON_GAP).max(rect.top() + 1.0),
         ),
     );
+    // Two backgrounds with the gap between them left unpainted, so the
+    // plot and the ribbon read as separate lanes like LEVEL and FD do.
+    painter.rect_filled(plot, 2.0, theme::TIMELINE_SUBLANE_BG);
+    painter.rect_filled(ribbon, 2.0, theme::TIMELINE_SUBLANE_BG);
+    paint_gutter_label(painter, gutter, plot.center().y, "RF");
+    paint_gutter_label(painter, gutter, ribbon.center().y, "QUAL");
+    let band_top = (ribbon.top() + RF_QUALITY_BAND_INSET).min(ribbon.center().y);
+    let band_bottom = (ribbon.bottom() - RF_QUALITY_BAND_INSET).max(ribbon.center().y);
     // -120..-20 dBm scale, matching the card RF row's own bar scaling
     // (`theme::rf_fraction`).
     let dbm_to_y = |dbm: i16| -> f32 { plot.bottom() - theme::rf_fraction(dbm) * plot.height() };
@@ -3457,8 +3520,8 @@ fn paint_rf_lane(
             let (x0, x1) = (x0.round(), x1.round());
             painter.rect_filled(
                 egui::Rect::from_min_max(
-                    egui::pos2(x0, ribbon.top()),
-                    egui::pos2(x1.max(x0 + 1.0), ribbon.bottom()),
+                    egui::pos2(x0, band_top),
+                    egui::pos2(x1.max(x0 + 1.0), band_bottom),
                 ),
                 0.0,
                 theme::rf_quality_color(quality),
@@ -3503,6 +3566,20 @@ fn paint_rf_lane(
         theme::TIMELINE_LANE_LABEL,
     );
     paint_rf_legend(painter, plot, visible.last(), rf_min_dbm);
+    // The ribbon says so too: an empty QUAL lane is otherwise just a dark
+    // bar, indistinguishable from a receiver reporting nothing worth
+    // colouring.
+    if visible.is_empty() {
+        paint_lane_chips(
+            painter,
+            ribbon,
+            egui::Align::Center,
+            vec![
+                ("QUAL".to_string(), theme::TEXT_DIM),
+                ("no telemetry".to_string(), theme::TEXT_FAINT),
+            ],
+        );
+    }
 }
 
 /// The RF lane's top-right legend: what the two traces are, and what the
@@ -3526,7 +3603,6 @@ fn paint_rf_legend(
     latest: Option<&TelemetrySample>,
     rf_min_dbm: Option<i16>,
 ) {
-    let font = theme::mono(9.0);
     // "--" rather than a number for an axis this receiver doesn't report,
     // same "never a fake reading" contract as the traces themselves.
     let dbm_text = |dbm: Option<i16>| dbm.map_or_else(|| "--".to_string(), |d| d.to_string());
@@ -3559,6 +3635,25 @@ fn paint_rf_legend(
         // whether "no line" means no signal or no telemetry.
         None => chips.push(("no telemetry".to_string(), theme::TEXT_FAINT)),
     }
+    paint_lane_chips(painter, plot, egui::Align::Min, chips);
+}
+
+/// A row of coloured text chips at a lane's right-hand (live) edge, over a
+/// translucent backing: the RF plot's legend, and the quality ribbon's "no
+/// telemetry" note. `align` picks the row's vertical position within `lane`
+/// — `Min` hugs the top edge (the plot, whose traces need the rest of the
+/// height), anything else centres it (the ribbon, barely taller than the
+/// text).
+fn paint_lane_chips(
+    painter: &egui::Painter,
+    lane: egui::Rect,
+    align: egui::Align,
+    chips: Vec<(String, egui::Color32)>,
+) {
+    if chips.is_empty() {
+        return;
+    }
+    let font = theme::mono(9.0);
     let galleys: Vec<_> = chips
         .into_iter()
         .map(|(text, color)| painter.layout_no_wrap(text, font.clone(), color))
@@ -3567,8 +3662,11 @@ fn paint_rf_legend(
     let width: f32 =
         galleys.iter().map(|g| g.size().x).sum::<f32>() + gap * (galleys.len() - 1) as f32;
     let height = galleys.iter().fold(0.0_f32, |h, g| h.max(g.size().y));
-    let top = plot.top() + 1.0;
-    let left = (plot.right() - 4.0 - width).max(plot.left());
+    let top = match align {
+        egui::Align::Min => lane.top() + 1.0,
+        _ => lane.center().y - height / 2.0,
+    };
+    let left = (lane.right() - 4.0 - width).max(lane.left());
     painter.rect_filled(
         egui::Rect::from_min_size(
             egui::pos2(left - 3.0, top - 1.0),
@@ -13004,18 +13102,29 @@ impl MictraceApp {
                         let mut fd_amps = Vec::new();
                         let total_size = ui.available_size().max(egui::vec2(200.0, 160.0));
                         let fd_lane_height: f32 = 60.0;
-                        let rf_lane_height: f32 = 50.0;
+                        let rf_lane_height: f32 = 68.0;
                         let lane_gap: f32 = 4.0;
                         let level_height = (total_size.y
                             - fd_lane_height
                             - rf_lane_height
-                            - 2.0 * lane_gap)
-                            .max(60.0);
-                        let (rect, response) = ui.allocate_exact_size(
+                            - 2.0 * lane_gap
+                            - timeline_stack_overhead(ui))
+                        .max(60.0);
+                        // The gutter is allocated with the lane but isn't part
+                        // of its scrub surface: a click on a lane's name must
+                        // not seek to the start of the window.
+                        let (full_rect, _) = ui.allocate_exact_size(
                             egui::vec2(total_size.x, level_height),
+                            egui::Sense::hover(),
+                        );
+                        let (gutter, rect) = split_timeline_gutter(full_rect);
+                        let response = ui.interact(
+                            rect,
+                            ui.id().with("timeline-level-lane"),
                             egui::Sense::click_and_drag(),
                         );
                         let painter = ui.painter();
+                        paint_gutter_label(painter, gutter, rect.center().y, "LEVEL");
                         painter.rect_filled(rect, 2.0, theme::TIMELINE_LEVEL_LANE_BG);
                         let width_px = rect.width().round().max(1.0) as usize;
                         let mut amps = Vec::new();
@@ -13267,11 +13376,13 @@ impl MictraceApp {
                         // half-waveform-style rendering already uses
                         // elsewhere in this codebase — plus this channel's
                         // configured FD alert threshold drawn as a line.
-                        let (fd_rect, _fd_response) = ui.allocate_exact_size(
+                        let (fd_full_rect, _fd_response) = ui.allocate_exact_size(
                             egui::vec2(total_size.x, fd_lane_height),
                             egui::Sense::hover(),
                         );
+                        let (fd_gutter, fd_rect) = split_timeline_gutter(fd_full_rect);
                         let painter = ui.painter();
+                        paint_gutter_label(painter, fd_gutter, fd_rect.center().y, "FD");
                         painter.rect_filled(fd_rect, 2.0, theme::TIMELINE_SUBLANE_BG);
                         // `fd_points` was already snapshotted above (before
                         // the level lane's crosshair, which reads it too).
@@ -13827,15 +13938,29 @@ impl MictraceApp {
                     let mut fd_amps = Vec::new();
                     let total_size = ui.available_size().max(egui::vec2(200.0, 160.0));
                     let fd_lane_height: f32 = 60.0;
-                    let rf_lane_height: f32 = 50.0;
+                    let rf_lane_height: f32 = 68.0;
                     let lane_gap: f32 = 4.0;
-                    let level_height =
-                        (total_size.y - fd_lane_height - rf_lane_height - 2.0 * lane_gap).max(60.0);
-                    let (rect, response) = ui.allocate_exact_size(
+                    let level_height = (total_size.y
+                        - fd_lane_height
+                        - rf_lane_height
+                        - 2.0 * lane_gap
+                        - timeline_stack_overhead(ui))
+                    .max(60.0);
+                    // Gutter split identical to server mode's window (see
+                    // there for why the gutter isn't part of the scrub
+                    // surface).
+                    let (full_rect, _) = ui.allocate_exact_size(
                         egui::vec2(total_size.x, level_height),
+                        egui::Sense::hover(),
+                    );
+                    let (gutter, rect) = split_timeline_gutter(full_rect);
+                    let response = ui.interact(
+                        rect,
+                        ui.id().with("timeline-level-lane"),
                         egui::Sense::click_and_drag(),
                     );
                     let painter = ui.painter();
+                    paint_gutter_label(painter, gutter, rect.center().y, "LEVEL");
                     painter.rect_filled(rect, 2.0, theme::TIMELINE_LEVEL_LANE_BG);
                     let width_px = rect.width().round().max(1.0) as usize;
                     let mut amps = Vec::new();
@@ -14020,11 +14145,13 @@ impl MictraceApp {
                     // `AlertThresholds`; the mirror doesn't carry per-channel
                     // config yet, spec/05 §5.3's "skip cleanly what the
                     // mirror lacks").
-                    let (fd_rect, _fd_response) = ui.allocate_exact_size(
+                    let (fd_full_rect, _fd_response) = ui.allocate_exact_size(
                         egui::vec2(total_size.x, fd_lane_height),
                         egui::Sense::hover(),
                     );
+                    let (fd_gutter, fd_rect) = split_timeline_gutter(fd_full_rect);
                     let painter = ui.painter();
+                    paint_gutter_label(painter, fd_gutter, fd_rect.center().y, "FD");
                     painter.rect_filled(fd_rect, 2.0, theme::TIMELINE_SUBLANE_BG);
                     let fd_width_px = fd_rect.width().round().max(1.0) as usize;
                     fd_amplitudes(&fd_points, fd_width_px, &mut fd_amps);
