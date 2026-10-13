@@ -3184,6 +3184,18 @@ mod tests {
         );
     }
 
+    /// A compensator already saturated at its one-sample-per-tick ceiling, for
+    /// tests of a *single* tick's uniform-application behavior. A fresh PI
+    /// controller (TODO X.30) deliberately ramps in with the error rather
+    /// than removing a sample on tick one; one huge-occupancy warm-up tick
+    /// seeds its smoothed occupancy far enough above any test ring that the
+    /// next tick removes a sample regardless of the ring under test.
+    fn saturated_compensator() -> InputDriftCompensator {
+        let mut c = InputDriftCompensator::new();
+        assert_eq!(c.tick(1 << 20, 1 << 21, 8), 1);
+        c
+    }
+
     #[test]
     fn apply_input_drift_correction_converges_a_backlogged_ring_toward_nominal_occupancy() {
         let capacity = 128; // power of two, matches SampleRing::new's own rounding
@@ -3203,8 +3215,7 @@ mod tests {
         let mut compensator = InputDriftCompensator::new();
         let mut pending_lead: Vec<Option<f32>> = Vec::new();
 
-        let high =
-            (capacity as f32 * mictrace_engine::ring::INPUT_DRIFT_HIGH_WATERMARK_PCT) as usize;
+        let high = capacity * 3 / 4;
         let target = block_len * mictrace_engine::ring::INPUT_DRIFT_TARGET_BLOCKS;
         let mut ticks = 0;
         while compensator.is_correcting() || ticks == 0 {
@@ -3234,10 +3245,12 @@ mod tests {
         // way down to the block-based target. Stopping at `high` would leave
         // the ring parked at 75% of capacity — on the real 8192-sample rings
         // that is ~128ms of standing latency that never recovers.
-        assert_eq!(
-            device_rings[0].len(),
-            target,
-            "must land on target, not the {high} watermark, after {ticks} ticks"
+        // The episode ends within a block of the setpoint (smoothed-occupancy
+        // hysteresis), well short of the old parking spot at `high`.
+        let landed = device_rings[0].len();
+        assert!(
+            (target..=target + 2 * block_len).contains(&landed),
+            "must land near target, not the {high} watermark: {landed} after {ticks} ticks"
         );
         // At most one sample discarded per tick, so this is a gradual walk,
         // not an instant snap-to-target.
@@ -3288,7 +3301,7 @@ mod tests {
             &device_rings,
             &drained_device_inputs,
             &channel_device_index,
-            &mut InputDriftCompensator::new(),
+            &mut saturated_compensator(),
             8,
             &DriftStats::default(),
             0,
@@ -3367,7 +3380,7 @@ mod tests {
             &device_rings,
             &drained_device_inputs,
             &channel_device_index,
-            &mut InputDriftCompensator::new(),
+            &mut saturated_compensator(),
             8,
             &DriftStats::default(),
             0,
@@ -3422,8 +3435,7 @@ mod tests {
         let mut compensator = InputDriftCompensator::new();
         let stats = DriftStats::default();
 
-        let high =
-            (capacity as f32 * mictrace_engine::ring::INPUT_DRIFT_HIGH_WATERMARK_PCT) as usize; // 96
+        let high = capacity * 3 / 4; // 96
         let target = block_len * mictrace_engine::ring::INPUT_DRIFT_TARGET_BLOCKS; // 24
 
         // Mirrors `app.rs`'s `drift_passes_logged` high-water mark: one
@@ -3474,7 +3486,11 @@ mod tests {
             ticks += 1;
             assert!(ticks < 1000, "must terminate");
         }
-        assert_eq!(device_rings[0].len(), target, "pass 1 must land on target");
+        assert!(
+            (target..=target + 2 * block_len).contains(&device_rings[0].len()),
+            "pass 1 must land near target, got {}",
+            device_rings[0].len()
+        );
 
         // Exactly one line so far, produced the instant the pass finished --
         // not deferred until a second pass starts.
@@ -3483,7 +3499,7 @@ mod tests {
             1,
             "the first completed pass must be reported without waiting for a second pass to start"
         );
-        let pass1_samples = (pass1_fill - target) as u64;
+        let pass1_samples = (pass1_fill - device_rings[0].len()) as u64;
         assert_eq!(
             log_lines[0].0, pass1_samples,
             "first pass must report its own real sample count"
@@ -3504,7 +3520,10 @@ mod tests {
         }
         let pass2_fill = device_rings[0].len(); // capped at capacity by overwrite-oldest
         let mut ticks2 = 0;
-        while compensator.is_correcting() || ticks2 == 0 {
+        // The smoothed occupancy (TODO X.30) lags a step by a few ticks, so
+        // wait on the pass *completing*, not on `is_correcting` (which isn't
+        // yet true on the first tick after the jump).
+        while stats.completed_passes() < 2 {
             fan_out_refs(
                 &patch,
                 1,
@@ -3534,7 +3553,9 @@ mod tests {
                 logged = completed;
             }
             ticks2 += 1;
-            assert!(ticks2 < 1000, "must terminate");
+            // A 128-sample test ring never saturates the proportional term, so
+            // the tail is exponential (~400-tick time constant): bound loosely.
+            assert!(ticks2 < 10_000, "must terminate");
         }
 
         assert_eq!(
@@ -3544,7 +3565,7 @@ mod tests {
              pass needing to start -- this is the case the old passes()-triggered log dropped \
              entirely for a session's final pass"
         );
-        let pass2_samples = (pass2_fill - target) as u64;
+        let pass2_samples = (pass2_fill - device_rings[0].len()) as u64;
         assert_eq!(log_lines[1].0, pass2_samples);
         assert!(
             log_lines[1].1 > log_lines[0].1,
@@ -3763,8 +3784,7 @@ mod tests {
         fn resampled_via_real_correction(input: &[f64], want_out: usize) -> Vec<f64> {
             let capacity = DEFAULT_CAPACITY_FRAMES;
             let block_len = BLOCK;
-            let high =
-                (capacity as f32 * mictrace_engine::ring::INPUT_DRIFT_HIGH_WATERMARK_PCT) as usize;
+            let high = capacity * 3 / 4;
             // Comfortably above `high` but far enough under `capacity` that
             // the constant replenish-after-drain below never wraps into
             // overwrite-oldest territory.
