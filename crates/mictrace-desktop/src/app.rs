@@ -16491,11 +16491,13 @@ impl MictraceApp {
                                     stats.input_occupancy_peak_frac * 100.0,
                                 ));
                                 ui.small(
-                                    "Rises when clock drift, or a stall (CPU/network contention \
-                                     from other apps, e.g. video capture), outpaces the tick \
-                                     loop's fixed per-tick drain. Past 75% the engine walks the \
-                                     backlog back down to nominal on its own — see the drift \
-                                     corrections line below for whether that has happened.",
+                                    "The engine holds this near ~15 ms (3 blocks) by resampling \
+                                     away the clock drift as it accrues. It rises only when a \
+                                     stall (CPU/network contention from other apps, e.g. video \
+                                     capture) outpaces the tick loop's fixed per-tick drain, and \
+                                     is then walked back down on its own — see the input drift \
+                                     line below for the drift estimate and whether that has \
+                                     happened.",
                                 );
                                 draw_occupancy_sparkline(ui, &occupancy_history);
                                 ui.label(format!(
