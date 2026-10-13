@@ -3,29 +3,32 @@
 //! engine tick — never on the RT thread"; spec/03-network-protocol.md §3.4;
 //! TODO M4.6).
 //!
-//! One [`run`] task per connected client, spawned by
-//! `net::connection::handle_connection_inner` right after
-//! `ClientAudioTaps::insert` (i.e. "after Welcome" — TODO M4.6's tap
-//! lifecycle). Every 20 ms (`audio_codec::FRAME_SAMPLES` @ 48 kHz, spec/03
+//! One [`run`] task per connected client **while an audio session is
+//! attached**, spawned by `net::session` right after `ClientAudioTaps::insert`
+//! — at client registration if a session is attached, or at attach for every
+//! already-connected client (TODO M4.6's tap lifecycle, TODO M4.19). Every 20 ms (`audio_codec::FRAME_SAMPLES` @ 48 kHz, spec/03
 //! §3.4's frame size) it pops that client's tap ring, Opus-encodes, and
 //! sends one `datagram_kind::AUDIO` datagram via
 //! `ClientRegistry::send_datagram`.
 //!
-//! Lifecycle is tied to the QUIC connection rather than polled against the
-//! tap table separately: this task exits as soon as `connection.closed()`
-//! resolves, which is exactly the same event that drives
-//! `net::connection::handle_connection_inner` to call
-//! `ClientAudioTaps::remove` right after its own `control_loop` returns —
-//! tying both to the one real underlying event (the connection ending)
-//! rather than adding a second, separately-polled "is my tap still there"
-//! signal that could only ever agree with it anyway.
+//! Lifecycle: this task exits as soon as `connection.closed()` resolves
+//! (the same event that drives `net::connection::handle_connection_inner`
+//! to unregister the client and remove its tap), or when its session's
+//! `stop` watch channel changes — detach (TODO M4.19) signals it and waits
+//! for it to finish before it enqueues the stopped `Welcome`.
+//!
+//! The datagram `seq` counter is owned by the caller (a per-connection
+//! `Arc<AtomicU32>`) so it keeps increasing across a detach/attach on one
+//! connection (spec/03 §3.2); the sample clock restarts with each session.
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use mictrace_engine::replay::ReplayReader;
 use mictrace_engine::transport::TapSource;
 use mictrace_proto::{datagram_kind, DatagramHeader};
+use tokio::sync::watch;
 use tokio::time::MissedTickBehavior;
 
 use crate::audio_codec::{AudioEncoder, FRAME_SAMPLES};
@@ -36,7 +39,7 @@ use crate::net::ClockSource;
 /// spec/03 §3.4's frame cadence.
 const FRAME_INTERVAL: Duration = Duration::from_millis(20);
 
-/// Runs until `connection` closes. If the tap has fewer than
+/// Runs until `connection` closes or `stop` changes. If the tap has fewer than
 /// [`FRAME_SAMPLES`] ready (the engine hasn't started yet, the session just
 /// began, or this task briefly fell behind the ~5 ms tick thread) the
 /// shortfall is padded with silence rather than skipping the frame —
@@ -45,6 +48,7 @@ const FRAME_INTERVAL: Duration = Duration::from_millis(20);
 /// anything real to say, and Opus encodes near-silent input to only a
 /// handful of bytes at any bitrate, so padding costs nothing meaningful on
 /// the wire.
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     tap: Arc<ClientAudioTap>,
     registry: ClientRegistry,
@@ -60,6 +64,9 @@ pub async fn run(
     // alongside the engine tick thread's `ReplayWriter`s. `Arc` since every
     // connected client's task holds its own clone of the same table.
     replay_readers: Arc<Vec<Option<ReplayReader>>>,
+    // This connection's audio-datagram `seq` (module doc comment).
+    seq: Arc<AtomicU32>,
+    mut stop: watch::Receiver<bool>,
 ) {
     let mut encoder = match AudioEncoder::new(bitrate_bps) {
         Ok(encoder) => encoder,
@@ -89,11 +96,15 @@ pub async fn run(
 
     let mut pcm = vec![0f32; FRAME_SAMPLES];
     let mut replay_i16_scratch = vec![0i16; FRAME_SAMPLES];
-    let mut seq: u32 = 0;
 
     loop {
         tokio::select! {
             _ = interval.tick() => {}
+            // A detach's `send(true)`, or the session's sender dropping.
+            _ = stop.changed() => {
+                tracing::debug!(client = client_id, "audio encoder task stopping: session detached");
+                return;
+            }
             reason = connection.closed() => {
                 tracing::debug!(client = client_id, %reason, "audio encoder task stopping: connection closed");
                 return;
@@ -111,6 +122,7 @@ pub async fn run(
         // step every engine tick (`engine_thread::spawn`'s loop publishes
         // both together), so `clock.now()` is exactly the right "now" for
         // clamping a seek/jump to the live edge here too.
+        let frame_seq = seq.fetch_add(1, Ordering::Relaxed);
         let live_edge = clock.now();
         let (plan, selection) = tap.plan_frame(FRAME_SAMPLES as u64, live_edge);
 
@@ -177,7 +189,7 @@ pub async fn run(
 
         match encoder.encode(&pcm) {
             Ok(payload) => {
-                let header = DatagramHeader::new(datagram_kind::AUDIO, seq, sample_clock);
+                let header = DatagramHeader::new(datagram_kind::AUDIO, frame_seq, sample_clock);
                 // spec/03 §3.7: "a slow client only hurts itself" -- a send
                 // failure (client gone, congested/closed send queue) is
                 // logged-and-dropped, never fatal to this task's loop.
@@ -193,8 +205,6 @@ pub async fn run(
                 tracing::warn!(client = client_id, error = %err, "Opus encode failed; dropping this frame");
             }
         }
-
-        seq = seq.wrapping_add(1);
     }
 }
 

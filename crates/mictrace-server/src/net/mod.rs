@@ -30,6 +30,10 @@
 //!   readable from outside the runtime, plus the datagram send path.
 //! - [`connection`] — per-connection task: handshake, pairing gate,
 //!   `Ping`/`Pong`, command dispatch stub.
+//! - [`session`] — the attachable audio session (TODO M4.19): the server
+//!   outlives audio sessions, and `attach_session`/`detach_session` swap the
+//!   session-bound state (clock, taps, encoders, broadcast task) in and out
+//!   while clients stay connected.
 //! - [`permissions`] — the pure `Command` -> required-`DeniedPermission`
 //!   mapping + allow/deny decision (spec/03 §3.6, TODO M4.9) — the
 //!   enforcement *decision*; the enforcement *point* is
@@ -48,7 +52,8 @@
 //!
 //! ## M4.4 scope
 //! - The server registers an mDNS announce (spec/03 §3.1) when
-//!   [`NetworkServer::spawn`] runs and unregisters it in
+//!   [`NetworkServer::spawn`] runs, re-registers it when the audio session
+//!   attaches/detaches (TODO M4.19) and unregisters it in
 //!   [`NetworkServer::shutdown`] — see `mdns`'s module doc comment. A
 //!   registration failure is logged and surfaced via
 //!   [`NetworkServer::mdns_status`], never fatal to the session (same
@@ -84,8 +89,10 @@
 //! - Every other [`mictrace_proto::Command`] still just decodes and logs
 //!   (M4.5/M4.9's job to dispatch), matching M4.2's original scope cut.
 //! - `Welcome`'s `sample_rate`/`clock` and `Pong`'s `server_clock` come from
-//!   a caller-supplied [`ClockSource`] — `engine_thread::EngineClock` in
-//!   production since TODO M4.7 landed (see that trait's doc comment).
+//!   the attached session's [`ClockSource`] (`SessionInputs::clock`) —
+//!   `engine_thread::EngineClock` in production since TODO M4.7 landed (see
+//!   that trait's doc comment) — and are 0 while no session is attached
+//!   (TODO M4.19).
 
 pub mod audio_encode;
 pub mod broadcast;
@@ -109,30 +116,34 @@ pub(crate) mod peer_cert;
 pub mod permissions;
 pub(crate) mod persist;
 pub mod registry;
+pub mod session;
 pub mod snapshot;
 pub mod telemetry_commands;
 pub mod telemetry_poller;
 pub(crate) mod tls_identity;
 pub mod tofu;
 pub(crate) mod uni_stream;
+pub mod waker;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::ops::Range;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use mictrace_engine::replay::ReplayReader;
-use mictrace_proto::ChannelId;
+use mictrace_proto::{ChannelId, StateSnapshot};
 
 pub use error::NetworkError;
 pub use identity::{IdentityError, ServerIdentity};
 pub use inbox::CommandInbox;
 pub use pairing::PairedClientsStore;
 pub use registry::{ClientId, ClientInfo, ClientRegistry};
+pub use session::SessionInputs;
 pub use snapshot::SharedSnapshot;
+pub use waker::Waker;
 
 use crate::audio_stream::ClientAudioTaps;
-use crate::net::history::HistorySources;
+use crate::net::session::SessionHub;
 
 /// spec/03-network-protocol.md's default QUIC port.
 pub const DEFAULT_PORT: u16 = 48620;
@@ -174,6 +185,11 @@ pub struct NetworkConfig {
     /// itself (see `osc`'s module doc comment for why it isn't a separate
     /// `spawn_osc_bridge` call like the telemetry poller/meter broadcast).
     pub osc: Option<osc::OscConfig>,
+    /// Called from the network runtime when the UI thread has something to
+    /// service: a command landed in the inbox, a pending pairing was added
+    /// or removed, a client registered or unregistered (TODO M4.20). The
+    /// default is a no-op. See [`waker`].
+    pub waker: Waker,
 }
 
 impl Default for NetworkConfig {
@@ -183,6 +199,7 @@ impl Default for NetworkConfig {
             bitrate_bps: crate::audio_codec::DEFAULT_BITRATE_BPS,
             listen_addrs: Vec::new(),
             osc: None,
+            waker: Waker::default(),
         }
     }
 }
@@ -215,8 +232,8 @@ impl<F: Fn() -> u64 + Send + Sync> ClockSource for F {
 /// (`engine_thread::EngineClock`, spec/03 §3.5) *is* the server's sample
 /// clock. `mictrace-desktop`'s `poll_audio_start` passes
 /// `engine_thread::spawn`'s returned `EngineClock` straight into
-/// `NetworkServer::spawn` as this `ClockSource` — no adapter struct needed
-/// beyond this one blanket impl.
+/// `NetworkServer::attach_session` as this `ClockSource` — no adapter struct
+/// needed beyond this one blanket impl.
 impl ClockSource for crate::engine_thread::EngineClock {
     fn now(&self) -> u64 {
         self.samples()
@@ -251,9 +268,11 @@ impl ClockSource for PlaceholderClock {
 /// A running QUIC server. Owns its dedicated tokio runtime end to end, so
 /// `mictrace-desktop`'s plain (non-async) UI thread can hold it as an
 /// opaque handle exactly like `AudioSession` holds `CaptureHost`/
-/// `EngineThreadHandle` — spawn it when a session starts, call
-/// [`shutdown`](Self::shutdown) when the session stops, never touch tokio
-/// directly.
+/// `EngineThreadHandle` — spawn it, call [`shutdown`](Self::shutdown) when
+/// done, never touch tokio directly. The server outlives audio sessions
+/// (TODO M4.19): each session is [`attach_session`](Self::attach_session)ed
+/// and [`detach_session`](Self::detach_session)ed while clients stay
+/// connected.
 pub struct NetworkServer {
     runtime: tokio::runtime::Runtime,
     /// One bound endpoint per address in `NetworkConfig::listen_addrs`
@@ -268,9 +287,9 @@ pub struct NetworkServer {
     /// TODO M4.5) — see [`inbox::CommandInbox`]'s module doc comment.
     command_inbox: CommandInbox,
     /// The latest full state the UI thread has published, read by a
-    /// connection task at `Welcome` time and by the periodic state-hash
-    /// broadcast (TODO M4.5) — see [`snapshot::SharedSnapshot`]'s module
-    /// doc comment.
+    /// connection task at its first `Welcome` and by the periodic
+    /// state-hash broadcast (TODO M4.5) — see [`snapshot::SharedSnapshot`]'s
+    /// module doc comment.
     latest_snapshot: SharedSnapshot,
     /// Every address actually bound, in the same order as `endpoints` —
     /// see [`local_addr`](Self::local_addr)/[`local_addrs`](Self::local_addrs).
@@ -280,31 +299,13 @@ pub struct NetworkServer {
     /// [`mdns_status`](Self::mdns_status).
     mdns: Option<mdns::MdnsAnnounce>,
     mdns_error: Option<String>,
-    /// Per-client audio taps (spec/01 §threads, TODO M4.6) — the *same*
-    /// shared handle the caller also passed to `engine_thread::spawn`
-    /// (`audio_taps`'s own doc comment), so the tick thread's per-tick mix
-    /// and this server's per-connection insert/remove/encoder-spawn path
-    /// (`connection::handle_connection_inner`) operate on one table.
-    audio_taps: ClientAudioTaps,
-    /// This session's [`ClockSource`] (TODO M4.7) — kept here too (in
-    /// addition to living inside every connection's `ConnectionContext`,
-    /// spec/03 §3.3's `Welcome`/`Pong`) so
-    /// [`spawn_meter_timeline_broadcast`](Self::spawn_meter_timeline_broadcast)
-    /// doesn't need the caller to pass it a second time.
-    clock: Arc<dyn ClockSource>,
-    /// Per-channel replay readers (spec/03 §3.2, TODO M4.14/M4.15) — the
-    /// same shared table every connection's `ConnectionContext` also holds
-    /// (`connection::ConnectionContext::replay_readers`'s doc comment),
-    /// kept here too so [`request_replay`](Self::request_replay) can look
-    /// one up without needing a live `ConnectionContext` (this call comes
-    /// from `mictrace-desktop`'s `dispatch_command`, outside any one
-    /// connection's task).
-    replay_readers: Arc<Vec<Option<ReplayReader>>>,
-    /// This session's history-backfill snapshot source (spec/03 §3.2, TODO
-    /// M4.15) — see [`HistorySources`]'s own doc comment for why this is a
-    /// `None`-until-set cell rather than a value `spawn` can construct
-    /// directly.
-    history_sources: HistorySources,
+    /// The `chn` TXT value (spec/03 §3.1): the configured channel-card
+    /// count. Set at spawn, by `attach_session`, and by
+    /// [`set_announced_channel_count`](Self::set_announced_channel_count).
+    announced_channel_count: AtomicU16,
+    /// The attachable audio session and the client/tap/encoder bookkeeping
+    /// shared with every connection task (`net::session`).
+    hub: Arc<SessionHub>,
     /// `None` when the bridge is disabled (`NetworkConfig::osc` was `None`)
     /// or its bind failed — see [`osc_bridge`](Self::osc_bridge)/
     /// [`osc_status`](Self::osc_status).
@@ -326,49 +327,29 @@ impl NetworkServer {
     /// caller never ends up silently listening on fewer interfaces than it
     /// asked for.
     ///
-    /// `sample_rate`/`clock` feed every connection's `Welcome`/`Pong` (see
-    /// [`ClockSource`]'s doc comment). `paired` is a clone of the
-    /// caller's long-lived [`PairedClientsStore`] handle (loaded once at
-    /// app startup, like `identity` — see that store's doc comment for
-    /// why it outlives any one session) that every connection task on this
-    /// server consults for the M4.3 pairing gate.
+    /// `paired` is a clone of the caller's long-lived
+    /// [`PairedClientsStore`] handle (loaded once at app startup, like
+    /// `identity` — see that store's doc comment for why it outlives any one
+    /// session) that every connection task on this server consults for the
+    /// M4.3 pairing gate.
     ///
     /// `server_name`/`channel_count` (TODO M4.4) feed the mDNS `name`/`chn`
-    /// TXT records (spec/03 §3.1) — captured once here, not live-updated
-    /// for the rest of the session (`mdns`'s module doc comment's "scope
-    /// cut"). `server_name` is presently always the machine hostname
-    /// (`mdns::local_display_name`) — there's no show/project-name concept
-    /// yet for a real caller to pass instead, see that function's doc
-    /// comment.
+    /// TXT records (spec/03 §3.1); `channel_count` is only the initial value
+    /// (see [`set_announced_channel_count`](Self::set_announced_channel_count)
+    /// and `mdns`'s "Live TXT updates"). `server_name` is presently always
+    /// the machine hostname (`mdns::local_display_name`) — there's no
+    /// show/project-name concept yet for a real caller to pass instead, see
+    /// that function's doc comment.
     ///
-    /// `audio_taps` (TODO M4.6) is the *same* [`ClientAudioTaps`] handle
-    /// the caller also passed to `engine_thread::spawn` — see
-    /// [`NetworkServer::audio_taps`]'s doc comment for why this must be a
-    /// shared handle, not a fresh one constructed here.
-    ///
-    /// `replay_readers`/`replay_window_secs` (spec/03 §3.2 "Per-client
-    /// replay transport", TODO M4.14): one [`ReplayReader`] per channel
-    /// (`None` where that channel's ring failed to create, mirroring
-    /// `replay_writers`' own per-channel-`Option` shape), opened by the
-    /// caller from the *same* session-owned replay rings `engine_thread::
-    /// spawn`'s `replay_writers` write into (`mictrace-desktop`'s
-    /// `ReplayStore::open_reader`) — cross-thread-safe (`ReplayReader`'s own
-    /// doc comment), so every client's `audio_encode::run` task can read
-    /// through it independently of the engine tick thread. `replay_window_
-    /// secs` is this session's actual `--replay-seconds` window, sent to
-    /// every client as `Event::ReplayConfig` right after `Welcome`.
-    #[allow(clippy::too_many_arguments)]
+    /// The server starts with **no audio session** (TODO M4.19): clients can
+    /// connect and pair right away and are told `audio_running: false`
+    /// (spec/03 §3.3) until [`attach_session`](Self::attach_session).
     pub fn spawn(
         config: NetworkConfig,
         identity: &ServerIdentity,
         server_name: &str,
         channel_count: u16,
-        sample_rate: u32,
-        clock: Arc<dyn ClockSource>,
         paired: PairedClientsStore,
-        audio_taps: ClientAudioTaps,
-        replay_readers: Vec<Option<ReplayReader>>,
-        replay_window_secs: u32,
     ) -> Result<Self, NetworkError> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -435,28 +416,26 @@ impl NetworkServer {
             return Err(err);
         }
 
-        let registry = ClientRegistry::default();
-        let pending_pairings = pairing::PendingPairings::default();
-        let command_inbox = CommandInbox::default();
+        let registry = ClientRegistry::with_waker(config.waker.clone());
+        let pending_pairings = pairing::PendingPairings::with_waker(config.waker.clone());
+        let command_inbox = CommandInbox::with_waker(config.waker.clone());
         let latest_snapshot = SharedSnapshot::default();
-        let replay_readers = Arc::new(replay_readers);
-        let history_sources = HistorySources::default();
+        let hub = Arc::new(SessionHub::new(
+            runtime.handle().clone(),
+            registry.clone(),
+            latest_snapshot.clone(),
+            config.bitrate_bps,
+        ));
         let ctx = Arc::new(connection::ConnectionContext {
-            sample_rate,
-            clock: clock.clone(),
+            hub: hub.clone(),
             paired,
             pending: pending_pairings.clone(),
             inbox: command_inbox.clone(),
             latest_snapshot: latest_snapshot.clone(),
-            audio_taps: audio_taps.clone(),
-            audio_bitrate_bps: config.bitrate_bps,
-            replay_readers: replay_readers.clone(),
-            replay_window_secs,
-            history_sources: history_sources.clone(),
         });
 
         for endpoint in &endpoints {
-            runtime.spawn(accept_loop(endpoint.clone(), registry.clone(), ctx.clone()));
+            runtime.spawn(accept_loop(endpoint.clone(), ctx.clone()));
         }
 
         tracing::info!(?local_addrs, "QUIC server listening");
@@ -498,6 +477,8 @@ impl NetworkServer {
             channel_count,
             &identity.fingerprint_hex(),
             osc_bridge.as_ref().map(osc::OscBridge::port),
+            // No audio session until `attach_session`.
+            false,
         ) {
             Ok(announce) => (Some(announce), None),
             Err(err) => {
@@ -516,63 +497,89 @@ impl NetworkServer {
             local_addrs,
             mdns,
             mdns_error,
-            audio_taps,
-            clock,
-            replay_readers,
-            history_sources,
+            announced_channel_count: AtomicU16::new(channel_count),
+            hub,
             osc_bridge,
             osc_bind_error,
         })
     }
 
-    /// Starts the meters/timeline/waveform datagram broadcast task (spec/03
-    /// §3.2, TODO M4.7 + M4.12) on this server's own runtime — a separate
-    /// call rather than folding into [`spawn`](Self::spawn) itself, so
-    /// callers that don't have live [`LatestMeters`](crate::engine_thread::
-    /// LatestMeters)/[`LatestTimeline`](crate::engine_thread::
-    /// LatestTimeline)/[`LatestWaveforms`](crate::engine_thread::
-    /// LatestWaveforms) handles yet (this crate's own loopback tests, most
-    /// of which exercise handshake/pairing/audio in isolation) don't have
-    /// to construct throwaway ones just to satisfy `spawn`'s signature.
-    /// `mictrace-desktop`'s `poll_audio_start` calls this immediately after
-    /// `spawn` succeeds, passing the exact same `LatestMeters`/
-    /// `LatestTimeline`/`LatestWaveforms` handles `engine_thread::spawn`
-    /// returned. The task isn't tracked as a field — like `accept_loop`, it
-    /// just runs on `self.runtime` until [`shutdown`](Self::shutdown) tears
-    /// that runtime down, the same "no explicit stop signal" lifecycle
-    /// `audio_encode::run`'s per-client tasks get from their connection.
-    pub fn spawn_meter_timeline_broadcast(
-        &self,
-        meters: crate::engine_thread::LatestMeters,
-        timeline: crate::engine_thread::LatestTimeline,
-        waveforms: crate::engine_thread::LatestWaveforms,
-        ltc: crate::engine_thread::LatestLtc,
-    ) {
-        // Unblocks `history_sources.build_backfill()` for every connection
-        // from this point on (`HistorySources`'s own doc comment) — the
-        // *same* handles the broadcast arms below poll on their own
-        // cadence, so a client's one-shot backfill and the ongoing
-        // datagram stream are always reading the identical snapshot
-        // sources, never two independently-drifting copies.
-        self.history_sources
-            .set(waveforms.clone(), timeline.clone());
-        self.runtime.spawn(broadcast::run(
-            self.registry.clone(),
-            meters,
-            timeline,
-            waveforms,
-            ltc,
-            self.clock.clone(),
-        ));
+    /// Attaches an audio session while clients stay connected (TODO M4.19,
+    /// spec/03 §3.3 "Audio state rides `Welcome`"). Starts the
+    /// meters/timeline/waveform broadcast task (spec/03 §3.2, TODO M4.7 +
+    /// M4.12) on this server's runtime, creates a tap and Opus encoder task
+    /// for every already-connected client, then enqueues
+    /// `Welcome { audio_running: true, real sample_rate, real clock }` and
+    /// `ReplayConfig { real window }` on every client's outbound queue
+    /// before returning. A client whose queue cannot take them is closed
+    /// with `close_code::RESYNC` and reconnects.
+    ///
+    /// `snapshot` must be the caller's *freshly built* state: it is published
+    /// into the [`latest_snapshot`](Self::latest_snapshot) mailbox and is what
+    /// the re-sent `Welcome` carries, so call this from the same thread that
+    /// broadcasts `StateDelta`s (the UI thread) and its position relative to
+    /// those deltas is correct. Non-blocking beyond brief locks. The
+    /// session's sample clock and column indices restart; datagram `seq`
+    /// continues (spec/03 §3.2). Attaching while a session is attached
+    /// replaces it (detach, then attach).
+    pub fn attach_session(&self, inputs: SessionInputs, snapshot: StateSnapshot) {
+        // `inputs.channel_count` is the session's channel count; the mDNS
+        // `chn` stays the configured card count (spec/03 §3.1) and is only
+        // changed by `set_announced_channel_count`.
+        self.hub.attach(inputs, snapshot);
+        self.reannounce(true);
+    }
+
+    /// Detaches the audio session while clients stay connected (TODO M4.19):
+    /// stops the broadcast and every encoder task and waits until they have
+    /// actually stopped (bounded: `net::session`'s `DETACH_GRACE`, at most
+    /// twice that if tasks must be aborted — normally under a millisecond),
+    /// removes the taps, cancels in-flight replay streams, then enqueues
+    /// `Welcome { audio_running: false, 0, 0 }` and `ReplayConfig { 0 }` on
+    /// every client's outbound queue (same ordering contract and `snapshot`
+    /// semantics as [`attach_session`](Self::attach_session)). No datagram is
+    /// sent after that `Welcome` is enqueued. A no-op when nothing is
+    /// attached. The telemetry poller is not touched here: its owner calls
+    /// [`telemetry_poller::TelemetryPollerHandle::stop`] first.
+    pub fn detach_session(&self, snapshot: StateSnapshot) {
+        self.hub.detach(snapshot);
+        self.reannounce(false);
+    }
+
+    /// Updates the mDNS `chn` TXT value (spec/03 §3.1: the configured
+    /// channel-card count) and re-announces. Called by the desktop app when
+    /// the card count changes.
+    pub fn set_announced_channel_count(&self, channel_count: u16) {
+        self.announced_channel_count
+            .store(channel_count, Ordering::Relaxed);
+        self.reannounce(self.hub.is_attached());
+    }
+
+    /// The `chn` value last announced (the configured card count).
+    pub fn announced_channel_count(&self) -> u16 {
+        self.announced_channel_count.load(Ordering::Relaxed)
+    }
+
+    /// Re-registers the mDNS announce with the current `chn`/`osc`/`audio`
+    /// values. Failure is logged and never fatal.
+    fn reannounce(&self, audio_running: bool) {
+        let Some(announce) = &self.mdns else {
+            return;
+        };
+        if let Err(err) = announce.reannounce(
+            self.announced_channel_count.load(Ordering::Relaxed),
+            self.osc_bridge.as_ref().map(osc::OscBridge::port),
+            audio_running,
+        ) {
+            tracing::warn!(error = %err, "mDNS re-announce failed; discovery keeps the previous record");
+        }
     }
 
     /// Starts the telemetry-polling task (spec/04 §4.5, TODO M5.4) on this
-    /// server's own runtime — same "separate call rather than folded into
-    /// `spawn`" rationale as
-    /// [`spawn_meter_timeline_broadcast`](Self::spawn_meter_timeline_broadcast)'s
-    /// own doc comment: callers without a live project (this crate's own
-    /// loopback tests) don't have to construct a throwaway source list or
-    /// binding table just to satisfy `spawn`'s signature.
+    /// server's own runtime. Session-scoped, but owned by the caller rather
+    /// than the attached session: the returned handle's
+    /// [`stop`](telemetry_poller::TelemetryPollerHandle::stop) ends the task
+    /// (the caller stops it before [`detach_session`](Self::detach_session)).
     /// `mictrace-desktop`'s `poll_audio_start` calls this once per session,
     /// passing the project's persisted `telemetry_sources`/`bindings`
     /// (wrapped in the shared handle [`telemetry_poller::SharedBindingTable`]
@@ -612,43 +619,12 @@ impl NetworkServer {
     /// (`ClientRegistry::supersede_replay_task`) — spec/03's "a newer
     /// request for the same channel supersedes." A `channel` index with no
     /// replay reader (out of range, or that channel's ring failed to
-    /// create at session start — `replay_readers`'s own doc comment) or an
-    /// already-disconnected `client_id` is a logged no-op: there's nothing
-    /// to stream, or nobody left to stream it to.
+    /// create at session start — `SessionInputs::replay_readers`), an
+    /// already-disconnected `client_id`, or no attached session at all is a
+    /// logged no-op: there's nothing to stream, or nobody left to stream it
+    /// to. Detaching the session cancels in-flight streams.
     pub fn request_replay(&self, client_id: ClientId, channel: ChannelId, range: Range<u64>) {
-        let Some(connection) = self.registry.connection_of(client_id) else {
-            tracing::debug!(
-                client_id,
-                channel,
-                "RequestReplay for an already-disconnected client; skipping"
-            );
-            return;
-        };
-        let Some(reader) = self
-            .replay_readers
-            .get(channel as usize)
-            .and_then(|reader| reader.clone())
-        else {
-            tracing::debug!(
-                client_id,
-                channel,
-                "RequestReplay for a channel with no replay ring; skipping"
-            );
-            return;
-        };
-        let registry = self.registry.clone();
-        // Cooperative-cancellation flag (`registry::ReplayTask`'s doc
-        // comment) — set by `ClientRegistry::supersede_replay_task` the
-        // moment a newer request for this same channel lands, checked by
-        // `send_replay_audio` at its own checkpoints so a superseded
-        // stream resets instead of quietly finishing short.
-        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let cancel_for_task = cancel.clone();
-        let handle = self.runtime.spawn(async move {
-            uni_stream::send_replay_audio(connection, channel, range, &reader, cancel_for_task)
-                .await;
-        });
-        registry.supersede_replay_task(client_id, channel, handle, cancel);
+        self.hub.request_replay(client_id, channel, range);
     }
 
     /// Spawns a T3 task that sends `client_id` the encoded headshot `bytes`
@@ -730,14 +706,33 @@ impl NetworkServer {
         self.registry.clone()
     }
 
-    /// A cloneable handle to this session's per-client audio taps (spec/01
-    /// §threads, TODO M4.6) — `mictrace-desktop`'s `dispatch_listen`
-    /// (spec/03's `Command::Listen`) calls `set_listen` on this the same
-    /// way it used to call `ClientRegistry::set_listen` before that storage
-    /// moved here (one source of truth: the engine tick thread reads a
-    /// client's selection from its tap, not from the registry).
-    pub fn audio_taps(&self) -> ClientAudioTaps {
-        self.audio_taps.clone()
+    /// A cloneable handle to the attached session's per-client audio taps
+    /// (spec/01 §threads, TODO M4.6) — `None` while no session is attached
+    /// (TODO M4.19: there are no taps then). `mictrace-desktop`'s
+    /// `dispatch_listen` (spec/03's `Command::Listen`) calls `set_listen` on
+    /// this; one source of truth, since the engine tick thread reads a
+    /// client's selection from its tap.
+    pub fn audio_taps(&self) -> Option<ClientAudioTaps> {
+        self.hub.audio_taps()
+    }
+
+    /// How many connected clients currently have an Opus encoder task:
+    /// one each while a session is attached, zero while detached.
+    /// Diagnostics/test surface, like `ClientAudioTaps::len`.
+    pub fn audio_encoder_count(&self) -> usize {
+        self.hub.encoder_count()
+    }
+
+    /// How often a connection's first `Welcome` was found stale at
+    /// registration (audio started/stopped in between) and a correcting
+    /// `Welcome` was enqueued — `net::session`'s race handling. Test surface.
+    pub fn late_welcome_count(&self) -> u64 {
+        self.hub.late_welcome_count()
+    }
+
+    /// Whether an audio session is attached.
+    pub fn is_audio_attached(&self) -> bool {
+        self.hub.is_attached()
     }
 
     /// A cloneable handle to this session's in-progress pairing requests
@@ -769,7 +764,7 @@ impl NetworkServer {
     /// "server restart: clients rediscover via mDNS, re-handshake"
     /// expectation rather than a bare timeout), waits briefly for that to
     /// land, then tears the runtime down. Blocking — called from the UI
-    /// thread at session end, same convention as
+    /// thread when the server is torn down, same convention as
     /// `capture::stop_all_on_this_thread`. The single `SHUTDOWN_GRACE`
     /// budget covers *all* endpoints together, not one grace period per
     /// endpoint — a multi-interface session shuts down no slower than a
@@ -801,15 +796,9 @@ impl NetworkServer {
     }
 }
 
-async fn accept_loop(
-    endpoint: quinn::Endpoint,
-    registry: ClientRegistry,
-    ctx: Arc<connection::ConnectionContext>,
-) {
+async fn accept_loop(endpoint: quinn::Endpoint, ctx: Arc<connection::ConnectionContext>) {
     while let Some(incoming) = endpoint.accept().await {
-        let registry = registry.clone();
-        let ctx = ctx.clone();
-        tokio::spawn(connection::handle_connection(incoming, registry, ctx));
+        tokio::spawn(connection::handle_connection(incoming, ctx.clone()));
     }
 }
 

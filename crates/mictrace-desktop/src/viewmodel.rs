@@ -14,6 +14,7 @@ use mictrace_engine::meters::MeterFrame;
 use mictrace_engine::mixbus::ListenSelection;
 use mictrace_engine::transport::TransportState;
 use mictrace_server::engine_thread::{TransportSnapshot, CARD_WAVEFORM_COLUMNS};
+use mictrace_server::net::client_session::ClientSessionState;
 
 use crate::alerts_panel::AlertTint;
 
@@ -502,16 +503,127 @@ pub const NETWORK_METERS_STALE_SECS: f64 = 1.0;
 /// server_clock_now`, `None` before the first `Pong` ever lands — treated
 /// as stale/unknown, same as a healthy-but-old reading, since there's no
 /// basis yet to call anything fresh).
+///
+/// `sample_rate == 0` means the server's audio is stopped (spec/03 §3.3,
+/// `Welcome::audio_running = false`): no meters are coming, so nothing can be
+/// late and the answer is `false`, never a threshold computed from an
+/// invented rate.
 pub fn network_meters_stale(
     meters_clock: u64,
     estimated_server_now: Option<u64>,
     sample_rate: u32,
 ) -> bool {
+    if sample_rate == 0 {
+        return false;
+    }
     let Some(now) = estimated_server_now else {
         return true;
     };
-    let threshold = (NETWORK_METERS_STALE_SECS * f64::from(sample_rate.max(1))) as u64;
+    let threshold = (NETWORK_METERS_STALE_SECS * f64::from(sample_rate)) as u64;
     now.saturating_sub(meters_clock) > threshold
+}
+
+/// **The** client-mode audio gate (spec/03 §3.7 "Audio stop/start is not a
+/// disconnect", TODO M4.21): the server's sample rate, but only while the
+/// client is `Connected` to a server whose audio is running (and the rate is
+/// nonzero). Every client-side computation that converts samples to time
+/// takes its rate from here, so a stopped server (`sample_rate: 0`) yields
+/// `None` and nothing divides by, multiplies by or invents a rate. Not
+/// connected at all is also `None`.
+pub fn client_audio_rate(state: Option<&ClientSessionState>) -> Option<u32> {
+    match state {
+        Some(ClientSessionState::Connected {
+            sample_rate,
+            audio_running: true,
+            ..
+        }) if *sample_rate > 0 => Some(*sample_rate),
+        _ => None,
+    }
+}
+
+/// `true` while the client is `Connected` and the server reports its audio as
+/// stopped — the calm "Audio not running on server" state. Distinct from
+/// "no audio rate" ([`client_audio_rate`]), which is also `None` while
+/// connecting or reconnecting: a reconnecting client queues commands and
+/// keeps its controls as they were; only a *connected, stopped* one disables
+/// the session-bound ones.
+pub fn client_audio_stopped(state: Option<&ClientSessionState>) -> bool {
+    matches!(
+        state,
+        Some(ClientSessionState::Connected {
+            audio_running: false,
+            ..
+        })
+    )
+}
+
+/// Whether `command` needs a server audio session (spec/03 §3.3 "Commands
+/// with no audio session"): the server drops these while audio is stopped, so
+/// a client holding no session must not send them (TODO M4.21).
+pub fn is_session_bound_command(command: &mictrace_proto::Command) -> bool {
+    use mictrace_proto::Command;
+    matches!(
+        command,
+        Command::Listen(_)
+            | Command::Transport(_)
+            | Command::RequestReplay { .. }
+            | Command::MarkFault { .. }
+            | Command::AckAlert { .. }
+    )
+}
+
+/// The rate client-mode displays use to estimate the server clock (card
+/// staleness, alert ages): [`client_audio_rate`]'s rate while running, `None`
+/// while `Connected` to a stopped server (nothing is stale, nothing has an
+/// age), and the historical 48 kHz placeholder while *not* connected
+/// (connecting, reconnecting) — there the last estimate still ages, so a
+/// dropped link keeps reading stale. The placeholder never applies to a
+/// stopped server.
+pub fn client_display_rate(state: Option<&ClientSessionState>) -> Option<u32> {
+    if client_audio_stopped(state) {
+        return None;
+    }
+    Some(client_audio_rate(state).unwrap_or(48_000))
+}
+
+/// Which client-mode controls are offered right now, a pure function of the
+/// connection/audio state and the M4.9 mark-denial heuristic (TODO M4.21).
+/// A `false` field means the control is shown disabled (`add_enabled_ui`),
+/// never hidden, and its keyboard shortcut is inert.
+///
+/// State-editing controls (channel/actor edits, mic check, notes, groups,
+/// receiver bindings) are not listed: they work with no audio session
+/// (spec/03 §3.3) and stay enabled whatever these say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClientControls {
+    /// Solo/listen selection (`Command::Listen`): card clicks, Solo mode,
+    /// solo keys, "▶ replay" jumps.
+    pub listen: bool,
+    /// Transport strip and Timeline scrub (`Command::Transport`).
+    pub transport: bool,
+    /// Replay export (`Command::RequestReplay`).
+    pub replay_export: bool,
+    /// Create a mark (`Command::MarkFault`).
+    pub mark: bool,
+    /// Alert Ack/Dismiss/Ack all (`Command::AckAlert`).
+    pub ack: bool,
+}
+
+/// See [`ClientControls`]. `connected` is "the session is in `Connected`";
+/// while it is not, listen/ack/mark stay as they were (commands queue until
+/// the link is back, `ClientSession::send_command`), and transport/export
+/// are off because they need a live connection to act on. `mark_allowed` is
+/// `DenialState::mark_allowed()` (it gates mark and ack alike, as it did
+/// before M4.21).
+pub fn client_controls(connected: bool, audio_running: bool, mark_allowed: bool) -> ClientControls {
+    let stopped = connected && !audio_running;
+    ClientControls {
+        listen: !stopped,
+        transport: connected && audio_running,
+        replay_export: connected && audio_running,
+        mark: !stopped && mark_allowed,
+        ack: !stopped && mark_allowed,
+    }
 }
 
 /// Client-mode channel grid (TODO M4.8, spec/05 §5.2's client-mode design
@@ -532,7 +644,7 @@ pub fn build_network_channel_cards(
     channels: &[mictrace_proto::ChannelSnapshot],
     meters: Option<&mictrace_server::net::client_audio::MetersSnapshot>,
     estimated_server_now: Option<u64>,
-    sample_rate: u32,
+    audio_rate: Option<u32>,
     selection: &ListenSelection,
     alert_tints: &HashMap<u32, AlertTint>,
     telemetry: &[mictrace_proto::TelemetryUpdate],
@@ -546,11 +658,15 @@ pub fn build_network_channel_cards(
             let frame = meters
                 .and_then(|snapshot| snapshot.batch.frames.iter().find(|f| f.channel == ch.id));
             let listen = listen_state_for(selection, channel);
-            let stale = match meters {
-                Some(snapshot) => {
-                    network_meters_stale(snapshot.clock, estimated_server_now, sample_rate)
+            // `audio_rate` is [`client_display_rate`]: `None` while the
+            // server's audio is stopped, when nothing is stale — there is
+            // simply no audio (TODO M4.21).
+            let stale = match (audio_rate, meters) {
+                (None, _) => false,
+                (Some(rate), Some(snapshot)) => {
+                    network_meters_stale(snapshot.clock, estimated_server_now, rate)
                 }
-                None => true,
+                (Some(_), None) => true,
             };
             let tele = join_channel_telemetry(channel, telemetry, telemetry_profiles);
             let group_color = groups
@@ -808,6 +924,11 @@ pub struct TransportStripVm {
 /// fractions are safe). Every caller passes the session's actual configured
 /// replay window (M2.2's `--replay-seconds`), not a hardcoded default, so a
 /// scrub window always covers exactly what its channel's replay ring holds.
+///
+/// The `.max(1)` is only a divide-by-zero guard for a zero window; a zero
+/// `sample_rate` (audio stopped) never reaches it from the client UI, and
+/// every public caller below returns early for it rather than computing a
+/// window out of nothing.
 fn scrub_window_samples(sample_rate: u32, window_secs: u64) -> u64 {
     (window_secs * u64::from(sample_rate)).max(1)
 }
@@ -818,7 +939,11 @@ fn scrub_window_samples(sample_rate: u32, window_secs: u64) -> u64 {
 /// hovered instant with the exact same convention the transport strip
 /// already uses for the replay cursor.
 pub fn behind_label(behind_samples: u64, sample_rate: u32) -> String {
-    let behind_secs = behind_samples as f64 / f64::from(sample_rate.max(1));
+    // No rate (audio stopped): there is no elapsed time to state.
+    if sample_rate == 0 {
+        return "--:--".to_string();
+    }
+    let behind_secs = behind_samples as f64 / f64::from(sample_rate);
     format!(
         "-{:02}:{:04.1}",
         (behind_secs / 60.0) as u64,
@@ -846,6 +971,17 @@ pub fn build_transport_strip(
     sample_rate: u32,
     window_secs: u64,
 ) -> TransportStripVm {
+    // Audio stopped (`sample_rate == 0`): nothing to scrub. An idle strip, not
+    // "LIVE" — nothing is live.
+    if sample_rate == 0 {
+        return TransportStripVm {
+            in_replay: false,
+            playing: false,
+            cursor_label: "--:--".to_string(),
+            cursor_fraction: 1.0,
+            recorded_fraction: 0.0,
+        };
+    }
     let window = scrub_window_samples(sample_rate, window_secs);
     let recorded_fraction = (snapshot.live_edge.min(window) as f64 / window as f64) as f32;
     match snapshot.state {
@@ -876,6 +1012,9 @@ pub fn build_transport_strip(
 /// live edge, and a seek older than the ring just plays silence until
 /// surviving audio — spec/02 §2.3).
 pub fn scrub_seek_sample(fraction: f32, live_edge: u64, sample_rate: u32, window_secs: u64) -> u64 {
+    if sample_rate == 0 {
+        return live_edge;
+    }
     let window = scrub_window_samples(sample_rate, window_secs);
     let behind = ((1.0 - f64::from(fraction.clamp(0.0, 1.0))) * window as f64).round() as u64;
     live_edge.saturating_sub(behind)
@@ -888,6 +1027,10 @@ pub fn scrub_seek_sample(fraction: f32, live_edge: u64, sample_rate: u32, window
 /// screen's whole-selection `E` shortcut was removed (it had no visible
 /// button and duplicated this same rule across multiple channels at once).
 pub fn export_range(snapshot: TransportSnapshot, sample_rate: u32, window_secs: u64) -> Range<u64> {
+    if sample_rate == 0 {
+        // Audio stopped: nothing retained to export.
+        return snapshot.live_edge..snapshot.live_edge;
+    }
     match snapshot.state {
         TransportState::Replay { cursor, .. } => cursor..snapshot.live_edge,
         TransportState::Live => {
@@ -929,6 +1072,10 @@ pub fn drag_select_range(
 /// Clamped to `0.0..=1.0`: an event older than the window pins to the left
 /// edge rather than going negative.
 pub fn marker_fraction(at: u64, live_edge: u64, sample_rate: u32, window_secs: u64) -> f32 {
+    // No window while audio is stopped; pin to the right ("now") edge.
+    if sample_rate == 0 {
+        return 1.0;
+    }
     let window = scrub_window_samples(sample_rate, window_secs);
     let behind = live_edge.saturating_sub(at);
     (1.0 - behind as f64 / window as f64).clamp(0.0, 1.0) as f32
@@ -1481,7 +1628,7 @@ mod tests {
             &[snapshot],
             None,
             None,
-            48_000,
+            Some(48_000),
             &ListenSelection::None,
             &no_tints(),
             &[],
@@ -1539,7 +1686,7 @@ mod tests {
             &snapshots,
             None,
             None,
-            48_000,
+            Some(48_000),
             &ListenSelection::None,
             &no_tints(),
             &[],
@@ -1758,7 +1905,7 @@ mod tests {
             &snapshots,
             None,
             None,
-            48_000,
+            Some(48_000),
             &ListenSelection::None,
             &no_tints(),
             &[],
@@ -2627,7 +2774,7 @@ mod tests {
             &wire_channels(),
             None,
             None,
-            48_000,
+            Some(48_000),
             &ListenSelection::None,
             &no_tints(),
             &[],
@@ -2652,7 +2799,7 @@ mod tests {
             &wire_channels(),
             Some(&snapshot),
             Some(1_000_000),
-            48_000,
+            Some(48_000),
             &ListenSelection::None,
             &no_tints(),
             &[],
@@ -2674,7 +2821,7 @@ mod tests {
             &wire_channels(),
             Some(&snapshot),
             Some(10_000_000), // ~208ms of samples at 48kHz behind clock=0... use a bigger gap
-            48_000,
+            Some(48_000),
             &ListenSelection::None,
             &no_tints(),
             &[],
@@ -2692,7 +2839,7 @@ mod tests {
             &wire_channels(),
             None,
             None,
-            48_000,
+            Some(48_000),
             &ListenSelection::solo(2),
             &no_tints(),
             &[],
@@ -2711,7 +2858,7 @@ mod tests {
             &wire_channels(),
             None,
             None,
-            48_000,
+            Some(48_000),
             &ListenSelection::None,
             &tints,
             &[],
@@ -2738,7 +2885,7 @@ mod tests {
             &wire_channels(),
             None,
             None,
-            48_000,
+            Some(48_000),
             &ListenSelection::None,
             &no_tints(),
             &telemetry,
@@ -2965,5 +3112,238 @@ mod tests {
         fd_amplitudes(&client_points, width_px, &mut client_out);
         fd_amplitudes(&server_points, width_px, &mut server_out);
         assert_eq!(client_out, server_out);
+    }
+
+    // --- TODO M4.21: client stopped-audio state ------------------------------
+
+    fn connected(sample_rate: u32, audio_running: bool) -> ClientSessionState {
+        ClientSessionState::Connected {
+            server_name: Some("FOH".into()),
+            sample_rate,
+            clock: 0,
+            audio_running,
+            link_lost: false,
+        }
+    }
+
+    #[test]
+    fn client_audio_rate_is_some_only_when_connected_and_running() {
+        assert_eq!(
+            client_audio_rate(Some(&connected(48_000, true))),
+            Some(48_000)
+        );
+        assert_eq!(client_audio_rate(Some(&connected(0, false))), None);
+        // A running flag with a zero rate is never trusted.
+        assert_eq!(client_audio_rate(Some(&connected(0, true))), None);
+        assert_eq!(
+            client_audio_rate(Some(&ClientSessionState::Connecting)),
+            None
+        );
+        assert_eq!(client_audio_rate(None), None);
+    }
+
+    #[test]
+    fn client_audio_stopped_is_only_connected_with_audio_off() {
+        assert!(client_audio_stopped(Some(&connected(0, false))));
+        assert!(!client_audio_stopped(Some(&connected(48_000, true))));
+        assert!(!client_audio_stopped(Some(&ClientSessionState::Connecting)));
+        assert!(!client_audio_stopped(Some(
+            &ClientSessionState::Reconnecting {
+                attempt: 1,
+                last_error: String::new(),
+            }
+        )));
+        assert!(!client_audio_stopped(None));
+    }
+
+    #[test]
+    fn client_display_rate_is_none_when_stopped_and_unchanged_otherwise() {
+        assert_eq!(client_display_rate(Some(&connected(0, false))), None);
+        assert_eq!(
+            client_display_rate(Some(&connected(44_100, true))),
+            Some(44_100)
+        );
+        // Before/between connections the long-standing 48 kHz placeholder
+        // stays, so a dropped link keeps reading stale.
+        assert_eq!(
+            client_display_rate(Some(&ClientSessionState::Connecting)),
+            Some(48_000)
+        );
+        assert_eq!(client_display_rate(None), Some(48_000));
+    }
+
+    #[test]
+    fn client_controls_for_each_combination_that_matters() {
+        let all_on = ClientControls {
+            listen: true,
+            transport: true,
+            replay_export: true,
+            mark: true,
+            ack: true,
+        };
+        // Connected and running, mark granted: everything on.
+        assert_eq!(client_controls(true, true, true), all_on);
+        // Connected and running, mark denied: only mark/ack off (M4.9).
+        assert_eq!(
+            client_controls(true, true, false),
+            ClientControls {
+                mark: false,
+                ack: false,
+                ..all_on
+            }
+        );
+        // Connected and stopped: every session-bound control off, whatever
+        // the denial state.
+        let stopped = ClientControls {
+            listen: false,
+            transport: false,
+            replay_export: false,
+            mark: false,
+            ack: false,
+        };
+        assert_eq!(client_controls(true, false, true), stopped);
+        assert_eq!(client_controls(true, false, false), stopped);
+        // Not connected (reconnecting): commands still queue, as before, but
+        // transport/export need a live link.
+        assert_eq!(
+            client_controls(false, true, true),
+            ClientControls {
+                transport: false,
+                replay_export: false,
+                ..all_on
+            }
+        );
+    }
+
+    #[test]
+    fn session_bound_commands_are_exactly_the_five_the_server_drops() {
+        use mictrace_proto::Command;
+        let range = mictrace_proto::TimeRange::new(0, 1);
+        assert!(is_session_bound_command(&Command::Listen(
+            mictrace_proto::ListenSelection::None
+        )));
+        assert!(is_session_bound_command(&Command::Transport(
+            mictrace_proto::TransportCommand::Live
+        )));
+        assert!(is_session_bound_command(&Command::RequestReplay {
+            channel: 0,
+            range
+        }));
+        assert!(is_session_bound_command(&Command::MarkFault {
+            channel: 0,
+            range,
+            class: None,
+            note: None,
+        }));
+        assert!(is_session_bound_command(&Command::AckAlert {
+            alert: 1,
+            verdict: mictrace_proto::AckVerdict::Ack,
+        }));
+        assert!(!is_session_bound_command(&Command::SetMicCheck {
+            channel: 0,
+            state: mictrace_proto::CheckState::Attention,
+        }));
+        assert!(!is_session_bound_command(&Command::RequestActorPhoto {
+            photo_id: 1
+        }));
+    }
+
+    #[test]
+    fn network_meters_stale_is_false_at_a_zero_rate() {
+        // No audio, nothing to be late: neither with nor without a clock.
+        assert!(!network_meters_stale(0, None, 0));
+        assert!(!network_meters_stale(0, Some(u64::MAX), 0));
+        // Running case unchanged.
+        assert!(network_meters_stale(1_000, None, 48_000));
+    }
+
+    #[test]
+    fn stopped_cards_have_empty_meters_and_are_never_stale() {
+        // No batch (cleared by the epoch reset) and no audio rate.
+        let cards = build_network_channel_cards(
+            &wire_channels(),
+            None,
+            None,
+            None,
+            &ListenSelection::None,
+            &no_tints(),
+            &[],
+            &HashMap::new(),
+            &[],
+        );
+        assert_eq!(cards.len(), 2);
+        for card in &cards {
+            assert!(!card.stale, "stopped is not stale");
+            assert_eq!(card.rms_db, FLOOR_DB);
+        }
+        // The same inputs while running read stale (unchanged behaviour).
+        let running = build_network_channel_cards(
+            &wire_channels(),
+            None,
+            None,
+            Some(48_000),
+            &ListenSelection::None,
+            &no_tints(),
+            &[],
+            &HashMap::new(),
+            &[],
+        );
+        assert!(running.iter().all(|c| c.stale));
+    }
+
+    #[test]
+    fn behind_label_at_a_zero_rate_states_no_time_and_does_not_divide() {
+        assert_eq!(behind_label(123_456, 0), "--:--");
+        // Running case unchanged.
+        assert_eq!(behind_label(48_000 * 75, 48_000), "-01:15.0");
+    }
+
+    #[test]
+    fn transport_strip_at_a_zero_rate_is_idle_not_live() {
+        let live = build_transport_strip(snap(TransportState::Live, 1_000), 0, WINDOW_SECS);
+        let replay = build_transport_strip(
+            snap(
+                TransportState::Replay {
+                    cursor: 10,
+                    playing: true,
+                },
+                1_000,
+            ),
+            0,
+            WINDOW_SECS,
+        );
+        for vm in [&live, &replay] {
+            assert!(!vm.in_replay && !vm.playing);
+            assert_eq!(vm.cursor_label, "--:--");
+            assert_eq!(vm.cursor_fraction, 1.0);
+            assert_eq!(vm.recorded_fraction, 0.0);
+        }
+        // Running case unchanged.
+        let vm = build_transport_strip(snap(TransportState::Live, 2 * WINDOW), RATE, WINDOW_SECS);
+        assert_eq!(vm.cursor_label, "LIVE");
+        assert_eq!(vm.recorded_fraction, 1.0);
+    }
+
+    #[test]
+    fn scrub_helpers_at_a_zero_rate_return_sane_values() {
+        assert_eq!(scrub_seek_sample(0.0, 5_000, 0, WINDOW_SECS), 5_000);
+        assert_eq!(scrub_seek_sample(0.5, 5_000, 0, WINDOW_SECS), 5_000);
+        assert_eq!(marker_fraction(10, 5_000, 0, WINDOW_SECS), 1.0);
+        assert_eq!(
+            export_range(snap(TransportState::Live, 5_000), 0, WINDOW_SECS),
+            5_000..5_000
+        );
+        assert_eq!(
+            drag_select_range(0.2, 0.8, 5_000, 0, WINDOW_SECS),
+            5_000..5_000
+        );
+        // Running case unchanged.
+        assert_eq!(scrub_seek_sample(1.0, WINDOW, RATE, WINDOW_SECS), WINDOW);
+        assert_eq!(scrub_seek_sample(0.0, WINDOW, RATE, WINDOW_SECS), 0);
+        assert_eq!(marker_fraction(WINDOW, WINDOW, RATE, WINDOW_SECS), 1.0);
+        assert_eq!(
+            export_range(snap(TransportState::Live, 2 * WINDOW), RATE, WINDOW_SECS),
+            WINDOW..2 * WINDOW
+        );
     }
 }

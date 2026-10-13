@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 use mictrace_proto::Command;
 
 use crate::net::registry::ClientId;
+use crate::net::waker::Waker;
 
 /// Generous relative to how many commands one client could plausibly queue
 /// up between two UI frames (a handful of clicks) times the max client
@@ -33,9 +34,18 @@ const CAPACITY: usize = 256;
 #[derive(Clone, Default)]
 pub struct CommandInbox {
     inner: Arc<Mutex<VecDeque<(ClientId, Command)>>>,
+    waker: Waker,
 }
 
 impl CommandInbox {
+    /// An inbox that calls `waker` after every accepted push (TODO M4.20).
+    pub(crate) fn with_waker(waker: Waker) -> Self {
+        Self {
+            inner: Arc::default(),
+            waker,
+        }
+    }
+
     /// `net::connection`-internal: called from a connection's control-loop
     /// task for every decoded `Command` past the handshake (barring `Ping`,
     /// which that task still answers directly — see `connection::
@@ -47,6 +57,8 @@ impl CommandInbox {
             return;
         }
         queue.push_back((client, command));
+        drop(queue);
+        self.waker.wake();
     }
 
     /// Drains every currently-queued command, oldest first. Called once per

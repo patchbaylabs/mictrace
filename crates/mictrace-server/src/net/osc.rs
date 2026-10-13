@@ -29,9 +29,9 @@
 //! §threads) — bound and spawned from inside [`crate::net::NetworkServer::spawn`]
 //! itself, not a separate `spawn_osc_bridge` call like
 //! [`crate::net::NetworkServer::spawn_telemetry_poller`]/
-//! [`crate::net::NetworkServer::spawn_meter_timeline_broadcast`]: those are
-//! split out because their callers may not yet have the data handles `spawn`
-//! doesn't need; this needs its bind *result* (the actual bound port, or
+//! [`crate::net::NetworkServer::attach_session`]: those are split out because
+//! they are session-scoped and need data handles `spawn` doesn't have; this
+//! needs its bind *result* (the actual bound port, or
 //! "disabled") before `spawn`'s mDNS TXT record (spec/03 §3.8's conditional
 //! `osc` key) is built a few lines later in the same function.
 

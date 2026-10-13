@@ -3,7 +3,7 @@
 //! [`mictrace_telemetry::ReceiverSource`] on a fixed cadence, resolves each
 //! sample against the live [`BindingTable`], and broadcasts the result as
 //! `Event::Telemetry` to every connected client — the same spawn model
-//! [`crate::net::NetworkServer::spawn_meter_timeline_broadcast`] uses for
+//! [`crate::net::NetworkServer::attach_session`] uses for
 //! `net::broadcast::run`, just with its own cadence and its own source of
 //! data.
 //!
@@ -92,6 +92,8 @@ impl LatestTelemetry {
 #[derive(Clone)]
 pub struct TelemetryPollerHandle {
     config_tx: watch::Sender<Vec<TelemetrySourceConfig>>,
+    /// `stop` flips this; the task exits at its next `select!` wake.
+    stop_tx: watch::Sender<bool>,
 }
 
 impl TelemetryPollerHandle {
@@ -100,6 +102,23 @@ impl TelemetryPollerHandle {
     /// a silent no-op rather than an error — there's nothing left to notify.
     pub fn set_sources(&self, sources: Vec<TelemetrySourceConfig>) {
         let _ = self.config_tx.send(sources);
+    }
+
+    /// Asks the poller task to exit (TODO M4.19: receiver polling is
+    /// session-scoped, so it must end at audio stop even though the server —
+    /// and its runtime — outlives the session). Non-blocking; the task
+    /// finishes any in-flight poll tick first, then returns and drops its
+    /// sources. Idempotent, and a no-op if the task already exited. Callers
+    /// stop the poller *before* detaching the audio session, so no
+    /// `Event::Telemetry` is produced for a stopped session.
+    pub fn stop(&self) {
+        self.stop_tx.send_replace(true);
+    }
+
+    /// Whether the poller task has exited (it drops its end of the config
+    /// channel on the way out). Mainly for tests.
+    pub fn is_stopped(&self) -> bool {
+        self.config_tx.is_closed()
     }
 }
 
@@ -236,7 +255,8 @@ fn resolve_sample(sample: &TelemetrySample, bindings: &BindingTable) -> Telemetr
 }
 
 /// Spawns the T3 telemetry-polling task on `runtime` (this module's own doc
-/// comment) and returns a handle for pushing config changes plus the
+/// comment) and returns a handle for pushing config changes (and stopping the
+/// task, [`TelemetryPollerHandle::stop`]) plus the
 /// [`LatestTelemetry`] holder. `bindings` is the same shared, lock-briefly
 /// handle other command handling resolves channel bindings through
 /// (`SharedBindingTable`'s own doc comment); `registry` is broadcast to
@@ -250,6 +270,7 @@ pub fn spawn(
     registry: ClientRegistry,
 ) -> (TelemetryPollerHandle, LatestTelemetry) {
     let (config_tx, mut config_rx) = watch::channel(initial_sources.clone());
+    let (stop_tx, mut stop_rx) = watch::channel(false);
     let latest = LatestTelemetry::default();
     let latest_for_task = latest.clone();
 
@@ -268,6 +289,10 @@ pub fn spawn(
 
         loop {
             tokio::select! {
+                Ok(()) = stop_rx.changed() => {
+                    tracing::debug!("telemetry poller: stopped");
+                    break;
+                }
                 _ = poll_tick.tick() => {
                     let sources_for_blocking = sources.clone();
                     let samples = match tokio::task::spawn_blocking(move || {
@@ -326,9 +351,15 @@ pub fn spawn(
                 }
             }
         }
+
+        // Stopped (`TelemetryPollerHandle::stop`). Same reasoning as the
+        // rebuild arm: dropping network sources can block for a long time,
+        // so hand them to the blocking pool instead of this async worker.
+        let old = std::mem::take(&mut *sources.lock().unwrap_or_else(|p| p.into_inner()));
+        tokio::task::spawn_blocking(move || drop(old));
     });
 
-    (TelemetryPollerHandle { config_tx }, latest)
+    (TelemetryPollerHandle { config_tx, stop_tx }, latest)
 }
 
 /// The dedicated runtime owned by a poller from [`spawn_standalone`] —
@@ -749,6 +780,30 @@ mod tests {
                 "standalone poller never published a tick"
             );
             std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn stop_ends_the_poller_task_and_is_idempotent() {
+        let bindings: SharedBindingTable = Arc::new(StdMutex::new(BindingTable::new()));
+        let config = TelemetrySourceConfig {
+            source_id: "mock:demo".into(),
+            label: "Demo receiver".into(),
+            kind: TelemetrySourceKind::MockDemo { channels: 2 },
+        };
+        let (handle, _latest, _runtime) =
+            spawn_standalone(vec![config], bindings).expect("standalone runtime builds");
+        assert!(!handle.is_stopped(), "running until stop() is called");
+
+        handle.stop();
+        handle.stop();
+        let deadline = std::time::Instant::now() + POLL_INTERVAL * 10;
+        while !handle.is_stopped() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "poller task never exited after stop()"
+            );
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 }
