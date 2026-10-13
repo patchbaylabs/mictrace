@@ -159,85 +159,104 @@ impl SampleRing {
     }
 }
 
-/// Input-side counterpart to `mictrace-server::capture::HIGH_WATERMARK_PCT`
-/// (0.75) — kept as its own constant here rather than shared, because this
-/// crate must stay dependency-light and reusable outside mictrace (see this
-/// module's own doc comment); depending on `mictrace-server` to share one
-/// float would invert the workspace's dependency direction (`engine <- core
-/// <- server`, never the reverse). Same value, same reasoning: above this
-/// fraction the ring is backing up rather than sitting in its normal,
-/// mostly-empty steady state.
-pub const INPUT_DRIFT_HIGH_WATERMARK_PCT: f32 = 0.75;
-
-/// Where a correction pass stops, expressed in engine tick blocks of slack
-/// left in the ring. Correcting all the way to empty would leave nothing to
-/// absorb ordinary arrival jitter and turn every late callback into an
-/// underrun (silence, via `tick.rs::run_with`'s zero-fill); X.7's field
-/// occupancy readouts put a healthy ring at roughly 1-3 blocks, so three is
-/// the top of normal rather than an aggressive floor.
+/// Where the drift controller holds the input ring, expressed in engine tick
+/// blocks of slack. Holding all the way at empty would leave nothing to absorb
+/// ordinary arrival jitter and turn every late callback into an underrun
+/// (silence, via `tick.rs::run_with`'s zero-fill); X.7's field occupancy
+/// readouts put a healthy ring at roughly 1-3 blocks, so three is the top of
+/// normal rather than an aggressive floor.
 pub const INPUT_DRIFT_TARGET_BLOCKS: usize = 3;
 
-/// Input-ring drift compensation (TODO X.8, `capture.rs` module doc's "two
-/// crystals" problem applied to the input side): decides how many *extra*
-/// samples — beyond a tick's normal fixed-size `pop_into` drain — to remove,
-/// walking an accumulated backlog back down toward the ring's normal
-/// near-empty steady state. This type only makes the *decision* (0 or 1 extra
-/// sample this tick); how that sample is removed is the caller's concern —
-/// originally a bare discard, now (TODO X.27) resampled away via
+/// Proportional gain, in samples-removed-per-tick per sample of occupancy
+/// error. `1 / KP` ticks (~400 ticks, ~2 s) is the loop's time constant, and
+/// the correction saturates at its one-sample-per-tick ceiling once the
+/// error passes `1 / KP` (~400 samples) — so a large backlog (a stall, a
+/// contended machine) is walked down at the same 200 samples/s the old
+/// bang-bang pass used, tapering smoothly near the setpoint instead of
+/// stopping dead.
+const INPUT_DRIFT_KP: f32 = 0.0025;
+
+/// Integral gain (per tick², same units as `KP` per tick), chosen for
+/// critical damping against the occupancy integrator: `KI = KP² / 4`.
+const INPUT_DRIFT_KI: f32 = INPUT_DRIFT_KP * INPUT_DRIFT_KP / 4.0;
+
+/// Ceiling on the learned drift estimate, in parts per million. Real clock
+/// pairs measured 3-51 ppm (TODO X.29); 500 ppm is ~10x the worst of them,
+/// and bounds integrator wind-up when the ring is being held up by a stall
+/// rather than by the clock ratio.
+const INPUT_DRIFT_MAX_PPM: f32 = 500.0;
+
+/// Smoothing for the occupancy the controller reacts to. The raw figure
+/// swings by up to a block as device callbacks land between ticks; 1/16 per
+/// tick (~16 ticks, 80 ms) removes that without adding meaningful lag
+/// against a 2 s loop.
+const INPUT_DRIFT_FILTER_ALPHA: f32 = 1.0 / 16.0;
+
+/// A backlog episode ("pass") starts when smoothed occupancy exceeds the
+/// setpoint by this many blocks and ends when it is back within
+/// [`INPUT_DRIFT_RECOVERY_EXIT_BLOCKS`]. Steady-state tracking of clock drift
+/// never reaches it; it exists so a stall or startup backlog is still an
+/// identifiable, logged event.
+const INPUT_DRIFT_RECOVERY_ENTER_BLOCKS: f32 = 3.0;
+const INPUT_DRIFT_RECOVERY_EXIT_BLOCKS: f32 = 1.0;
+
+/// Input-ring drift compensation (TODO X.8, X.30): decides how many *extra*
+/// samples — beyond a tick's normal fixed-size `pop_into` drain — to remove.
+/// This type only makes the *decision* (0 or 1 extra sample this tick); how
+/// that sample is removed is the caller's concern — resampled away via
 /// `mictrace-server::engine_thread::apply_input_drift_correction` and
 /// `EngineTick::run_with`'s `extra_lead` (`crate::resample::
-/// resample_drop_one`), so real captured audio no longer has to be thrown
-/// away to make this correction.
+/// resample_drop_one`, TODO X.27), so no captured audio is thrown away.
 ///
-/// **Latching, not a bare threshold.** Correction starts when occupancy
-/// reaches [`INPUT_DRIFT_HIGH_WATERMARK_PCT`] of capacity and then continues
-/// every tick until occupancy is back down to [`INPUT_DRIFT_TARGET_BLOCKS`]
-/// blocks, at which point it stops until the high watermark is crossed again.
-/// The latch is the whole point: a stateless "discard while above the high
-/// watermark" rule stops the instant occupancy dips one sample below it, so
-/// drift immediately pushes it back up and the ring settles into a limit
-/// cycle parked *at* the watermark — on the 8192-sample rings this engine
-/// uses that is ~6144 samples, ~128ms of standing latency that never
-/// recovers. Stopping the sample loss but leaving the latency is only half of
-/// what X.8 exists to fix, since everything downstream (meters, replay, FD,
-/// LTC) is reading that stale.
+/// **Continuous, not bang-bang (TODO X.30).** X.8 waited for the 75%
+/// watermark and then removed a sample every tick until the ring was back at
+/// target, so standing latency sawtoothed between ~15 ms and ~128 ms. This is
+/// a PI controller on (smoothed) occupancy error against a setpoint of
+/// [`INPUT_DRIFT_TARGET_BLOCKS`] blocks. The integral term converges on the
+/// actual clock ratio (see [`estimated_drift_ppm`](Self::estimated_drift_ppm)),
+/// so in steady state it removes exactly the drifted samples — about one per
+/// second at real-hardware drift — and the ring stays parked at the setpoint.
+/// The proportional term makes a large backlog saturate at the original
+/// one-sample-per-tick ceiling, so recovery from a stall is as fast as X.8's
+/// was.
 ///
-/// **One-directional by design**, unlike `capture::watermark_action`, which
-/// both drops *and* duplicates. The input ring only ever needs correcting in
-/// the "too full" direction. Field evidence from a real 3h/38-channel show
-/// (TODO.md's X.8 entry has the ppm arithmetic) showed it filling steadily
-/// toward its ceiling and sticking there — the engine tick thread's own timer
-/// running very slightly slow relative to the input device's sample clock, so
-/// real audio arrives fractionally faster than the fixed per-tick drain
-/// removes it; ordinary two-crystal drift rather than a stall. There is also
-/// no sound reason to add a "low watermark, duplicate a sample" side even if
-/// it did run dry: `SlipAction::DuplicateOne` replays a real, already-mixed
-/// *output* frame that is simply held a moment longer, but fabricating an
-/// *input* sample would inject audio that was never captured into the
-/// meters/replay/FD pipeline — those treat the input ring's contents as
-/// ground truth in a way nothing downstream of the output ring does.
+/// **One-directional by design.** The input ring only ever needs correcting
+/// in the "too full" direction; fabricating an *input* sample would inject
+/// audio that was never captured into the meters/replay/FD pipeline. The
+/// controller output is clamped at zero and the integrator cannot go
+/// negative.
 ///
-/// **Deliberately slow:** at most one sample per tick, never "however far
-/// past the watermark we are right now." At the engine's ~5ms tick that is a
-/// 200 samples/s correction budget against field-observed drift of roughly
-/// 0.76-0.89 samples/s (X.8's arithmetic, input and output rings agreeing to
-/// within ~15%), so it overpowers drift by more than two orders of magnitude
-/// while taking ~27s to walk a full 8192-sample ring back to target — far
-/// too gradual to be audible as anything but a slow re-centering, and with no
-/// proportional term to hunt or overshoot.
+/// **The ratio is estimated from input occupancy only** — never from the
+/// output slip counter, which is a different clock pair (TODO X.29(q): 12 ppm
+/// in vs 3 ppm out on the same rig).
+///
+/// **State is per tick thread, not per ring**: one decision per tick, applied
+/// uniformly to every drained ring by the caller, so channels stay
+/// time-aligned.
+///
+/// **Passes.** A "pass" is now a *backlog-recovery episode* (smoothed
+/// occupancy more than [`INPUT_DRIFT_RECOVERY_ENTER_BLOCKS`] above setpoint
+/// until it is within [`INPUT_DRIFT_RECOVERY_EXIT_BLOCKS`]), so
+/// [`is_correcting`](Self::is_correcting)/`passes`/`last_pass_samples` keep
+/// their diagnostic meaning ("the engine was re-centering a stall's worth of
+/// latency right then"). Routine drift removals count toward
+/// `samples_discarded` but not toward any pass.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct InputDriftCompensator {
-    /// Whether a correction pass is currently under way — see the type's doc
-    /// comment for why this has to be remembered across ticks.
+    /// Whether a backlog-recovery episode is under way.
     correcting: bool,
+    /// Smoothed occupancy, in samples. `None` until the first tick seeds it.
+    filtered: Option<f32>,
+    /// Learned drift, in samples removed per tick (the integral term).
+    integral: f32,
+    /// Fractional-sample accumulator; a sample is removed each time it
+    /// reaches 1.
+    accumulator: f32,
+    /// Last `block_len` seen, only to convert `integral` to ppm.
+    block_len: usize,
     /// Counters below are diagnostics only — nothing about the correction
-    /// decision reads them. They exist because a pass is otherwise invisible
-    /// after the fact: it removes one sample per tick, uniformly across
-    /// channels (TODO X.27: resampled away rather than discarded — see this
-    /// type's own doc comment), and an operator correlating an FD alert or
-    /// a dismissal against "was the engine re-centring right then?" has no
-    /// other way to tell. Counting in samples rather than seconds keeps them
-    /// exact; the UI converts using the sample rate it already knows.
+    /// decision reads them. Counting in samples rather than seconds keeps
+    /// them exact; the UI converts using the sample rate it already knows.
     passes: u64,
     samples_discarded: u64,
     current_pass_samples: u64,
@@ -248,6 +267,10 @@ impl InputDriftCompensator {
     pub const fn new() -> Self {
         Self {
             correcting: false,
+            filtered: None,
+            integral: 0.0,
+            accumulator: 0.0,
+            block_len: 0,
             passes: 0,
             samples_discarded: 0,
             current_pass_samples: 0,
@@ -255,12 +278,13 @@ impl InputDriftCompensator {
         }
     }
 
-    /// True while a correction pass is running. Diagnostics-only.
+    /// True while a backlog-recovery episode is running. Diagnostics-only.
     pub fn is_correcting(&self) -> bool {
         self.correcting
     }
 
-    /// Correction passes started since the last [`reset_stats`](Self::reset_stats).
+    /// Backlog-recovery episodes started since the last
+    /// [`reset_stats`](Self::reset_stats).
     pub fn passes(&self) -> u64 {
         self.passes
     }
@@ -268,9 +292,8 @@ impl InputDriftCompensator {
     /// Samples removed *per channel* since the last reset — the correction
     /// removes the same count from every drained ring, so this is also
     /// exactly the input latency recovered, in samples. The name predates
-    /// TODO X.27 and is kept for API stability; since then the samples this
-    /// counts are resampled away (`crate::resample::resample_drop_one`), not
-    /// thrown out — see [`InputDriftCompensator`]'s own doc comment.
+    /// TODO X.27 and is kept for API stability; the samples this counts are
+    /// resampled away (`crate::resample::resample_drop_one`), not thrown out.
     pub fn samples_discarded(&self) -> u64 {
         self.samples_discarded
     }
@@ -281,9 +304,21 @@ impl InputDriftCompensator {
         self.last_pass_samples
     }
 
-    /// Clears the diagnostics counters without disturbing an in-flight pass —
-    /// same "since I last reset" semantics as
+    /// The controller's current estimate of input-clock drift, in ppm (input
+    /// device producing faster than the tick thread drains). 0 until it has
+    /// seen a tick.
+    pub fn estimated_drift_ppm(&self) -> f32 {
+        if self.block_len == 0 {
+            return 0.0;
+        }
+        self.integral / self.block_len as f32 * 1.0e6
+    }
+
+    /// Clears the diagnostics counters without disturbing the controller or
+    /// an in-flight pass — same "since I last reset" semantics as
     /// [`SampleRing::reset_overruns`], driven by the same Diagnostics button.
+    /// The learned drift estimate deliberately survives: it's state of the
+    /// loop, not a statistic.
     pub fn reset_stats(&mut self) {
         self.passes = 0;
         self.samples_discarded = 0;
@@ -300,36 +335,71 @@ impl InputDriftCompensator {
     /// caller decides *how* (TODO X.27: resampled, not discarded).
     pub fn tick(&mut self, occupancy: usize, capacity: usize, block_len: usize) -> usize {
         if capacity == 0 {
-            self.correcting = false;
+            self.end_pass();
             return 0;
         }
-        let high = (capacity as f32 * INPUT_DRIFT_HIGH_WATERMARK_PCT) as usize;
-        // Clamped below `high` so a ring too small to hold the nominal slack
-        // (only reachable in tests — real rings are `DEFAULT_CAPACITY_FRAMES`)
-        // can still finish a pass instead of latching on forever.
-        let target = block_len
+        self.block_len = block_len;
+        // Clamped below capacity so a ring too small to hold the nominal
+        // slack (only reachable in tests — real rings are
+        // `DEFAULT_CAPACITY_FRAMES`) still has an attainable setpoint.
+        let setpoint = block_len
             .saturating_mul(INPUT_DRIFT_TARGET_BLOCKS)
-            .min(high.saturating_sub(1));
+            .min(capacity.saturating_sub(1)) as f32;
+        let occ = occupancy as f32;
+        let filtered = match self.filtered {
+            // Seed on the first tick (and re-seed from any big jump is
+            // unnecessary: the filter is only 80 ms deep).
+            None => occ,
+            Some(f) => f + INPUT_DRIFT_FILTER_ALPHA * (occ - f),
+        };
+        self.filtered = Some(filtered);
+        let err = filtered - setpoint;
+
+        // Episode bookkeeping, with hysteresis.
+        let block = block_len as f32;
         if self.correcting {
-            if occupancy <= target {
-                self.correcting = false;
-                self.last_pass_samples = self.current_pass_samples;
-                return 0;
+            if err <= INPUT_DRIFT_RECOVERY_EXIT_BLOCKS * block {
+                self.end_pass();
             }
-        } else if occupancy >= high {
+        } else if err >= INPUT_DRIFT_RECOVERY_ENTER_BLOCKS * block {
             self.correcting = true;
             self.passes = self.passes.saturating_add(1);
             self.current_pass_samples = 0;
-        } else {
+        }
+
+        // PI with a one-directional output. Anti-windup: freeze the integral
+        // while the output is pinned at either end and the error would push
+        // it further in.
+        let max_integral = INPUT_DRIFT_MAX_PPM * 1.0e-6 * block;
+        let raw = INPUT_DRIFT_KP * err + self.integral;
+        let rate = raw.clamp(0.0, 1.0);
+        let pushing_further = (raw > 1.0 && err > 0.0) || (raw < 0.0 && err < 0.0);
+        if !pushing_further {
+            self.integral = (self.integral + INPUT_DRIFT_KI * err).clamp(0.0, max_integral);
+        }
+
+        self.accumulator = (self.accumulator + rate).min(1.0);
+        if self.accumulator < 1.0 {
             return 0;
         }
+        self.accumulator -= 1.0;
         self.samples_discarded = self.samples_discarded.saturating_add(1);
-        self.current_pass_samples = self.current_pass_samples.saturating_add(1);
+        if self.correcting {
+            self.current_pass_samples = self.current_pass_samples.saturating_add(1);
+        }
         1
+    }
+
+    fn end_pass(&mut self) {
+        if self.correcting {
+            self.correcting = false;
+            self.last_pass_samples = self.current_pass_samples;
+        }
     }
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -389,122 +459,143 @@ mod tests {
         assert_eq!(ring.pop(), Some(4.0));
     }
 
-    /// Mirrors `mictrace-server::capture::watermark_action_boundaries`'
-    /// shape, minus the low-watermark case — the compensator is
-    /// one-directional (see [`InputDriftCompensator`]'s doc comment).
-    #[test]
-    fn input_drift_compensator_boundaries() {
-        // block_len 8 -> target 24, high 75.
-        let mut c = InputDriftCompensator::new();
-        assert_eq!(c.tick(74, 100, 8), 0, "just under high: don't start");
-        assert!(!c.is_correcting());
-        assert_eq!(c.tick(75, 100, 8), 1, "exactly at high: start correcting");
-        assert!(c.is_correcting());
-        assert_eq!(c.tick(80, 100, 8), 1, "above high: keep correcting");
-
-        let mut c = InputDriftCompensator::new();
-        assert_eq!(c.tick(0, 100, 8), 0, "empty ring: nothing to discard");
-        assert_eq!(c.tick(0, 0, 8), 0, "zero capacity never discards");
-    }
-
-    /// The regression this type exists for: a bare "discard while above the
-    /// high watermark" rule stops one sample under it, so drift parks the
-    /// ring at ~75% of capacity forever (~128ms of standing latency on the
-    /// real 8192-sample rings). The latch must keep correcting all the way
-    /// down to the block-based target.
-    #[test]
-    fn input_drift_compensator_corrects_past_the_watermark_down_to_target() {
-        let capacity = 8192;
-        let block_len = 240;
-        let target = block_len * INPUT_DRIFT_TARGET_BLOCKS; // 720
-        let high = (capacity as f32 * INPUT_DRIFT_HIGH_WATERMARK_PCT) as usize; // 6144
-        let mut c = InputDriftCompensator::new();
-
-        // Simulate the field backlog, draining one sample per correcting tick.
-        let mut occupancy = capacity;
-        let mut ticks = 0;
-        while c.tick(occupancy, capacity, block_len) == 1 {
-            occupancy -= 1;
-            ticks += 1;
-            assert!(ticks < capacity * 2, "must terminate");
+    /// Simulates a ring fed `drift_per_tick` samples faster than the tick
+    /// drains it (fractional, accumulated), with the compensator removing
+    /// what it asks for. Returns the occupancy trace.
+    fn simulate(
+        c: &mut InputDriftCompensator,
+        start: usize,
+        drift_per_tick: f32,
+        ticks: usize,
+        capacity: usize,
+        block_len: usize,
+    ) -> Vec<usize> {
+        let mut occupancy = start as f32;
+        let mut frac = 0.0f32;
+        let mut trace = Vec::with_capacity(ticks);
+        for _ in 0..ticks {
+            frac += drift_per_tick;
+            let whole = frac.floor();
+            frac -= whole;
+            occupancy = (occupancy + whole).min(capacity as f32);
+            let removed = c.tick(occupancy as usize, capacity, block_len);
+            occupancy = (occupancy - removed as f32).max(0.0);
+            trace.push(occupancy as usize);
         }
-        assert_eq!(occupancy, target, "must land on target, not the watermark");
-        assert!(
-            occupancy < high,
-            "must not park at the high watermark ({occupancy} vs {high})"
-        );
-        assert!(!c.is_correcting(), "pass must latch off once at target");
-
-        // Idle below the watermark: drift can push occupancy back up well
-        // past the target without restarting a pass, so ordinary jitter in
-        // the normal operating band never costs samples.
-        assert_eq!(c.tick(target + 1, capacity, block_len), 0);
-        assert_eq!(c.tick(high - 1, capacity, block_len), 0);
-        // ...until it reaches the high watermark again.
-        assert_eq!(c.tick(high, capacity, block_len), 1);
+        trace
     }
 
-    /// The diagnostics counters an operator correlates an FD alert against —
-    /// they must account for every discarded sample exactly, since "how much
-    /// real audio did the compensator throw away, and when" is the whole
-    /// question they exist to answer.
+    #[test]
+    fn input_drift_compensator_idle_at_or_below_setpoint() {
+        let mut c = InputDriftCompensator::new();
+        for _ in 0..2000 {
+            assert_eq!(c.tick(240, 8192, 240), 0, "below setpoint: never remove");
+            assert_eq!(c.tick(720, 8192, 240), 0, "at setpoint with no drift: idle");
+        }
+        assert_eq!(c.samples_discarded(), 0);
+        assert!(!c.is_correcting());
+        let mut c = InputDriftCompensator::new();
+        assert_eq!(c.tick(0, 0, 240), 0, "zero capacity never removes");
+    }
+
+    /// X.30's whole point: with steady real-hardware drift (12.5 ppm at
+    /// 48 kHz/240-sample blocks = 0.003 samples/tick) the ring is held at the
+    /// setpoint, not left to sawtooth up to the 75% watermark.
+    // 1.44M simulated ticks: pure arithmetic with no UB surface, and far too
+    // slow under Miri (CI's `-- ring` filter would otherwise pick it up).
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn input_drift_compensator_holds_setpoint_under_steady_drift() {
+        let (capacity, block_len) = (8192, 240);
+        let drift = 12.5e-6 * block_len as f32;
+        let mut c = InputDriftCompensator::new();
+        // 2h of ticks at 200/s.
+        let trace = simulate(&mut c, 720, drift, 200 * 3600 * 2, capacity, block_len);
+        let worst = *trace.iter().max().unwrap();
+        assert!(
+            worst < 720 + 2 * block_len,
+            "occupancy must stay near setpoint, peaked at {worst}"
+        );
+        assert_eq!(c.passes(), 0, "steady drift is not a backlog episode");
+        let ppm = c.estimated_drift_ppm();
+        assert!((ppm - 12.5).abs() < 2.0, "estimated {ppm} ppm, want ~12.5");
+        // Removal rate matches the drift (0.6/s * 7200 s), not a bulk pass.
+        let removed = c.samples_discarded() as f32;
+        assert!(
+            (removed - 0.6 * 7200.0).abs() < 0.1 * 0.6 * 7200.0,
+            "{removed}"
+        );
+    }
+
+    /// A stall dumps a backlog; the proportional term saturates at the old
+    /// one-sample-per-tick ceiling, then tapers onto the setpoint without
+    /// undershooting it.
+    #[test]
+    fn input_drift_compensator_recovers_a_stall_backlog_and_logs_one_pass() {
+        let (capacity, block_len) = (8192, 240);
+        let mut c = InputDriftCompensator::new();
+        let trace = simulate(&mut c, 3100, 0.003, 200 * 120, capacity, block_len);
+        let settled = *trace.last().unwrap();
+        assert!(
+            (720 - block_len..=720 + block_len).contains(&settled),
+            "settled at {settled}"
+        );
+        assert!(
+            *trace.iter().skip(200).min().unwrap() >= 720 - block_len,
+            "must not undershoot the setpoint materially"
+        );
+        assert_eq!(c.passes(), 1);
+        assert!(!c.is_correcting());
+        assert!(c.last_pass_samples() > 1500, "{}", c.last_pass_samples());
+        // ~2400 samples over the ceiling rate of 1/tick is ~12 s; check it
+        // really is as fast as X.8's pass was.
+        let first_settled = trace.iter().position(|&o| o <= 720 + block_len).unwrap();
+        assert!(first_settled < 200 * 20, "took {first_settled} ticks");
+    }
+
+    #[test]
+    fn input_drift_compensator_never_exceeds_one_sample_per_tick() {
+        let mut c = InputDriftCompensator::new();
+        for _ in 0..1000 {
+            assert!(c.tick(8192, 8192, 240) <= 1);
+        }
+    }
+
+    /// The diagnostics counters an operator correlates an FD alert against.
     #[test]
     fn input_drift_compensator_counts_passes_and_discarded_samples() {
-        let capacity = 8192;
-        let block_len = 240;
-        let target = block_len * INPUT_DRIFT_TARGET_BLOCKS;
+        let (capacity, block_len) = (8192, 240);
         let mut c = InputDriftCompensator::new();
         assert_eq!(c.passes(), 0);
         assert_eq!(c.samples_discarded(), 0);
         assert_eq!(c.last_pass_samples(), 0);
 
-        let run_pass = |c: &mut InputDriftCompensator| {
-            let mut occupancy = capacity;
-            let mut discarded = 0u64;
-            while c.tick(occupancy, capacity, block_len) == 1 {
-                occupancy -= 1;
-                discarded += 1;
-            }
-            discarded
-        };
-
-        let first = run_pass(&mut c);
-        assert_eq!(first, (capacity - target) as u64, "walked the full backlog");
+        simulate(&mut c, 4000, 0.0, 5000, capacity, block_len);
         assert_eq!(c.passes(), 1);
-        assert_eq!(c.samples_discarded(), first);
-        assert_eq!(
-            c.last_pass_samples(),
-            first,
-            "last-pass figure is what the log line reports"
-        );
+        let first = c.samples_discarded();
+        assert!(first > 0);
+        assert!(c.last_pass_samples() > 0);
+        assert!(c.last_pass_samples() <= first);
 
-        // A second pass adds to the cumulative total but replaces last-pass.
-        let second = run_pass(&mut c);
+        simulate(&mut c, 4000, 0.0, 5000, capacity, block_len);
         assert_eq!(c.passes(), 2);
-        assert_eq!(c.samples_discarded(), first + second);
-        assert_eq!(c.last_pass_samples(), second);
+        assert!(c.samples_discarded() > first);
 
-        // Reset clears the counters, matching `reset_overruns`' semantics.
+        let ppm = c.estimated_drift_ppm();
         c.reset_stats();
         assert_eq!(c.passes(), 0);
         assert_eq!(c.samples_discarded(), 0);
         assert_eq!(c.last_pass_samples(), 0);
+        assert_eq!(c.estimated_drift_ppm(), ppm, "learned drift survives reset");
     }
 
-    /// A ring too small to hold `INPUT_DRIFT_TARGET_BLOCKS` blocks (only
-    /// reachable in tests) must still be able to finish a pass rather than
-    /// latching on forever with an unreachable target.
+    /// A ring too small to hold the nominal setpoint (only reachable in
+    /// tests) must still be able to finish a pass.
     #[test]
     fn input_drift_compensator_terminates_when_target_exceeds_capacity() {
         let mut c = InputDriftCompensator::new();
         let (capacity, block_len) = (16, 240);
-        let mut occupancy = capacity;
-        let mut ticks = 0;
-        while c.tick(occupancy, capacity, block_len) == 1 {
-            occupancy -= 1;
-            ticks += 1;
-            assert!(ticks <= capacity, "must terminate, got {ticks} ticks");
-        }
+        simulate(&mut c, capacity, 0.0, 500, capacity, block_len);
         assert!(!c.is_correcting());
     }
 

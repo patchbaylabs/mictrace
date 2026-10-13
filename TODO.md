@@ -2363,7 +2363,19 @@ correction mechanism, and the tick loop's scheduling behaviour.
       step, this entry is specifically about contended machines and should
       be rescoped to say so; if it reads zero there too, the step had some
       other cause and this entry has no evidence left at all. Do that before
-      designing a catch-up budget.)\_
+      designing a catch-up budget.)
+
+     **2026-10-13 update — X.30 changes what the repro would show.** The
+      continuous controller (X.30) removes a stall's backlog at the same
+      1-sample/tick ceiling X.8 did *and* then holds the setpoint, so the
+      "29% step that never recovers" is now walked back to ~15 ms in ~12 s
+      rather than sitting there until a drift pass. Standing latency from a
+      forgiven tick is therefore bounded; what remains for this entry is only
+      the compressed-not-recovered wall-clock time (X.27 makes it
+      transparent). Still not built, deliberately: field counters read zero
+      forgiven ticks twice, and the entry's own precondition — re-run the
+      dev-machine repro on a current build and read the X.37 counter — has
+      not been done. Do that before designing a catch-up budget.)\_
 
 - [x] (2026-07-25) **X.26** Measure the audible/detection cost of X.8's
       hard-splice correction, and settle whether it false-positives FD
@@ -3031,9 +3043,20 @@ correction mechanism, and the tick loop's scheduling behaviour.
       it is the first sign that the benched `run_with` ceiling and the real
       tick's ceiling have diverged, and it bears on X.23's catch-up budget
       arithmetic, which is stated in `run_with` blocks. Needs its own entry
-      if it is to be tracked.)\_
+      if it is to be tracked.
 
-- [ ] **X.30** Input drift: correct continuously (PI-controlled ASRC) instead
+     **2026-10-13 update.** X.30 landed; effect on this backlog: (e)'s
+      "continuous correction" deferral is resolved (built for the latency case
+      per X.30, not burst headroom). (d) — gating FD across known-corrupt
+      windows — is now narrower: routine drift removals are one resampled
+      sample every ~1.6 s and are not a "pass", so the only windows left to
+      gate are backlog-recovery episodes (`is_correcting`) and real xruns.
+      Still unbuilt, and still not justified by field data (three
+      real-hardware runs with zero xruns, no FD false positives attributed to
+      correction since X.27). (a)/(b)/(o) stand as downgraded by (q); nothing
+      here needed code.)\_
+
+- [x] (2026-10-13) **X.30** Input drift: correct continuously (PI-controlled ASRC) instead
       of bang-bang at the high watermark
       \_(Follow-on to X.8 and X.27. **The two justifications below have come
       apart, and only one of them is still waiting on a soak** — updated
@@ -3169,7 +3192,39 @@ correction mechanism, and the tick loop's scheduling behaviour.
       decision per tick applied uniformly to every drained ring — never a
       per-ring controller. Up to 128 channels each running their own loop
       would drift out of phase, and cross-channel alignment is load-bearing
-      for LTC/FD. The controller's state is per-tick-thread, not per-ring.)\_
+      for LTC/FD. The controller's state is per-tick-thread, not per-ring.
+
+     **Shipped (2026-10-13).** `InputDriftCompensator` (`ring.rs`) is now a
+      PI controller on smoothed input-ring occupancy against a setpoint of
+      `INPUT_DRIFT_TARGET_BLOCKS` (3) blocks, replacing the 75%-watermark
+      latch. Same interface — `tick() -> 0|1`, applied uniformly by
+      `apply_input_drift_correction` and resampled by X.27's
+      `resample_drop_one` — so there is still one correction path and one
+      per-tick decision. The integral term *is* the ratio estimate
+      (`estimated_drift_ppm()`), computed from input occupancy only; the
+      proportional term saturates at the old one-sample-per-tick ceiling for
+      errors over ~400 samples, so stall recovery is as fast as X.8's pass was
+      and tapers onto the setpoint. Simulated at 12.5 ppm/48 kHz/240-sample
+      blocks over 2 h the ring never rises more than two blocks above
+      setpoint and the estimate lands within 2 ppm of truth (unit test
+      `input_drift_compensator_holds_setpoint_under_steady_drift`), against
+      the 15→128 ms sawtooth. The 75% watermark constant is gone.
+
+     **"Pass" semantics changed, deliberately.** `is_correcting`/`passes`/
+      `last_pass_samples`/`last_pass_end` now describe a *backlog-recovery
+      episode* (smoothed occupancy >3 blocks over setpoint until <1 block),
+      not every removal — otherwise the X.22 log line would fire every few
+      seconds. Routine drift removals count in `samples_discarded` only.
+      Steady drift therefore produces no passes; a stall or startup backlog
+      still does.
+
+     **Not done:** the before/after number this entry asks for (re-run the
+      loopback test on a *patched* ring, or report occupancy alongside the
+      round-trip figure) needs hardware, and the estimated-drift figure is not
+      yet surfaced in Diagnostics. The gains (`KP`=0.0025/tick/sample,
+      `KI`=KP²/4) are derived for critical damping, not tuned on a field
+      soak — the next real-hardware dump should confirm occupancy sits flat
+      near 720 samples (15 ms).)\_
 
 ### Diagnostics and observability (05 §5.1)
 
