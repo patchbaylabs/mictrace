@@ -15098,6 +15098,23 @@ impl MictraceApp {
                             self.set_solo_mode_armed(!self.solo_mode_armed);
                         }
                     }
+                    // Quick "clear all solos" — same action as ⌥-click/⇧S on
+                    // the Solo button, but discoverable and hit-able in a
+                    // hurry. Always drawn (disabled when nothing is soloed or
+                    // the server has no audio session) so the toolbar never
+                    // reflows as solos come and go. Like ⌥-click, it clears
+                    // the selection without touching whether Solo mode is
+                    // armed, and goes through the same mode-aware chokepoint.
+                    let clear_response = ui
+                        .add_enabled_ui(solo_enabled && solo_count > 0, |ui| {
+                            plain_variant_button(ui, "Clear solo")
+                                .on_hover_text("Clear all solos (⇧S)")
+                                .on_disabled_hover_text("Nothing is soloed")
+                        })
+                        .inner;
+                    if clear_response.clicked() {
+                        self.apply_selection(ListenSelection::None);
+                    }
                 }
 
                 ui.separator();
