@@ -2775,6 +2775,10 @@ pub struct MictraceApp {
     /// Set by Settings→Alerts' Play button; `evaluate_alerts` plays the
     /// chime at the configured level on its next pass.
     pending_sound_preview: Arc<Mutex<Option<AlertKind>>>,
+    /// Client mode: ids of mirrored alerts already seen (so each fires its
+    /// chime once); `None` until the first mirror snapshot of a connection,
+    /// which seeds it silently so pre-existing alerts don't chime on join.
+    client_seen_alerts: Option<HashSet<u64>>,
     /// Global alert thresholds (spec/04 §4.3's `AlertThresholds`), all six
     /// fields edited from Settings→Alerts (`settings::show_alerts`).
     /// `fd_score`'s default (60) is a placeholder pending real calibration
@@ -3997,6 +4001,7 @@ impl MictraceApp {
             pending_contribute_actions: Arc::new(Mutex::new(Vec::new())),
             alert_sound_settings: Arc::new(Mutex::new(alert_sound_settings)),
             pending_sound_preview: Arc::new(Mutex::new(None)),
+            client_seen_alerts: None,
             alert_thresholds: Arc::new(Mutex::new(alert_thresholds)),
             alert_group_overrides: Arc::new(Mutex::new(alert_group_overrides)),
             alert_ack_all_confirm: false,
@@ -4783,7 +4788,7 @@ impl MictraceApp {
             ui.set_width(ui.available_width());
             // No card heading of our own — `settings::show` paints its own
             // "Devices" section heading on its first row.
-            let audio_running = self.audio.is_some();
+            let audio_running = self.audio.is_some() || self.client_session.is_some();
             let devices = self.devices.clone();
             let mut audio_settings = self
                 .audio_settings
@@ -9187,6 +9192,11 @@ impl MictraceApp {
     /// Ack/Dismiss transitions broadcast from `dispatch_ack_alert` instead,
     /// since they don't originate here.
     fn evaluate_alerts(&mut self) {
+        if self.client_session.is_some() {
+            self.evaluate_client_alert_sounds();
+            return;
+        }
+        self.client_seen_alerts = None;
         let Some(session) = &mut self.audio else {
             return;
         };
@@ -9422,6 +9432,58 @@ impl MictraceApp {
             if !samples.is_empty() {
                 session.pending_impulse.queue_chime(&samples);
             }
+        }
+    }
+
+    /// Client-mode counterpart of `evaluate_alerts`' sound half: the server
+    /// owns evaluation, so chimes come from newly-seen `Active` alerts in
+    /// the mirror (plus Settings→Alerts' Play button), queued onto the
+    /// client output stream's `AudioOut`.
+    fn evaluate_client_alert_sounds(&mut self) {
+        let Some(session) = &self.client_session else {
+            return;
+        };
+        let audio_out = session.audio_out();
+        let sample_rate = mictrace_server::client_output::REQUIRED_SAMPLE_RATE;
+        let sound_settings = *self
+            .alert_sound_settings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+
+        let preview = self
+            .pending_sound_preview
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(kind) = preview {
+            let samples =
+                alerts_panel::chime_samples(kind, sound_settings.level_for(kind), sample_rate);
+            audio_out.queue_chime(&samples);
+        }
+
+        let Some(mirror) = session.mirror() else {
+            return;
+        };
+        let alerts = &mirror.snapshot.alerts;
+        let Some(seen) = &mut self.client_seen_alerts else {
+            self.client_seen_alerts = Some(alerts.iter().map(|e| e.id).collect());
+            return;
+        };
+        let mut last = None;
+        for e in alerts {
+            if seen.insert(e.id) && matches!(e.status, mictrace_proto::AlertStatus::Active) {
+                if let Some(kind) = mictrace_core::wire::alert_kind_from_proto(e.kind) {
+                    if sound_settings.enabled_for(kind) {
+                        let level = sound_settings.level_for(kind);
+                        if level != alerts_panel::SoundLevel::Off {
+                            last = Some((kind, level));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((kind, level)) = last {
+            audio_out.queue_chime(&alerts_panel::chime_samples(kind, level, sample_rate));
         }
     }
 
@@ -10475,6 +10537,29 @@ impl MictraceApp {
     /// capture actions are unreachable in practice (`build_network_alert_
     /// rows` never sets `fd_capture`, so `alerts_panel::show` never emits
     /// those buttons) but handled as harmless no-ops for completeness.
+    /// Opening a channel's Timeline from its card: the window comes up with
+    /// that channel exclusively soloed and the transport live, so the
+    /// operator is listening to it right away rather than having to arm Solo
+    /// first or sit in a paused replay.
+    fn open_timeline_live(&mut self, channel: u32) {
+        self.open_waveform_window = Some(channel);
+        // Solo mode can't stay armed under an open Timeline (its toggle is
+        // locked), or card clicks would build a mix around it.
+        if self.solo_mode_armed {
+            self.set_solo_mode_armed(false);
+        }
+        self.apply_selection(ListenSelection::solo(channel));
+        self.handle_command(UiCommand::TransportLive);
+    }
+
+    /// The alerts panel's "▶ replay": opens the channel's Timeline window
+    /// and plays from `at` (a seek away from Live starts playback).
+    fn open_timeline_at(&mut self, channel: u32, at: u64) {
+        self.open_waveform_window = Some(channel);
+        self.handle_command(UiCommand::SoloChannel(channel));
+        self.handle_command(UiCommand::TransportSeek(at));
+    }
+
     fn apply_network_alert_action(&mut self, action: alerts_panel::AlertAction) {
         let Some(session) = &self.client_session else {
             return;
@@ -10507,13 +10592,8 @@ impl MictraceApp {
                     });
                 }
             }
-            alerts_panel::AlertAction::ReplayJump { channel, .. } => {
-                // Routes through the mode-aware chokepoint (TODO M4.13)
-                // like every other selection mutation in this file, even
-                // though this handler only ever runs in client mode (the
-                // `let Some(session) = ...` guard above) — see
-                // `apply_selection`'s doc comment.
-                self.apply_selection(ListenSelection::solo(channel));
+            alerts_panel::AlertAction::ReplayJump { channel, at } => {
+                self.open_timeline_at(channel, at);
             }
             alerts_panel::AlertAction::Close => {
                 self.show_alerts_panel = false;
@@ -10587,8 +10667,7 @@ impl MictraceApp {
             // solo-then-seek pairing a waveform-window scrub click uses
             // (`UiCommand::SoloChannel`'s doc comment).
             alerts_panel::AlertAction::ReplayJump { channel, at } => {
-                self.handle_command(UiCommand::SoloChannel(channel));
-                self.handle_command(UiCommand::TransportSeek(at));
+                self.open_timeline_at(channel, at);
             }
             alerts_panel::AlertAction::Close => {
                 self.show_alerts_panel = false;
@@ -11366,6 +11445,16 @@ impl MictraceApp {
                 // window opened in the same frame it was superseded.
                 if self.open_waveform_window == Some(channel) {
                     self.open_waveform_window = None;
+                    // The solo this window brought up (`open_timeline_live`)
+                    // goes with it. Only if it's still exactly that
+                    // channel's solo -- if the operator has since built a
+                    // different selection, leave theirs alone. The parked
+                    // pre-focus selection is dropped too, or the focus
+                    // exclusivity pass would put it back next frame.
+                    self.timeline_prior_selection = None;
+                    if self.selection == ListenSelection::solo(channel) {
+                        self.apply_selection(ListenSelection::None);
+                    }
                 }
                 // Closing the window that froze the ring releases the
                 // snapshot (spec/05 §5.3) — otherwise ~28.8 MB stays pinned
@@ -11387,7 +11476,7 @@ impl MictraceApp {
                 // Inert while a connected client's server has no audio
                 // (TODO M4.21): Solo mode only exists to change what card
                 // clicks do to the listen selection.
-                if self.solo_available() {
+                if self.solo_available() && self.open_waveform_window.is_none() {
                     self.set_solo_mode_armed(!self.solo_mode_armed);
                 }
                 return;
@@ -11399,6 +11488,11 @@ impl MictraceApp {
             // not just move the local accent ring.
             UiCommand::ClearAllSolos => {
                 self.apply_selection(ListenSelection::None);
+                // A Timeline window is only open to listen to its soloed
+                // channel; clearing solos closes it too.
+                if let Some(channel) = self.open_waveform_window {
+                    self.handle_command(UiCommand::CloseWaveformWindow(channel));
+                }
                 return;
             }
             // Mic Check mode (spec/05 §5.6, TODO M5.10). The [Done] exit,
@@ -12013,7 +12107,7 @@ impl MictraceApp {
                 self.apply_selection(prior_selection);
                 self.solo_awaiting_first_click = prior_awaiting_first_click;
             }
-            self.open_waveform_window = Some(channel);
+            self.open_timeline_live(channel);
         } else if is_click {
             if self.solo_mode_armed {
                 // First click after arming replaces the selection
@@ -12034,7 +12128,7 @@ impl MictraceApp {
                     clicked_at: now,
                 });
             } else {
-                self.open_waveform_window = Some(channel);
+                self.open_timeline_live(channel);
                 // Disarmed clicks never write `pending_solo_click`, but
                 // one could still be sitting there from before the mode
                 // was disarmed if this frame raced the disarm somehow;
@@ -15174,7 +15268,12 @@ impl MictraceApp {
                     // session in server mode, or a connected client's server
                     // with none (TODO M4.21). `reconcile_solo_for_audio_stopped`
                     // clears solos and disarms in the same condition.
-                    let solo_enabled = self.solo_available();
+                    // Also locked while a Timeline window is open: it owns
+                    // the listen selection (one channel, exclusively), and
+                    // building a mix means closing it first. Clear solo
+                    // stays live and closes the window.
+                    let timeline_open = self.open_waveform_window.is_some();
+                    let solo_enabled = self.solo_available() && !timeline_open;
                     let solo_response = ui
                         .add_enabled_ui(solo_enabled, |ui| {
                             solo_button(ui, self.solo_mode_armed, solo_count)
@@ -15182,7 +15281,9 @@ impl MictraceApp {
                                     "Arm grid Solo mode (S) — card clicks toggle listen instead \
                                  of opening Timeline. ⌥-click or ⇧S clears all solos.",
                                 )
-                                .on_disabled_hover_text(if self.client_mode_active() {
+                                .on_disabled_hover_text(if timeline_open {
+                                    "Close the Timeline window to build a mix"
+                                } else if self.client_mode_active() {
                                     "Audio is not running on the server"
                                 } else {
                                     "Start audio to use Solo"
@@ -15209,14 +15310,15 @@ impl MictraceApp {
                     // the selection without touching whether Solo mode is
                     // armed, and goes through the same mode-aware chokepoint.
                     let clear_response = ui
-                        .add_enabled_ui(solo_enabled && solo_count > 0, |ui| {
+                        .add_enabled_ui(self.solo_available() && solo_count > 0, |ui| {
                             plain_variant_button(ui, "Clear solo")
                                 .on_hover_text("Clear all solos (⇧S)")
                                 .on_disabled_hover_text("Nothing is soloed")
                         })
                         .inner;
                     if clear_response.clicked() {
-                        self.apply_selection(ListenSelection::None);
+                        // Via the command so an open Timeline closes too.
+                        self.handle_command(UiCommand::ClearAllSolos);
                     }
                 }
 
@@ -15787,7 +15889,7 @@ impl MictraceApp {
             let settings_groups = self.groups.clone();
             let alert_group_overrides = self.alert_group_overrides.clone();
             let appearance_settings = self.appearance_settings.clone();
-            let audio_running = self.audio.is_some();
+            let audio_running = self.audio.is_some() || self.client_session.is_some();
             let pending = self.pending_ui_commands.clone();
             // Settings→Network's three data sources (spec/05 §5.9,
             // TODO M4.3): the durable paired list is always available;
@@ -20332,16 +20434,13 @@ mod tests {
         // double-click window.
         app.handle_moded_card_click(9, true, false, 10.05, max_delay);
 
-        assert_eq!(
-            app.selection,
-            ListenSelection::solo(1),
-            "the plain-click toggle must be undone"
-        );
+        // The plain-click toggle was undone (back to solo(1)), then opening
+        // the Timeline solos its channel exclusively.
+        assert_eq!(app.selection, ListenSelection::solo(9));
         assert_eq!(app.open_waveform_window, Some(9));
-        assert!(
-            app.solo_awaiting_first_click,
-            "the awaiting-first-click cycle must also be restored, not just the selection"
-        );
+        // Opening the Timeline disarms Solo mode (its toggle is locked while
+        // the window is open).
+        assert!(!app.solo_mode_armed);
     }
 
     /// Arming/disarming Grid Solo mode is a pure local flip (TODO M4.13

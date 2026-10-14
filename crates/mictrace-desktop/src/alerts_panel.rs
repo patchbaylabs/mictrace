@@ -528,8 +528,8 @@ pub struct AlertRowVm {
     /// buttons rather than let a click land on `AlertError::NotActive`.
     pub ackable: bool,
     /// Sample-time to seek to for the "▶ replay" jump: the alert's own
-    /// auto-linked replay range start (`at - 10s`, spec/04 §4.3), not `at`
-    /// itself — lands the listener just before the moment, not on top of it.
+    /// `at`, so the Timeline window opens playing from the moment itself
+    /// rather than from the 10 s lead-in of its auto-linked replay range.
     pub replay_at: SampleTime,
     /// `Some` only for `AlertKind::Fd` rows with a still-open capture
     /// (spec/08 §8.10 "FD event capture buffer") — `None` for every other kind,
@@ -595,7 +595,7 @@ pub fn build_alert_rows<'a>(
                 likely_cause_label: likely_cause_label(event.likely_cause),
                 status_label: status_label(&event.status),
                 ackable: matches!(event.status, AlertStatus::Active),
-                replay_at: event.replay_range.start,
+                replay_at: event.at,
                 fd_capture: fd_captures.get(&event.id).copied(),
                 contribute_allowed,
                 actions_enabled: true,
@@ -1247,7 +1247,7 @@ mod tests {
         assert_eq!(rows[0].age, Duration::from_secs(2));
         assert_eq!(rows[0].value_label, "-0.2 dBFS");
         assert!(rows[0].ackable);
-        assert_eq!(rows[0].replay_at, events[0].replay_range.start);
+        assert_eq!(rows[0].replay_at, events[0].at);
         assert!(rows[0].contribute_allowed);
     }
 

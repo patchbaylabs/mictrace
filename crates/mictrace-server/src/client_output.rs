@@ -149,6 +149,7 @@ pub fn start(
             let total_frames = data.len() / channels;
             let frames = total_frames.min(mono_scratch.len());
             let popped = audio_out.pop_into(&mut mono_scratch[..frames]);
+            let popped = audio_out.mix_chime(&mut mono_scratch[..frames], popped);
             let (head, tail) = data.split_at_mut(frames * channels);
             fill_dual_mono_block(head, channels, &mono_scratch[..frames], popped);
             // Only ever nonempty if a device requested a block larger than
