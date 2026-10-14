@@ -69,11 +69,49 @@ const AUDIO_OUT_CAPACITY_FRAMES: usize = 4096;
 /// Decoded PCM output handle (mono, 48 kHz f32) — a pull API M4.8 wires to
 /// `cpal` output; nothing plays it yet. Cheap to clone (`Arc` inside).
 #[derive(Clone)]
-pub struct AudioOut(Arc<SampleRing>);
+pub struct AudioOut(Arc<SampleRing>, Arc<Mutex<VecDeque<f32>>>);
+
+/// Upper bound on queued local chime samples (~0.6 s at 48 kHz), matching
+/// the server's `engine_thread` chime queue.
+const MAX_QUEUED_CHIME_SAMPLES: usize = 28_800;
 
 impl AudioOut {
     fn new() -> Self {
-        Self(Arc::new(SampleRing::new(AUDIO_OUT_CAPACITY_FRAMES)))
+        Self(
+            Arc::new(SampleRing::new(AUDIO_OUT_CAPACITY_FRAMES)),
+            Arc::new(Mutex::new(VecDeque::new())),
+        )
+    }
+
+    /// Queues a locally synthesized alert chime (mono, 48 kHz) to be summed
+    /// onto the decoded monitor feed by [`Self::mix_chime`]. Dropped when it
+    /// would exceed the queue cap.
+    pub fn queue_chime(&self, samples: &[f32]) {
+        let mut buf = self.1.lock().unwrap_or_else(|p| p.into_inner());
+        if buf.len() + samples.len() <= MAX_QUEUED_CHIME_SAMPLES {
+            buf.extend(samples.iter().copied());
+        }
+    }
+
+    /// Sums queued chime samples onto `mono[..]`, where `mono[..popped]`
+    /// holds decoded audio and the rest is stale scratch (zeroed here when
+    /// a chime extends past it). Returns the new valid-sample count. Uses
+    /// `try_lock` so the RT callback never blocks; a contended block just
+    /// plays the chime one callback later.
+    pub fn mix_chime(&self, mono: &mut [f32], popped: usize) -> usize {
+        let Ok(mut buf) = self.1.try_lock() else {
+            return popped;
+        };
+        let mut valid = popped;
+        for (i, slot) in mono.iter_mut().enumerate() {
+            let Some(c) = buf.pop_front() else { break };
+            if i >= valid {
+                *slot = 0.0;
+                valid = i + 1;
+            }
+            *slot += c;
+        }
+        valid
     }
 
     /// Pulls up to `out.len()` decoded samples, returning how many were
@@ -1125,6 +1163,17 @@ async fn handle_uni_stream(
 mod tests {
     use super::*;
     use mictrace_proto::{encode_datagram, DatagramHeader, MeterFrame};
+
+    #[test]
+    fn mix_chime_sums_onto_audio_and_extends_past_underrun() {
+        let out = AudioOut::new();
+        out.queue_chime(&[1.0, 1.0, 1.0]);
+        let mut mono = [0.5, 9.0, 9.0, 9.0];
+        let valid = out.mix_chime(&mut mono, 1);
+        assert_eq!(valid, 3);
+        assert_eq!(&mono[..3], &[1.5, 1.0, 1.0]);
+        assert_eq!(out.mix_chime(&mut mono, 0), 0); // queue drained
+    }
 
     /// A `kind` byte none of `AUDIO`/`METERS`/`TIMELINE` claim — used to
     /// exercise the still-unrecognized-kind path now that `METERS`/
