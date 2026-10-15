@@ -2507,6 +2507,11 @@ pub struct MictraceApp {
     /// Toggling this off never touches `selection` itself (spec: "the mode
     /// changes what clicks do, never what you hear").
     solo_mode_armed: bool,
+    /// Operator monitor volume in dB (0 = unity), the toolbar slider. Pushed
+    /// to `mictrace_engine::mixbus::set_monitor_gain_db`; applies to the
+    /// local monitor in server mode and to playback in client mode. Not
+    /// persisted — resets to unity on launch so a loud show never surprises.
+    monitor_gain_db: f32,
     /// Test seam: makes [`MictraceApp::solo_available`] read `true` without a
     /// real audio session (building one needs a device). Always `false` in
     /// production builds, where the field doesn't exist.
@@ -3957,6 +3962,7 @@ impl MictraceApp {
             shared_selection: SharedSelection::default(),
             focused_index: 0,
             solo_mode_armed: false,
+            monitor_gain_db: 0.0,
             #[cfg(test)]
             force_solo_available: false,
             solo_awaiting_first_click: false,
@@ -9223,11 +9229,15 @@ impl MictraceApp {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner()),
             );
-        session.alert_engine.config_mut().disabled_kinds = self
-            .alert_sound_settings
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .disabled_kinds();
+        {
+            let sound = *self
+                .alert_sound_settings
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let config = session.alert_engine.config_mut();
+            config.disabled_kinds = sound.disabled_kinds();
+            config.auto_clear_s = sound.auto_clear_map();
+        }
         let now = Instant::now();
         let dt_s = now.duration_since(session.alert_last_eval).as_secs_f32();
         session.alert_last_eval = now;
@@ -15319,6 +15329,31 @@ impl MictraceApp {
                     if clear_response.clicked() {
                         // Via the command so an open Timeline closes too.
                         self.handle_command(UiCommand::ClearAllSolos);
+                    }
+
+                    // Monitor volume: mics aren't run hot (dynamic range), so
+                    // the mix often needs boost. Double-click resets to 0 dB.
+                    let mut db = self.monitor_gain_db;
+                    let slider = ui
+                        .add(
+                            egui::Slider::new(
+                                &mut db,
+                                -24.0..=mictrace_engine::mixbus::MONITOR_GAIN_MAX_DB,
+                            )
+                            .show_value(true)
+                            .suffix(" dB")
+                            .text("Vol"),
+                        )
+                        .on_hover_text(
+                            "Monitor volume (this machine's listening only). Boost is \
+                             soft-clipped. Double-click to reset to 0 dB.",
+                        );
+                    if slider.double_clicked() {
+                        db = 0.0;
+                    }
+                    if db != self.monitor_gain_db {
+                        self.monitor_gain_db = db;
+                        mictrace_engine::mixbus::set_monitor_gain_db(db);
                     }
                 }
 

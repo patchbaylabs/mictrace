@@ -118,7 +118,8 @@ CREATE TABLE IF NOT EXISTS alert_sound_settings (
     silence TEXT NOT NULL,
     battery TEXT NOT NULL DEFAULT 'Off',
     rf TEXT NOT NULL DEFAULT 'Off',
-    disabled_mask INTEGER NOT NULL DEFAULT 0
+    disabled_mask INTEGER NOT NULL DEFAULT 0,
+    auto_clear_s TEXT NOT NULL DEFAULT '0,0,0,0,0'
 );
 
 CREATE TABLE IF NOT EXISTS network_listen (
@@ -181,7 +182,34 @@ fn ensure_desktop_schema(conn: &Connection) -> rusqlite::Result<()> {
              ALTER TABLE alert_sound_settings ADD COLUMN disabled_mask INTEGER NOT NULL DEFAULT 0;",
         )?;
     }
+    // Show files written before per-kind alert auto-clear existed.
+    let has_column = conn
+        .prepare(
+            "SELECT 1 FROM pragma_table_info('alert_sound_settings') WHERE name = 'auto_clear_s'",
+        )?
+        .exists([])?;
+    if !has_column {
+        conn.execute(
+            "ALTER TABLE alert_sound_settings ADD COLUMN auto_clear_s TEXT NOT NULL DEFAULT '0,0,0,0,0'",
+            [],
+        )?;
+    }
     Ok(())
+}
+
+/// `auto_clear_s` as stored: five comma-separated seconds in `AlertKind`
+/// index order. Malformed entries read as 0 (never) rather than failing the
+/// whole show load.
+fn auto_clear_to_text(v: [u16; 5]) -> String {
+    v.map(|n| n.to_string()).join(",")
+}
+
+fn auto_clear_from_text(text: &str) -> [u16; 5] {
+    let mut out = [0u16; 5];
+    for (slot, part) in out.iter_mut().zip(text.split(',')) {
+        *slot = part.trim().parse().unwrap_or(0);
+    }
+    out
 }
 
 fn unknown_variant(context: &str, value: &str) -> rusqlite::Error {
@@ -339,7 +367,8 @@ fn write_desktop_settings(show: &ShowFile, conn: &Connection) -> rusqlite::Resul
 
     conn.execute(
         "INSERT OR REPLACE INTO alert_sound_settings
-            (id, peak, fd, silence, battery, rf, disabled_mask) VALUES (0, ?1, ?2, ?3, ?4, ?5, ?6)",
+            (id, peak, fd, silence, battery, rf, disabled_mask, auto_clear_s)
+            VALUES (0, ?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
             sound_level_text(show.alert_sound_settings.peak),
             sound_level_text(show.alert_sound_settings.fd),
@@ -347,6 +376,7 @@ fn write_desktop_settings(show: &ShowFile, conn: &Connection) -> rusqlite::Resul
             sound_level_text(show.alert_sound_settings.battery),
             sound_level_text(show.alert_sound_settings.rf),
             show.alert_sound_settings.disabled_mask,
+            auto_clear_to_text(show.alert_sound_settings.auto_clear_s),
         ],
     )?;
 
@@ -444,7 +474,7 @@ fn read_desktop_settings(conn: &Connection) -> rusqlite::Result<ShowFileSettings
 
     let alert_sound_settings = conn
         .query_row(
-            "SELECT peak, fd, silence, battery, rf, disabled_mask
+            "SELECT peak, fd, silence, battery, rf, disabled_mask, auto_clear_s
              FROM alert_sound_settings WHERE id = 0",
             [],
             |row| {
@@ -455,18 +485,20 @@ fn read_desktop_settings(conn: &Connection) -> rusqlite::Result<ShowFileSettings
                     row.get::<_, String>(3)?,
                     row.get::<_, String>(4)?,
                     row.get::<_, u8>(5)?,
+                    row.get::<_, String>(6)?,
                 ))
             },
         )
         .optional()?;
     let alert_sound_settings = match alert_sound_settings {
-        Some((peak, fd, silence, battery, rf, disabled_mask)) => AlertSoundSettings {
+        Some((peak, fd, silence, battery, rf, disabled_mask, auto_clear)) => AlertSoundSettings {
             peak: sound_level_from_text(&peak)?,
             fd: sound_level_from_text(&fd)?,
             silence: sound_level_from_text(&silence)?,
             battery: sound_level_from_text(&battery)?,
             rf: sound_level_from_text(&rf)?,
             disabled_mask,
+            auto_clear_s: auto_clear_from_text(&auto_clear),
         },
         None => AlertSoundSettings::default(),
     };
@@ -1124,6 +1156,7 @@ mod tests {
             },
         );
         show.alert_sound_settings.peak = crate::alerts_panel::SoundLevel::Off;
+        show.alert_sound_settings.auto_clear_s = [15, 0, 90, 0, 300];
         show.network_listen.all_interfaces = false;
         show.network_listen.selected = vec!["192.168.1.5".parse().unwrap()];
         show.osc_bridge.enabled = true;

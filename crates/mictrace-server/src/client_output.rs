@@ -149,6 +149,14 @@ pub fn start(
             let total_frames = data.len() / channels;
             let frames = total_frames.min(mono_scratch.len());
             let popped = audio_out.pop_into(&mut mono_scratch[..frames]);
+            // Operator monitor volume on the decoded stream only (the chime
+            // has its own level); soft-clipped so boost can't hard clip.
+            let volume = mictrace_engine::mixbus::monitor_gain();
+            if volume != 1.0 {
+                for s in &mut mono_scratch[..popped.min(frames)] {
+                    *s = mictrace_engine::mixbus::soft_clip(*s * volume);
+                }
+            }
             let popped = audio_out.mix_chime(&mut mono_scratch[..frames], popped);
             let (head, tail) = data.split_at_mut(frames * channels);
             fill_dual_mono_block(head, channels, &mono_scratch[..frames], popped);

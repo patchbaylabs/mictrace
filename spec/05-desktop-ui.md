@@ -212,6 +212,9 @@ tracing every flip.
     changes what clicks do, never what you hear. While solos are active the
     Solo toggle shows a count badge; ⌥-click the toggle (or `⇧S`) clears all
     solos.
+  - **Vol slider** (toolbar, beside Clear solo, both modes): the monitor volume of
+    02 §2.8, −24…+30 dB, 0 dB default, double-click resets to 0 dB. Local to this
+    machine's listening; not saved with the show.
   - Armed state must be unmistakable (toggle lit amber, cursor/grid affordance):
     in a live-show context, an armed mode changes what a stray click does to the
     operator's ears.
