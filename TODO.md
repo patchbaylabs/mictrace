@@ -5205,6 +5205,10 @@ is exactly what mictrace wants, and whose sidestage-side TODO 7.1/7.2 name mictr
 the dry-run embedder. **None of this is in `spec/` yet**, so X.39 lands first: per
 AGENTS.md the spec is normative and this file is derived from it.
 
+- [x] (2026-10-13) **X.66** Monitor volume slider (spec/02 §2.8, 05 §5.2)
+      _(Mics aren't run hot, so the monitor mix is often too quiet. Toolbar "Vol"
+      slider, −24…+30 dB, applied pre-soft-clip to the local mix and to decoded
+      client playback; local-only, not persisted, no protocol change.)_
 - [ ] **X.39** spec/05 §5.12 "Comms panel" (+ §5.1 window map row): where chat docks
       (right `SidePanel` in the main window vs. its own deferred viewport, 05 §5.10),
       whether it is server-mode-only or also present in client mode, what a remote

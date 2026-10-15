@@ -165,6 +165,18 @@ Each _listener_ (local operator, each network client) owns a `ListenSelection`:
   per-listener trim), **replay** (channel + cursor).
 - Mix: sum → soft clip (tanh knee above −3 dBFS) → stereo out (v1: dual-mono; per-
   channel pan is a v2 nicety).
+- **Monitor volume** (operator-facing, per machine): a single gain, −24…+30 dB
+  (default 0 dB, clamped at `MONITOR_GAIN_MAX_DB`; ≤ −60 dB = mute), applied
+  **before** the soft clip so boost saturates softly instead of hard clipping. Wireless
+  mics are deliberately not run hot (dynamic range), so the raw mix is often too quiet
+  to monitor and real boost is a requirement, not a nicety. It is one process-wide
+  atomic (`mixbus::set_monitor_gain_db` / `monitor_gain`), read with a single relaxed
+  load per tick / output callback — RT-safe. It scales the local server mix
+  (`EngineTick::run_with`) and, in client mode, the decoded stream just before the
+  output callback's soft clip (alert chimes keep their own level). It changes only what
+  *this* machine's operator hears: it is never sent over the wire, and a server's
+  setting does not affect any client's Opus stream (each client has its own). Not
+  persisted; resets to 0 dB on launch.
 - Selections are fully independent — a client soloing ch 47 never affects anyone else.
 - For network listeners the mixed (or single-channel) result is what gets Opus-encoded,
   so a client costs one encoder regardless of how many channels it sums.

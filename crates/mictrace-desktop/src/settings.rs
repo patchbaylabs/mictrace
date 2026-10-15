@@ -632,6 +632,32 @@ fn sound_row(
             }
             ui.weak(alerts_panel::chime_description(kind, level));
         });
+        ui.horizontal(|ui| {
+            ui.label("Auto-clear after");
+            let mut secs = sound_settings.auto_clear_for(kind);
+            if ui
+                .add(
+                    egui::DragValue::new(&mut secs)
+                        .range(0..=3600)
+                        .suffix(" s")
+                        .custom_formatter(|n, _| {
+                            if n == 0.0 {
+                                "never".to_owned()
+                            } else {
+                                format!("{n:.0}")
+                            }
+                        }),
+                )
+                .on_hover_text(
+                    "Seconds an alert of this kind stays listed before it clears itself, \
+                     even if the condition persists. 0 = never (clears only when the \
+                     condition resolves).",
+                )
+                .changed()
+            {
+                sound_settings.set_auto_clear_for(kind, secs);
+            }
+        });
     });
 }
 

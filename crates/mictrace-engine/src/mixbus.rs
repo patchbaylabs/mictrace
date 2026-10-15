@@ -9,6 +9,38 @@
 //! `EngineTick::run_with` for the tap switch.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+/// Upper end of the operator's monitor volume. Mics are deliberately not run
+/// hot (dynamic range), so the monitor mix routinely needs real boost; the
+/// soft clip after the gain stage keeps a boosted peak from ever hard clipping.
+pub const MONITOR_GAIN_MAX_DB: f32 = 30.0;
+
+/// Process-wide monitor volume (linear gain as `f32` bits), `1.0` = unity.
+/// A static rather than a handle threaded through the engine thread's spawn
+/// signature: it is one operator-facing knob, read with a single relaxed load
+/// per tick / output callback (no lock, no allocation — RT-safe).
+static MONITOR_GAIN: AtomicU32 = AtomicU32::new(0x3F80_0000); // 1.0f32
+
+/// Sets the monitor volume in dB, clamped to `..=MONITOR_GAIN_MAX_DB`. Anything
+/// at or below −60 dB is treated as mute.
+pub fn set_monitor_gain_db(db: f32) {
+    MONITOR_GAIN.store(monitor_gain_from_db(db).to_bits(), Ordering::Relaxed);
+}
+
+/// Current monitor volume as a linear gain.
+pub fn monitor_gain() -> f32 {
+    f32::from_bits(MONITOR_GAIN.load(Ordering::Relaxed))
+}
+
+/// dB → linear monitor gain (pure; what [`set_monitor_gain_db`] stores).
+pub fn monitor_gain_from_db(db: f32) -> f32 {
+    if db.is_nan() || db <= -60.0 {
+        0.0
+    } else {
+        db_to_linear(db.min(MONITOR_GAIN_MAX_DB))
+    }
+}
 
 /// −3 dBFS: the soft-clip knee starts here, linear below it.
 pub const SOFT_CLIP_THRESHOLD_DB: f32 = -3.0;
@@ -94,6 +126,18 @@ pub fn mix(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn monitor_gain_from_db_clamps_and_mutes() {
+        assert!((monitor_gain_from_db(0.0) - 1.0).abs() < 1e-6);
+        assert!((monitor_gain_from_db(20.0) - 10.0).abs() < 1e-4);
+        assert_eq!(monitor_gain_from_db(-60.0), 0.0);
+        assert_eq!(monitor_gain_from_db(f32::NAN), 0.0);
+        assert_eq!(
+            monitor_gain_from_db(99.0),
+            monitor_gain_from_db(MONITOR_GAIN_MAX_DB)
+        );
+    }
 
     #[test]
     fn none_selection_is_silence() {

@@ -146,6 +146,9 @@ struct AlertThresholds {
   lingered until hysteresis cleared it). Both outcomes persist as labeled events for
   the labeling loop ([08-fault-detection.md](08-fault-detection.md) §8.5) — removal is
   a view rule, not a status change.
+  Each kind has an optional **auto-clear age** (seconds, default 0 = never): an open
+  alert older than that moves to `Cleared` on its own even if the condition persists,
+  and does not re-fire until the condition has resolved and re-triggered.
   Active alerts tint the channel strip; the alert list is a shared, synced view.
   Optional sound + iOS local notification.
 

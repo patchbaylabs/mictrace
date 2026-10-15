@@ -13,7 +13,7 @@
 //! indices.
 
 use crate::meters::{ChannelMeter, MeterFrame};
-use crate::mixbus::{soft_clip, ListenSelection};
+use crate::mixbus::{monitor_gain, soft_clip, ListenSelection};
 use crate::resample::resample_drop_one;
 use crate::ring::SampleRing;
 
@@ -211,13 +211,16 @@ impl EngineTick {
             }
         }
 
-        // Soft clip, then the fade ramp — post-clip so a ramp-down truly
+        // Volume, soft clip, then the fade ramp — post-clip so a ramp-down truly
         // lands on zero at the block's last sample (the click-free contract).
         let (fade_start, fade_end) = fade;
+        // Operator monitor volume goes *before* the clip so boost saturates
+        // softly instead of overflowing; one relaxed load per tick.
+        let volume = monitor_gain();
         let denom = self.mix_scratch.len().saturating_sub(1).max(1) as f32;
         for (i, slot) in self.mix_scratch.iter_mut().enumerate() {
             let gain = fade_start + (fade_end - fade_start) * (i as f32 / denom);
-            let clipped = soft_clip(slot[0]) * gain;
+            let clipped = soft_clip(slot[0] * volume) * gain;
             *slot = [clipped, clipped];
         }
 

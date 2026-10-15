@@ -102,20 +102,29 @@ pub struct AlertSoundSettings {
     /// default) keeps every kind enabled.
     #[serde(default)]
     pub disabled_mask: u8,
+    /// Seconds before an open alert of each kind auto-clears, indexed by
+    /// [`kind_index`]. `0` (the default) = never; the alert clears only when
+    /// its condition resolves.
+    #[serde(default)]
+    pub auto_clear_s: [u16; 5],
 }
 
 fn default_quiet() -> SoundLevel {
     SoundLevel::Off
 }
 
-fn kind_bit(kind: AlertKind) -> u8 {
-    1 << match kind {
+fn kind_index(kind: AlertKind) -> usize {
+    match kind {
         AlertKind::Peak => 0,
         AlertKind::Fd => 1,
         AlertKind::Silence => 2,
         AlertKind::Battery => 3,
         AlertKind::LowRf => 4,
     }
+}
+
+fn kind_bit(kind: AlertKind) -> u8 {
+    1 << kind_index(kind)
 }
 
 impl Default for AlertSoundSettings {
@@ -131,6 +140,7 @@ impl Default for AlertSoundSettings {
             battery: SoundLevel::Off,
             rf: SoundLevel::Off,
             disabled_mask: 0,
+            auto_clear_s: [0; 5],
         }
     }
 }
@@ -166,6 +176,30 @@ impl AlertSoundSettings {
         } else {
             self.disabled_mask |= kind_bit(kind);
         }
+    }
+
+    pub fn auto_clear_for(self, kind: AlertKind) -> u16 {
+        self.auto_clear_s[kind_index(kind)]
+    }
+
+    pub fn set_auto_clear_for(&mut self, kind: AlertKind, secs: u16) {
+        self.auto_clear_s[kind_index(kind)] = secs;
+    }
+
+    /// The per-kind ages as the map `AlertConfig::auto_clear_s` wants
+    /// (zero = never, so those kinds are left out).
+    pub fn auto_clear_map(self) -> std::collections::HashMap<AlertKind, u32> {
+        [
+            AlertKind::Peak,
+            AlertKind::Fd,
+            AlertKind::Silence,
+            AlertKind::Battery,
+            AlertKind::LowRf,
+        ]
+        .into_iter()
+        .filter(|k| self.auto_clear_for(*k) > 0)
+        .map(|k| (k, u32::from(self.auto_clear_for(k))))
+        .collect()
     }
 
     /// The disabled kinds as the set `AlertConfig::disabled_kinds` wants.
@@ -1084,6 +1118,9 @@ mod tests {
         assert!(!settings.enabled_for(AlertKind::Silence));
         assert!(settings.enabled_for(AlertKind::Peak));
         assert_eq!(settings.disabled_kinds().len(), 2);
+        settings.set_auto_clear_for(AlertKind::Fd, 30);
+        assert_eq!(settings.auto_clear_map().get(&AlertKind::Fd), Some(&30));
+        assert_eq!(settings.auto_clear_map().len(), 1);
         settings.set_enabled_for(AlertKind::Silence, true);
         assert!(settings.enabled_for(AlertKind::Silence));
         assert!(!settings.enabled_for(AlertKind::Battery));
