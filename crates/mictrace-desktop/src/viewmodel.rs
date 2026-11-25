@@ -1062,6 +1062,15 @@ pub fn drag_select_range(
     a.min(b)..a.max(b)
 }
 
+/// Whether an event at `at` still falls inside the Timeline window. Markers
+/// older than the window are skipped rather than left to
+/// [`marker_fraction`]'s clamp, which would pin them to the left edge as if
+/// they had just happened there.
+pub fn marker_in_window(at: u64, live_edge: u64, sample_rate: u32, window_secs: u64) -> bool {
+    sample_rate == 0
+        || live_edge.saturating_sub(at) <= scrub_window_samples(sample_rate, window_secs)
+}
+
 /// Where an arbitrary absolute sample time `at` falls across a
 /// `window_secs`-long scrub window ending at `live_edge` — the same 0=left/
 /// 1=right convention as [`TransportStripVm::cursor_fraction`], generalized
@@ -2488,6 +2497,13 @@ mod tests {
     #[test]
     fn marker_fraction_clamps_older_than_window_events_to_the_left_edge() {
         assert_eq!(marker_fraction(0, 3 * WINDOW, RATE, WINDOW_SECS), 0.0);
+    }
+
+    #[test]
+    fn marker_in_window_drops_events_older_than_the_window() {
+        assert!(marker_in_window(WINDOW, 2 * WINDOW, RATE, WINDOW_SECS));
+        assert!(!marker_in_window(0, 2 * WINDOW + 1, RATE, WINDOW_SECS));
+        assert!(marker_in_window(0, 10 * WINDOW, 0, WINDOW_SECS));
     }
 
     #[test]
