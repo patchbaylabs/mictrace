@@ -240,7 +240,12 @@ any open advisories.
 
 Body: stacked, time-aligned lanes over the last **5 minutes**, right edge = now:
 
-1. **Audio level** — min/max waveform from decimated series, alert markers pinned.
+1. **Audio level** — min/max waveform from decimated series, with event markers
+   pinned: every alert for the channel (cleared ones stay, dimmed) hangs from the top
+   edge as a flag coloured by likely cause, every marked fault rises from the bottom
+   edge, and a faint guide line carries each down through the waveform. Markers sit at
+   the instant the event happened; hover shows kind, cause and age, click solos the
+   channel and jumps the cursor to the event's replay lead-in.
 2. **FD score** — 0–100 area chart with the threshold line.
 3. **RF A / RF B** — two overlaid lines (dBm) over a −120..−20 scale, with the
    channel's `rf_min_dbm` drawn as a threshold rule (same treatment as lane 2's),
@@ -343,7 +348,7 @@ transport"); the transport strip renders from the client's local `Transport`
 mirror against the estimated server clock. Drag-select Mark sends
 `Command::MarkFault` (mark permission, deny toast on refusal); drag-select Export
 pulls the range via `Command::RequestReplay` and writes the WAV locally. Marked events render as their own
-markers alongside alert markers; both are clickable and jump the cursor. Neither offers
+markers alongside alert markers; both are clickable and jump the cursor (server mode too). Neither offers
 [Contribute…] — that lives on the alerts panel's alert and mark rows (§5.8), which is
 also server-mode only.
 

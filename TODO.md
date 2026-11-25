@@ -5209,6 +5209,16 @@ AGENTS.md the spec is normative and this file is derived from it.
       _(Mics aren't run hot, so the monitor mix is often too quiet. Toolbar "Vol"
       slider, −24…+30 dB, applied pre-soft-clip to the local mix and to decoded
       client playback; local-only, not persisted, no protocol change.)_
+- [x] (2026-11-25) **X.67** Timeline event markers: clickable, hoverable, cleared alerts kept (spec/05 §5.3)
+      _(Double-click an actor → Timeline: alert and marked-fault pins were 8 px
+      ticks, visual only, and an alert vanished from the lane once it cleared.
+      Now each is a flag (alerts down from the top edge, coloured by likely
+      cause; marks up from the bottom) with a faint guide line through the
+      waveform, placed at the event's own instant rather than its 10 s lead-in.
+      Cleared alerts stay, dimmed; events older than the window are skipped
+      instead of pinned to the left edge. Hover = kind/cleared/cause/age; click
+      = solo + seek to the lead-in. Server and client mode share
+      `paint_timeline_markers`; no protocol change.)_
 - [ ] **X.39** spec/05 §5.12 "Comms panel" (+ §5.1 window map row): where chat docks
       (right `SidePanel` in the main window vs. its own deferred viewport, 05 §5.10),
       whether it is server-mode-only or also present in client mode, what a remote
