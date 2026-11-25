@@ -65,14 +65,15 @@ use crate::telemetry_scan;
 use crate::telemetry_settings::{self, TelemetryAction, TelemetrySourceForm};
 use crate::theme;
 use crate::timeline_window::{
-    fault_class_label, fault_class_options, feature_samples_from_pcm, TimelineDragState,
+    fault_class_label, fault_class_options, feature_samples_from_pcm, MarkerSource,
+    TimelineDragState, TimelineMarker,
 };
 use crate::viewmodel::{
     apply_card_click, apply_solo_mode_click, build_channel_cards, build_network_channel_cards,
     build_transport_strip, card_waveform_amplitudes, card_window, crosshair_at, drag_select_range,
-    export_range, fd_amplitudes, fd_score_fraction, marker_fraction, resolve_double_click_revert,
-    scrub_seek_sample, scrub_window_amplitudes, timeline_points_from_network_windowed,
-    ChannelCardVm, FocusPinState,
+    export_range, fd_amplitudes, fd_score_fraction, marker_fraction, marker_in_window,
+    resolve_double_click_revert, scrub_seek_sample, scrub_window_amplitudes,
+    timeline_points_from_network_windowed, ChannelCardVm, FocusPinState,
 };
 use crate::wire_photos::WirePhotos;
 use patchbay_ui::md3;
@@ -3333,59 +3334,101 @@ fn rf_line_segments(
     segments
 }
 
-/// Alert timeline markers (spec/05 §5.3), extended for TODO M5.6: colored
-/// by the event's fused `likely_cause` and hoverable for a text tooltip —
-/// spec/08 §8.3: "UIs render it as a badge on the alert row and in the
-/// timeline marker tooltip". `alerts_panel::likely_cause_color`/
-/// `likely_cause_label` are the same mapping the alerts panel row badge
-/// uses, so a tech sees one consistent color vocabulary across both views.
-/// `LikelyCause::Unknown` (the common case: only `AlertKind::Fd` with bound
-/// telemetry is ever classified) keeps the original plain-red tick, so every
-/// other kind's marker looks exactly as it did before this task. Shared
-/// between server- and client-mode Timeline windows
-/// (`show_waveform_windows`/`show_network_waveform_window`) so both render
-/// identically, same precedent `paint_rf_lane` (just below) already follows
-/// for the RF lane (spec/05 §5.2's client-mode parity rule).
+/// Event pins on the Timeline window's level lane (spec/05 §5.3): alerts
+/// hang from the top edge as a downward flag coloured by the fused
+/// `likely_cause` (spec/08 §8.3; `alerts_panel::likely_cause_color` is the
+/// same mapping the alert row badge uses), marked faults rise from the
+/// bottom edge as an upward flag. Each pin sits at the instant the event
+/// *happened*, and a faint full-height guide line carries it down through
+/// the waveform so a tech can see which disturbance it belongs to. Cleared
+/// alerts stay, dimmed. Hovering brightens the guide and shows what/when;
+/// clicking solos the channel and jumps the replay cursor to the event
+/// (`TimelineMarker::seek`) — drawn after the lane's own click-to-seek
+/// response, so a click on a pin wins over the generic scrub. Shared between
+/// server- and client-mode Timeline windows (`show_waveform_windows`/
+/// `show_network_waveform_window`) so both behave identically, same
+/// precedent `paint_rf_lane` follows (spec/05 §5.2's client-mode parity
+/// rule).
 #[allow(clippy::too_many_arguments)]
-fn paint_alert_markers(
+fn paint_timeline_markers(
     ui: &egui::Ui,
     painter: &egui::Painter,
     rect: egui::Rect,
-    marks: &[(u64, mictrace_core::alerts::LikelyCause)],
+    markers: &[TimelineMarker],
     live_edge: u64,
     sample_rate: u32,
     window_secs: u64,
-    marker_len: f32,
+    channel: u32,
+    pending: &Arc<Mutex<Vec<UiCommand>>>,
     id_salt: &str,
 ) {
-    for (idx, &(at, cause)) in marks.iter().enumerate() {
-        let x =
-            rect.left() + marker_fraction(at, live_edge, sample_rate, window_secs) * rect.width();
-        let stroke = egui::Stroke::new(2.0_f32, alerts_panel::likely_cause_color(cause));
+    const FLAG_H: f32 = 12.0;
+    const FLAG_HALF_W: f32 = 5.0;
+    for (idx, marker) in markers.iter().enumerate() {
+        if !marker_in_window(marker.at, live_edge, sample_rate, window_secs) {
+            continue;
+        }
+        let (color, from_top) = match marker.source {
+            MarkerSource::Alert { cause, cleared, .. } => {
+                let base = alerts_panel::likely_cause_color(cause);
+                (
+                    if cleared {
+                        base.gamma_multiply(0.5)
+                    } else {
+                        base
+                    },
+                    true,
+                )
+            }
+            MarkerSource::Fault { .. } => (theme::TIMELINE_FAULT_MARKER, false),
+        };
+        let x = rect.left()
+            + marker_fraction(marker.at, live_edge, sample_rate, window_secs) * rect.width();
+        let (tip_y, base_y) = if from_top {
+            (rect.top() + FLAG_H, rect.top())
+        } else {
+            (rect.bottom() - FLAG_H, rect.bottom())
+        };
+        let hit_rect = egui::Rect::from_two_pos(
+            egui::pos2(x - FLAG_HALF_W - 1.0, base_y),
+            egui::pos2(x + FLAG_HALF_W + 1.0, tip_y),
+        );
+        let response = ui
+            .interact(
+                hit_rect,
+                ui.scope_id().with(id_salt).with(idx),
+                egui::Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(marker.tooltip(live_edge, sample_rate));
+        let hovered = response.hovered();
         painter.line_segment(
-            [
-                egui::pos2(x, rect.top()),
-                egui::pos2(x, rect.top() + marker_len),
+            [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
+            egui::Stroke::new(
+                if hovered { 2.0_f32 } else { 1.0_f32 },
+                if hovered {
+                    color
+                } else {
+                    color.gamma_multiply(0.35)
+                },
+            ),
+        );
+        // Triangle whose point faces into the lane (down for the top flag,
+        // up for the bottom one).
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                egui::pos2(x - FLAG_HALF_W, base_y),
+                egui::pos2(x + FLAG_HALF_W, base_y),
+                egui::pos2(x, tip_y),
             ],
-            stroke,
-        );
-        // A narrow interact-only hit region right at the tick, purely for
-        // the hover tooltip -- the level lane underneath stays
-        // click-to-seek-anywhere (this fn's own callers' existing comment on
-        // why a dedicated marker hit-test is otherwise out of scope).
-        let hit_rect = egui::Rect::from_min_max(
-            egui::pos2(x - 3.0, rect.top()),
-            egui::pos2(x + 3.0, rect.top() + marker_len),
-        );
-        ui.interact(
-            hit_rect,
-            ui.scope_id().with(id_salt).with(idx),
-            egui::Sense::hover(),
-        )
-        .on_hover_text(format!(
-            "cause: {}",
-            alerts_panel::likely_cause_label(cause)
+            color,
+            egui::Stroke::NONE,
         ));
+        if response.clicked() {
+            let mut queue = pending.lock().unwrap_or_else(|p| p.into_inner());
+            queue.push(UiCommand::SoloChannel(channel));
+            queue.push(UiCommand::TransportSeek(marker.seek));
+        }
     }
 }
 
@@ -12843,20 +12886,22 @@ impl MictraceApp {
                 .thresholds_for(channel_id, None);
             let fd_threshold = thresholds.fd_score;
             let rf_min_dbm = thresholds.rf_min_dbm;
-            // spec/08 §8.3, TODO M5.6: paired with each mark's fused
-            // `likely_cause` so the Timeline window's marker can color/label
-            // it (`paint_alert_markers`).
-            let alert_marks: Vec<(u64, mictrace_core::alerts::LikelyCause)> = session
+            // Every alert this session raised for the channel — cleared ones
+            // included, so a glitch that already resolved is still findable
+            // — plus its marked faults (`paint_timeline_markers`).
+            let markers: Vec<TimelineMarker> = session
                 .alert_engine
-                .open_events()
-                .filter(|e| u32::from(e.channel) == channel)
-                .map(|e| (e.replay_range.start, e.likely_cause))
-                .collect();
-            let fault_marks: Vec<u64> = session
-                .marked_events
+                .all_events()
                 .iter()
                 .filter(|e| u32::from(e.channel) == channel)
-                .map(|e| e.range.start)
+                .map(TimelineMarker::alert)
+                .chain(
+                    session
+                        .marked_events
+                        .iter()
+                        .filter(|e| u32::from(e.channel) == channel)
+                        .map(|e| TimelineMarker::fault(e.range.start, e.class)),
+                )
                 .collect();
             ctx.show_viewport_deferred(
                 egui::ViewportId::from_hash_of(("waveform-window", channel)),
@@ -13408,44 +13453,21 @@ impl MictraceApp {
                             egui::Stroke::new(2.0_f32, theme::TIMELINE_ON_DARK),
                         );
 
-                        // Alert/marked-event marker pins (spec/05 §5.3:
-                        // "alert markers pinned" / "Marked events render as
-                        // their own markers alongside alert markers") — a
-                        // tick at the lane's top edge for this channel's
-                        // open alerts (`AlertEvent::replay_range.start`, the
-                        // same instant the alerts panel's own ▶ replay
-                        // jumps to), a tick at the bottom edge for this
-                        // session's marks (`MarkedEvent::range.start`).
-                        // Visual only — see this fn's doc comment for why a
-                        // dedicated marker hit-test is out of scope; the
-                        // level lane is already click-to-seek anywhere,
-                        // including right at a marker's own position.
-                        let marker_len = 8.0_f32;
-                        paint_alert_markers(
+                        // Alert/marked-event pins (spec/05 §5.3) —
+                        // hoverable and clickable, see
+                        // `paint_timeline_markers`.
+                        paint_timeline_markers(
                             ui,
                             painter,
                             rect,
-                            &alert_marks,
+                            &markers,
                             live_edge,
                             sample_rate,
                             window_secs,
-                            marker_len,
-                            "alert-marker-server",
+                            channel,
+                            &pending,
+                            "marker-server",
                         );
-                        let fault_marker_stroke =
-                            egui::Stroke::new(2.0_f32, theme::TIMELINE_FAULT_MARKER);
-                        for &at in &fault_marks {
-                            let x = rect.left()
-                                + marker_fraction(at, live_edge, sample_rate, window_secs)
-                                    * rect.width();
-                            painter.line_segment(
-                                [
-                                    egui::pos2(x, rect.bottom() - marker_len),
-                                    egui::pos2(x, rect.bottom()),
-                                ],
-                                fault_marker_stroke,
-                            );
-                        }
 
                         // A plain click = seek there and solo this channel
                         // in one motion (spec/02 §2.3: "scrubbing = seek +
@@ -13879,35 +13901,32 @@ impl MictraceApp {
                         mic_check_status_label(&mictrace_core::mic_check::CheckState::Unchecked),
                     )
                 });
-        // spec/08 §8.3, TODO M5.6: the mirror's alerts are wire
-        // `proto::AlertEvent`s -- convert `likely_cause` back to the core
-        // type via `mictrace_core::wire::likely_cause_from_proto` (never
-        // fails; `Unknown` is already its own fallback) so
-        // `paint_alert_markers` shares one type with server mode.
-        let alert_marks: Vec<(u64, mictrace_core::alerts::LikelyCause)> = mirror
+        // The mirror's alerts/marks are wire types — converted back to the
+        // core ones (`alert_event_from_proto` skips a kind this build
+        // doesn't know) so `paint_timeline_markers` shares one path with
+        // server mode.
+        let markers: Vec<TimelineMarker> = mirror
             .as_ref()
             .map(|m| {
                 m.snapshot
                     .alerts
                     .iter()
                     .filter(|e| u32::from(e.channel) == channel)
-                    .map(|e| {
-                        (
-                            e.replay_range.start,
-                            mictrace_core::wire::likely_cause_from_proto(e.likely_cause),
-                        )
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let fault_marks: Vec<u64> = mirror
-            .as_ref()
-            .map(|m| {
-                m.snapshot
-                    .marked_events
-                    .iter()
-                    .filter(|e| u32::from(e.channel) == channel)
-                    .map(|e| e.range.start)
+                    .filter_map(mictrace_core::wire::alert_event_from_proto)
+                    .map(|e| TimelineMarker::alert(&e))
+                    .chain(
+                        m.snapshot
+                            .marked_events
+                            .iter()
+                            .filter(|e| u32::from(e.channel) == channel)
+                            .map(|e| {
+                                TimelineMarker::fault(
+                                    e.range.start,
+                                    e.class
+                                        .and_then(mictrace_core::wire::fault_class_from_proto),
+                                )
+                            }),
+                    )
                     .collect()
             })
             .unwrap_or_default();
@@ -14237,32 +14256,18 @@ impl MictraceApp {
                         egui::Stroke::new(2.0_f32, theme::TIMELINE_ON_DARK),
                     );
 
-                    let marker_len = 8.0_f32;
-                    paint_alert_markers(
+                    paint_timeline_markers(
                         ui,
                         painter,
                         rect,
-                        &alert_marks,
+                        &markers,
                         live_edge,
                         sample_rate,
                         window_secs,
-                        marker_len,
-                        "alert-marker-client",
+                        channel,
+                        &pending,
+                        "marker-client",
                     );
-                    let fault_marker_stroke =
-                        egui::Stroke::new(2.0_f32, theme::TIMELINE_FAULT_MARKER);
-                    for &at in &fault_marks {
-                        let x = rect.left()
-                            + marker_fraction(at, live_edge, sample_rate, window_secs)
-                                * rect.width();
-                        painter.line_segment(
-                            [
-                                egui::pos2(x, rect.bottom() - marker_len),
-                                egui::pos2(x, rect.bottom()),
-                            ],
-                            fault_marker_stroke,
-                        );
-                    }
 
                     // Scrub click = solo-then-seek pairing (spec/05 §5.3),
                     // drag = drag-select range — identical gesture split to

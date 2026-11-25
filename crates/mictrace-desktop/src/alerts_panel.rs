@@ -468,7 +468,7 @@ fn value_label(kind: AlertKind, value: f32) -> String {
 
 /// spec/08 §8.3: text for the `likely_cause` badge (alerts-panel row) and
 /// the Timeline window's alert-marker hover tooltip (`app.rs`'s
-/// `paint_alert_markers`) — the single source of truth for that label so
+/// `paint_timeline_markers`) — the single source of truth for that label so
 /// both views read identically.
 pub fn likely_cause_label(cause: LikelyCause) -> &'static str {
     match cause {
@@ -480,7 +480,7 @@ pub fn likely_cause_label(cause: LikelyCause) -> &'static str {
 
 /// spec/08 §8.3: color for the `likely_cause` badge/marker, shared between
 /// the alerts panel row (below) and the Timeline window's alert marker tick
-/// (`app.rs`'s `paint_alert_markers`) so a tech sees one consistent color
+/// (`app.rs`'s `paint_timeline_markers`) so a tech sees one consistent color
 /// vocabulary in both places. `Unknown` reuses [`tint_color`]'s own `None`
 /// fallback gray — the vast majority of alerts (every kind except
 /// `AlertKind::Fd` with bound telemetry) never get classified away from it,

@@ -49,14 +49,16 @@
 
 use std::ops::Range;
 
+use mictrace_core::alerts::{AlertEvent, AlertKind, AlertStatus, LikelyCause};
 use mictrace_core::marked_events::{FaultClass, FeatureSample};
 use mictrace_engine::fd::{FdChannel, FdFeatures, FdFusion, FdScore};
 use mictrace_engine::fixture_gate::DEFAULT_BLOCK_LEN;
 use mictrace_engine::meters::ChannelMeter;
 use mictrace_engine::replay::i16_to_f32;
 
+use crate::alerts_panel;
 use crate::mic_asset_view::MicLinkForm;
-use crate::viewmodel::amplitude_to_db;
+use crate::viewmodel::{amplitude_to_db, behind_label};
 
 /// Per-channel Timeline window drag-select + mark-as-fault form state
 /// (spec/05 §5.3), keyed by channel in `app.rs`'s
@@ -377,6 +379,88 @@ fn fd_aggregates_from_pcm(
     out
 }
 
+/// What a [`TimelineMarker`] stands for — drives its colour, its glyph
+/// (alerts hang from the lane's top edge, marks rise from the bottom) and
+/// its hover text.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MarkerSource {
+    /// An `AlertEvent`. `cleared` events (the condition has since resolved)
+    /// stay on the timeline — a tech scrubbing back to see "what happened"
+    /// needs the glitch that already went away at least as much as the one
+    /// still active — and are drawn dimmer.
+    Alert {
+        kind: AlertKind,
+        cause: LikelyCause,
+        cleared: bool,
+    },
+    /// A "Mark as fault" `MarkedEvent`.
+    Fault { class: Option<FaultClass> },
+}
+
+/// One event pin on the Timeline window's level lane (spec/05 §5.3). `at` is
+/// where the event *happened* — what the pin is drawn at, so it sits on the
+/// disturbance in the waveform — while `seek` is where clicking it jumps the
+/// replay cursor: an alert's auto-linked `replay_range.start` (10 s of
+/// lead-in, the same instant the alerts panel's ▶ replays from), a mark's
+/// range start.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TimelineMarker {
+    pub at: u64,
+    pub seek: u64,
+    pub source: MarkerSource,
+}
+
+impl TimelineMarker {
+    pub fn alert(event: &AlertEvent) -> Self {
+        Self {
+            at: event.at,
+            seek: event.replay_range.start,
+            source: MarkerSource::Alert {
+                kind: event.kind,
+                cause: event.likely_cause,
+                cleared: matches!(event.status, AlertStatus::Cleared),
+            },
+        }
+    }
+
+    pub fn fault(range_start: u64, class: Option<FaultClass>) -> Self {
+        Self {
+            at: range_start,
+            seek: range_start,
+            source: MarkerSource::Fault { class },
+        }
+    }
+
+    /// Hover text: what happened and how long ago, in the same `-MM:SS.T`
+    /// convention as the transport strip and the crosshair readout.
+    pub fn tooltip(&self, live_edge: u64, sample_rate: u32) -> String {
+        let when = behind_label(live_edge.saturating_sub(self.at), sample_rate);
+        let what = match self.source {
+            MarkerSource::Alert {
+                kind,
+                cause,
+                cleared,
+            } => {
+                let mut text = format!("{} alert", alerts_panel::kind_label(kind));
+                if cleared {
+                    text.push_str(" (cleared)");
+                }
+                if cause != LikelyCause::Unknown {
+                    text.push_str(&format!(
+                        " — cause: {}",
+                        alerts_panel::likely_cause_label(cause)
+                    ));
+                }
+                text
+            }
+            MarkerSource::Fault { class } => {
+                format!("Marked fault — {}", fault_class_label(class))
+            }
+        };
+        format!("{what}\n{when} · click to jump here")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -592,5 +676,60 @@ mod tests {
         form.reset();
         assert!(!form.open);
         assert_eq!(form.class, None);
+    }
+
+    fn alert_event(status: AlertStatus, cause: LikelyCause) -> AlertEvent {
+        AlertEvent {
+            id: 0,
+            kind: AlertKind::Fd,
+            channel: 3,
+            at: 1_000,
+            value: 80.0,
+            replay_range: 400..1_700,
+            likely_cause: cause,
+            status,
+        }
+    }
+
+    #[test]
+    fn alert_marker_sits_at_the_event_but_seeks_to_the_lead_in() {
+        let m = TimelineMarker::alert(&alert_event(AlertStatus::Active, LikelyCause::Unknown));
+        assert_eq!((m.at, m.seek), (1_000, 400));
+    }
+
+    #[test]
+    fn cleared_alerts_keep_a_marker_flagged_cleared() {
+        let m = TimelineMarker::alert(&alert_event(AlertStatus::Cleared, LikelyCause::Unknown));
+        assert!(matches!(
+            m.source,
+            MarkerSource::Alert { cleared: true, .. }
+        ));
+        let m = TimelineMarker::alert(&alert_event(AlertStatus::Active, LikelyCause::Unknown));
+        assert!(matches!(
+            m.source,
+            MarkerSource::Alert { cleared: false, .. }
+        ));
+    }
+
+    #[test]
+    fn fault_marker_seeks_to_where_it_sits() {
+        let m = TimelineMarker::fault(500, None);
+        assert_eq!((m.at, m.seek), (500, 500));
+    }
+
+    #[test]
+    fn tooltip_names_kind_age_and_known_cause() {
+        let m = TimelineMarker::alert(&alert_event(AlertStatus::Cleared, LikelyCause::RfLink));
+        let t = m.tooltip(1_000 + 48_000 * 90, 48_000);
+        assert!(t.contains("FD alert (cleared) — cause: RF link"), "{t}");
+        assert!(t.contains("-01:30.0"), "{t}");
+        let f = TimelineMarker::fault(0, Some(FaultClass::CableStrain)).tooltip(0, 48_000);
+        assert!(f.contains("Marked fault — Cable strain"), "{f}");
+    }
+
+    #[test]
+    fn unknown_cause_is_left_out_of_the_tooltip() {
+        let m = TimelineMarker::alert(&alert_event(AlertStatus::Active, LikelyCause::Unknown));
+        assert!(!m.tooltip(1_000, 48_000).contains("cause"));
     }
 }
