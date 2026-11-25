@@ -24,7 +24,7 @@ rusqlite.workspace = true
 
 # The app menu (App/File/Show/Window, `app_menu.rs`) — native via `muda` on
 # macOS/Windows, an in-window egui bar everywhere else, behind one API.
-egui-appmenu = { git = "https://github.com/patchbaylabs/egui-appmenu", tag = "v0.1.0" }
+egui-appmenu = { git = "https://github.com/patchbaylabs/egui-appmenu", tag = "v0.37.0" }
 
 [[bin]]
 name = "mictrace"

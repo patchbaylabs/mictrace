@@ -340,10 +340,10 @@ fn show_member_row(
     name: &str,
     actions: &mut Vec<GroupAction>,
 ) {
-    let drop_id = egui::Id::new(("group-member-drop", group.id, channel));
+    let drop_id = egui::Id::unique(("group-member-drop", group.id, channel));
     let (_, dropped) =
         ui.dnd_drop_zone::<ChannelId, ()>(egui::Frame::default().inner_margin(2.0), |ui| {
-            let drag_id = egui::Id::new(("group-member-drag", group.id, channel));
+            let drag_id = egui::Id::unique(("group-member-drag", group.id, channel));
             ui.dnd_drag_source(drag_id, channel, |ui| {
                 ui.horizontal(|ui| {
                     ui.label("⠿"); // drag handle glyph

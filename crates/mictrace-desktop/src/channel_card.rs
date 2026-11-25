@@ -981,7 +981,7 @@ pub fn paint_telemetry(painter: &Painter, ui: &Ui, rect: Rect, card: &ChannelCar
 
     ui.interact(
         rect,
-        ui.id().with(("telemetry", card.channel)),
+        ui.scope_id().with(("telemetry", card.channel)),
         egui::Sense::hover(),
     )
     .on_hover_text(
