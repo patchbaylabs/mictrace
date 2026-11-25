@@ -92,7 +92,7 @@ pub fn show(
     // status readout fall off the bottom edge. The measurement converges in
     // one frame, since the reserve feeds the *tab* height and never the
     // strip's own.
-    let reserve_id = ui.id().with("ltc-strip-height");
+    let reserve_id = ui.scope_id().with("ltc-strip-height");
     let ltc_reserved: f32 = ui
         .ctx()
         .data(|d| d.get_temp(reserve_id))
@@ -489,7 +489,7 @@ mod tests {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, window)),
                 ..Default::default()
             };
-            let _ = ctx.run_ui(input, |ui| {
+            let _ = crate::app::test_run_ui(&ctx, input, |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
                     show(
                         ui,

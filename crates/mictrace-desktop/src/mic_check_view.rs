@@ -240,7 +240,7 @@ fn show_card(ui: &mut egui::Ui, card: &MicCheckCardVm, actions: &mut Vec<MicChec
         egui::pos2(response.rect.right() - 26.0, response.rect.top() + 4.0),
         egui::vec2(22.0, 22.0),
     );
-    let attn_id = ui.id().with(("mic-check-attn", card.channel));
+    let attn_id = ui.scope_id().with(("mic-check-attn", card.channel));
     let attn_response = ui.interact(attn_rect, attn_id, egui::Sense::click());
     ui.painter().rect_filled(
         attn_rect,

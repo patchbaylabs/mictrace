@@ -14,7 +14,7 @@ mictrace-proto = { path = "crates/mictrace-proto" }
 mictrace-core = { path = "crates/mictrace-core" }
 mictrace-server = { path = "crates/mictrace-server" }
 mictrace-telemetry = { path = "crates/mictrace-telemetry" }
-patchbay-ui = { git = "https://github.com/patchbaylabs/patchbay-ui", tag = "v0.1.0" }
+patchbay-ui = { git = "https://github.com/patchbaylabs/patchbay-ui", tag = "v0.37.0" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -24,8 +24,8 @@ anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 cpal = "0.18"
-eframe = "0.35"
-egui = "0.35"
+eframe = "0.37"
+egui = "0.37"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp"] }
 rfd = "0.17"
 crossbeam-utils = "0.8"

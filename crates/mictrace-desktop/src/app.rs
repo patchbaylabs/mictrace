@@ -1555,9 +1555,7 @@ fn settings_button(ui: &mut egui::Ui, open: bool) -> egui::Response {
     // An icon-only button's AccessKit name would otherwise be the glyph
     // itself — spec/05 §5.10 wants labels added as widgets land, not
     // retrofitted.
-    resp.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "Settings")
-    });
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "Settings"));
     resp
 }
 
@@ -3381,7 +3379,7 @@ fn paint_alert_markers(
         );
         ui.interact(
             hit_rect,
-            ui.id().with(id_salt).with(idx),
+            ui.scope_id().with(id_salt).with(idx),
             egui::Sense::hover(),
         )
         .on_hover_text(format!(
@@ -4569,7 +4567,7 @@ impl MictraceApp {
                         });
                         let region = ui.interact(
                             resp.response.rect,
-                            ui.id().with(("wizard-load-row", i)),
+                            ui.scope_id().with(("wizard-load-row", i)),
                             egui::Sense::click(),
                         );
                         if selected {
@@ -4721,7 +4719,7 @@ impl MictraceApp {
         });
         let region = ui.interact(
             resp.response.rect,
-            ui.id().with(("wizard-mode-card", title)),
+            ui.scope_id().with(("wizard-mode-card", title)),
             egui::Sense::click(),
         );
         if region.clicked() {
@@ -10002,7 +10000,7 @@ impl MictraceApp {
         let mut save = false;
         let mut cancel = false;
         egui::Window::new("Edit actor")
-            .id(egui::Id::new("actor-edit-modal"))
+            .id(egui::Id::unique("actor-edit-modal"))
             .collapsible(false)
             .resizable(false)
             .open(&mut open)
@@ -12225,7 +12223,7 @@ impl MictraceApp {
         let interactive = self.audio.is_some();
         let response = self.draw_channel_card(ui, card, CardFeed::Local, interactive);
         let over_pip = ui
-            .data(|d| d.get_temp::<bool>(egui::Id::new(("pip-hovered", card.channel))))
+            .data(|d| d.get_temp::<bool>(egui::Id::unique(("pip-hovered", card.channel))))
             .unwrap_or(false);
         if !interactive && !over_pip {
             response.on_hover_text("Start audio to listen or inspect this channel");
@@ -12296,7 +12294,7 @@ impl MictraceApp {
         } else {
             egui::Sense::hover()
         };
-        let response = ui.interact(rect, ui.id().with((id_key, card.channel)), sense);
+        let response = ui.interact(rect, ui.scope_id().with((id_key, card.channel)), sense);
 
         // Culling. At 128 channels the grid is several screens tall, and
         // painting a card costs a headshot texture lookup plus a few hundred
@@ -12414,12 +12412,14 @@ impl MictraceApp {
         channel_card::paint_mic_check_pip(&painter, &layout, card.mic_check);
         let pip_response = ui.interact(
             layout.pip.expand(3.0),
-            ui.id().with(("card-mic-check-pip", card.channel)),
+            ui.scope_id().with(("card-mic-check-pip", card.channel)),
             egui::Sense::hover(),
         );
         // Recorded for the caller: the card-wide tooltip yields to the pip's.
         let pip_hovered = pip_response.hovered();
-        ui.data_mut(|d| d.insert_temp(egui::Id::new(("pip-hovered", card.channel)), pip_hovered));
+        ui.data_mut(|d| {
+            d.insert_temp(egui::Id::unique(("pip-hovered", card.channel)), pip_hovered)
+        });
         pip_response.on_hover_text(match card.mic_check {
             crate::viewmodel::CardMicCheck::Unchecked => "Mic check: not checked yet",
             crate::viewmodel::CardMicCheck::Checked => "Mic check: checked",
@@ -12478,7 +12478,7 @@ impl MictraceApp {
             channel_card::paint_focus_pin(&painter, &layout);
             let pin_response = ui.interact(
                 layout.focus_badge,
-                ui.id().with(("focus-pin", card.channel)),
+                ui.scope_id().with(("focus-pin", card.channel)),
                 egui::Sense::click(),
             );
             if pin_response.clicked() {
@@ -12491,7 +12491,7 @@ impl MictraceApp {
         // Small zooms drop from the card face itself.
         ui.interact(
             layout.name,
-            ui.id().with(("card-title", card.channel)),
+            ui.scope_id().with(("card-title", card.channel)),
             egui::Sense::hover(),
         )
         .on_hover_text(format!(
@@ -13171,7 +13171,7 @@ impl MictraceApp {
                         // the form's contents change (e.g. the aged-out
                         // warning below appearing/disappearing).
                         if let Some(selection) = state.selection.clone() {
-                            egui::Panel::bottom(egui::Id::new(("timeline-toolbar", channel)))
+                            egui::Panel::bottom(egui::Id::unique(("timeline-toolbar", channel)))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
                                         let secs = (selection.end - selection.start) as f64
@@ -13366,7 +13366,7 @@ impl MictraceApp {
                         let (gutter, rect) = split_timeline_gutter(full_rect);
                         let response = ui.interact(
                             rect,
-                            ui.id().with("timeline-level-lane"),
+                            ui.scope_id().with("timeline-level-lane"),
                             egui::Sense::click_and_drag(),
                         );
                         let painter = ui.painter();
@@ -14059,7 +14059,7 @@ impl MictraceApp {
                     };
 
                     if let Some(selection) = state.selection.clone() {
-                        egui::Panel::bottom(egui::Id::new(("timeline-toolbar", channel))).show(
+                        egui::Panel::bottom(egui::Id::unique(("timeline-toolbar", channel))).show(
                             ui,
                             |ui| {
                                 ui.horizontal(|ui| {
@@ -14202,7 +14202,7 @@ impl MictraceApp {
                     let (gutter, rect) = split_timeline_gutter(full_rect);
                     let response = ui.interact(
                         rect,
-                        ui.id().with("timeline-level-lane"),
+                        ui.scope_id().with("timeline-level-lane"),
                         egui::Sense::click_and_drag(),
                     );
                     let painter = ui.painter();
@@ -15189,8 +15189,8 @@ impl MictraceApp {
         // on what docked before it. A salt (`id_salt`) is *not* enough here —
         // that only fixes the stable half, and the auto-id seed comes off the
         // unique one.
-        let mut central =
-            ui.new_child(egui::UiBuilder::new().id(egui::Id::new("mictrace-main-central")));
+        let mut central = ui
+            .new_child(egui::UiBuilder::new().scope_id(egui::Id::unique("mictrace-main-central")));
         egui::CentralPanel::default().show(&mut central, |ui| {
             // ---- Toolbar (spec/05 §5.1's transport strip, in the row that
             // survived M2.7's "the always-visible strip crowded the channel
@@ -17041,6 +17041,20 @@ impl MictraceApp {
     }
 }
 
+/// Test-only `Context::run_ui` that clears the frame's texture deltas.
+/// egui 0.37 panics when a `FullOutput` is dropped with unapplied
+/// deltas, and headless tests have no renderer to apply them to.
+#[cfg(test)]
+pub(crate) fn test_run_ui(
+    ctx: &egui::Context,
+    input: egui::RawInput,
+    run: impl FnMut(&mut egui::Ui),
+) -> egui::FullOutput {
+    let mut out = ctx.run_ui(input, run);
+    out.textures_delta.clear();
+    out
+}
+
 #[cfg(test)]
 mod tests {
     /// Every server-side `ChannelUpdated` must carry the actor's current
@@ -17142,7 +17156,7 @@ mod tests {
                 4 => release(target),
                 _ => Vec::new(),
             };
-            let out = ctx.run_ui(input(events), |ui| app.render_root(ui));
+            let out = test_run_ui(&ctx, input(events), |ui| app.render_root(ui));
             // The click lands on pass 4; only what follows it is interesting.
             if pass > 2 {
                 flagged.extend(out.shapes.iter().filter_map(|shape| match &shape.shape {
@@ -17208,7 +17222,7 @@ mod tests {
             if pass == 1 {
                 set_open(&mut app);
             }
-            let out = ctx.run_ui(input(), |ui| app.render_root(ui));
+            let out = test_run_ui(&ctx, input(), |ui| app.render_root(ui));
             if pass >= 1 {
                 flagged.extend(out.shapes.iter().filter_map(|shape| match &shape.shape {
                     egui::epaint::Shape::Rect(r) if r.stroke.color == egui::Color32::RED => {
@@ -17268,7 +17282,7 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            let output = ctx.run_ui(input, |ui| {
+            let output = test_run_ui(&ctx, input, |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
                     let rect = ui.available_rect_before_wrap();
                     start_drag_on(ui, rect);
@@ -17373,7 +17387,7 @@ mod tests {
             if pass == 1 {
                 app.show_settings = false;
             }
-            let out = ctx.run_ui(input(), |ui| app.render_root(ui));
+            let out = test_run_ui(&ctx, input(), |ui| app.render_root(ui));
             if pass >= 1 {
                 flagged.extend(out.shapes.iter().filter_map(|shape| match &shape.shape {
                     egui::epaint::Shape::Rect(r) if r.stroke.color == egui::Color32::RED => {
@@ -17446,7 +17460,7 @@ mod tests {
                     let ctx = egui::Context::default();
                     crate::theme::apply(&ctx, crate::theme::Options::default());
                     let mut rect = egui::Rect::NOTHING;
-                    let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let _ = test_run_ui(&ctx, egui::RawInput::default(), |ui| {
                         egui::CentralPanel::default().show(ui, |ui| {
                             rect = ui
                                 .scope(|ui| {
@@ -17500,7 +17514,7 @@ mod tests {
                 if hover && rect.is_finite() {
                     input.events.push(egui::Event::PointerMoved(rect.center()));
                 }
-                let _ = ctx.run_ui(input, |ui| {
+                let _ = test_run_ui(&ctx, input, |ui| {
                     egui::CentralPanel::default().show(ui, |ui| {
                         let response = solo_button(ui, armed, solo_count);
                         rect = response.rect;
@@ -21829,7 +21843,7 @@ mod tests {
             for _ in 0..50 {
                 // Inside the pass, like `render_root` calls it.
                 let ctx = app.repaint_ctx.clone();
-                let output = ctx.run_ui(egui::RawInput::default(), |_| {
+                let output = test_run_ui(&ctx, egui::RawInput::default(), |_| {
                     app.publish_network_state();
                 });
                 delay = output
