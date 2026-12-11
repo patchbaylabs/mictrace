@@ -141,11 +141,48 @@ Replay is the big consumer. Store int16 at native sample rate, **resident in RAM
 
 ## Configuration & persistence
 
-- **Project file** (`*.mictrace`, SQLite): patch, channels, groups, colors, actor
-  profiles, alert thresholds, snapshots, notebook — a relational schema, one table per
-  domain entity, rather than a single opaque blob.
-- **App settings** (per machine): audio device, buffer size, network port, replay
-  window length. Stored in the platform config dir (`directories` crate).
+Two stores, split by one test (rev. 2026-12-11): **if this show folder were copied to
+a different computer, should the value travel with it?** Yes → project file. No →
+machine settings.
+
+- **Project file** (`*.mictrace`, SQLite): patch, channels and card count, groups,
+  colors, actor profiles, telemetry sources and bindings, alert **thresholds** and
+  per-group overrides, snapshots, notebook — a relational schema, one table per
+  domain entity, rather than a single opaque blob. Only the server has one; a client
+  never reads or writes a show file (04 §4.6).
+- **Machine settings** (`settings.db`, SQLite): everything tied to *this* computer or
+  to the person sitting at it, in server and client mode alike —
+  - audio input/output device, buffer size, start-audio-on-launch. Device names are
+    hardware-specific, so they are never carried in, or imported from, a show file:
+    a show opened on another machine starts from that machine's own devices;
+  - network: server port, "Listen on" interfaces, OSC bridge (port, allowlist,
+    alert targets) — they name this machine's interfaces and LAN peers;
+  - per-location view settings: appearance (photo style/opacity, card label, grid
+    zoom) and alert presentation (per-kind Alerts enabled, sound, auto-clear age —
+    04 §4.3);
+  - last-opened show and the recent-shows list;
+  - client side: known servers (TOFU pins), the last server's address and the
+    launch auto-connect flag (03 §3.1/§3.7); server side: the paired-clients table
+    and its permissions (03 §3.6). Both tables are owned and schema-managed by
+    `mictrace-server::net` — the same database, not a separate file;
+  - replay window length.
+
+  Changes write through immediately — there is no Save for machine settings, and
+  changing one never marks the show dirty. Location is the platform's per-user,
+  per-machine app-data dir via the `directories` crate (`ProjectDirs("org",
+  "mictrace", "mictrace")`, `data_local_dir()`): `~/Library/Application
+  Support/org.mictrace.mictrace/` on macOS, `%LOCALAPPDATA%\mictrace\mictrace\data\`
+  on Windows (Local, not Roaming — device names must not follow a roaming profile to
+  another PC), `$XDG_DATA_HOME/mictrace/` on Linux, the app container's Application
+  Support on iOS. Schema version in `PRAGMA user_version`; WAL with a busy timeout so
+  a server and a client on one machine (common in testing) can share it. Unreadable
+  or corrupt → log, rename aside, start from defaults; never a hard error.
+- **TLS identity keys** (server and client `*.pem`) stay separate `0600` files in the
+  same directory: secrets don't go in a general settings database, and losing one has
+  different consequences (03 §3.1) from losing a setting.
+- Nothing is written to ad-hoc dot-directories (`~/.mictrace/` and the like); legacy
+  files found there or as JSON stores are imported once into `settings.db` and
+  removed.
 - Server autosaves the project on change (debounced 2 s) and keeps `.bak` rotations.
 
 ## Error handling & observability

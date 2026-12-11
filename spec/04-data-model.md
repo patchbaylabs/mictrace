@@ -161,8 +161,11 @@ struct AlertThresholds {
   switched off and shows an open alert older than its age as `Cleared` even if the
   condition persists. Both are view rules, like Dismiss's removal: the alert's real
   status is untouched, so it still clears only when the condition resolves and does
-  not re-fire until it has resolved and re-triggered. A client keeps these settings
-  on its own machine, not in the show file. The server's OSC alert tap (03 §3.8) is an
+  not re-fire until it has resolved and re-triggered. Every location — the server
+  included — keeps these, and each kind's sound, in its machine settings (01
+  §Configuration & persistence), never in the show file; thresholds and per-group
+  overrides, by contrast, are show data (they're tuned to the show's mics and cast,
+  and group overrides reference the show's groups). The server's OSC alert tap (03 §3.8) is an
   output configured on the server, so it follows the server's own Alerts enabled.
   Active alerts tint the channel strip; the alert list is a shared, synced view.
   Optional sound + iOS local notification.
@@ -264,7 +267,9 @@ Scanning is server-mode only. It is not exposed over the client protocol in v1.
   directory was picked. `actors/` is created with the bundle, so the shape is the same
   before any headshot exists. Re-saving over an existing show writes into its folder
   rather than nesting a second one.
-- **Clients**: nothing persisted except pairing info and window layout. On reconnect
+- **Clients**: no show file. Only machine settings persist (01 §Configuration &
+  persistence: known servers/auto-connect, view settings, output device) plus window
+  layout. On reconnect
   the `StateSnapshot` is authoritative; local optimistic edits (a mic-check tap made
   while offline) are dropped, not merged — simplicity beats CRDTs at this scale.
 - Every mutation flows: client `Command` → server validates permission → applies →

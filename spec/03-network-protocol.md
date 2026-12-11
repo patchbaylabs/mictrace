@@ -40,7 +40,8 @@ pairing-code trust (see § Security).
   `Hello{proto_ver, name, kind}` deliberately carries no identifier — a name string is
   spoofable — so the revocable paired-clients list is keyed by the SHA-256 **SPKI
   fingerprint** of the client's cert. Each side persists only its keypair
-  (`server_identity.pem` / `client_identity.pem`, platform config dir) and mints a
+  (`server_identity.pem` / `client_identity.pem`, beside `settings.db` in the machine
+  settings dir — 01 §Configuration & persistence) and mints a
   fresh self-signed cert per start; the SPKI fingerprint is stable across restarts by
   construction. The server's TLS layer accepts *any* client cert (dangerous-verifier
   pattern) — trust is decided at the application layer against the paired store. The

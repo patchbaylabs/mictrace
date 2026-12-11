@@ -5193,6 +5193,32 @@ running `make dev` against real hardware.
       mic check, snapshot recall, actor library). **`PROTO_VER` 2 → 3**, which
       also covers X.64's `ChannelSnapshot::spare`. Not done: client-side
       headshot upload, an on-disk client cache.)_
+- [ ] **X.71** Machine settings store (spec/01 §Configuration & persistence, rev.
+      2026-12-11): `mictrace-core::machine_settings` — `settings.db` (SQLite, WAL,
+      busy timeout, `PRAGMA user_version` migrations) at `ProjectDirs("org",
+      "mictrace", "mictrace").data_local_dir()`; corrupt → rename aside + defaults.
+      Same `cfg(test)` temp-path isolation the current `~/.mictrace` pointers use.
+      Tables: audio (device, buffer, start-on-launch), network listen, OSC bridge,
+      appearance, alert view settings (enabled mask, sounds, auto-clear), last show +
+      recent shows, replay window length. Typed get/set API, write-through.
+      Lives in core because `mictrace-ffi`/iOS needs the same store.
+- [ ] **X.72** Move desktop persistence onto X.71 (spec/01, 04 §4.3/§4.6, 05 §5.9/§5.13):
+      `show_file.rs`'s last/recent-show pointers and `client_alert_prefs.rs` move
+      to `settings.db`; Settings writes machine sections through immediately and
+      they no longer mark the show dirty; the server's own alert view settings come
+      from `settings.db`, unified with the client's. Show file stops *writing*
+      `audio_settings` (except card count, which stays show data), `network_listen*`,
+      `osc_bridge*`, `appearance_settings`, `alert_sound_settings`. On loading an
+      older show, import each non-device section into `settings.db` only if absent
+      there; never import, apply or suggest its audio device. One-time import then
+      delete of `~/.mictrace/{last_show_path,recent_show_paths,client_alert_settings.json}`.
+- [ ] **X.73** Pairing/TOFU onto `settings.db` (spec/01, 03 §3.1/§3.6/§3.7):
+      `mictrace-server::net::{pairing,tofu}` keep ownership of their tables and
+      schema but store them in `settings.db` instead of `paired_clients.json` /
+      `tofu_servers.json` (one-time import + delete; `persist.rs`'s JSON helpers go
+      away). Move `*_identity.pem` from `config_dir` to `data_local_dir` where they
+      differ (Windows, Linux) — a *move*, never a regenerate: a new server key
+      silently breaks every client's TOFU pin (03 §3.1).
 
 ### Embedded chat: sidestage (no spec section yet — X.39)
 
