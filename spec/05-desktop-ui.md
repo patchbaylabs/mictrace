@@ -489,8 +489,10 @@ record behind. Both are server-mode only (Stream A needs the local replay store)
   Cancel clears the remembered server and returns to the normal start screen, and an
   identity mismatch at the saved address stops the retrying and reports it (no
   pairing prompt).
-- **Alerts**: per-kind alert sound (off / soft / loud — §5.8); global thresholds
-  with per-group override matrix.
+- **Alerts**: per-kind alert sound (off / soft / loud — §5.8), Alerts enabled switch,
+  and auto-clear age — all per-location view settings (04 §4.3): a client sets its own,
+  kept on that machine, independent of the server's; global thresholds with per-group
+  override matrix.
 - **Telemetry**: add/edit receiver sources (type, IP), binding table, live probe, and a
   **Scan** sub-panel (04 §4.5.1) — server mode only, hidden in client mode.
   - Interface picker (defaulting to the interface the server is bound to), a **Scan

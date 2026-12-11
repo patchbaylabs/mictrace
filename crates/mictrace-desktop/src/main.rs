@@ -13,6 +13,7 @@ mod app_menu;
 mod card_photo;
 mod channel_card;
 mod cli;
+mod client_alert_prefs;
 mod connect_window;
 mod contribute_dialog;
 mod cue_readout;

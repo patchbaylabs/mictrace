@@ -189,17 +189,6 @@ pub struct AlertConfig {
     pub global: AlertThresholds,
     pub group_overrides: HashMap<GroupId, AlertThresholds>,
     pub channel_overrides: HashMap<ChannelId, AlertThresholds>,
-    /// Kinds the operator switched off entirely: never fire, and any
-    /// already-open event of the kind clears on the next evaluation.
-    #[serde(default)]
-    pub disabled_kinds: std::collections::HashSet<AlertKind>,
-    /// Per-kind auto-clear age in seconds: an open alert (any status) older
-    /// than this is moved to `Cleared` even though its condition still holds.
-    /// Absent or `0` = never auto-clear (clear only when the condition
-    /// resolves). The condition stays latched, so the same `(channel, kind)`
-    /// does not re-fire until it has genuinely cleared and re-triggered.
-    #[serde(default)]
-    pub auto_clear_s: HashMap<AlertKind, u32>,
 }
 
 impl AlertConfig {
@@ -208,8 +197,6 @@ impl AlertConfig {
             global,
             group_overrides: HashMap::new(),
             channel_overrides: HashMap::new(),
-            disabled_kinds: std::collections::HashSet::new(),
-            auto_clear_s: HashMap::new(),
         }
     }
 
@@ -541,8 +528,6 @@ impl AlertEngine {
         let thresholds = self.config.thresholds_for(reading.channel, reading.group);
         let mut fired = Vec::new();
 
-        self.expire_aged(reading.channel, reading.at);
-
         // Fusion bookkeeping (TODO M5.6, spec/08 §8.3): recorded before any
         // kind evaluates below so a dip landing in *this exact* reading is
         // already visible to an Fd alert that fires this same call (a
@@ -686,40 +671,6 @@ impl AlertEngine {
         fired
     }
 
-    /// Auto-clears `channel`'s open alerts older than their kind's
-    /// `AlertConfig::auto_clear_s`. Only `open` is touched: the hysteresis
-    /// state stays latched, so a still-true condition doesn't re-fire.
-    fn expire_aged(&mut self, channel: ChannelId, now: SampleTime) {
-        if self.config.auto_clear_s.is_empty() {
-            return;
-        }
-        let sample_rate = u64::from(self.sample_rate);
-        let expired: Vec<(ChannelId, AlertKind)> = self
-            .open
-            .iter()
-            .filter(|((ch, kind), idx)| {
-                *ch == channel
-                    && match (
-                        self.config.auto_clear_s.get(kind).copied().unwrap_or(0),
-                        self.events.get(**idx),
-                    ) {
-                        (0, _) | (_, None) => false,
-                        (secs, Some(e)) => {
-                            now.saturating_sub(e.at) >= u64::from(secs) * sample_rate
-                        }
-                    }
-            })
-            .map(|(key, _)| *key)
-            .collect();
-        for key in expired {
-            if let Some(idx) = self.open.remove(&key) {
-                if let Some(event) = self.events.get_mut(idx) {
-                    event.status = AlertStatus::Cleared;
-                }
-            }
-        }
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn step_kind(
         &mut self,
@@ -735,12 +686,6 @@ impl AlertEngine {
         thresholds: AlertThresholds,
     ) -> Option<AlertEvent> {
         let key = (channel, kind);
-        let (raw_bad, raw_fine, trigger_hold_s, clear_hold_s) =
-            if self.config.disabled_kinds.contains(&kind) {
-                (false, true, 0.0, 0.0)
-            } else {
-                (raw_bad, raw_fine, trigger_hold_s, clear_hold_s)
-            };
         let hysteresis = self.hysteresis.entry(key).or_insert_with(Hysteresis::new);
         let was_active = hysteresis.condition;
         let now_active = hysteresis.step(raw_bad, raw_fine, dt_s, trigger_hold_s, clear_hold_s);
@@ -1147,58 +1092,6 @@ mod tests {
             fd_score: None,
             telemetry: None,
         }
-    }
-
-    #[test]
-    fn disabled_kind_never_fires_and_clears_open_event() {
-        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
-        let ch = 1;
-        let hot = |at| reading(ch, at, 0.01, meter(0.0, -10.0));
-        assert_eq!(engine.evaluate(&hot(0)).len(), 1);
-        engine.config_mut().disabled_kinds.insert(AlertKind::Peak);
-        for i in 1..100 {
-            assert!(engine.evaluate(&hot(i * 480)).is_empty());
-        }
-        assert_eq!(engine.open_events().count(), 0);
-        // Still disabled: a fresh hot channel doesn't fire either.
-        let other = 2;
-        assert!(engine
-            .evaluate(&reading(other, 0, 0.01, meter(0.0, -10.0)))
-            .is_empty());
-    }
-
-    #[test]
-    fn auto_clear_expires_open_alert_without_refiring() {
-        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
-        engine.config_mut().auto_clear_s.insert(AlertKind::Peak, 2);
-        let ch = 1;
-        let hot = |at| reading(ch, at, 0.01, meter(0.0, -10.0));
-        assert_eq!(engine.evaluate(&hot(0)).len(), 1);
-        // Just under 2 s: still open.
-        assert!(engine.evaluate(&hot(95_000)).is_empty());
-        assert_eq!(engine.open_events().count(), 1);
-        // At 2 s: cleared although the signal is still hot, and it stays
-        // quiet (no re-fire) while the condition persists.
-        assert!(engine.evaluate(&hot(96_000)).is_empty());
-        assert_eq!(engine.open_events().count(), 0);
-        assert_eq!(
-            engine.event(0).map(|e| &e.status),
-            Some(&AlertStatus::Cleared)
-        );
-        for i in 1..50 {
-            assert!(engine.evaluate(&hot(96_000 + i * 480)).is_empty());
-        }
-        assert_eq!(engine.all_events().len(), 1);
-    }
-
-    #[test]
-    fn auto_clear_zero_or_unset_never_expires() {
-        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
-        engine.config_mut().auto_clear_s.insert(AlertKind::Peak, 0);
-        let hot = |at| reading(1, at, 0.01, meter(0.0, -10.0));
-        assert_eq!(engine.evaluate(&hot(0)).len(), 1);
-        assert!(engine.evaluate(&hot(48_000 * 600)).is_empty());
-        assert_eq!(engine.open_events().count(), 1);
     }
 
     fn telemetry(
