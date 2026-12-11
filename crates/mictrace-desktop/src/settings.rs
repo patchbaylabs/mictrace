@@ -65,6 +65,20 @@ impl SettingsSection {
             SettingsSection::Telemetry => "Telemetry",
         }
     }
+
+    /// Whether this section exists in the current mode (spec/05 §5.9).
+    /// Hidden in client mode rather than shown as inert controls:
+    /// - Network (port, listen interfaces, paired clients, OSC bridge,
+    ///   Apply-restarts-server) configures this machine's own server, which
+    ///   client mode stops.
+    /// - Telemetry's sources and bindings are the server's project config,
+    ///   but this window only has the local show file's copy, and its edits
+    ///   dispatch locally rather than over the wire — so a client would see
+    ///   the wrong data and edit nothing. Live telemetry still reaches a
+    ///   client's channel cards.
+    pub fn visible(self, client_mode: bool) -> bool {
+        !(client_mode && matches!(self, SettingsSection::Network | SettingsSection::Telemetry))
+    }
 }
 
 /// Width of the section rail. Sized to the longest label ("Appearance") at
@@ -91,12 +105,23 @@ pub const CONTENT_WIDTH: f32 = 700.0;
 /// Renders the section rail into `ui`, mutating `section` in place (same
 /// `&mut`-param convention the section bodies use for their own settings
 /// structs). Returns nothing: the click's whole effect is the selection.
-pub fn show_nav(ui: &mut egui::Ui, section: &mut SettingsSection) {
+///
+/// A selection that isn't [`visible`](SettingsSection::visible) in the
+/// current mode (Network, left selected when the app switched into client
+/// mode) falls back to the default section, so the body never renders a
+/// section the rail doesn't offer.
+pub fn show_nav(ui: &mut egui::Ui, section: &mut SettingsSection, client_mode: bool) {
+    if !section.visible(client_mode) {
+        *section = SettingsSection::default();
+    }
     // Centred so each entry's label sits in the middle of its full-width
     // pill rather than hard against the left edge.
     ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
         ui.add_space(4.0);
         for entry in SettingsSection::ALL {
+            if !entry.visible(client_mode) {
+                continue;
+            }
             if md3::nav_item(ui, *section == entry, entry.label()).clicked() {
                 *section = entry;
             }
@@ -200,12 +225,43 @@ pub fn selected_input_channels(devices: &[DeviceInfo], settings: &AudioSettings)
 /// The count is resolved here rather than by the caller because this is where
 /// the selected device's ceiling is already known — `None` from this function
 /// means "nothing to apply", never "apply zero".
+///
+/// In client mode only the output device is shown: it's the one setting a
+/// client uses (`poll_client_output` plays the server's listen mix through
+/// it). Input device, startup, buffer size and card count all configure
+/// local capture, which a client never runs — the server's card count is
+/// what the grid mirrors.
 pub fn show(
     ui: &mut egui::Ui,
     devices: &[DeviceInfo],
     settings: &mut AudioSettings,
     audio_running: bool,
+    client_mode: bool,
 ) -> Option<u16> {
+    if client_mode {
+        if audio_running {
+            ui.colored_label(
+                theme::WARN,
+                "Connected — an output device change applies the next time you connect.",
+            );
+            ui.add_space(4.0);
+        }
+        md3::section_heading(ui, "Devices");
+        let outputs: Vec<&DeviceInfo> = devices
+            .iter()
+            .filter(|d| d.kind == DeviceKind::Output)
+            .collect();
+        egui::Grid::new("settings-audio-devices")
+            .num_columns(2)
+            .show(ui, |ui| {
+                // No input device to match rates against: the stream's rate
+                // is the server's.
+                output_device_row(ui, &outputs, settings, None);
+                ui.end_row();
+            });
+        ui.small("Where this machine plays the listen mix it receives from the server.");
+        return None;
+    }
     if audio_running {
         ui.colored_label(
             theme::WARN,
@@ -263,39 +319,7 @@ pub fn show(
             });
             ui.end_row();
 
-            ui.label("Output device");
-            md3::select(
-                ui,
-                "settings-output-device",
-                device_label(settings.output_device.as_deref()),
-            )
-            .show_ui(ui, |ui| {
-                if ui
-                    .selectable_label(settings.output_device.is_none(), "System default")
-                    .clicked()
-                {
-                    settings.output_device = None;
-                }
-                for d in &outputs {
-                    let mismatched = input_rate.is_some_and(|rate| rate != d.sample_rate);
-                    let selected = settings.output_device.as_deref() == Some(d.name.as_str());
-                    ui.add_enabled_ui(!mismatched, |ui| {
-                        if ui
-                            .selectable_label(selected, device_option_label(d))
-                            .clicked()
-                        {
-                            settings.output_device = Some(d.name.clone());
-                        }
-                    });
-                    if mismatched {
-                        ui.small(format!(
-                            "↳ greyed out: this device defaults to {} Hz, input is {} Hz",
-                            d.sample_rate,
-                            input_rate.unwrap_or_default()
-                        ));
-                    }
-                }
-            });
+            output_device_row(ui, &outputs, settings, input_rate);
             ui.end_row();
         });
 
@@ -397,6 +421,51 @@ pub fn show(
     apply
 }
 
+/// The "Output device" label + picker, one grid row (caller ends the row).
+/// With `input_rate`, devices at a different sample rate are greyed out —
+/// server mode's capture and monitor streams must agree; a client has no
+/// input device, so it passes `None`.
+fn output_device_row(
+    ui: &mut egui::Ui,
+    outputs: &[&DeviceInfo],
+    settings: &mut AudioSettings,
+    input_rate: Option<u32>,
+) {
+    ui.label("Output device");
+    md3::select(
+        ui,
+        "settings-output-device",
+        device_label(settings.output_device.as_deref()),
+    )
+    .show_ui(ui, |ui| {
+        if ui
+            .selectable_label(settings.output_device.is_none(), "System default")
+            .clicked()
+        {
+            settings.output_device = None;
+        }
+        for d in outputs {
+            let mismatched = input_rate.is_some_and(|rate| rate != d.sample_rate);
+            let selected = settings.output_device.as_deref() == Some(d.name.as_str());
+            ui.add_enabled_ui(!mismatched, |ui| {
+                if ui
+                    .selectable_label(selected, device_option_label(d))
+                    .clicked()
+                {
+                    settings.output_device = Some(d.name.clone());
+                }
+            });
+            if mismatched {
+                ui.small(format!(
+                    "↳ greyed out: this device defaults to {} Hz, input is {} Hz",
+                    d.sample_rate,
+                    input_rate.unwrap_or_default()
+                ));
+            }
+        }
+    });
+}
+
 /// Renders the Settings→Alerts body into `ui`, grouped by [`AlertKind`]
 /// (Peak / FD / Silence / Battery / RF) rather than by control type --
 /// each kind's sound preference (spec/05 §5.8's "Alert sound configurable
@@ -412,6 +481,7 @@ pub fn show(
 ///
 /// `groups`/`group_overrides` feed spec/05 §5.9's "global thresholds with
 /// per-group override matrix" at the bottom — see [`show_group_overrides`].
+#[allow(clippy::too_many_arguments)]
 pub fn show_alerts(
     ui: &mut egui::Ui,
     sound_settings: &mut AlertSoundSettings,
@@ -420,28 +490,46 @@ pub fn show_alerts(
     group_overrides: &mut HashMap<GroupId, AlertThresholds>,
     preview: &mut Option<AlertKind>,
     audio_running: bool,
+    client_mode: bool,
 ) {
+    // A client never evaluates alerts: the only alert thread runs in server
+    // mode's audio session, and clients receive its results over the wire.
+    // The protocol has no threshold command either, so this machine's copy
+    // would change nothing — only the per-location rows (enabled, sound,
+    // auto-clear; spec/04 §4.3) are shown there.
+    let thresholds_visible = !client_mode;
+    if client_mode {
+        ui.small(
+            "Alert thresholds are set on the server. These switches, sounds and \
+             auto-clear times apply to this machine only.",
+        );
+        ui.add_space(4.0);
+    }
     md3::section_heading(ui, "Peak");
     sound_row(ui, sound_settings, preview, audio_running, AlertKind::Peak);
-    ui.add(md3::slider(&mut thresholds.peak_dbfs, PEAK_DBFS_RANGE).text("threshold (dBFS)"));
-    ui.label(
-        "A channel fires Peak the moment a block's true peak reaches this level. The \
-         default (-1.0 dBFS) means \"about to clip\"; pull it down for an earlier warning \
-         at the cost of firing on hot-but-fine performances.",
-    );
+    if thresholds_visible {
+        ui.add(md3::slider(&mut thresholds.peak_dbfs, PEAK_DBFS_RANGE).text("threshold (dBFS)"));
+        ui.label(
+            "A channel fires Peak the moment a block's true peak reaches this level. The \
+             default (-1.0 dBFS) means \"about to clip\"; pull it down for an earlier warning \
+             at the cost of firing on hot-but-fine performances.",
+        );
+    }
 
     ui.separator();
     md3::section_heading(ui, "FD");
     sound_row(ui, sound_settings, preview, audio_running, AlertKind::Fd);
-    ui.add(md3::slider(&mut thresholds.fd_score, 0..=100).text("threshold (score)"));
-    ui.label(
-        "The shipped default (60) is a placeholder pending real calibration against a \
-         fault corpus (spec/08 §8.8) -- with the placeholder fusion weights, no single \
-         isolated fault can cross it alone, so FD alerts effectively never fire at 60. \
-         Lower this to see live FD activity before calibration lands; expect more false \
-         positives the lower it goes (cargo xtask mine's own mining-tuned default is 1.5, \
-         deliberately over-firing so nothing gets missed for a human to curate).",
-    );
+    if thresholds_visible {
+        ui.add(md3::slider(&mut thresholds.fd_score, 0..=100).text("threshold (score)"));
+        ui.label(
+            "The shipped default (60) is a placeholder pending real calibration against a \
+             fault corpus (spec/08 §8.8) -- with the placeholder fusion weights, no single \
+             isolated fault can cross it alone, so FD alerts effectively never fire at 60. \
+             Lower this to see live FD activity before calibration lands; expect more false \
+             positives the lower it goes (cargo xtask mine's own mining-tuned default is 1.5, \
+             deliberately over-firing so nothing gets missed for a human to curate).",
+        );
+    }
 
     ui.separator();
     md3::section_heading(ui, "Silence");
@@ -452,18 +540,21 @@ pub fn show_alerts(
         audio_running,
         AlertKind::Silence,
     );
-    ui.add(
-        md3::slider(&mut thresholds.silence_dbfs, SILENCE_DBFS_RANGE).text("trigger level (dBFS)"),
-    );
-    ui.add(
-        md3::slider(&mut thresholds.silence_hold_s, SILENCE_HOLD_RANGE)
-            .text("hold before firing (s)"),
-    );
-    ui.label(
-        "A channel fires Silence once its RMS stays at or below the trigger level for the \
-         full hold duration; it clears once RMS climbs back above the trigger level with \
-         some headroom, sustained.",
-    );
+    if thresholds_visible {
+        ui.add(
+            md3::slider(&mut thresholds.silence_dbfs, SILENCE_DBFS_RANGE)
+                .text("trigger level (dBFS)"),
+        );
+        ui.add(
+            md3::slider(&mut thresholds.silence_hold_s, SILENCE_HOLD_RANGE)
+                .text("hold before firing (s)"),
+        );
+        ui.label(
+            "A channel fires Silence once its RMS stays at or below the trigger level for the \
+             full hold duration; it clears once RMS climbs back above the trigger level with \
+             some headroom, sustained.",
+        );
+    }
 
     ui.separator();
     md3::section_heading(ui, "Battery");
@@ -474,23 +565,27 @@ pub fn show_alerts(
         audio_running,
         AlertKind::Battery,
     );
-    ui.add(md3::slider(&mut thresholds.battery_min, BATTERY_MIN_RANGE).text("minimum (%)"));
-    ui.label(
-        "Fires when a channel's bound receiver reports battery at or below this. Only \
-         channels with a receiver binding (Settings\u{2192}Telemetry) evaluate it. \
-         Battery and RF alerts are silent by default \u{2014} they move at telemetry \
-         pace, not audio-emergency pace \u{2014} but can be given a sound above.",
-    );
+    if thresholds_visible {
+        ui.add(md3::slider(&mut thresholds.battery_min, BATTERY_MIN_RANGE).text("minimum (%)"));
+        ui.label(
+            "Fires when a channel's bound receiver reports battery at or below this. Only \
+             channels with a receiver binding (Settings\u{2192}Telemetry) evaluate it. \
+             Battery and RF alerts are silent by default \u{2014} they move at telemetry \
+             pace, not audio-emergency pace \u{2014} but can be given a sound above.",
+        );
+    }
 
     ui.separator();
     md3::section_heading(ui, "RF");
     sound_row(ui, sound_settings, preview, audio_running, AlertKind::LowRf);
-    ui.add(md3::slider(&mut thresholds.rf_min_dbm, RF_MIN_DBM_RANGE).text("minimum (dBm)"));
-    ui.label(
-        "Fires when the bound receiver's RF level sits at or below this \u{2014} the \
-         walked-out-of-range/dead-antenna warning. Raise it to get told earlier; the \
-         default (-85 dBm) is conservative.",
-    );
+    if thresholds_visible {
+        ui.add(md3::slider(&mut thresholds.rf_min_dbm, RF_MIN_DBM_RANGE).text("minimum (dBm)"));
+        ui.label(
+            "Fires when the bound receiver's RF level sits at or below this \u{2014} the \
+             walked-out-of-range/dead-antenna warning. Raise it to get told earlier; the \
+             default (-85 dBm) is conservative.",
+        );
+    }
 
     ui.separator();
     md3::section_heading(ui, "Interference");
@@ -502,12 +597,17 @@ pub fn show_alerts(
         AlertKind::Interference,
     );
     ui.label(
-        "Fires when the bound receiver itself reports RF interference on the channel          (Shure ULX-D/QLX-D and Axient Digital), and clears once it reports clear. The          receiver decides, so there is no threshold here. Receivers that don't report          interference never raise it.",
+        "Fires when the bound receiver itself reports RF interference on the channel \
+         (Shure ULX-D/QLX-D and Axient Digital), and clears once it reports clear. The \
+         receiver decides, so there is no threshold here. Receivers that don't report \
+         interference never raise it.",
     );
 
-    ui.separator();
-    md3::section_heading(ui, "Group overrides");
-    show_group_overrides(ui, groups, group_overrides, *thresholds);
+    if thresholds_visible {
+        ui.separator();
+        md3::section_heading(ui, "Group overrides");
+        show_group_overrides(ui, groups, group_overrides, *thresholds);
+    }
 }
 
 /// spec/05 §5.9's "global thresholds with per-group override matrix": one
@@ -766,6 +866,23 @@ pub(crate) fn device_option_label(device: &DeviceInfo) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn server_only_sections_hidden_in_client_mode() {
+        for section in SettingsSection::ALL {
+            assert!(section.visible(false), "{section:?} hidden in server mode");
+            assert_eq!(
+                section.visible(true),
+                !matches!(
+                    section,
+                    SettingsSection::Network | SettingsSection::Telemetry
+                ),
+                "{section:?} client-mode visibility"
+            );
+        }
+        // The fallback target must itself be visible in client mode.
+        assert!(SettingsSection::default().visible(true));
+    }
 
     #[test]
     fn auto_clear_never_has_no_unit() {

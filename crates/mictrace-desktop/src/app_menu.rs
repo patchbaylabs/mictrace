@@ -65,6 +65,29 @@ pub enum MenuAction {
 
 pub type AppMenu = egui_appmenu::AppMenu<MenuAction>;
 
+/// Items greyed out (disabled, not hidden — spec/05 §5.1) in client mode
+/// because they do nothing useful there:
+/// - File → New/Open/Save/Save As: the show file belongs to the server. A
+///   client's state is a mirror of the server's — opening or clearing a
+///   show would clobber it locally — and saving it would write the client's
+///   own per-location alert settings into a show file (spec/04 §4.3).
+/// - Show → Patch Editor/Actors/Groups: project state a client holds no
+///   copy of.
+///
+/// Everything else stays live in both modes: About, Settings… (whose
+/// sections hide their own server-only parts), Quit, Notebook, and the
+/// whole Window menu — Connect in particular, which is how a client
+/// disconnects.
+pub const CLIENT_DISABLED_MENU_ACTIONS: &[MenuAction] = &[
+    MenuAction::New,
+    MenuAction::Open,
+    MenuAction::Save,
+    MenuAction::SaveAs,
+    MenuAction::PatchEditor,
+    MenuAction::ActorLibrary,
+    MenuAction::Groups,
+];
+
 /// The menu bar definition — built once, in [`crate::app::MictraceApp::new`].
 pub fn definition() -> MenuBarDef<MenuAction> {
     use MenuAction::*;
@@ -179,4 +202,40 @@ pub fn definition() -> MenuBarDef<MenuAction> {
             ],
         ),
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A client must always be able to reach the Connect window (it's how
+    /// it disconnects) and the rest of the session/system surfaces.
+    #[test]
+    fn client_keeps_connect_settings_and_session_items() {
+        for action in [
+            MenuAction::Connect,
+            MenuAction::Diagnostics,
+            MenuAction::SetupWizard,
+            MenuAction::Settings,
+            MenuAction::About,
+            MenuAction::Notebook,
+        ] {
+            assert!(
+                !CLIENT_DISABLED_MENU_ACTIONS.contains(&action),
+                "{action:?} must stay enabled in client mode"
+            );
+        }
+    }
+
+    #[test]
+    fn client_greys_out_show_file_items() {
+        for action in [
+            MenuAction::New,
+            MenuAction::Open,
+            MenuAction::Save,
+            MenuAction::SaveAs,
+        ] {
+            assert!(CLIENT_DISABLED_MENU_ACTIONS.contains(&action), "{action:?}");
+        }
+    }
 }

@@ -12,7 +12,10 @@ use crate::net::pairing::Permissions;
 
 /// The permission a `Command` requires before it may be applied for a
 /// `CommandOrigin::Client` (spec/03 §3.6: `mark` gates "mic check, notes,
-/// ack alerts", `edit` gates "patch, groups, thresholds, snapshots").
+/// ack alerts", `edit` gates "patch, groups, snapshots"). Server-only
+/// commands ([`is_server_only`]) also report `Edit` here — the closest
+/// existing wire value — but [`check`] denies them whatever the client's
+/// bits.
 /// `None` means listen-level — every paired client always has `listen`
 /// (spec/03 §3.6 "listen (always)", structurally unrevocable per
 /// `pairing::Permissions::listen`'s doc comment), so there is nothing to
@@ -52,15 +55,13 @@ pub fn required_permission(command: &Command) -> Option<DeniedPermission> {
         | Command::ResetMicCheck { .. } => Some(DeniedPermission::Mark),
         Command::EditChannel { .. }
         | Command::RecallSnapshot { .. }
-        // Telemetry source/binding config (spec/04 §4.5/§4.6, TODO M5.4) is
-        // administrative configuration, same tier as `EditChannel`/patch
-        // edits — not a moment-to-moment `mark`-level action.
+        // Server-only (`is_server_only`): reported as `Edit`, the closest
+        // value `DeniedPermission` has, but never granted to a client.
         | Command::SetReceiverBinding { .. }
         | Command::UpsertTelemetrySource(_)
         | Command::RemoveTelemetrySource { .. }
-        // Groups + snapshots (spec/04 §4.1/§4.4, TODO M5.9) — this module's
-        // own doc comment already quotes spec/03 §3.6's `edit` tier as
-        // literally "patch, groups, thresholds, snapshots".
+        // Groups + snapshots (spec/04 §4.1/§4.4, TODO M5.9) — spec/03
+        // §3.6's `edit` tier is "patch, groups, snapshots".
         | Command::CreateGroup { .. }
         | Command::UpdateGroup { .. }
         | Command::RemoveGroup { .. }
@@ -71,6 +72,26 @@ pub fn required_permission(command: &Command) -> Option<DeniedPermission> {
         // function's own doc comment.
         _ => Some(DeniedPermission::Edit),
     }
+}
+
+/// Commands only the server's own UI may issue — denied from every client,
+/// whatever its permission bits (spec/03 §3.6 "Server-only"). Telemetry
+/// source/binding config (spec/04 §4.5/§4.6) is the server's own receiver
+/// wiring: the server is the one polling those receivers, on its own show
+/// network. (Alert thresholds are server-only too, but have no `Command` at
+/// all, so there is nothing to list for them here.)
+///
+/// They stay `Command`s rather than leaving the protocol because the
+/// server's own UI applies them through the same `dispatch_command` path
+/// (spec/04 §4.6), as `CommandOrigin::Server`, which never reaches
+/// [`check`].
+pub fn is_server_only(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::SetReceiverBinding { .. }
+            | Command::UpsertTelemetrySource(_)
+            | Command::RemoveTelemetrySource { .. }
+    )
 }
 
 /// Decides allow/deny for one `Command` given a client's live permission
@@ -87,6 +108,9 @@ pub fn check(permissions: Option<&Permissions>, command: &Command) -> Result<(),
     let Some(required) = required_permission(command) else {
         return Ok(());
     };
+    if is_server_only(command) {
+        return Err(required);
+    }
     let allowed = match (permissions, required) {
         (Some(p), DeniedPermission::Mark) => p.mark,
         (Some(p), DeniedPermission::Edit) => p.edit,
@@ -283,11 +307,12 @@ mod tests {
         }
     }
 
-    /// spec/04 §4.5/§4.6, TODO M5.4: telemetry source/binding config is the
-    /// same `edit` tier as `EditChannel`/patch edits (this module's own doc
-    /// comment on the `required_permission` match arm).
+    /// spec/03 §3.6 "Server-only": telemetry source/binding config is the
+    /// server's own receiver wiring — denied from every client, even one
+    /// holding both `mark` and `edit`, and reported as `Edit` (the closest
+    /// existing `DeniedPermission` wire value).
     #[test]
-    fn required_permission_is_edit_for_every_telemetry_config_command() {
+    fn telemetry_config_commands_are_denied_to_every_client() {
         use mictrace_proto::{TelemetrySourceEntry, TelemetrySourceKind};
 
         for command in [
@@ -308,22 +333,33 @@ mod tests {
                 source_id: "mock:demo".into(),
             },
         ] {
+            assert!(is_server_only(&command), "{command:?}");
             assert_eq!(
                 required_permission(&command),
                 Some(DeniedPermission::Edit),
-                "{command:?} must require edit"
+                "{command:?} reports as edit"
             );
-            assert_eq!(
-                check(Some(&edit_only()), &command),
-                Ok(()),
-                "{command:?} must be allowed with edit"
-            );
-            assert_eq!(
-                check(Some(&mark_only()), &command),
-                Err(DeniedPermission::Edit),
-                "{command:?} must be denied with only mark"
-            );
+            for permissions in [both(), edit_only(), mark_only(), none()] {
+                assert_eq!(
+                    check(Some(&permissions), &command),
+                    Err(DeniedPermission::Edit),
+                    "{command:?} must be denied with {permissions:?}"
+                );
+            }
+            assert_eq!(check(None, &command), Err(DeniedPermission::Edit));
         }
+    }
+
+    /// Only the telemetry config commands are server-only — the ordinary
+    /// `edit` tier (patch, groups, snapshots) stays grantable.
+    #[test]
+    fn edit_tier_commands_are_not_server_only() {
+        let command = Command::EditChannel {
+            channel: 0,
+            patch: ChannelPatch::new(Some("x".into())),
+        };
+        assert!(!is_server_only(&command));
+        assert_eq!(check(Some(&edit_only()), &command), Ok(()));
     }
 
     #[test]

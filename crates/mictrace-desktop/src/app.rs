@@ -4837,7 +4837,8 @@ impl MictraceApp {
                 .audio_settings
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            let apply = settings::show(ui, &devices, &mut audio_settings, audio_running);
+            // Server I/O step: always the full server-mode panel.
+            let apply = settings::show(ui, &devices, &mut audio_settings, audio_running, false);
             drop(audio_settings);
             if let Some(count) = apply {
                 self.apply_channel_resize(count);
@@ -14638,6 +14639,13 @@ impl MictraceApp {
     fn handle_menu_action(&mut self, action: crate::app_menu::MenuAction) {
         use crate::app_menu::MenuAction;
         match action {
+            // The show file is the server's (spec/04 §4.3, spec/05 §5.1):
+            // a client's state is a mirror of the server's, plus its own
+            // per-location alert settings, which must never land in a show
+            // file. `sync_menu_state` disables all four in client mode; this
+            // guard is the same belt-and-braces check as `PatchEditor`'s.
+            MenuAction::New | MenuAction::Open | MenuAction::Save | MenuAction::SaveAs
+                if self.client_mode_active() => {}
             MenuAction::New => self.new_show(),
             MenuAction::Open => self.open_show(),
             MenuAction::Save => self.save_show(),
@@ -14695,10 +14703,11 @@ impl MictraceApp {
     }
 
     /// Reflects this frame's `show_*` state onto the menu's check marks and
-    /// Patch Editor/Actors/Groups' enabled state — see
+    /// the client-mode greying of every item that's useless to a client
+    /// (`CLIENT_DISABLED_MENU_ACTIONS`) — see
     /// `egui_appmenu::AppMenu::set_checked`/`set_enabled`'s doc comments.
     /// Called every frame, unconditionally, right after handling this
-    /// frame's clicks: cheap (six `set_checked` calls plus three
+    /// frame's clicks: cheap (six `set_checked` calls plus a handful of
     /// `set_enabled`s), and simpler than trying to call it only on the
     /// frames something actually changed. On the native backends this
     /// updates the check marks immediately; on the in-window fallback
@@ -14718,11 +14727,9 @@ impl MictraceApp {
             .set_checked(&MenuAction::Connect, self.show_connect_window);
         self.menu
             .set_checked(&MenuAction::Diagnostics, self.show_diagnostics);
-        self.menu
-            .set_enabled(&MenuAction::PatchEditor, !client_mode);
-        self.menu
-            .set_enabled(&MenuAction::ActorLibrary, !client_mode);
-        self.menu.set_enabled(&MenuAction::Groups, !client_mode);
+        for action in crate::app_menu::CLIENT_DISABLED_MENU_ACTIONS {
+            self.menu.set_enabled(action, !client_mode);
+        }
     }
 
     /// The whole per-frame UI, split off [`eframe::App::ui`] so tests can
@@ -15919,10 +15926,12 @@ impl MictraceApp {
             let telemetry_source_form = self.telemetry_source_form.clone();
             let telemetry_scan_panel = self.telemetry_scan_panel.clone();
             let pending_channel_resize = self.pending_channel_resize.clone();
-            // Scanning enumerates this machine's NICs and talks straight to
-            // receivers, so it's meaningless from a remote client (spec/04
-            // §4.5.1) — hidden in client mode, per the M5.8 precedent.
-            let telemetry_scan_visible = !self.client_mode_active();
+            // Several Settings sections (or parts of them) configure this
+            // machine's own server/capture, which client mode doesn't run —
+            // `SettingsSection::visible` and the section bodies hide those
+            // (spec/05 §5.9). Telemetry as a whole is one of them, which
+            // also covers its server-only Scan panel (spec/04 §4.5.1).
+            let client_mode = self.client_mode_active();
             let pending_telemetry_actions = self.pending_telemetry_actions.clone();
             let settings_section = self.settings_section.clone();
             let window_sizes = self.window_sizes.clone();
@@ -15993,7 +16002,7 @@ impl MictraceApp {
                             theme::settings_type_scale(ui.style_mut());
                             let mut section_guard =
                                 settings_section.lock().unwrap_or_else(|p| p.into_inner());
-                            settings::show_nav(ui, &mut section_guard);
+                            settings::show_nav(ui, &mut section_guard, client_mode);
                         });
                     let section = *settings_section.lock().unwrap_or_else(|p| p.into_inner());
                     egui::CentralPanel::default().show(ui, |ui| {
@@ -16036,9 +16045,13 @@ impl MictraceApp {
                                         let mut guard = audio_settings
                                             .lock()
                                             .unwrap_or_else(|p| p.into_inner());
-                                        if let Some(count) =
-                                            settings::show(ui, &devices, &mut guard, audio_running)
-                                        {
+                                        if let Some(count) = settings::show(
+                                            ui,
+                                            &devices,
+                                            &mut guard,
+                                            audio_running,
+                                            client_mode,
+                                        ) {
                                             *pending_channel_resize
                                                 .lock()
                                                 .unwrap_or_else(|p| p.into_inner()) = Some(count);
@@ -16073,6 +16086,7 @@ impl MictraceApp {
                                                 .lock()
                                                 .unwrap_or_else(|p| p.into_inner()),
                                             audio_running,
+                                            client_mode,
                                         );
                                         if pending_sound_preview
                                             .lock()
@@ -16147,7 +16161,7 @@ impl MictraceApp {
                                             &mut form_guard,
                                         );
                                         drop(form_guard);
-                                        if telemetry_scan_visible {
+                                        {
                                             ui.separator();
                                             let mut scan_guard = telemetry_scan_panel
                                                 .lock()

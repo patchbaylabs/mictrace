@@ -86,10 +86,9 @@ pub enum Command {
     /// variant discriminants and golden bytes are untouched.
     Transport(TransportCommand),
     /// Binds (or unbinds, if `binding` is `None`) `channel` to a receiver
-    /// channel (spec/04 §4.5's binding UI, TODO M5.4). Permission-gated
-    /// (`edit`, spec/03 §3.6 — same tier as `EditChannel`/patch edits: both
-    /// are administrative configuration, not the moment-to-moment
-    /// `mark`-level actions). Appended at the end of the enum for the same
+    /// channel (spec/04 §4.5's binding UI, TODO M5.4). **Server-only**
+    /// (spec/03 §3.6): only the server's own UI issues it; a client sending
+    /// it is denied (as `Edit`) whatever its permissions. Appended at the end of the enum for the same
     /// in-place-v1-amendment reason [`Pair`]'s doc comment explains above —
     /// no `PROTO_VER` bump, existing variant discriminants and golden bytes
     /// are untouched.
@@ -100,16 +99,16 @@ pub enum Command {
     },
     /// Adds a new configured telemetry source, or replaces the existing one
     /// with the same `source_id` (spec/05 §5.9's "add/edit receiver sources
-    /// (type, IP)"). Same permission tier as [`SetReceiverBinding`].
+    /// (type, IP)"). Server-only, like [`SetReceiverBinding`].
     UpsertTelemetrySource(TelemetrySourceEntry),
     /// Removes a configured telemetry source and every binding-table entry
-    /// referencing it. Same permission tier as [`SetReceiverBinding`].
+    /// referencing it. Server-only, like [`SetReceiverBinding`].
     RemoveTelemetrySource {
         source_id: String,
     },
     /// Creates a new, empty group (spec/04 §4.1, TODO M5.9). Permission-gated
-    /// (`edit`, spec/03 §3.6 — "patch, groups, thresholds, snapshots" is
-    /// literally this tier's own spec wording). The server allocates the new
+    /// (`edit`, spec/03 §3.6 — "patch, groups, snapshots" is this tier's
+    /// own spec wording). The server allocates the new
     /// `GroupId`; every client (including the sender) learns it from the
     /// resulting `DeltaPayload::GroupsChanged` broadcast, same "no direct
     /// reply, state broadcasts to everyone" shape every other id-allocating
