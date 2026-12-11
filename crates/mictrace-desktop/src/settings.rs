@@ -639,14 +639,11 @@ fn sound_row(
                 .add(
                     egui::DragValue::new(&mut secs)
                         .range(0..=3600)
-                        .suffix(" s")
-                        .custom_formatter(|n, _| {
-                            if n == 0.0 {
-                                "never".to_owned()
-                            } else {
-                                format!("{n:.0}")
-                            }
-                        }),
+                        // The unit lives in the formatter, not `.suffix()`:
+                        // egui appends a suffix to every formatted value,
+                        // which would render 0 as "never s".
+                        .custom_formatter(|n, _| auto_clear_label(n))
+                        .custom_parser(parse_auto_clear),
                 )
                 .on_hover_text(
                     "Seconds an alert of this kind stays listed on this machine before it \
@@ -659,6 +656,26 @@ fn sound_row(
             }
         });
     });
+}
+
+/// The auto-clear `DragValue`'s display text: `0` is "never", anything else
+/// is whole seconds with its unit.
+fn auto_clear_label(secs: f64) -> String {
+    if secs == 0.0 {
+        "never".to_owned()
+    } else {
+        format!("{secs:.0} s")
+    }
+}
+
+/// Inverse of [`auto_clear_label`] for typed edits: accepts "never", a bare
+/// number, or a number with a trailing "s".
+fn parse_auto_clear(text: &str) -> Option<f64> {
+    let text = text.trim();
+    if text.eq_ignore_ascii_case("never") {
+        return Some(0.0);
+    }
+    text.trim_end_matches(['s', 'S']).trim().parse().ok()
 }
 
 /// Renders the Settings→Appearance body into `ui` (spec/05 §5.9: "card
@@ -736,6 +753,23 @@ pub(crate) fn device_option_label(device: &DeviceInfo) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_clear_never_has_no_unit() {
+        assert_eq!(auto_clear_label(0.0), "never");
+        assert_eq!(auto_clear_label(30.0), "30 s");
+    }
+
+    #[test]
+    fn auto_clear_parser_round_trips_its_labels() {
+        for secs in [0.0, 1.0, 30.0, 3600.0] {
+            assert_eq!(parse_auto_clear(&auto_clear_label(secs)), Some(secs));
+        }
+        assert_eq!(parse_auto_clear("45"), Some(45.0));
+        assert_eq!(parse_auto_clear(" 12s "), Some(12.0));
+        assert_eq!(parse_auto_clear("Never"), Some(0.0));
+        assert_eq!(parse_auto_clear("soon"), None);
+    }
 
     fn input(name: &str, sample_rate: u32, is_default: bool) -> DeviceInfo {
         DeviceInfo {
