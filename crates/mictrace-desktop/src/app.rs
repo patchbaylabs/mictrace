@@ -7,16 +7,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use mictrace_core::alerts::{
-    AlertConfig, AlertEngine, AlertEvent, AlertKind, AlertThresholds, ChannelId, ChannelReading,
-    TelemetryReading,
+    AlertEngine, AlertEvent, AlertKind, AlertThresholds, ChannelId, TelemetryReading,
 };
 use mictrace_core::diagnostics::LogRing;
 use mictrace_core::groups::{self, Group, GroupId, Snapshot, SnapshotId};
 use mictrace_core::marked_events::{FeatureSlice, MarkedEvent};
 use mictrace_core::mic_inventory::{
     evaluate_maintenance_advisories, finalize_show_fingerprints, mic_swap_note_text, Date,
-    FingerprintAccumulator, FingerprintTick, IncidentRule, MicAsset, MicAssetId, MicInventory,
-    RawFingerprint,
+    IncidentRule, MicAsset, MicAssetId, MicInventory, RawFingerprint,
 };
 use mictrace_core::patch::{OutputPatch, Patch};
 use mictrace_core::project::{ChannelEntry, LtcConfig, Project};
@@ -30,9 +28,9 @@ use mictrace_engine::transport::TransportCommand;
 use mictrace_server::capture::{self, CaptureHost};
 use mictrace_server::device::{self, DeviceInfo, DeviceKind};
 use mictrace_server::engine_thread::{
-    self, DriftStats, EngineClock, EngineThreadHandle, LatestFd, LatestLtc, LatestMeters,
-    LatestTimeline, LatestTransport, LatestWaveforms, PendingImpulse, SharedLtcControl,
-    SharedSelection, TickLoad, TransportControl, TransportSnapshot, CARD_WAVEFORM_COLUMNS,
+    self, DriftStats, EngineClock, EngineThreadHandle, LatestLtc, LatestMeters, LatestTimeline,
+    LatestTransport, LatestWaveforms, PendingImpulse, SharedLtcControl, SharedSelection, TickLoad,
+    TransportControl, TransportSnapshot, CARD_WAVEFORM_COLUMNS,
 };
 use mictrace_server::latency::{self, LatencyResult};
 use mictrace_server::net::telemetry_poller::{
@@ -41,6 +39,7 @@ use mictrace_server::net::telemetry_poller::{
 
 use crate::actor_library_view;
 use crate::actor_photo;
+use crate::alert_host;
 use crate::alerts_panel::{self, AlertSoundSettings};
 use crate::card_photo::{self, AppearanceSettings, ClientPhotoTextures, PhotoTextureCache};
 use crate::channel_card::{self, CardZoom};
@@ -134,12 +133,6 @@ struct AppliedNetworkSettings {
     listen: ListenSettings,
     osc: network_settings::OscBridgeSettings,
 }
-/// Longest single step `evaluate_alerts` feeds the alert hysteresis, in
-/// seconds — several frames' worth at the slowest idle repaint cadence, far
-/// below any clear/trigger hold, so one stalled frame can't satisfy a hold
-/// on its own.
-const MAX_ALERT_EVAL_DT_S: f32 = 0.25;
-
 /// How often `poll_autosave_at` rebuilds the `ShowFile` snapshot for its
 /// dirty compare. Coarser than the 2 s debounce itself would tolerate is
 /// pointless (a change could wait a whole extra interval before even
@@ -184,7 +177,7 @@ enum CommandOrigin {
 /// connected client via that connection's bounded outbound event queue
 /// (spec/03 §3.2, TODO M4.5). A free function (rather than a `MictraceApp`
 /// method) so call sites already holding a live `&mut AudioSession` borrow
-/// (`evaluate_alerts`) can pass `self.network.as_ref()` straight through
+/// (the ack path) can pass `self.network.as_ref()` straight through
 /// without re-borrowing `self` — a `self.broadcast_delta(..)` method call
 /// there would conflict with that still-live `&mut self.audio` borrow. A
 /// no-op when `network` is `None` (networking disabled, client mode, or the
@@ -292,11 +285,6 @@ struct AudioSession {
     /// Latest-wins per-channel card waveform windows (spec/05 §5.2, M2.6),
     /// snapshotted per card each frame like `meters`.
     waveforms: LatestWaveforms,
-    /// Latest-wins per-channel fused FD score (spec/02 §2.5, TODO M3.15),
-    /// published every tick (unlike `meters`' 30 Hz decoupling — see
-    /// `LatestFd::publish`'s doc comment) — feeds `evaluate_alerts`'
-    /// `ChannelReading::fd_score`.
-    fd: LatestFd,
     /// Latest-wins per-channel 1 Hz timeline series (RMS/peak + fused FD
     /// score, spec/02 §2.7/§2.5, TODO M3.15), snapshotted for the card FD
     /// sparkline (spec/05 §5.2) and the Timeline window's FD lane
@@ -330,24 +318,18 @@ struct AudioSession {
     /// session still starts; per-channel allocation failures (logged
     /// separately) are what actually costs a channel its replay.
     replay_low_memory: bool,
-    /// Peak/FD/Silence threshold evaluation (spec/04 §4.3, M3.9), fed one
-    /// `ChannelReading` per channel per UI frame from the latest meters
-    /// snapshot (`evaluate_alerts`) — session-scoped like `meters`/
-    /// `waveforms`: a fresh session starts with a clean alert history rather
-    /// than carrying stale events across a Stop/Start.
-    alert_engine: AlertEngine,
-    /// FD event capture buffers (spec/08 §8.10 "FD event capture buffer", TODO
-    /// M3.17): one per open `AlertKind::Fd` event, independent of `replay`
-    /// above — filled starting 5 s before the alert fired so a technician
-    /// can inspect the onset even after `replay`'s rolling window has
-    /// overwritten it. Session-scoped like `alert_engine`/`replay`: frees
-    /// itself when the session drops.
-    fd_captures: crate::fd_capture_store::FdCaptureStore,
-    /// Wall-clock time of the last `evaluate_alerts` call, driving the
-    /// `ChannelReading::dt_s` the hysteresis dwell timers integrate against
-    /// (the UI's evaluation cadence isn't fixed — see that field's doc
-    /// comment).
-    alert_last_eval: Instant,
+    /// Alert evaluation's state (spec/04 §4.3): the engine, the FD event
+    /// capture buffers its rising edges open (spec/08 §8.10, TODO M3.17) and
+    /// the mic fingerprints it accrues (spec/04 §4.7). Written by
+    /// `alert_thread` on its own cadence, locked briefly by the UI to draw,
+    /// ack/dismiss and export. Session-scoped: a fresh session starts with a
+    /// clean alert history rather than carrying stale events across a
+    /// Stop/Start.
+    alerts: alert_host::SharedAlertState,
+    /// Runs alert evaluation off the UI thread (spec/01 §Process & thread
+    /// model), so a covered or minimized window keeps alerting. Stops and
+    /// joins when the session drops.
+    _alert_thread: Option<alert_host::AlertThread>,
     /// Manual fault labels (spec/04 §4.8, M3.10's data model; this session's
     /// in-memory store — M3.13 is the "creation, UI/host integration" half
     /// M3.10's own doc comment deferred to it). Session-scoped like
@@ -359,20 +341,6 @@ struct AudioSession {
     /// (`mictrace_core::project::Project` exists, but nothing here loads or
     /// saves one).
     marked_events: Vec<mictrace_core::marked_events::MarkedEvent>,
-    /// Per-channel qualified-audio fingerprint accumulation (spec/04 §4.7,
-    /// spec/08 §8.4, TODO M5.7) — fed one `FingerprintTick` per channel per
-    /// UI frame from the same latest-meters/telemetry/alert-engine snapshot
-    /// `evaluate_alerts` already assembles for Peak/Fd/Silence/Battery/LowRf
-    /// (see that method's own fingerprint-feeding block). Session-scoped
-    /// like `alert_engine`/`marked_events`: only channels with a `mic_link`
-    /// get an entry, and it starts fresh each session — see `write_show_to`'s
-    /// doc comment for why every explicit Save (not just session stop) is
-    /// treated as a "show end" finalize point in this v1 wiring, and for the
-    /// `hf_ratio`/`click_rate` availability gap this accumulator's inputs
-    /// carry (`mictrace_core::mic_inventory::FingerprintTick`'s own doc
-    /// comment).
-    fingerprint_accs:
-        HashMap<(mictrace_core::patch::ChannelId, MicAssetId), FingerprintAccumulator>,
     /// Next id to assign a newly created `MarkedEvent` (mirrors
     /// `AlertEvent::id`'s plain incrementing `u64` — see
     /// `mictrace_core::alerts::AlertEngine`'s identical counter). Starts at 1
@@ -423,11 +391,17 @@ struct AudioSession {
 /// create. `Clone` so the export worker thread can carry its own cheap view
 /// (each element is an `Arc` clone).
 #[derive(Clone, Default)]
-struct ReplayStore(Vec<Option<ReplayHandle>>);
+pub(crate) struct ReplayStore(Vec<Option<ReplayHandle>>);
 
 impl ReplayStore {
     /// Opens the M2.4 read path over one channel's ring.
-    fn open_reader(&self, channel: u32) -> std::io::Result<ReplayReader> {
+    /// A store with no rings, for tests that never open a reader.
+    #[cfg(test)]
+    pub(crate) fn empty() -> Self {
+        Self(Vec::new())
+    }
+
+    pub(crate) fn open_reader(&self, channel: u32) -> std::io::Result<ReplayReader> {
         self.0
             .get(channel as usize)
             .and_then(Option::as_ref)
@@ -2802,9 +2776,9 @@ pub struct MictraceApp {
     /// `fd_score`'s default (60) is a placeholder pending real calibration
     /// (M3.7, spec/08 §8.8) -- with the shipped placeholder fusion weights,
     /// no single isolated fault can cross 60 alone, so a session never sees
-    /// a live FD alert unless an operator lowers this. Synced into
-    /// `session.alert_engine`'s live `AlertConfig` every `evaluate_alerts()`
-    /// call, same `Arc<Mutex<>>` cross-closure relay as
+    /// a live FD alert unless an operator lowers this. Synced into the
+    /// session's live `AlertConfig` every alert-thread pass
+    /// (`alert_host::evaluate_once`), same `Arc<Mutex<>>` relay as
     /// `alert_sound_settings`; persisted in the show file
     /// (`ShowFile::alert_thresholds`).
     alert_thresholds: Arc<Mutex<AlertThresholds>>,
@@ -2813,7 +2787,7 @@ pub struct MictraceApp {
     /// edited from Settings→Alerts (`settings::show_group_overrides`). A
     /// group absent from the map uses the globals; resolution order is
     /// core's `AlertConfig::thresholds_for` (channel override > group >
-    /// global). Synced into the live engine each `evaluate_alerts()`
+    /// global). Synced into the live engine each alert-thread pass
     /// alongside `alert_thresholds` — deliberately *only* the group map:
     /// `channel_overrides` stays engine-owned (alert-row threshold
     /// suggestions and snapshot recall both write it there) and a sync
@@ -2868,6 +2842,10 @@ pub struct MictraceApp {
     /// or its bind failed (`network_error`) — never affects audio. Read it
     /// through `MictraceApp::network`.
     network: Option<mictrace_server::net::NetworkServer>,
+    /// The running `network`'s client registry and OSC sender, for the
+    /// alert thread (`alert_host::AlertOutputs`); kept in step with
+    /// `network` wherever it starts or stops.
+    alert_outputs: alert_host::AlertOutputs,
     /// The settings `network` was last started with (or last attempted to
     /// start with), compared against the live Settings→Network edits to tell
     /// whether Apply has anything to do (`network_apply_view`).
@@ -3293,15 +3271,15 @@ fn telemetry_series_for_clip(
 }
 
 /// The pure "find this channel's resolved telemetry, if any" half of
-/// [`MictraceApp::evaluate_alerts`]'s per-channel join, split out so it's
-/// unit-testable without a live `AudioSession` (same reasoning as
-/// [`rf_samples_in_window`] just above) — `evaluate_alerts` calls this once
-/// per channel per frame, exactly like its `meters`/`fd_scores` sibling
+/// the alert thread's per-channel join (`alert_host::evaluate_once`), split
+/// out so it's unit-testable without a live `AudioSession` (same reasoning
+/// as [`rf_samples_in_window`] just above) — called once per channel per
+/// pass, exactly like its `meters`/`fd_scores` sibling
 /// joins. Returns `None` for a channel with no matching, bound
 /// `TelemetryUpdate` (spec/04 §4.5: `channel` is `None` for an unbound
 /// receiver reading, and there may be no reading — bound or not — at all)
 /// so [`AlertKind::Battery`]/[`AlertKind::LowRf`] never evaluate for it.
-fn telemetry_reading_for_channel(
+pub(crate) fn telemetry_reading_for_channel(
     telemetry_now: &[mictrace_proto::TelemetryUpdate],
     channel: mictrace_core::patch::ChannelId,
 ) -> Option<TelemetryReading> {
@@ -3934,6 +3912,7 @@ impl MictraceApp {
             network_identity,
             network_identity_error,
             network: None,
+            alert_outputs: alert_host::AlertOutputs::default(),
             network_applied: None,
             last_hash_broadcast: Instant::now(),
             repaint_ctx: cc.egui_ctx.clone(),
@@ -6051,11 +6030,10 @@ impl MictraceApp {
         let Some(session) = self.audio.as_mut() else {
             return;
         };
-        if session.fingerprint_accs.is_empty() {
-            return;
-        }
         let today = Date::today();
         let raws: Vec<(MicAssetId, RawFingerprint)> = session
+            .alerts
+            .lock()
             .fingerprint_accs
             .drain()
             .filter_map(|((_channel, mic), acc)| acc.finalize(today).map(|raw| (mic, raw)))
@@ -6421,6 +6399,32 @@ impl MictraceApp {
         let (telemetry_poller, latest_telemetry, telemetry_runtime) =
             self.spawn_session_telemetry();
 
+        let alerts = alert_host::SharedAlertState::new(alert_host::AlertState::new(sample_rate));
+        let alert_thread = match alert_host::AlertThread::spawn(
+            alerts.clone(),
+            alert_host::AlertInputs {
+                meters: meters.clone(),
+                fd: fd.clone(),
+                telemetry: latest_telemetry.clone(),
+                transport: transport_view.clone(),
+                channels: Arc::clone(&self.channels),
+                groups: Arc::clone(&self.groups),
+                thresholds: Arc::clone(&self.alert_thresholds),
+                group_overrides: Arc::clone(&self.alert_group_overrides),
+                settings: Arc::clone(&self.alert_sound_settings),
+                replay: replay.clone(),
+                impulse: pending_impulse.clone(),
+                sample_rate,
+                outputs: self.alert_outputs.clone(),
+            },
+        ) {
+            Ok(thread) => Some(thread),
+            Err(err) => {
+                tracing::error!(error = %err, "could not start the alert thread; alerts are off");
+                None
+            }
+        };
+
         self.audio = Some(AudioSession {
             capture: host,
             channel_count,
@@ -6433,7 +6437,6 @@ impl MictraceApp {
             transport,
             transport_view,
             waveforms,
-            fd,
             timeline,
             ltc: latest_ltc,
             ltc_control,
@@ -6441,11 +6444,9 @@ impl MictraceApp {
             replay,
             replay_ram_bytes,
             replay_low_memory,
-            alert_engine: AlertEngine::new(sample_rate, AlertConfig::default()),
-            fd_captures: crate::fd_capture_store::FdCaptureStore::default(),
-            alert_last_eval: Instant::now(),
+            alerts,
+            _alert_thread: alert_thread,
             marked_events: Vec::new(),
-            fingerprint_accs: HashMap::new(),
             next_marked_event_id: 1,
             sample_rate,
             audio_taps,
@@ -6672,6 +6673,10 @@ impl MictraceApp {
                 server
                     .latest_snapshot()
                     .publish(self.build_network_snapshot());
+                self.alert_outputs.set(Some(alert_host::NetworkOutputs {
+                    registry: server.registry(),
+                    osc: server.osc_bridge().map(|b| b.alert_sender()),
+                }));
                 self.network = Some(server);
                 self.network_error = None;
                 self.last_hash_broadcast = Instant::now();
@@ -6691,6 +6696,7 @@ impl MictraceApp {
     /// The caller stops a session's telemetry poller first when the session
     /// stays alive (`apply_network_settings`).
     fn stop_network_server(&mut self) {
+        self.alert_outputs.set(None);
         let Some(server) = self.network.take() else {
             return;
         };
@@ -7937,13 +7943,18 @@ impl MictraceApp {
             );
             return;
         };
-        let Some(event) = apply_ack_alert(
-            &mut session.alert_engine,
-            &mut session.fd_captures,
-            alert,
-            verdict,
-            &actor,
-        ) else {
+        let acked = {
+            let mut alerts = session.alerts.lock();
+            let alerts = &mut *alerts;
+            apply_ack_alert(
+                &mut alerts.engine,
+                &mut alerts.fd_captures,
+                alert,
+                verdict,
+                &actor,
+            )
+        };
+        let Some(event) = acked else {
             tracing::debug!(
                 alert,
                 ?origin,
@@ -8605,11 +8616,12 @@ impl MictraceApp {
             return;
         };
         let id = groups::next_snapshot_id(&snapshots_guard);
+        let alert_config = session.alerts.lock().engine.config().clone();
         match groups::take_snapshot(
             id,
             &groups_guard,
             &channels_guard,
-            session.alert_engine.config(),
+            &alert_config,
             group,
             name,
             // spec/04 §4.4's per-member mic-check reset policy (TODO
@@ -8665,12 +8677,13 @@ impl MictraceApp {
             );
             return;
         };
-        let Some(changes) = groups::apply_snapshot(
+        let changes = groups::apply_snapshot(
             &mut groups_guard,
             &mut channels_guard,
-            session.alert_engine.config_mut(),
+            session.alerts.lock().engine.config_mut(),
             &snapshot,
-        ) else {
+        );
+        let Some(changes) = changes else {
             tracing::warn!(
                 ?origin,
                 snapshot_id,
@@ -9165,13 +9178,12 @@ impl MictraceApp {
     /// then (spec/03 §3.3 "Audio state rides `Welcome`").
     fn build_network_snapshot(&self) -> mictrace_proto::StateSnapshot {
         let project_dir = self.project_dir();
-        let (alert_engine, marked_events) = match &self.audio {
-            Some(session) => (
-                Some(&session.alert_engine),
-                session.marked_events.as_slice(),
-            ),
-            None => (None, &[][..]),
-        };
+        let alerts_guard = self.audio.as_ref().map(|session| session.alerts.lock());
+        let alert_engine = alerts_guard.as_ref().map(|alerts| &alerts.engine);
+        let marked_events = self
+            .audio
+            .as_ref()
+            .map_or(&[][..], |session| session.marked_events.as_slice());
         let channels_guard = self.channels.lock().unwrap_or_else(|p| p.into_inner());
         let patch_guard = self.patch.lock().unwrap_or_else(|p| p.into_inner());
         // `telemetry_sources`/`bindings` (TODO M5.4) — real live config, same
@@ -9306,255 +9318,22 @@ impl MictraceApp {
             return;
         }
         self.client_seen_alerts = None;
-        let view_settings = self.alert_sound_settings_now();
-        let Some(session) = &mut self.audio else {
+        // Evaluation itself runs on the session's alert thread
+        // (`alert_host`), so it keeps going while this window gets no
+        // frames. Only Settings→Alerts' Play button is handled here: it is
+        // a UI action, and auditions a kind's chime at its configured level
+        // through the same impulse queue a live alert's chime uses.
+        let Some(session) = &self.audio else {
             return;
         };
-        // Re-synced every call (cheap: one struct copy plus a
-        // few-entries-at-most map clone) rather than only on change,
-        // matching `sound_settings`'s snapshot-read-each-time pattern below
-        // -- the settings viewport's closure can't call back into
-        // `session.alert_engine.config_mut()` directly, so this is the one
-        // place that relay actually lands. Global and the group map only:
-        // `channel_overrides` stays engine-owned (alert-row threshold
-        // suggestions + snapshot recall write it there) and must not be
-        // clobbered from here.
-        session.alert_engine.config_mut().global = *self
-            .alert_thresholds
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        session
-            .alert_engine
-            .config_mut()
-            .group_overrides
-            .clone_from(
-                &self
-                    .alert_group_overrides
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner()),
-            );
-        // Settings→Alerts' "Alerts enabled" and auto-clear are per-location
-        // view settings (spec/04 §4.3): every kind is evaluated and broadcast
-        // here regardless, and each location (this window included, via
-        // `alerts_panel::local_view`) applies its own.
-        let now = Instant::now();
-        // Capped: this runs once per UI frame, and macOS stops delivering
-        // frames to a minimized or fully covered window. Uncapped, the first
-        // frame back would credit a multi-second gap to every hysteresis
-        // dwell at once, so a Peak would fire and clear one frame apart
-        // instead of holding for `PEAK_CLEAR_HOLD_S` of observed quiet.
-        let dt_s = now
-            .duration_since(session.alert_last_eval)
-            .as_secs_f32()
-            .min(MAX_ALERT_EVAL_DT_S);
-        session.alert_last_eval = now;
-
-        let meters = session.meters.snapshot();
-        let fd_scores = session.fd.snapshot();
-        // Battery/LowRf (spec/04 §4.3, TODO M5.5): joined in below by
-        // `ch.id` exactly like `meters`/`fd_scores` above -- same
-        // once-per-frame snapshot-then-join shape, not a separate
-        // evaluation path, so these two kinds flow through the identical
-        // `AlertEngine::evaluate`/broadcast pipeline as Peak/Fd/Silence. A
-        // channel with no bound receiver simply finds no matching entry
-        // (`TelemetryUpdate::channel` is `None` for it) and gets
-        // `telemetry: None`, so it never evaluates these kinds (spec/04
-        // §4.5: "Unbound channels simply have no RF/battery/quality series
-        // or alerts").
-        let telemetry_now = session.latest_telemetry.snapshot();
-        let live_edge = session.transport_view.snapshot().live_edge;
-        let sample_rate = session.capture.sample_rate();
-
-        // Snapshotted before/after this call's evaluation pass so a clear
-        // (an id present in `open_before` but not `open_after`) can be
-        // detected and broadcast too (TODO M4.5) -- `AlertEngine::evaluate`
-        // only ever *returns* rising edges (`fired`, below), clears happen
-        // silently inside it (spec/04 §4.6: "every transition (fire, ack,
-        // dismiss, clear) reaches clients").
-        let open_before: HashSet<u64> = session.alert_engine.open_events().map(|e| e.id).collect();
-
-        let mut fired: Vec<AlertEvent> = Vec::new();
-        let channels_guard = self.channels.lock().unwrap_or_else(|p| p.into_inner());
-        let groups_guard = self.groups.lock().unwrap_or_else(|p| p.into_inner());
-        for ch in channels_guard.iter() {
-            let meter = meters
-                .iter()
-                .find(|m| m.channel == u32::from(ch.id))
-                .copied();
-            let fd_score = fd_scores
-                .iter()
-                .find(|s| s.channel == u32::from(ch.id))
-                .map(|s| s.score);
-            let telemetry = telemetry_reading_for_channel(&telemetry_now, ch.id);
-            let reading = ChannelReading {
-                channel: ch.id,
-                group: groups::group_for_channel(&groups_guard, ch.id),
-                at: live_edge,
-                dt_s,
-                meter,
-                fd_score,
-                telemetry,
-            };
-            fired.extend(session.alert_engine.evaluate(&reading));
-
-            // Mic-asset fingerprint accumulation (spec/04 §4.7, spec/08
-            // §8.4, TODO M5.7): only mic-linked channels accrue anything,
-            // gated to qualified audio inside `FingerprintAccumulator`
-            // itself. Reuses this same per-frame meter/telemetry snapshot
-            // and the alert engine's own just-updated `Fd` state -- no
-            // second evaluation pass. `hf_ratio`/`click_rate` are `None`:
-            // raw per-tick `FdFeatures` aren't surfaced to this host loop
-            // yet (`FingerprintTick`'s own doc comment), so this wiring
-            // exercises the noise-floor/qualified-secs/cast-median half of
-            // the pipeline live, while hf/click accumulation is proven by
-            // `mictrace_core::mic_inventory`'s own unit tests instead.
-            if let (Some(mic), Some(meter)) = (ch.mic_link, meter) {
-                let noise_floor_gate_dbfs = session
-                    .alert_engine
-                    .config()
-                    .thresholds_for(ch.id, None)
-                    .silence_dbfs;
-                let carrier = telemetry.map(|t| t.carrier).unwrap_or(false);
-                let active_fd_event = session
-                    .alert_engine
-                    .open_events()
-                    .any(|e| e.channel == ch.id && e.kind == AlertKind::Fd);
-                session
-                    .fingerprint_accs
-                    .entry((ch.id, mic))
-                    .or_insert_with(|| FingerprintAccumulator::new(noise_floor_gate_dbfs))
-                    .push(&FingerprintTick {
-                        rms_dbfs: meter.rms_db,
-                        carrier,
-                        active_fd_event,
-                        hf_ratio: None,
-                        click_rate: None,
-                        dt_s,
-                    });
-            }
-        }
-        drop(channels_guard);
-        drop(groups_guard);
-
-        let open_after: HashSet<u64> = session.alert_engine.open_events().map(|e| e.id).collect();
-        for event in &fired {
-            broadcast_delta_via_network(
-                self.network.as_ref(),
-                mictrace_proto::DeltaPayload::AlertUpdated(
-                    mictrace_core::wire::alert_event_to_proto(event),
-                ),
-            );
-            // OSC bridge outbound tap (spec/03 §3.8, TODO M5.15): every
-            // alert's Active transition, i.e. exactly this rising-edge
-            // `fired` list -- `AlertEngine::evaluate` only ever returns
-            // rising edges (this function's own comment above), so no
-            // separate Active-status check is needed here. Never touches
-            // the RT tick thread -- this whole function already runs on the
-            // UI thread, once per frame.
-            // Gated on this server's own "Alerts enabled": the bridge is an
-            // output configured here, and a kind switched off here never
-            // reached it before alert visibility became per-location.
-            let osc_enabled = view_settings.enabled_for(event.kind);
-            if let Some(bridge) = self
-                .network
-                .as_ref()
-                .and_then(|n| n.osc_bridge())
-                .filter(|_| osc_enabled)
-            {
-                bridge.send_alert(mictrace_server::net::osc::OutboundAlert {
-                    kind: event.kind,
-                    channel: event.channel,
-                    at_secs: event.at as f32 / sample_rate as f32,
-                    id: event.id,
-                });
-            }
-        }
-        for cleared_id in open_before.difference(&open_after) {
-            if let Some(event) = session.alert_engine.event(*cleared_id) {
-                broadcast_delta_via_network(
-                    self.network.as_ref(),
-                    mictrace_proto::DeltaPayload::AlertUpdated(
-                        mictrace_core::wire::alert_event_to_proto(event),
-                    ),
-                );
-            }
-        }
-        // RF-correlation fusion revisions (TODO M5.6, spec/08 §8.3): an Fd
-        // event raised `Hardware`/`Unknown` from backward lookback alone can
-        // still upgrade to `RfLink` if a dip lands within the forward half
-        // of the ±2s window (`AlertEngine::advance_pending_fusion`, run
-        // inside every `evaluate()` call above) — the revision reaches
-        // clients the same way a fresh fire or a clear does.
-        for event in session.alert_engine.drain_cause_revisions() {
-            broadcast_delta_via_network(
-                self.network.as_ref(),
-                mictrace_proto::DeltaPayload::AlertUpdated(
-                    mictrace_core::wire::alert_event_to_proto(&event),
-                ),
-            );
-        }
-
-        // FD event capture buffers (spec/08 §8.10 "FD event capture buffer", TODO
-        // M3.17): a rising-edge Fd alert starts one from that channel's
-        // replay ring (skipped, with a warning, when the channel has none —
-        // low-memory mode, spec/02 §2.3/M2.8); every open capture then gets
-        // polled (or frozen, once its alert clears) on this same
-        // evaluate-alerts cadence, matching `alert_engine.evaluate` above.
-        // This runs regardless of whether anything newly fired *this* call
-        // -- captures already open still need polling on an otherwise-quiet
-        // frame.
-        for event in fired.iter().filter(|e| e.kind == AlertKind::Fd) {
-            match session.replay.open_reader(u32::from(event.channel)) {
-                Ok(reader) => session.fd_captures.begin(event.id, &reader, event.at),
-                Err(err) => {
-                    tracing::warn!(
-                        "no FD capture for alert {} on channel {}: {err}",
-                        event.id,
-                        event.channel
-                    );
-                }
-            }
-        }
-        session.fd_captures.advance(&session.alert_engine);
-
-        // Settings→Alerts' Play button: audition a kind's chime at its
-        // configured level (same path as a live alert's chime below).
         let preview = self
             .pending_sound_preview
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .take();
         if let Some(kind) = preview {
-            let level = self
-                .alert_sound_settings
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .level_for(kind);
-            let samples = alerts_panel::chime_samples(kind, level, sample_rate);
-            if !samples.is_empty() {
-                session.pending_impulse.queue_chime(&samples);
-            }
-        }
-
-        if fired.is_empty() {
-            return;
-        }
-
-        // `PendingImpulse` (originally the M1 latency-test impulse queue,
-        // see its doc comment) holds exactly one in-flight signal — a fresh
-        // `queue()` call replaces whatever's still playing. If several kinds
-        // fired in the same frame, only the last one's chime is actually
-        // heard; a rare simultaneous-multi-alert frame losing a chime to a
-        // louder/later one is an acceptable simplification (every alert
-        // still shows up in the panel and tints its card regardless of
-        // whether its sound won the race).
-        let sound_settings = *self
-            .alert_sound_settings
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let sounds = alerts_panel::sounds_for_newly_fired(fired.iter(), sound_settings);
-        if let Some(&(kind, level)) = sounds.last() {
-            let samples = alerts_panel::chime_samples(kind, level, sample_rate);
+            let level = self.alert_sound_settings_now().level_for(kind);
+            let samples = alerts_panel::chime_samples(kind, level, session.capture.sample_rate());
             if !samples.is_empty() {
                 session.pending_impulse.queue_chime(&samples);
             }
@@ -10484,9 +10263,10 @@ impl MictraceApp {
                     session.transport_view.snapshot().live_edge,
                     session.capture.sample_rate(),
                 ));
+                let alerts = session.alerts.lock();
                 let mut events: Vec<AlertEvent> = alerts_panel::local_view(
-                    session
-                        .alert_engine
+                    alerts
+                        .engine
                         .open_events()
                         .filter(|e| alerts_panel::listed_in_panel(e))
                         .cloned(),
@@ -10496,11 +10276,11 @@ impl MictraceApp {
                 .into_iter()
                 .filter(|e| !matches!(e.status, mictrace_core::alerts::AlertStatus::Cleared))
                 .collect();
-                let captured = session
+                let captured = alerts
                     .fd_captures
                     .info()
                     .filter(|(id, ..)| !events.iter().any(|e| e.id == *id))
-                    .filter_map(|(id, ..)| session.alert_engine.event(id).cloned())
+                    .filter_map(|(id, ..)| alerts.engine.event(id).cloned())
                     .collect::<Vec<_>>();
                 events.extend(alerts_panel::local_view(captured, view_settings, clock));
                 events
@@ -10513,6 +10293,8 @@ impl MictraceApp {
         let channels_guard = self.channels.lock().unwrap_or_else(|p| p.into_inner());
         let rows = self.audio.as_ref().map_or_else(Vec::new, |session| {
             let fd_captures: HashMap<u64, alerts_panel::FdCaptureVm> = session
+                .alerts
+                .lock()
                 .fd_captures
                 .info()
                 .map(|(id, duration_secs, truncated)| {
@@ -10550,11 +10332,11 @@ impl MictraceApp {
         // TODO M5.13, spec/08 §8.5: server-mode-only local state (see
         // `apply_alert_action`'s `ApplySuggestion`/`DismissSuggestion` doc
         // comment) — `group_for_channel` resolves each suggestion's
-        // channel's group the same way `evaluate_alerts` already does for
-        // live evaluation, against the same `self.groups`.
+        // channel's group the same way the alert thread does for live
+        // evaluation, against the same `self.groups`.
         let groups_guard = self.groups.lock().unwrap_or_else(|p| p.into_inner());
         let suggestions = self.audio.as_ref().map_or_else(Vec::new, |session| {
-            session.alert_engine.threshold_suggestions(
+            session.alerts.lock().engine.threshold_suggestions(
                 mictrace_core::alerts::SuggestionRule::default(),
                 |channel| groups::group_for_channel(&groups_guard, channel),
             )
@@ -10830,7 +10612,7 @@ impl MictraceApp {
             }
             alerts_panel::AlertAction::FreeCapture(id) => {
                 if let Some(session) = &mut self.audio {
-                    session.fd_captures.remove(id);
+                    session.alerts.lock().fd_captures.remove(id);
                 }
             }
             // TODO M5.13, spec/08 §8.5: applied/dismissed directly against
@@ -10843,12 +10625,20 @@ impl MictraceApp {
             // apply this against" treatment `FreeCapture` above gets.
             alerts_panel::AlertAction::ApplySuggestion(suggestion) => {
                 if let Some(session) = &mut self.audio {
-                    session.alert_engine.apply_threshold_suggestion(&suggestion);
+                    session
+                        .alerts
+                        .lock()
+                        .engine
+                        .apply_threshold_suggestion(&suggestion);
                 }
             }
             alerts_panel::AlertAction::DismissSuggestion { channel, kind } => {
                 if let Some(session) = &mut self.audio {
-                    session.alert_engine.acknowledge_suggestion(channel, kind);
+                    session
+                        .alerts
+                        .lock()
+                        .engine
+                        .acknowledge_suggestion(channel, kind);
                 }
             }
             alerts_panel::AlertAction::Contribute(id) => {
@@ -10872,15 +10662,18 @@ impl MictraceApp {
         let Some(session) = &self.audio else {
             return;
         };
-        let Some(capture) = session.fd_captures.get(id).cloned() else {
+        let (capture, channel) = {
+            let alerts = session.alerts.lock();
+            (
+                alerts.fd_captures.get(id).cloned(),
+                alerts.engine.event(id).map(|e| u32::from(e.channel)),
+            )
+        };
+        let Some(capture) = capture else {
             self.set_export_status("No FD capture available for that alert");
             return;
         };
-        let channel = session
-            .alert_engine
-            .event(id)
-            .map(|e| u32::from(e.channel))
-            .unwrap_or(0);
+        let channel = channel.unwrap_or(0);
         let Some(path) = rfd::FileDialog::new()
             .set_title("Export FD capture audio")
             .set_directory(export_output_dir())
@@ -10985,7 +10778,8 @@ impl MictraceApp {
         let Some(session) = &self.audio else {
             return;
         };
-        let Some(event) = session.alert_engine.event(id).cloned() else {
+        let event = session.alerts.lock().engine.event(id).cloned();
+        let Some(event) = event else {
             self.set_export_status("That alert is no longer open");
             return;
         };
@@ -12983,7 +12777,9 @@ impl MictraceApp {
             // returns the whole `AlertThresholds` by value, so splitting it
             // into two lookups would only re-run the override walk.
             let thresholds = session
-                .alert_engine
+                .alerts
+                .lock()
+                .engine
                 .config()
                 .thresholds_for(channel_id, None);
             let fd_threshold = thresholds.fd_score;
@@ -12993,13 +12789,17 @@ impl MictraceApp {
             // — plus its marked faults (`paint_timeline_markers`). Seen
             // through this window's own Settings→Alerts view, same as the
             // panel (`alerts_panel::local_view`).
+            let channel_alerts: Vec<AlertEvent> = session
+                .alerts
+                .lock()
+                .engine
+                .all_events()
+                .iter()
+                .filter(|e| u32::from(e.channel) == channel)
+                .cloned()
+                .collect();
             let alert_view = alerts_panel::local_view(
-                session
-                    .alert_engine
-                    .all_events()
-                    .iter()
-                    .filter(|e| u32::from(e.channel) == channel)
-                    .cloned(),
+                channel_alerts,
                 self.alert_sound_settings_now(),
                 Some((
                     session.transport_view.snapshot().live_edge,
@@ -15123,17 +14923,17 @@ impl MictraceApp {
         }
         self.poll_audio_start();
         // Occupancy peak/sparkline sampling (TODO X.38): must run every
-        // frame regardless of whether the Diagnostics panel is open, same
-        // reasoning as `evaluate_alerts` just below — otherwise the peak
+        // frame regardless of whether the Diagnostics panel is open —
+        // otherwise the peak
         // high-water mark and the ~20-minute history both go dead for the
         // entire time the panel happens to be closed. Internally throttled
         // to `DIAGNOSTICS_REFRESH_INTERVAL`, so calling this every frame is
         // cheap.
         self.refresh_occupancy_stats();
-        // Alert evaluation (spec/04 §4.3, M3.9's engine wired to a live
-        // source by M3.12): must run every frame regardless of whether the
-        // alerts sidebar is even open — card tinting (§5.2) and the local
-        // sound cue both depend on it.
+        // Alert UI upkeep: server-mode evaluation runs on the session's
+        // alert thread (`alert_host`), independent of frames; this handles
+        // Settings→Alerts' Play button, and in client mode this client's
+        // chimes and its saved alert settings.
         self.evaluate_alerts();
         // Live LTC reading (spec/02 §2.6): latest-wins snapshot like the
         // meters, feeding the transport-strip readout + Big LTC window —
@@ -17219,6 +17019,7 @@ mod tests {
     }
 
     use super::*;
+    use mictrace_core::alerts::{AlertConfig, ChannelReading};
 
     /// A `CreationContext` for `MictraceApp::new` to read `egui_ctx` from in
     /// tests — never a real window/HWND, and `egui_appmenu::AppMenu::new`

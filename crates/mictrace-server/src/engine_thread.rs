@@ -60,7 +60,10 @@ pub const METER_EMIT_INTERVAL: Duration = Duration::from_millis(1000 / 30);
 pub struct LatestMeters(Arc<Mutex<Vec<MeterFrame>>>);
 
 impl LatestMeters {
-    fn publish(&self, frames: &[MeterFrame]) {
+    /// Replaces the snapshot. The engine tick is the only production
+    /// writer; public so a consumer's tests (the desktop's alert thread)
+    /// can feed a known snapshot without running an engine.
+    pub fn publish(&self, frames: &[MeterFrame]) {
         let mut slot = self.0.lock().unwrap_or_else(|p| p.into_inner());
         slot.clear();
         slot.extend_from_slice(frames);
@@ -75,7 +78,7 @@ impl LatestMeters {
 
 /// Latest-wins snapshot of every channel's most recent fused FD score
 /// (spec/02 §2.5, TODO M3.15) — same `Arc<Mutex<Vec<_>>>` shape as
-/// [`LatestMeters`], so `mictrace-desktop`'s `evaluate_alerts` can join it
+/// [`LatestMeters`], so `mictrace-desktop`'s alert thread can join it
 /// against `LatestMeters`' own snapshot by channel exactly the way it
 /// already joins `MeterFrame`s, closing the "for the moment something feeds
 /// it a score" cut `AlertKind::Fd` has carried since M3.9/M3.12. Published

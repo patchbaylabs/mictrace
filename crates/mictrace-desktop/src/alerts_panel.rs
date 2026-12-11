@@ -17,8 +17,8 @@
 //!   view, so `[Contribute…]` (below) is wired directly onto each row
 //!   instead of behind a detail view that has nothing to classify an
 //!   alert's `FaultClass` from yet.
-//! - `AlertKind::Fd` fires live as of M3.15: `app.rs`'s `evaluate_alerts`
-//!   joins `session.fd.snapshot()` into each frame's `ChannelReading::
+//! - `AlertKind::Fd` fires live as of M3.15: `alert_host`'s evaluation pass
+//!   joins the latest FD score snapshot into each pass's `ChannelReading::
 //!   fd_score`, closing the earlier M3.5/M3.6/M3.7 "nothing feeds it a score
 //!   yet" cut. Its default threshold (60) is rarely crossed with the current
 //!   placeholder fusion weights, so it's an easy kind to forget is actually

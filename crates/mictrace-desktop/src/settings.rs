@@ -507,7 +507,7 @@ pub fn show_alerts(
 /// Resolution order is core's (`AlertConfig::thresholds_for`, spec/04
 /// §4.1): channel override (alert-row threshold suggestions) beats group,
 /// group beats global. This edits the desktop's shared map — relayed into
-/// the running engine once per frame by `evaluate_alerts`, exactly like
+/// the running engine every alert-thread pass (`alert_host`), exactly like
 /// the global thresholds above.
 fn show_group_overrides(
     ui: &mut egui::Ui,

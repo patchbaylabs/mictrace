@@ -5228,6 +5228,13 @@ AGENTS.md the spec is normative and this file is derived from it.
       `~/.mictrace/client_alert_settings.json`. Also caps the alert-hysteresis step
       at 0.25 s so a stalled frame (covered/minimized window) can't fire and clear
       a Peak one frame apart. No protocol change.)_
+- [ ] **X.69** Alert evaluation off the UI thread (spec/01 §Process & thread model, T2)
+      _(Server-mode alerts were evaluated once per UI frame, so a minimized or
+      covered window stopped firing, broadcasting and chiming. `alert_host` now
+      runs it on its own ~20 ms thread over `AlertState` (engine, FD captures,
+      fingerprints) behind one mutex; the UI locks it briefly to draw/ack/export.
+      Inputs are gathered before locking and outputs sent after, so no lock
+      inversion with the channels/groups guards. No protocol change.)_
 - [ ] **X.39** spec/05 §5.12 "Comms panel" (+ §5.1 window map row): where chat docks
       (right `SidePanel` in the main window vs. its own deferred viewport, 05 §5.10),
       whether it is server-mode-only or also present in client mode, what a remote
