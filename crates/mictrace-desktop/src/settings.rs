@@ -493,6 +493,19 @@ pub fn show_alerts(
     );
 
     ui.separator();
+    md3::section_heading(ui, "Interference");
+    sound_row(
+        ui,
+        sound_settings,
+        preview,
+        audio_running,
+        AlertKind::Interference,
+    );
+    ui.label(
+        "Fires when the bound receiver itself reports RF interference on the channel          (Shure ULX-D/QLX-D and Axient Digital), and clears once it reports clear. The          receiver decides, so there is no threshold here. Receivers that don't report          interference never raise it.",
+    );
+
+    ui.separator();
     md3::section_heading(ui, "Group overrides");
     show_group_overrides(ui, groups, group_overrides, *thresholds);
 }

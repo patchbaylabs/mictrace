@@ -69,7 +69,12 @@ pub use types::*;
 ///   whether or not audio is. Same postcard story as v2 and v3: the added
 ///   trailing byte changes `Welcome`'s encoding, so a v3 peer cannot decode
 ///   it.
-pub const PROTO_VER: u16 = 4;
+/// - **5** — [`TelemetryUpdate::interference`] and
+///   [`AlertKind::Interference`]: receiver-reported RF interference raised
+///   as an alert. Same postcard story as v2: the trailing field shifts every
+///   later element of [`Event::Telemetry`]'s `Vec`, and a v4 peer has no
+///   variant for the new kind's discriminant.
+pub const PROTO_VER: u16 = 5;
 
 pub fn crate_name() -> &'static str {
     env!("CARGO_PKG_NAME")
@@ -89,6 +94,6 @@ mod tests {
     /// checklist in `PROTO_VER`'s own doc comment on the way past.
     #[test]
     fn proto_ver_is_pinned() {
-        assert_eq!(PROTO_VER, 4, "bumped for Event::Welcome::audio_running");
+        assert_eq!(PROTO_VER, 5, "bumped for telemetry interference alerts");
     }
 }

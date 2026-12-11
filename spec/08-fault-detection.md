@@ -85,7 +85,8 @@ receiver telemetry on the same sample clock as the audio.
   the engine stays telemetry-blind and pure.
 - Rule: when an FD event (dropout, click burst, pumping) fires on a channel with a
   bound receiver, look up RF A/B and quality over the surrounding ±2 s:
-  - **RF dip coincident** (either antenna below `rf_min_dbm` or quality drop) →
+  - **RF dip coincident** (either antenna below `rf_min_dbm`, quality drop, lost
+    carrier, or receiver-reported interference) →
     classify as `RfLink` — compander artifacts, fade, antenna problem. Point the tech
     at RF, not the mic.
   - **RF solid** → classify as `Hardware` — cable, connector, or element. The mic side

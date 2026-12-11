@@ -252,6 +252,7 @@ fn resolve_sample(sample: &TelemetrySample, bindings: &BindingTable) -> Telemetr
             .antennas
             .map(|a| mictrace_proto::Antennas { a: a.a, b: a.b }),
     )
+    .with_interference(sample.interference)
 }
 
 /// Spawns the T3 telemetry-polling task on `runtime` (this module's own doc
@@ -440,6 +441,7 @@ mod tests {
             quality: Some(5),
             antennas: Some(mictrace_telemetry::Antennas::new(true, false)),
             carrier: true,
+            interference: Some(false),
         }
     }
 
@@ -456,6 +458,7 @@ mod tests {
         assert_eq!(update.rf_b_dbm, Some(-48));
         assert_eq!(update.quality, Some(5));
         assert!(update.carrier);
+        assert_eq!(update.interference, Some(false));
     }
 
     #[test]
@@ -673,6 +676,7 @@ mod tests {
             rf_b_dbm: update.rf_b_dbm,
             carrier: update.carrier,
             quality: update.quality,
+            interference: update.interference,
         }
     }
 
@@ -728,6 +732,39 @@ mod tests {
         let telemetry =
             telemetry_reading_at(&mut source, &bindings, Duration::from_secs(6), &clock);
         assert_eq!(fd_event_likely_cause(telemetry, 6), LikelyCause::RfLink);
+    }
+
+    #[test]
+    fn scripted_mock_interference_raises_an_interference_alert() {
+        let clock = TestClock::new();
+        let script = ChannelScript::healthy(0).with_event(ScriptEvent {
+            start: Duration::from_secs(5),
+            duration: Duration::from_secs(2),
+            effect: Effect::Interference,
+        });
+        let mut source = MockSource::new(
+            SourceId::new("mock:interference"),
+            "interference test",
+            vec![script],
+            clock.clone(),
+        );
+        let mut bindings = BindingTable::new();
+        bindings.set(0, "mock:interference", 0);
+
+        let telemetry =
+            telemetry_reading_at(&mut source, &bindings, Duration::from_secs(6), &clock);
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        let fired = engine.evaluate(&ChannelReading {
+            channel: 0,
+            group: None,
+            at: 6 * 48_000,
+            dt_s: 0.5,
+            meter: None,
+            fd_score: None,
+            telemetry: Some(telemetry),
+        });
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].kind, AlertKind::Interference);
     }
 
     #[test]

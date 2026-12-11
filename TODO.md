@@ -5235,6 +5235,17 @@ AGENTS.md the spec is normative and this file is derived from it.
       fingerprints) behind one mutex; the UI locks it briefly to draw/ack/export.
       Inputs are gathered before locking and outputs sent after, so no lock
       inversion with the channels/groups guards. No protocol change.)_
+- [ ] **X.70** Receiver-reported RF interference as an alert (spec/04 §4.3/§4.5, 08 §8.3)
+      _(Shure `RF_INT_DET`/`INTERFERENCE_STATUS` was parsed into `ChannelState` but
+      dropped before `TelemetrySample`. Now carried as `interference: Option<bool>`
+      through `TelemetrySample` → `TelemetryUpdate` → `TelemetryReading`, raising a new
+      threshold-less `AlertKind::Interference` (fires on the first flag, 2 s clear
+      hold, `None` never fires or clears, never suggests a threshold) and counting as
+      an RF dip for FD fusion. Mock gains `Effect::Interference` (demo: rx ch 1,
+      t=10–13 s). Desktop: Settings→Alerts section, `INTERF` row label, silent by
+      default, no tint; show file gains an `interference` column, and 5-slot
+      `auto_clear_s` from older show files/client prefs pads with 0. OSC kind
+      `interference`. **PROTO_VER 4 → 5** (spec/03 updated).)_
 - [ ] **X.39** spec/05 §5.12 "Comms panel" (+ §5.1 window map row): where chat docks
       (right `SidePanel` in the main window vs. its own deferred viewport, 05 §5.10),
       whether it is server-mode-only or also present in client mode, what a remote

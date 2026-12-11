@@ -178,7 +178,8 @@ tracing every flip.
   transmitting it in client mode (keyboard commands silently diverging from what
   the server hears is exactly the failure this rule exists to prevent).
 - Colors: group color on the edge + name chip; alert states tint the whole card
-  (peak = red flash, FD = amber, silence = blue-grey, battery/RF = badge icons).
+  (peak = red flash, FD = amber, silence = blue-grey, battery/RF/interference = badge
+  icons).
 - **Card clicks are moded by a global Solo toggle** (lives in the transport strip,
   keyboard `S`) — there is no per-card solo button:
   - **Solo mode armed**: a single click on a card toggles that channel in the
@@ -492,7 +493,8 @@ record behind. Both are server-mode only (Stream A needs the local replay store)
 - **Alerts**: per-kind alert sound (off / soft / loud — §5.8), Alerts enabled switch,
   and auto-clear age — all per-location view settings (04 §4.3): a client sets its own,
   kept on that machine, independent of the server's; global thresholds with per-group
-  override matrix.
+  override matrix. Interference has a section with the same per-location switches but
+  no threshold (04 §4.3).
 - **Telemetry**: add/edit receiver sources (type, IP), binding table, live probe, and a
   **Scan** sub-panel (04 §4.5.1) — server mode only, hidden in client mode.
   - Interface picker (defaulting to the interface the server is bound to), a **Scan

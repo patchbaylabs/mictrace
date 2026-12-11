@@ -115,7 +115,7 @@ is a one-field change, not a retype.
 ## 4.3 Alerts
 
 ```rust
-enum AlertKind { Peak, Fd, Silence, Battery, LowRf }
+enum AlertKind { Peak, Fd, Silence, Battery, LowRf, Interference }
 
 struct AlertThresholds {
     peak_dbfs: f32,        // default -1.0
@@ -129,6 +129,14 @@ struct AlertThresholds {
 
 - Evaluated on the server (alert engine on T3) against meter frames, FD scores, and
   telemetry. Hysteresis on every kind so alerts don't flap.
+- **Interference** (rev. 2026-12-11) has no threshold: it is the bound receiver's own
+  interference flag (`TelemetrySample::interference`, §4.5). It fires on the first
+  `Some(true)` and clears once the receiver reports `Some(false)` for a short hold;
+  `None` (the family doesn't report it) neither fires nor clears. Having no threshold,
+  it never produces a dismissal-driven threshold suggestion
+  ([08-fault-detection.md](08-fault-detection.md) §8.5). Like Battery/LowRf it carries
+  `likely_cause: Unknown`, takes a badge rather than a card tint, and is silent by
+  default.
 - An `AlertEvent` carries kind, channel, sample-time, peak value, and auto-links the
   matching replay range (`at - 10 s .. at + 5 s`) — one tap in any UI jumps to replay.
 - FD-family alerts also carry `likely_cause: Unknown | RfLink | Hardware`, set by the
@@ -179,8 +187,14 @@ struct TelemetrySample {
     rf_a_dbm: Option<i16>, rf_b_dbm: Option<i16>,
     quality: Option<u8>,            // 0–5 normalized
     carrier: bool,
+    interference: Option<bool>,     // receiver-flagged RF interference; None = not reported
 }
 ```
+
+`interference` is read, never polled: Shure ULX-D/QLX-D report `RF_INT_DET`
+(`NONE`/`CRITICAL`) and Axient Digital `INTERFERENCE_STATUS` (`NONE`/`DETECTED`) in
+the connect-time `GET 0 ALL` and push a `REP` whenever it changes. Sennheiser SSC
+reports `None`; the mock source scripts it.
 
 v1 implementations:
 
@@ -196,7 +210,7 @@ another control system on the same rack depends on. Anything a source needs must
 obtained by reading — polling if the protocol doesn't push it.
 
 Binding UI maps `ReceiverRef → ChannelId`. Unbound channels simply have no
-RF/battery/quality series or alerts.
+RF/battery/quality/interference series or alerts.
 
 ### 4.5.1 Source discovery
 

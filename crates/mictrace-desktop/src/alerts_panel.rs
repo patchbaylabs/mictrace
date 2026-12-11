@@ -98,6 +98,8 @@ pub struct AlertSoundSettings {
     pub battery: SoundLevel,
     #[serde(default = "default_quiet")]
     pub rf: SoundLevel,
+    #[serde(default = "default_quiet")]
+    pub interference: SoundLevel,
     /// Bitmask of kinds this location hides outright, bit = [`kind_bit`].
     /// Zero (the default) keeps every kind enabled. A view setting (spec/04
     /// §4.3): the server still evaluates and broadcasts every kind.
@@ -107,12 +109,30 @@ pub struct AlertSoundSettings {
     /// location, indexed by [`kind_index`]. `0` (the default) = never; the
     /// alert clears only when its condition resolves. A view setting, like
     /// `disabled_mask`: the server's own alert state is untouched.
-    #[serde(default)]
-    pub auto_clear_s: [u16; 5],
+    #[serde(default, deserialize_with = "deserialize_auto_clear")]
+    pub auto_clear_s: [u16; ALERT_KIND_COUNT],
 }
+
+/// Number of [`AlertKind`]s — the length of every per-kind array here.
+pub const ALERT_KIND_COUNT: usize = 6;
 
 fn default_quiet() -> SoundLevel {
     SoundLevel::Off
+}
+
+/// Reads `auto_clear_s` from any length, padding missing kinds with `0`
+/// (never) and ignoring extras, so settings saved before a kind was added
+/// still load instead of falling back to defaults wholesale.
+fn deserialize_auto_clear<'de, D>(deserializer: D) -> Result<[u16; ALERT_KIND_COUNT], D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let stored = Vec::<u16>::deserialize(deserializer)?;
+    let mut out = [0u16; ALERT_KIND_COUNT];
+    for (slot, value) in out.iter_mut().zip(stored) {
+        *slot = value;
+    }
+    Ok(out)
 }
 
 fn kind_index(kind: AlertKind) -> usize {
@@ -122,6 +142,7 @@ fn kind_index(kind: AlertKind) -> usize {
         AlertKind::Silence => 2,
         AlertKind::Battery => 3,
         AlertKind::LowRf => 4,
+        AlertKind::Interference => 5,
     }
 }
 
@@ -132,8 +153,8 @@ fn kind_bit(kind: AlertKind) -> u8 {
 impl Default for AlertSoundSettings {
     fn default() -> Self {
         // Peak defaults Loud since it's the safety-critical clip/overload
-        // case; FD/Silence default to a less intrusive Soft; Battery/RF stay
-        // silent as before. Arbitrary, documented placeholders — not
+        // case; FD/Silence default to a less intrusive Soft; Battery/RF/
+        // Interference stay silent as before. Arbitrary, documented placeholders — not
         // spec-mandated defaults.
         Self {
             peak: SoundLevel::Loud,
@@ -141,8 +162,9 @@ impl Default for AlertSoundSettings {
             silence: SoundLevel::Soft,
             battery: SoundLevel::Off,
             rf: SoundLevel::Off,
+            interference: SoundLevel::Off,
             disabled_mask: 0,
-            auto_clear_s: [0; 5],
+            auto_clear_s: [0; ALERT_KIND_COUNT],
         }
     }
 }
@@ -155,6 +177,7 @@ impl AlertSoundSettings {
             AlertKind::Silence => self.silence,
             AlertKind::Battery => self.battery,
             AlertKind::LowRf => self.rf,
+            AlertKind::Interference => self.interference,
         }
     }
 
@@ -165,6 +188,7 @@ impl AlertSoundSettings {
             AlertKind::Silence => self.silence = level,
             AlertKind::Battery => self.battery = level,
             AlertKind::LowRf => self.rf = level,
+            AlertKind::Interference => self.interference = level,
         }
     }
 
@@ -215,6 +239,7 @@ fn base_frequency_hz(kind: AlertKind) -> f32 {
         AlertKind::Silence => 440.0,
         AlertKind::Battery => 550.0,
         AlertKind::LowRf => 520.0,
+        AlertKind::Interference => 600.0,
     }
 }
 
@@ -306,7 +331,8 @@ pub fn sounds_for_newly_fired<'a>(
 }
 
 /// spec/05 §5.2: "peak = red flash, FD = amber, silence = blue-grey".
-/// `Battery`/`LowRf` get "badge icons" instead (same line of spec) even
+/// `Battery`/`LowRf`/`Interference` get "badge icons" instead (same line
+/// of spec) even
 /// though they're evaluated now too (TODO M5.5) — the per-channel telemetry
 /// gauges `channel_card::paint_telemetry` already paint on the
 /// card are that badge, so these two kinds deliberately have no card tint
@@ -324,7 +350,7 @@ impl AlertTint {
             AlertKind::Peak => Some(AlertTint::Peak),
             AlertKind::Fd => Some(AlertTint::Fd),
             AlertKind::Silence => Some(AlertTint::Silence),
-            AlertKind::Battery | AlertKind::LowRf => None,
+            AlertKind::Battery | AlertKind::LowRf | AlertKind::Interference => None,
         }
     }
 
@@ -495,6 +521,7 @@ pub fn kind_label(kind: AlertKind) -> &'static str {
         AlertKind::Silence => "SILENCE",
         AlertKind::Battery => "BATT",
         AlertKind::LowRf => "RF",
+        AlertKind::Interference => "INTERF",
     }
 }
 
@@ -505,6 +532,8 @@ fn value_label(kind: AlertKind, value: f32) -> String {
         AlertKind::Fd => format!("{value:.0}"),
         AlertKind::Battery => format!("{value:.0}%"),
         AlertKind::LowRf => format!("{value:.0} dBm"),
+        // A flag, not a level: there's no number worth showing.
+        AlertKind::Interference => "detected".to_owned(),
     }
 }
 
