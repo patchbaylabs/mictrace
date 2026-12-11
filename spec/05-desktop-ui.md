@@ -435,6 +435,16 @@ Alerts shrink to their per-location parts, as noted on each bullet below.
 Connecting and disconnecting live in the Connect window (§5.1, Window menu, never
 mode-gated), not here, so they're unaffected.
 
+**Where each setting lives** (rev. 2026-12-11, 01 §Configuration & persistence):
+Appearance, the Audio device/buffer/startup controls, Network (including the OSC
+bridge and paired clients) and the Alerts per-location switches/sounds/auto-clear are
+**machine settings** — they write through to `settings.db` as they're changed, in
+both modes, and never mark the show dirty. Card count, the patch editor, LTC,
+alert thresholds and group overrides, and Telemetry are **show** data, saved with
+the show file — which is why every one of them is server-mode only or hidden in
+client mode. So a client never has anything to Save, consistent with the File menu
+being disabled there (§5.1).
+
 - **Appearance**: card photo style (thumbnail / full-bleed) + global photo opacity,
   grid zoom default.
 - **Audio**: independent input and output device pickers (any pairing, e.g. Dante VSC
@@ -509,8 +519,8 @@ mode-gated), not here, so they're unaffected.
   identity mismatch at the saved address stops the retrying and reports it (no
   pairing prompt).
 - **Alerts**: per-kind alert sound (off / soft / loud — §5.8), Alerts enabled switch,
-  and auto-clear age — all per-location view settings (04 §4.3): a client sets its own,
-  kept on that machine, independent of the server's; global thresholds with per-group
+  and auto-clear age — all per-location view settings (04 §4.3): every location,
+  server included, sets its own, kept on that machine, independent of the others; global thresholds with per-group
   override matrix. Interference has a section with the same per-location switches but
   no threshold (04 §4.3). *Client mode*: the per-location switches, sounds and
   auto-clear only. Thresholds and group overrides are hidden — alerts are evaluated on
@@ -693,13 +703,18 @@ backward and the grid (once opened) looks exactly like what was on screen:
   state and restarts at Welcome, touching nothing already saved or running.
 
 **Per-machine vs. in the show file.** Every field this wizard edits lands exactly
-where the equivalent Settings screen already puts it — nothing new. Device selection,
-I/O buffer, the "Listen on" interface picker, and appearance are per-machine but still
-persisted *in* the show file alongside patch/telemetry map/actor library/alert
-settings ([04-data-model.md](04-data-model.md) §4.6's `ShowFile`), so opening the same
-show on a different machine keeps the project data and simply re-validates the
-machine-specific bits (a missing device falls back to default, an unknown interface
-just shows unchecked) rather than erroring.
+where the equivalent Settings screen already puts it — nothing new (§5.9's "Where each
+setting lives"). Device selection, I/O buffer, the "Listen on" interface picker, and
+appearance are machine settings (rev. 2026-12-11; previously they were persisted in
+the show file): they go to `settings.db`, not the show, so opening the same show on a
+different machine brings the patch/telemetry map/actor library/alert thresholds and
+leaves that machine's own devices and interfaces alone. A show file written before
+this change still carries those tables. On load, each non-device section (buffer
+size and startup, network/OSC, appearance, alert view settings) is imported into
+`settings.db` once, only if this machine has no value for that section yet — so an
+upgrade keeps an operator's existing setup, and a show never overwrites settings a
+machine already has. The audio input/output device is never imported, applied or
+offered as a suggestion: device names don't line up between machines.
 
 **Deliberately out of scope**, all present in the original design mock but not in the
 shipped wizard because the underlying feature doesn't exist yet: Sidestage crew-chat
