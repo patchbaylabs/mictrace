@@ -5219,6 +5219,15 @@ AGENTS.md the spec is normative and this file is derived from it.
       instead of pinned to the left edge. Hover = kind/cleared/cause/age; click
       = solo + seek to the lead-in. Server and client mode share
       `paint_timeline_markers`; no protocol change.)_
+- [ ] **X.68** Per-location alert view settings (spec/04 §4.3, 05 §5.9)
+      _(A client's "Alerts enabled" switch only muted the chime, and its auto-clear
+      age did nothing: the server applied its own values to the shared alert state.
+      Now the server evaluates and broadcasts every kind; each location applies its
+      own enabled/auto-clear to its panel, badge, card tints and timeline markers
+      (`alerts_panel::local_view`), and a client keeps them in
+      `~/.mictrace/client_alert_settings.json`. Also caps the alert-hysteresis step
+      at 0.25 s so a stalled frame (covered/minimized window) can't fire and clear
+      a Peak one frame apart. No protocol change.)_
 - [ ] **X.39** spec/05 §5.12 "Comms panel" (+ §5.1 window map row): where chat docks
       (right `SidePanel` in the main window vs. its own deferred viewport, 05 §5.10),
       whether it is server-mode-only or also present in client mode, what a remote

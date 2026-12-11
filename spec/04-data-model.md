@@ -146,9 +146,16 @@ struct AlertThresholds {
   lingered until hysteresis cleared it). Both outcomes persist as labeled events for
   the labeling loop ([08-fault-detection.md](08-fault-detection.md) §8.5) — removal is
   a view rule, not a status change.
-  Each kind has an optional **auto-clear age** (seconds, default 0 = never): an open
-  alert older than that moves to `Cleared` on its own even if the condition persists,
-  and does not re-fire until the condition has resolved and re-triggered.
+  **Per-location view settings** (rev. 2026-12-11): each location (the server's own
+  window and every client) has its own per-kind **Alerts enabled** switch and
+  **auto-clear age** (seconds, default 0 = never). The server evaluates and broadcasts
+  every kind regardless of its own settings; each location hides the kinds it has
+  switched off and shows an open alert older than its age as `Cleared` even if the
+  condition persists. Both are view rules, like Dismiss's removal: the alert's real
+  status is untouched, so it still clears only when the condition resolves and does
+  not re-fire until it has resolved and re-triggered. A client keeps these settings
+  on its own machine, not in the show file. The server's OSC alert tap (03 §3.8) is an
+  output configured on the server, so it follows the server's own Alerts enabled.
   Active alerts tint the channel strip; the alert list is a shared, synced view.
   Optional sound + iOS local notification.
 

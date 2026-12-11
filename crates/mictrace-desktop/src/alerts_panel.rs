@@ -98,13 +98,15 @@ pub struct AlertSoundSettings {
     pub battery: SoundLevel,
     #[serde(default = "default_quiet")]
     pub rf: SoundLevel,
-    /// Bitmask of kinds disabled outright, bit = [`kind_bit`]. Zero (the
-    /// default) keeps every kind enabled.
+    /// Bitmask of kinds this location hides outright, bit = [`kind_bit`].
+    /// Zero (the default) keeps every kind enabled. A view setting (spec/04
+    /// §4.3): the server still evaluates and broadcasts every kind.
     #[serde(default)]
     pub disabled_mask: u8,
-    /// Seconds before an open alert of each kind auto-clears, indexed by
-    /// [`kind_index`]. `0` (the default) = never; the alert clears only when
-    /// its condition resolves.
+    /// Seconds before an open alert of each kind reads as cleared at this
+    /// location, indexed by [`kind_index`]. `0` (the default) = never; the
+    /// alert clears only when its condition resolves. A view setting, like
+    /// `disabled_mask`: the server's own alert state is untouched.
     #[serde(default)]
     pub auto_clear_s: [u16; 5],
 }
@@ -186,34 +188,21 @@ impl AlertSoundSettings {
         self.auto_clear_s[kind_index(kind)] = secs;
     }
 
-    /// The per-kind ages as the map `AlertConfig::auto_clear_s` wants
-    /// (zero = never, so those kinds are left out).
-    pub fn auto_clear_map(self) -> std::collections::HashMap<AlertKind, u32> {
-        [
-            AlertKind::Peak,
-            AlertKind::Fd,
-            AlertKind::Silence,
-            AlertKind::Battery,
-            AlertKind::LowRf,
-        ]
-        .into_iter()
-        .filter(|k| self.auto_clear_for(*k) > 0)
-        .map(|k| (k, u32::from(self.auto_clear_for(k))))
-        .collect()
-    }
-
-    /// The disabled kinds as the set `AlertConfig::disabled_kinds` wants.
-    pub fn disabled_kinds(self) -> std::collections::HashSet<AlertKind> {
-        [
-            AlertKind::Peak,
-            AlertKind::Fd,
-            AlertKind::Silence,
-            AlertKind::Battery,
-            AlertKind::LowRf,
-        ]
-        .into_iter()
-        .filter(|k| !self.enabled_for(*k))
-        .collect()
+    /// Whether an alert of `kind` raised at `at` has outlived this
+    /// location's auto-clear age by `now`. `false` with no age set, or
+    /// with no clock (`sample_rate == 0`, e.g. a client whose server's
+    /// audio is stopped).
+    pub fn auto_cleared(
+        self,
+        kind: AlertKind,
+        at: SampleTime,
+        now: SampleTime,
+        sample_rate: u32,
+    ) -> bool {
+        let secs = self.auto_clear_for(kind);
+        secs > 0
+            && sample_rate > 0
+            && now.saturating_sub(at) >= u64::from(secs) * u64::from(sample_rate)
     }
 }
 
@@ -310,6 +299,7 @@ pub fn sounds_for_newly_fired<'a>(
     settings: AlertSoundSettings,
 ) -> Vec<(AlertKind, SoundLevel)> {
     fired
+        .filter(|e| settings.enabled_for(e.kind))
         .map(|e| (e.kind, settings.level_for(e.kind)))
         .filter(|(_, level)| *level != SoundLevel::Off)
         .collect()
@@ -414,6 +404,58 @@ pub fn network_card_tints(alerts: &[mictrace_proto::AlertEvent]) -> HashMap<u32,
             .collect::<Vec<_>>()
             .iter(),
     )
+}
+
+/// Applies this location's Settings→Alerts view (spec/04 §4.3, spec/05
+/// §5.9) to an alert list. The server evaluates and broadcasts every kind
+/// regardless of anyone's settings; each location (the server's own window
+/// and every client) then hides the kinds it has switched off and shows an
+/// alert past its auto-clear age as `Cleared`. Everything downstream (panel
+/// rows, badge, card tints, timeline markers) reads the result, so they
+/// always agree. `clock` is `(now, sample_rate)`; without one, nothing
+/// auto-clears.
+pub fn local_view(
+    events: impl IntoIterator<Item = AlertEvent>,
+    settings: AlertSoundSettings,
+    clock: Option<(SampleTime, u32)>,
+) -> Vec<AlertEvent> {
+    let (now, sample_rate) = clock.unwrap_or((0, 0));
+    events
+        .into_iter()
+        .filter(|e| settings.enabled_for(e.kind))
+        .map(|mut e| {
+            if settings.auto_cleared(e.kind, e.at, now, sample_rate) {
+                e.status = AlertStatus::Cleared;
+            }
+            e
+        })
+        .collect()
+}
+
+/// [`local_view`] for the wire alerts a client's mirror holds. A kind this
+/// build doesn't recognize passes through untouched; the downstream
+/// conversions already skip it.
+pub fn local_network_view(
+    alerts: Vec<mictrace_proto::AlertEvent>,
+    settings: AlertSoundSettings,
+    clock: Option<(SampleTime, u32)>,
+) -> Vec<mictrace_proto::AlertEvent> {
+    let (now, sample_rate) = clock.unwrap_or((0, 0));
+    alerts
+        .into_iter()
+        .filter_map(|mut e| {
+            let Some(kind) = mictrace_core::wire::alert_kind_from_proto(e.kind) else {
+                return Some(e);
+            };
+            if !settings.enabled_for(kind) {
+                return None;
+            }
+            if settings.auto_cleared(kind, e.at, now, sample_rate) {
+                e.status = mictrace_proto::AlertStatus::Cleared;
+            }
+            Some(e)
+        })
+        .collect()
 }
 
 /// Sidebar badge count (spec/05 §5.8: "Sidebar tab with badge count") —
@@ -1112,15 +1154,13 @@ mod tests {
     #[test]
     fn per_kind_enable_toggles_independently() {
         let mut settings = AlertSoundSettings::default();
-        assert!(settings.disabled_kinds().is_empty());
         settings.set_enabled_for(AlertKind::Silence, false);
         settings.set_enabled_for(AlertKind::Battery, false);
         assert!(!settings.enabled_for(AlertKind::Silence));
         assert!(settings.enabled_for(AlertKind::Peak));
-        assert_eq!(settings.disabled_kinds().len(), 2);
         settings.set_auto_clear_for(AlertKind::Fd, 30);
-        assert_eq!(settings.auto_clear_map().get(&AlertKind::Fd), Some(&30));
-        assert_eq!(settings.auto_clear_map().len(), 1);
+        assert_eq!(settings.auto_clear_for(AlertKind::Fd), 30);
+        assert_eq!(settings.auto_clear_for(AlertKind::Peak), 0);
         settings.set_enabled_for(AlertKind::Silence, true);
         assert!(settings.enabled_for(AlertKind::Silence));
         assert!(!settings.enabled_for(AlertKind::Battery));
@@ -1164,6 +1204,18 @@ mod tests {
             peak_kind.len() > other_kind.len() * 3 / 2,
             "Peak's double-beep should be noticeably longer than a single tone"
         );
+    }
+
+    #[test]
+    fn sounds_for_newly_fired_skips_kinds_disabled_at_this_location() {
+        let mut settings = AlertSoundSettings::default();
+        settings.set_enabled_for(AlertKind::Peak, false);
+        let fired = [
+            event(0, AlertKind::Peak, 1, 0, -0.5),
+            event(1, AlertKind::Silence, 2, 0, -70.0),
+        ];
+        let sounds = sounds_for_newly_fired(fired.iter(), settings);
+        assert_eq!(sounds, vec![(AlertKind::Silence, SoundLevel::Soft)]);
     }
 
     #[test]
@@ -1460,6 +1512,66 @@ mod tests {
             mictrace_proto::LikelyCause::Unknown,
             status,
         )
+    }
+
+    #[test]
+    fn local_network_view_drops_kinds_disabled_at_this_location() {
+        use mictrace_proto::{AlertKind as K, AlertStatus as S};
+        let mut settings = AlertSoundSettings::default();
+        settings.set_enabled_for(AlertKind::Silence, false);
+        settings.set_enabled_for(AlertKind::LowRf, false);
+        let wire = vec![
+            wire_alert(1, K::Silence, 0, S::Active),
+            wire_alert(2, K::LowRf, 1, S::Active),
+            wire_alert(3, K::Peak, 2, S::Active),
+        ];
+        let kept = local_network_view(wire, settings, None);
+        assert_eq!(kept.iter().map(|e| e.id).collect::<Vec<_>>(), vec![3]);
+        assert!(!network_card_tints(&kept).contains_key(&0));
+    }
+
+    #[test]
+    fn local_network_view_auto_clears_by_this_locations_age_only() {
+        use mictrace_proto::{AlertKind as K, AlertStatus as S};
+        let rate = 48_000;
+        // The server never auto-cleared it: still Active on the wire.
+        let wire = vec![wire_alert(1, K::Peak, 0, S::Active)];
+        // Never (the default): stays Active however old it gets.
+        let never = local_network_view(
+            wire.clone(),
+            AlertSoundSettings::default(),
+            Some((600 * rate, rate as u32)),
+        );
+        assert_eq!(never[0].status, S::Active);
+        // 5 s here: Active at 4.9 s, Cleared from 5 s, and no longer tints.
+        let mut settings = AlertSoundSettings::default();
+        settings.set_auto_clear_for(AlertKind::Peak, 5);
+        let young = local_network_view(wire.clone(), settings, Some((5 * rate - 1, rate as u32)));
+        assert_eq!(young[0].status, S::Active);
+        let old = local_network_view(wire.clone(), settings, Some((5 * rate, rate as u32)));
+        assert_eq!(old[0].status, S::Cleared);
+        assert!(network_card_tints(&old).is_empty());
+        // No clock (server audio stopped): nothing auto-clears.
+        let no_clock = local_network_view(wire, settings, None);
+        assert_eq!(no_clock[0].status, S::Active);
+    }
+
+    #[test]
+    fn local_view_hides_disabled_kinds_and_auto_clears_any_open_status() {
+        let mut settings = AlertSoundSettings::default();
+        settings.set_enabled_for(AlertKind::Silence, false);
+        settings.set_auto_clear_for(AlertKind::Peak, 2);
+        let mut acked = event(1, AlertKind::Peak, 1, 0, -0.5);
+        acked.status = AlertStatus::Acked { by: "booth".into() };
+        let events = vec![
+            event(0, AlertKind::Silence, 0, 0, -70.0),
+            acked,
+            event(2, AlertKind::Fd, 2, 0, 75.0),
+        ];
+        let view = local_view(events, settings, Some((96_000, 48_000)));
+        assert_eq!(view.iter().map(|e| e.id).collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(view[0].status, AlertStatus::Cleared);
+        assert_eq!(view[1].status, AlertStatus::Active);
     }
 
     #[test]

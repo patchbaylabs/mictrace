@@ -134,6 +134,12 @@ struct AppliedNetworkSettings {
     listen: ListenSettings,
     osc: network_settings::OscBridgeSettings,
 }
+/// Longest single step `evaluate_alerts` feeds the alert hysteresis, in
+/// seconds — several frames' worth at the slowest idle repaint cadence, far
+/// below any clear/trigger hold, so one stalled frame can't satisfy a hold
+/// on its own.
+const MAX_ALERT_EVAL_DT_S: f32 = 0.25;
+
 /// How often `poll_autosave_at` rebuilds the `ShowFile` snapshot for its
 /// dirty compare. Coarser than the 2 s debounce itself would tolerate is
 /// pointless (a change could wait a whole extra interval before even
@@ -2783,6 +2789,14 @@ pub struct MictraceApp {
     /// chime once); `None` until the first mirror snapshot of a connection,
     /// which seeds it silently so pre-existing alerts don't chime on join.
     client_seen_alerts: Option<HashSet<u64>>,
+    /// The server-mode (show file) Settings→Alerts values, set aside while
+    /// a client session swaps in this machine's own client settings
+    /// (`client_alert_prefs`) and put back when it ends. `None` outside
+    /// client mode.
+    server_alert_settings_stash: Option<AlertSoundSettings>,
+    /// Client mode: the client alert settings last written to
+    /// `client_alert_prefs`, so an edit is saved once, not every frame.
+    client_alert_settings_saved: Option<AlertSoundSettings>,
     /// Global alert thresholds (spec/04 §4.3's `AlertThresholds`), all six
     /// fields edited from Settings→Alerts (`settings::show_alerts`).
     /// `fd_score`'s default (60) is a placeholder pending real calibration
@@ -4049,6 +4063,8 @@ impl MictraceApp {
             alert_sound_settings: Arc::new(Mutex::new(alert_sound_settings)),
             pending_sound_preview: Arc::new(Mutex::new(None)),
             client_seen_alerts: None,
+            server_alert_settings_stash: None,
+            client_alert_settings_saved: None,
             alert_thresholds: Arc::new(Mutex::new(alert_thresholds)),
             alert_group_overrides: Arc::new(Mutex::new(alert_group_overrides)),
             alert_ack_all_confirm: false,
@@ -6824,6 +6840,7 @@ impl MictraceApp {
     fn end_client_session(&mut self, forget: bool) {
         self.client_session = None;
         self.launch_reconnect = None;
+        self.leave_client_alert_settings();
         if forget {
             self.client_tofu_store.clear_auto_connect();
         }
@@ -6915,6 +6932,50 @@ impl MictraceApp {
         self.stop_network_server();
         self.network_error = None;
         self.network_applied = None;
+        self.enter_client_alert_settings();
+    }
+
+    /// Swaps in this machine's own client Settings→Alerts (spec/04 §4.3:
+    /// per-location view settings) for the length of a client session,
+    /// setting the show file's values aside. A machine with no saved client
+    /// settings keeps what it had. A reconnect while already in client mode
+    /// keeps the original stash.
+    fn enter_client_alert_settings(&mut self) {
+        if self.server_alert_settings_stash.is_some() {
+            return;
+        }
+        let current = self.alert_sound_settings_now();
+        let client = crate::client_alert_prefs::load().unwrap_or(current);
+        self.server_alert_settings_stash = Some(current);
+        self.client_alert_settings_saved = Some(client);
+        *self
+            .alert_sound_settings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = client;
+    }
+
+    /// Client mode, per frame: saves this client's Settings→Alerts once
+    /// they've changed since the last save.
+    fn persist_client_alert_settings(&mut self) {
+        let current = self.alert_sound_settings_now();
+        if self.client_alert_settings_saved != Some(current) {
+            crate::client_alert_prefs::save(current);
+            self.client_alert_settings_saved = Some(current);
+        }
+    }
+
+    /// Ends [`enter_client_alert_settings`](Self::enter_client_alert_settings):
+    /// saves the client's values and puts the show file's back.
+    fn leave_client_alert_settings(&mut self) {
+        let Some(stash) = self.server_alert_settings_stash.take() else {
+            return;
+        };
+        self.persist_client_alert_settings();
+        self.client_alert_settings_saved = None;
+        *self
+            .alert_sound_settings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = stash;
     }
 
     /// What Settings→Network renders next to its Apply button this frame.
@@ -9240,10 +9301,12 @@ impl MictraceApp {
     /// since they don't originate here.
     fn evaluate_alerts(&mut self) {
         if self.client_session.is_some() {
+            self.persist_client_alert_settings();
             self.evaluate_client_alert_sounds();
             return;
         }
         self.client_seen_alerts = None;
+        let view_settings = self.alert_sound_settings_now();
         let Some(session) = &mut self.audio else {
             return;
         };
@@ -9270,17 +9333,20 @@ impl MictraceApp {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner()),
             );
-        {
-            let sound = *self
-                .alert_sound_settings
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            let config = session.alert_engine.config_mut();
-            config.disabled_kinds = sound.disabled_kinds();
-            config.auto_clear_s = sound.auto_clear_map();
-        }
+        // Settings→Alerts' "Alerts enabled" and auto-clear are per-location
+        // view settings (spec/04 §4.3): every kind is evaluated and broadcast
+        // here regardless, and each location (this window included, via
+        // `alerts_panel::local_view`) applies its own.
         let now = Instant::now();
-        let dt_s = now.duration_since(session.alert_last_eval).as_secs_f32();
+        // Capped: this runs once per UI frame, and macOS stops delivering
+        // frames to a minimized or fully covered window. Uncapped, the first
+        // frame back would credit a multi-second gap to every hysteresis
+        // dwell at once, so a Peak would fire and clear one frame apart
+        // instead of holding for `PEAK_CLEAR_HOLD_S` of observed quiet.
+        let dt_s = now
+            .duration_since(session.alert_last_eval)
+            .as_secs_f32()
+            .min(MAX_ALERT_EVAL_DT_S);
         session.alert_last_eval = now;
 
         let meters = session.meters.snapshot();
@@ -9385,7 +9451,16 @@ impl MictraceApp {
             // separate Active-status check is needed here. Never touches
             // the RT tick thread -- this whole function already runs on the
             // UI thread, once per frame.
-            if let Some(bridge) = self.network.as_ref().and_then(|n| n.osc_bridge()) {
+            // Gated on this server's own "Alerts enabled": the bridge is an
+            // output configured here, and a kind switched off here never
+            // reached it before alert visibility became per-location.
+            let osc_enabled = view_settings.enabled_for(event.kind);
+            if let Some(bridge) = self
+                .network
+                .as_ref()
+                .and_then(|n| n.osc_bridge())
+                .filter(|_| osc_enabled)
+            {
                 bridge.send_alert(mictrace_server::net::osc::OutboundAlert {
                     kind: event.kind,
                     channel: event.channel,
@@ -9486,6 +9561,15 @@ impl MictraceApp {
         }
     }
 
+    /// A copy of the current Settings→Alerts state (poison-tolerant, like
+    /// every other reader of this mutex).
+    fn alert_sound_settings_now(&self) -> AlertSoundSettings {
+        *self
+            .alert_sound_settings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
     /// Client-mode counterpart of `evaluate_alerts`' sound half: the server
     /// owns evaluation, so chimes come from newly-seen `Active` alerts in
     /// the mirror (plus Settings→Alerts' Play button), queued onto the
@@ -9496,10 +9580,7 @@ impl MictraceApp {
         };
         let audio_out = session.audio_out();
         let sample_rate = mictrace_server::client_output::REQUIRED_SAMPLE_RATE;
-        let sound_settings = *self
-            .alert_sound_settings
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let sound_settings = self.alert_sound_settings_now();
 
         let preview = self
             .pending_sound_preview
@@ -10389,23 +10470,39 @@ impl MictraceApp {
     /// the central grid panel so the docked panel claims its slice of `ui`
     /// first.
     fn render_alerts_panel(&mut self, ui: &mut egui::Ui) -> Vec<AlertEvent> {
+        let view_settings = self.alert_sound_settings_now();
         let events: Vec<AlertEvent> = self
             .audio
             .as_ref()
             .map(|session| {
-                let mut events: Vec<AlertEvent> = session
-                    .alert_engine
-                    .open_events()
-                    .filter(|e| alerts_panel::listed_in_panel(e))
-                    .cloned()
-                    .collect();
-                for (id, ..) in session.fd_captures.info() {
-                    if !events.iter().any(|e| e.id == id) {
-                        if let Some(event) = session.alert_engine.event(id) {
-                            events.push(event.clone());
-                        }
-                    }
-                }
+                // This window's own Settings→Alerts view (hidden kinds,
+                // auto-clear age) over the engine's open events: an alert
+                // past its age reads as `Cleared` here and leaves the pane
+                // like an engine-cleared one would, unless it holds an FD
+                // capture (kept below, like any other cleared capture).
+                let clock = Some((
+                    session.transport_view.snapshot().live_edge,
+                    session.capture.sample_rate(),
+                ));
+                let mut events: Vec<AlertEvent> = alerts_panel::local_view(
+                    session
+                        .alert_engine
+                        .open_events()
+                        .filter(|e| alerts_panel::listed_in_panel(e))
+                        .cloned(),
+                    view_settings,
+                    clock,
+                )
+                .into_iter()
+                .filter(|e| !matches!(e.status, mictrace_core::alerts::AlertStatus::Cleared))
+                .collect();
+                let captured = session
+                    .fd_captures
+                    .info()
+                    .filter(|(id, ..)| !events.iter().any(|e| e.id == *id))
+                    .filter_map(|(id, ..)| session.alert_engine.event(id).cloned())
+                    .collect::<Vec<_>>();
+                events.extend(alerts_panel::local_view(captured, view_settings, clock));
                 events
             })
             .unwrap_or_default();
@@ -10510,16 +10607,6 @@ impl MictraceApp {
             .and_then(|s| s.mirror())
             .map(|m| m.snapshot.alerts)
             .unwrap_or_default();
-        if !self.show_alerts_panel {
-            return alerts;
-        }
-
-        let channels: Vec<mictrace_proto::ChannelSnapshot> = self
-            .client_session
-            .as_ref()
-            .and_then(|s| s.mirror())
-            .map(|m| m.snapshot.channels)
-            .unwrap_or_default();
         // Client mode has no local sample clock — age is computed against
         // the estimated *server* "now" (`ClockSync::server_clock_now_live`
         // — the outside-the-crate-friendly form, since this UI thread has
@@ -10539,6 +10626,21 @@ impl MictraceApp {
                 .unwrap_or(0);
             Some((now, sample_rate))
         });
+        // This client's own Settings→Alerts view (hidden kinds, auto-clear
+        // age), applied at the source so the panel, badge and card tints
+        // all agree; the server sent every alert regardless of its own.
+        let alerts =
+            alerts_panel::local_network_view(alerts, self.alert_sound_settings_now(), clock);
+        if !self.show_alerts_panel {
+            return alerts;
+        }
+
+        let channels: Vec<mictrace_proto::ChannelSnapshot> = self
+            .client_session
+            .as_ref()
+            .and_then(|s| s.mirror())
+            .map(|m| m.snapshot.channels)
+            .unwrap_or_default();
         // TODO M4.9's affordance-gating heuristic (`DenialState::
         // mark_allowed`'s own doc comment): optimistic (`true`) until this
         // connection's first mark denial, or if there's no session at all
@@ -12888,12 +12990,24 @@ impl MictraceApp {
             let rf_min_dbm = thresholds.rf_min_dbm;
             // Every alert this session raised for the channel — cleared ones
             // included, so a glitch that already resolved is still findable
-            // — plus its marked faults (`paint_timeline_markers`).
-            let markers: Vec<TimelineMarker> = session
-                .alert_engine
-                .all_events()
+            // — plus its marked faults (`paint_timeline_markers`). Seen
+            // through this window's own Settings→Alerts view, same as the
+            // panel (`alerts_panel::local_view`).
+            let alert_view = alerts_panel::local_view(
+                session
+                    .alert_engine
+                    .all_events()
+                    .iter()
+                    .filter(|e| u32::from(e.channel) == channel)
+                    .cloned(),
+                self.alert_sound_settings_now(),
+                Some((
+                    session.transport_view.snapshot().live_edge,
+                    session.capture.sample_rate(),
+                )),
+            );
+            let markers: Vec<TimelineMarker> = alert_view
                 .iter()
-                .filter(|e| u32::from(e.channel) == channel)
                 .map(TimelineMarker::alert)
                 .chain(
                     session
@@ -13905,29 +14019,44 @@ impl MictraceApp {
         // core ones (`alert_event_from_proto` skips a kind this build
         // doesn't know) so `paint_timeline_markers` shares one path with
         // server mode.
+        // Seen through this client's own Settings→Alerts view, same as its
+        // alerts panel (`alerts_panel::local_view`).
+        let clock = crate::viewmodel::client_display_rate(Some(&session.state())).map(|rate| {
+            let now = session
+                .clock_sync()
+                .server_clock_now_live(rate)
+                .unwrap_or(0);
+            (now, rate)
+        });
+        let view_settings = self.alert_sound_settings_now();
         let markers: Vec<TimelineMarker> = mirror
             .as_ref()
             .map(|m| {
-                m.snapshot
-                    .alerts
-                    .iter()
-                    .filter(|e| u32::from(e.channel) == channel)
-                    .filter_map(mictrace_core::wire::alert_event_from_proto)
-                    .map(|e| TimelineMarker::alert(&e))
-                    .chain(
-                        m.snapshot
-                            .marked_events
-                            .iter()
-                            .filter(|e| u32::from(e.channel) == channel)
-                            .map(|e| {
-                                TimelineMarker::fault(
-                                    e.range.start,
-                                    e.class
-                                        .and_then(mictrace_core::wire::fault_class_from_proto),
-                                )
-                            }),
-                    )
-                    .collect()
+                alerts_panel::local_view(
+                    m.snapshot
+                        .alerts
+                        .iter()
+                        .filter(|e| u32::from(e.channel) == channel)
+                        .filter_map(mictrace_core::wire::alert_event_from_proto),
+                    view_settings,
+                    clock,
+                )
+                .iter()
+                .map(TimelineMarker::alert)
+                .chain(
+                    m.snapshot
+                        .marked_events
+                        .iter()
+                        .filter(|e| u32::from(e.channel) == channel)
+                        .map(|e| {
+                            TimelineMarker::fault(
+                                e.range.start,
+                                e.class
+                                    .and_then(mictrace_core::wire::fault_class_from_proto),
+                            )
+                        }),
+                )
+                .collect()
             })
             .unwrap_or_default();
 
@@ -21516,6 +21645,32 @@ mod tests {
             app.network_error
         );
         other_server.shutdown();
+    }
+
+    #[test]
+    fn client_mode_swaps_alert_settings_and_restores_the_show_files_on_leave() {
+        let mut app = app_with_options(CliOptions::default());
+        let mut show = AlertSoundSettings::default();
+        show.set_auto_clear_for(AlertKind::Peak, 1);
+        *app.alert_sound_settings.lock().unwrap() = show;
+
+        app.enter_client_alert_settings();
+        assert_eq!(app.server_alert_settings_stash, Some(show));
+        // An edit made while connected is this client's alone...
+        let mut client = app.alert_sound_settings_now();
+        client.set_auto_clear_for(AlertKind::Peak, 0);
+        client.set_enabled_for(AlertKind::Silence, false);
+        *app.alert_sound_settings.lock().unwrap() = client;
+        app.persist_client_alert_settings();
+        assert_eq!(app.client_alert_settings_saved, Some(client));
+        // ...and a reconnect mid-session keeps the original stash.
+        app.enter_client_alert_settings();
+        assert_eq!(app.server_alert_settings_stash, Some(show));
+
+        app.leave_client_alert_settings();
+        assert_eq!(app.alert_sound_settings_now(), show);
+        assert_eq!(app.server_alert_settings_stash, None);
+        assert_eq!(app.client_alert_settings_saved, None);
     }
 
     #[test]

@@ -649,9 +649,9 @@ fn sound_row(
                         }),
                 )
                 .on_hover_text(
-                    "Seconds an alert of this kind stays listed before it clears itself, \
-                     even if the condition persists. 0 = never (clears only when the \
-                     condition resolves).",
+                    "Seconds an alert of this kind stays listed on this machine before it \
+                     reads as cleared, even if the condition persists. 0 = never (clears \
+                     only when the condition resolves). Each client sets its own.",
                 )
                 .changed()
             {
