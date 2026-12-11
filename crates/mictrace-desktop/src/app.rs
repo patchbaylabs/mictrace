@@ -2795,9 +2795,9 @@ pub struct MictraceApp {
     /// removed (`dispatch_remove_group`); persisted in the show file
     /// (`ShowFile::alert_group_overrides`).
     alert_group_overrides: Arc<Mutex<HashMap<GroupId, AlertThresholds>>>,
-    /// Whether the panel's "Ack all" confirm ("Ack all open alerts?") is
-    /// currently showing.
-    alert_ack_all_confirm: bool,
+    /// Which of the panel's bulk confirms ("Ack all open alerts?" /
+    /// "Dismiss all open alerts…?") is currently showing, if any.
+    alert_bulk_confirm: Option<alerts_panel::BulkVerdict>,
     /// Big LTC Window toggle (spec/05 §5.5, M3.14) — one instance, so a
     /// plain bool like `show_diagnostics`/`show_settings` rather than the
     /// waveform windows' per-channel `BTreeSet`.
@@ -4047,7 +4047,7 @@ impl MictraceApp {
             client_alert_settings_saved: None,
             alert_thresholds: Arc::new(Mutex::new(alert_thresholds)),
             alert_group_overrides: Arc::new(Mutex::new(alert_group_overrides)),
-            alert_ack_all_confirm: false,
+            alert_bulk_confirm: None,
             show_big_ltc: false,
             big_ltc_always_on_top: Arc::new(AtomicBool::new(false)),
             ltc_frame: None,
@@ -7067,9 +7067,9 @@ impl MictraceApp {
         self.diagnostics_stats = None;
         // The alert engine itself is session-scoped (dropped with `session`
         // above); this just clears the panel's own leftover UI state so a
-        // stale "Ack all open alerts?" confirm doesn't survive into the next
-        // session.
-        self.alert_ack_all_confirm = false;
+        // stale "Ack all"/"Dismiss all" confirm doesn't survive into the
+        // next session.
+        self.alert_bulk_confirm = None;
         // The in-app RF/quality history ring is session-scoped like
         // `alert_engine`/`marked_events` above (this method's own doc
         // comments on those) — a fresh session's channels/bindings may
@@ -10355,7 +10355,7 @@ impl MictraceApp {
                     &rows,
                     &mark_rows,
                     &suggestions,
-                    &mut self.alert_ack_all_confirm,
+                    &mut self.alert_bulk_confirm,
                 );
             });
         for action in actions {
@@ -10453,7 +10453,7 @@ impl MictraceApp {
                 // section (TODO M5.14): contribution needs the local
                 // `ReplayStore`, a server-mode-only concept (see
                 // `build_mark_rows`'s own doc comment).
-                actions = alerts_panel::show(ui, &rows, &[], &[], &mut self.alert_ack_all_confirm);
+                actions = alerts_panel::show(ui, &rows, &[], &[], &mut self.alert_bulk_confirm);
             });
         for action in actions {
             self.apply_network_alert_action(action);
@@ -10501,7 +10501,7 @@ impl MictraceApp {
         let Some(session) = &self.client_session else {
             return;
         };
-        // Ack/Dismiss/Ack all and "▶ replay" are drawn disabled while the
+        // Ack/Dismiss/Ack all/Dismiss all and "▶ replay" are drawn disabled while the
         // server has no audio session (TODO M4.21); a click that raced the
         // stop is dropped here too. Close is the only action that still
         // applies.
@@ -10526,6 +10526,14 @@ impl MictraceApp {
                     session.send_command(mictrace_proto::Command::AckAlert {
                         alert: id,
                         verdict: mictrace_proto::AckVerdict::Ack,
+                    });
+                }
+            }
+            alerts_panel::AlertAction::DismissAll(ids) => {
+                for id in ids {
+                    session.send_command(mictrace_proto::Command::AckAlert {
+                        alert: id,
+                        verdict: mictrace_proto::AckVerdict::Dismiss,
                     });
                 }
             }
@@ -10595,6 +10603,17 @@ impl MictraceApp {
                         mictrace_proto::Command::AckAlert {
                             alert: id,
                             verdict: mictrace_proto::AckVerdict::Ack,
+                        },
+                    );
+                }
+            }
+            alerts_panel::AlertAction::DismissAll(ids) => {
+                for id in ids {
+                    self.dispatch_command(
+                        CommandOrigin::Server,
+                        mictrace_proto::Command::AckAlert {
+                            alert: id,
+                            verdict: mictrace_proto::AckVerdict::Dismiss,
                         },
                     );
                 }
@@ -19769,6 +19788,7 @@ mod tests {
         app.apply_alert_action(alerts_panel::AlertAction::Ack(1));
         app.apply_alert_action(alerts_panel::AlertAction::Dismiss(2));
         app.apply_alert_action(alerts_panel::AlertAction::AckAll(vec![3, 4]));
+        app.apply_alert_action(alerts_panel::AlertAction::DismissAll(vec![5, 6]));
         assert!(app.audio.is_none());
     }
 
@@ -21953,6 +21973,7 @@ mod tests {
         app.apply_network_alert_action(alerts_panel::AlertAction::Ack(1));
         app.apply_network_alert_action(alerts_panel::AlertAction::Dismiss(1));
         app.apply_network_alert_action(alerts_panel::AlertAction::AckAll(vec![1, 2]));
+        app.apply_network_alert_action(alerts_panel::AlertAction::DismissAll(vec![1, 2]));
         app.apply_network_alert_action(alerts_panel::AlertAction::ReplayJump { channel: 2, at: 0 });
         {
             let mut queue = app

@@ -150,7 +150,7 @@ pub enum GroupAction {
 /// immediate-mode text edits need somewhere persistent to write into) —
 /// `app.rs` owns one of these alongside `show_groups_panel`, same "small
 /// plain state field, not a deferred-viewport `Arc<Mutex<>>`" shape as
-/// `alert_ack_all_confirm` (this panel renders inline in the main window's
+/// `alert_bulk_confirm` (this panel renders inline in the main window's
 /// `ui()`, never in its own OS window).
 #[derive(Debug, Clone, Default)]
 pub struct GroupsPanelState {
