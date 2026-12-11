@@ -3292,6 +3292,7 @@ pub(crate) fn telemetry_reading_for_channel(
             rf_b_dbm: t.rf_b_dbm,
             carrier: t.carrier,
             quality: t.quality,
+            interference: t.interference,
         })
 }
 

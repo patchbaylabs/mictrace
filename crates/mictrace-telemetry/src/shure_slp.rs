@@ -556,8 +556,8 @@ pub struct ChannelState {
     pub batt_charge: Option<u8>,
     pub batt_bars: Option<u8>,
     /// `RF_INT_DET`/`INTERFERENCE_STATUS`: `true` if interference is
-    /// currently flagged. Not surfaced on [`TelemetrySample`] yet — kept for
-    /// future RF-correlation fusion (M5.6).
+    /// currently flagged. Surfaced as [`TelemetrySample::interference`],
+    /// which drives the Interference alert and RF-correlation fusion.
     pub interference: Option<bool>,
     /// Most recent raw `RX_RF_LVL` (000-255 as reported; the family's
     /// [`rf_offset`] is applied later), from the RF poll. This is the
@@ -825,6 +825,7 @@ pub fn to_samples(
                 quality: merged.quality,
                 antennas: merged.antennas,
                 carrier: merged.carrier,
+                interference: channel_state.interference,
             }
         })
         .collect()
@@ -1581,6 +1582,25 @@ mod tests {
             .into_iter()
             .next()
             .expect("one channel requested")
+    }
+
+    #[test]
+    fn interference_reports_reach_the_sample_for_both_spellings() {
+        assert_eq!(
+            first(&ReceiverState::default(), SlpFamily::UlxQlx).interference,
+            None
+        );
+
+        let ulx = fold("< REP 1 RF_INT_DET CRITICAL >", SlpFamily::UlxQlx);
+        assert_eq!(first(&ulx, SlpFamily::UlxQlx).interference, Some(true));
+        let ulx = fold(
+            "< REP 1 RF_INT_DET CRITICAL >< REP 1 RF_INT_DET NONE >",
+            SlpFamily::UlxQlx,
+        );
+        assert_eq!(first(&ulx, SlpFamily::UlxQlx).interference, Some(false));
+
+        let ad = fold("< REP 1 INTERFERENCE_STATUS DETECTED >", SlpFamily::Ad);
+        assert_eq!(first(&ad, SlpFamily::Ad).interference, Some(true));
     }
 
     #[test]

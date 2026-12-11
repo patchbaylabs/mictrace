@@ -111,6 +111,9 @@ pub enum Effect {
     CarrierLoss,
     /// Override `quality` to an exact 0-5 value.
     QualityTo(u8),
+    /// The receiver flags RF interference (`interference: Some(true)`);
+    /// otherwise a mock channel reports `Some(false)`.
+    Interference,
 }
 
 /// A single scripted effect window on one channel. Active while
@@ -173,6 +176,7 @@ impl ChannelScript {
         let mut quality = self.quality;
         let mut carrier = self.carrier;
         let mut carrier_lost = false;
+        let mut interference = false;
 
         for event in &self.events {
             if !event.is_active_at(elapsed) {
@@ -186,6 +190,7 @@ impl ChannelScript {
                 Effect::BatteryTo(value) => battery = Some(value),
                 Effect::QualityTo(value) => quality = Some(value),
                 Effect::CarrierLoss => carrier_lost = true,
+                Effect::Interference => interference = true,
             }
         }
 
@@ -214,6 +219,7 @@ impl ChannelScript {
             // real antenna effect if a UI needs one to develop against.
             antennas: None,
             carrier,
+            interference: Some(interference),
         }
     }
 }
@@ -246,7 +252,8 @@ impl MockSource {
     }
 
     /// A ready-to-use demo scenario: `channel_count` healthy channels, with
-    /// channel 0 taking a 40 dB RF dip from t=5s to t=7s — enough for dev/demo
+    /// channel 0 taking a 40 dB RF dip from t=5s to t=7s and channel 1 (if
+    /// any) flagging interference from t=10s to t=13s — enough for dev/demo
     /// mode (spec §4.5) and as a starting point for fusion tests to layer
     /// more events onto.
     pub fn demo(channel_count: u16, clock: impl Clock + 'static) -> Self {
@@ -258,6 +265,13 @@ impl MockSource {
                 start: Duration::from_secs(5),
                 duration: Duration::from_secs(2),
                 effect: Effect::RfDip { delta_db: 40 },
+            });
+        }
+        if let Some(second) = scripts.get_mut(1) {
+            second.events.push(ScriptEvent {
+                start: Duration::from_secs(10),
+                duration: Duration::from_secs(3),
+                effect: Effect::Interference,
             });
         }
 
@@ -401,6 +415,23 @@ mod tests {
         let sample = source.poll().into_iter().next().unwrap();
         assert_eq!(sample.rf_a_dbm, Some(RF_FLOOR_DBM));
         assert_eq!(sample.rf_b_dbm, Some(RF_FLOOR_DBM));
+    }
+
+    #[test]
+    fn interference_is_reported_only_within_its_window() {
+        let clock = TestClock::new();
+        let mut source = MockSource::demo(2, clock.clone());
+
+        clock.set(Duration::from_secs(9));
+        assert!(source.poll().iter().all(|s| s.interference == Some(false)));
+
+        clock.set(Duration::from_secs(11));
+        let samples = source.poll();
+        assert_eq!(samples[0].interference, Some(false));
+        assert_eq!(samples[1].interference, Some(true));
+
+        clock.set(Duration::from_secs(13));
+        assert_eq!(source.poll()[1].interference, Some(false));
     }
 
     #[test]

@@ -280,7 +280,7 @@ advertises its own version in mDNS so the client can warn before connecting. All
 `#[non_exhaustive]`; unknown-variant tolerance via postcard's forward-compat pattern
 (wrap deltas in tagged bytes).
 
-**`PROTO_VER` is 4.** History:
+**`PROTO_VER` is 5.** History:
 
 - **1** — initial landing (M4).
 - **2** — `TelemetryUpdate` gained `antennas: Option<Antennas>`, the diversity A/B
@@ -298,6 +298,10 @@ advertises its own version in mDNS so the client can warn before connecting. All
 - **4** — `Event::Welcome` gained a trailing `audio_running: bool` (the server is up
   whether or not audio is, §3.1). Same non-forward-compatible shape as v2 and v3: the
   extra byte changes `Welcome`'s postcard encoding, so a v3 peer cannot decode it.
+- **5** — `TelemetryUpdate` gained a trailing `interference: Option<bool>` and
+  `AlertKind` gained `Interference` (04 §4.3/§4.5). Same non-forward-compatible shape
+  as v2: the extra field shifts every later element of `Event::Telemetry`'s `Vec`, and
+  a v4 peer has no variant for the new kind.
 
 Wire details (v1, `mictrace-proto`):
 
@@ -649,7 +653,7 @@ taps alerts back out to them. OSC 1.0 over UDP; a deliberately tiny, unauthentic
   (v1 senders assume a straight patch: console input N = mictrace channel N; a
   mapping table is a non-goal until a real show needs one).
 
-- **Outbound**: `/mictrace/alert/<kind>` — `kind` ∈ `peak|fd|silence|battery|low_rf`
+- **Outbound**: `/mictrace/alert/<kind>` — `kind` ∈ `peak|fd|silence|battery|low_rf|interference`
   (04 §4.3) — with args `i32 ch` (1-based), `f32 at` (seconds since engine start =
   sample clock ÷ sample rate; OSC has no `u64`), `string id` (decimal `AlertId`),
   sent on the **Active transition** of every alert to each configured target

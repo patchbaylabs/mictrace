@@ -176,6 +176,7 @@ fn osc_kind_str(kind: AlertKind) -> &'static str {
         AlertKind::Silence => "silence",
         AlertKind::Battery => "battery",
         AlertKind::LowRf => "low_rf",
+        AlertKind::Interference => "interference",
     }
 }
 

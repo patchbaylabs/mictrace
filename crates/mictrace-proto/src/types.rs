@@ -196,6 +196,8 @@ pub enum AlertKind {
     Silence,
     Battery,
     LowRf,
+    /// Receiver-reported RF interference (PROTO_VER 5).
+    Interference,
 }
 
 /// `mictrace_core::alerts::LikelyCause`. "No telemetry bound -> `Unknown`"
@@ -843,6 +845,11 @@ pub struct TelemetryUpdate {
     /// the second element on. That is the whole reason for the bump.
     pub antennas: Option<Antennas>,
     pub carrier: bool,
+    /// The receiver's own interference flag (Shure `RF_INT_DET`/
+    /// `INTERFERENCE_STATUS`). `None` means "not reported by this family",
+    /// not "clear". Landed at PROTO_VER 5 — same postcard story as
+    /// `antennas` above.
+    pub interference: Option<bool>,
 }
 
 impl TelemetryUpdate {
@@ -867,6 +874,7 @@ impl TelemetryUpdate {
             quality,
             antennas: None,
             carrier,
+            interference: None,
         }
     }
 
@@ -879,6 +887,13 @@ impl TelemetryUpdate {
     /// have had to change to say "no antennas".
     pub fn with_antennas(mut self, antennas: Option<Antennas>) -> Self {
         self.antennas = antennas;
+        self
+    }
+
+    /// Attach the receiver's interference flag (builder-style, same reason
+    /// as [`Self::with_antennas`]).
+    pub fn with_interference(mut self, interference: Option<bool>) -> Self {
+        self.interference = interference;
         self
     }
 }
@@ -1416,7 +1431,9 @@ mod tests {
             Some(-48),
             Some(5),
             true,
-        );
+        )
+        .with_antennas(Some(Antennas { a: true, b: false }))
+        .with_interference(Some(true));
         assert_eq!(round_trip(&full), full);
 
         let unbound =

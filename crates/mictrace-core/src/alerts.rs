@@ -24,8 +24,8 @@
 //! - `likely_cause` RF-correlation fusion (TODO M5.6, spec/08 §8.3) is
 //!   implemented below (see [`AlertEngine::evaluate`]'s Fd-firing branch and
 //!   [`classify_window`]) — only [`AlertKind::Fd`] events are ever
-//!   classified away from `Unknown`. `Battery`/`LowRf` events always carry
-//!   `Unknown`: fusion classifies *other* kinds' events by correlating them
+//!   classified away from `Unknown`. `Battery`/`LowRf`/`Interference`
+//!   events always carry `Unknown`: fusion classifies *other* kinds' events by correlating them
 //!   with RF, it doesn't classify RF events themselves (they describe the RF
 //!   link directly). `Peak`/`Silence` also always stay `Unknown` — spec/08
 //!   §8.3's rule fires "when an FD event (dropout, click burst, pumping)
@@ -77,6 +77,20 @@ pub enum AlertKind {
     Silence,
     Battery,
     LowRf,
+    /// The bound receiver itself flagged RF interference on the channel
+    /// (Shure `RF_INT_DET`/`INTERFERENCE_STATUS`, spec/04 §4.3/§4.5).
+    /// Appended last so every earlier variant keeps its serialized index.
+    Interference,
+}
+
+impl AlertKind {
+    /// Whether this kind has an operator-tunable [`AlertThresholds`] field.
+    /// `Interference` doesn't: the receiver's own detector decides, so there
+    /// is no number to raise and it never produces a dismissal-driven
+    /// threshold suggestion (spec/08 §8.5).
+    pub fn has_threshold(self) -> bool {
+        !matches!(self, AlertKind::Interference)
+    }
 }
 
 /// spec/04 §4.3. Field-for-field match, including the documented defaults.
@@ -253,6 +267,11 @@ pub struct TelemetryReading {
     /// (spec/08 §8.3: "either antenna below `rf_min_dbm` or quality drop")
     /// reads it via [`classify_window`] — the one caller of this field.
     pub quality: Option<u8>,
+    /// The receiver's own interference flag (spec/04 §4.5): `Some(true)`
+    /// while it reports interference, `Some(false)` once it reports clear,
+    /// `None` for protocols that don't report it. Drives
+    /// [`AlertKind::Interference`] and counts as an RF dip for fusion.
+    pub interference: Option<bool>,
 }
 
 /// One evaluation cycle's input for one channel: whatever the host has
@@ -275,7 +294,8 @@ pub struct ChannelReading {
     /// FD fused score, `0.0..=100.0` (`mictrace_engine::fd::FdScore::score`).
     pub fd_score: Option<f32>,
     /// This channel's resolved receiver telemetry this tick, if any is
-    /// bound (spec/04 §4.5) — drives `AlertKind::Battery`/`AlertKind::LowRf`.
+    /// bound (spec/04 §4.5) — drives `AlertKind::Battery`/`LowRf`/
+    /// `Interference`.
     pub telemetry: Option<TelemetryReading>,
 }
 
@@ -359,6 +379,10 @@ const BATTERY_CLEAR_MARGIN_PCT: u8 = 5;
 const BATTERY_CLEAR_HOLD_S: f32 = 2.0;
 const RF_CLEAR_MARGIN_DBM: i16 = 5;
 const RF_CLEAR_HOLD_S: f32 = 2.0;
+/// The receiver's interference flag is already debounced on the receiver,
+/// so it fires on the first `true`; the clear hold only stops a one-poll
+/// `NONE` blip from closing and immediately re-opening the alert.
+const INTERFERENCE_CLEAR_HOLD_S: f32 = 2.0;
 
 // --- RF-correlation fusion (TODO M5.6, spec/08 §8.3) ------------------------
 
@@ -391,7 +415,8 @@ fn fusable(kind: AlertKind) -> bool {
 }
 
 /// spec/08 §8.3's per-sample "RF dip" test: either antenna below
-/// `rf_min_dbm`, a quality drop, or lost carrier.
+/// `rf_min_dbm`, a quality drop, lost carrier, or receiver-reported
+/// interference.
 fn is_rf_dip(thresholds: &AlertThresholds, reading: &TelemetryReading) -> bool {
     let worst_rf_dbm = [reading.rf_a_dbm, reading.rf_b_dbm]
         .into_iter()
@@ -401,7 +426,8 @@ fn is_rf_dip(thresholds: &AlertThresholds, reading: &TelemetryReading) -> bool {
     let quality_bad = reading
         .quality
         .is_some_and(|q| q <= FUSION_QUALITY_DROP_MAX);
-    !reading.carrier || rf_bad || quality_bad
+    let interference = reading.interference == Some(true);
+    !reading.carrier || rf_bad || quality_bad || interference
 }
 
 /// spec/08 §8.3's fusion rule, evaluated over one channel's retained
@@ -666,6 +692,26 @@ impl AlertEngine {
                     fired.push(e);
                 }
             }
+
+            // `AlertKind::Interference`, spec/04 §4.3: the receiver's own
+            // interference detector, no threshold of ours. `None` (the
+            // protocol doesn't report it) is skipped like battery's.
+            if let Some(interference) = telemetry.interference {
+                if let Some(e) = self.step_kind(
+                    reading.channel,
+                    AlertKind::Interference,
+                    reading.at,
+                    reading.dt_s,
+                    if interference { 1.0 } else { 0.0 },
+                    interference,
+                    !interference,
+                    0.0,
+                    INTERFERENCE_CLEAR_HOLD_S,
+                    thresholds,
+                ) {
+                    fired.push(e);
+                }
+            }
         }
 
         fired
@@ -900,7 +946,7 @@ impl AlertEngine {
         let mut out: Vec<ThresholdSuggestion> = self
             .dismissal_counts
             .iter()
-            .filter(|(_, &count)| count >= rule.dismiss_threshold)
+            .filter(|(&(_, kind), &count)| kind.has_threshold() && count >= rule.dismiss_threshold)
             .map(|(&(channel, kind), &dismiss_count)| {
                 let current = self
                     .config
@@ -1024,6 +1070,7 @@ fn kind_sort_key(kind: AlertKind) -> u8 {
         AlertKind::Silence => 2,
         AlertKind::Battery => 3,
         AlertKind::LowRf => 4,
+        AlertKind::Interference => 5,
     }
 }
 
@@ -1034,6 +1081,7 @@ fn kind_message_label(kind: AlertKind) -> &'static str {
         AlertKind::Silence => "silence",
         AlertKind::Battery => "battery",
         AlertKind::LowRf => "RF",
+        AlertKind::Interference => "interference",
     }
 }
 
@@ -1044,6 +1092,8 @@ fn suggested_value_label(kind: AlertKind, thresholds: AlertThresholds) -> String
         AlertKind::Fd => format!("{}", thresholds.fd_score),
         AlertKind::Battery => format!("{}%", thresholds.battery_min),
         AlertKind::LowRf => format!("{} dBm", thresholds.rf_min_dbm),
+        // Never suggested (`AlertKind::has_threshold`); kept total.
+        AlertKind::Interference => String::new(),
     }
 }
 
@@ -1065,6 +1115,8 @@ fn raise_threshold(current: AlertThresholds, kind: AlertKind) -> AlertThresholds
             t.battery_min = t.battery_min.saturating_sub(BATTERY_CLEAR_MARGIN_PCT)
         }
         AlertKind::LowRf => t.rf_min_dbm = t.rf_min_dbm.saturating_sub(RF_CLEAR_MARGIN_DBM),
+        // No threshold to raise (`AlertKind::has_threshold`).
+        AlertKind::Interference => {}
     }
     t
 }
@@ -1116,6 +1168,7 @@ mod tests {
             rf_b_dbm,
             carrier,
             quality,
+            interference: None,
         }
     }
 
@@ -2046,5 +2099,83 @@ mod tests {
         assert_eq!(suggestions.len(), 2);
         assert_eq!(suggestions[0].channel, 1);
         assert_eq!(suggestions[1].channel, 2);
+    }
+
+    fn interfered(interference: Option<bool>) -> TelemetryReading {
+        TelemetryReading {
+            interference,
+            ..healthy_telemetry()
+        }
+    }
+
+    #[test]
+    fn interference_alert_fires_on_first_flag_and_carries_unknown_cause() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        let quiet = engine.evaluate(&telemetry_reading(1, 0, 0.5, interfered(Some(false))));
+        assert!(quiet.is_empty());
+
+        let fired = engine.evaluate(&telemetry_reading(1, 24_000, 0.5, interfered(Some(true))));
+        assert_eq!(fired.len(), 1, "solid RF, so only Interference fires");
+        assert_eq!(fired[0].kind, AlertKind::Interference);
+        assert_eq!(fired[0].value, 1.0);
+        assert_eq!(fired[0].likely_cause, LikelyCause::Unknown);
+    }
+
+    #[test]
+    fn interference_alert_clears_only_after_the_flag_stays_clear() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        let id = engine.evaluate(&telemetry_reading(1, 0, 0.5, interfered(Some(true))))[0].id;
+
+        // One clear poll isn't enough to close it.
+        engine.evaluate(&telemetry_reading(1, 48_000, 1.0, interfered(Some(false))));
+        assert!(engine.open_events().any(|e| e.id == id));
+
+        engine.evaluate(&telemetry_reading(1, 96_000, 1.5, interfered(Some(false))));
+        assert_eq!(engine.event(id).unwrap().status, AlertStatus::Cleared);
+    }
+
+    #[test]
+    fn interference_unknown_never_alerts_or_clears() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        assert!(engine
+            .evaluate(&telemetry_reading(1, 0, 1.0, interfered(None)))
+            .is_empty());
+
+        let id = engine.evaluate(&telemetry_reading(1, 48_000, 1.0, interfered(Some(true))))[0].id;
+        // A protocol gap (`None`) must not count toward clearing.
+        for i in 2..6 {
+            engine.evaluate(&telemetry_reading(1, i * 48_000, 1.0, interfered(None)));
+        }
+        assert!(engine.open_events().any(|e| e.id == id));
+    }
+
+    #[test]
+    fn interference_counts_as_an_rf_dip_for_fd_fusion() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        let fired = engine.evaluate(&fd_reading(1, 0, 0.1, 75.0, Some(interfered(Some(true)))));
+        let fd = fired.iter().find(|e| e.kind == AlertKind::Fd).unwrap();
+        assert_eq!(fd.likely_cause, LikelyCause::RfLink);
+    }
+
+    #[test]
+    fn dismissed_interference_alerts_never_suggest_a_threshold() {
+        let mut engine = AlertEngine::new(48_000, AlertConfig::default());
+        let mut at = 0u64;
+        for _ in 0..SuggestionRule::default().dismiss_threshold {
+            let id = engine.evaluate(&telemetry_reading(1, at, 0.5, interfered(Some(true))))[0].id;
+            engine.dismiss(id, "Cole").unwrap();
+            at += 48_000;
+            engine.evaluate(&telemetry_reading(1, at, 1.0, interfered(Some(false))));
+            at += 48_000;
+            engine.evaluate(&telemetry_reading(1, at, 1.5, interfered(Some(false))));
+            at += 48_000;
+        }
+        assert_eq!(
+            engine.dismissal_count(1, AlertKind::Interference),
+            SuggestionRule::default().dismiss_threshold
+        );
+        assert!(engine
+            .threshold_suggestions(SuggestionRule::default(), |_| None)
+            .is_empty());
     }
 }

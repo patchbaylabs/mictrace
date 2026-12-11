@@ -40,6 +40,7 @@ pub fn alert_kind_to_proto(kind: alerts::AlertKind) -> proto::AlertKind {
         alerts::AlertKind::Silence => proto::AlertKind::Silence,
         alerts::AlertKind::Battery => proto::AlertKind::Battery,
         alerts::AlertKind::LowRf => proto::AlertKind::LowRf,
+        alerts::AlertKind::Interference => proto::AlertKind::Interference,
     }
 }
 
@@ -90,6 +91,7 @@ pub fn alert_kind_from_proto(kind: proto::AlertKind) -> Option<alerts::AlertKind
         proto::AlertKind::Silence => alerts::AlertKind::Silence,
         proto::AlertKind::Battery => alerts::AlertKind::Battery,
         proto::AlertKind::LowRf => alerts::AlertKind::LowRf,
+        proto::AlertKind::Interference => alerts::AlertKind::Interference,
         _ => return None,
     })
 }
@@ -788,6 +790,10 @@ mod tests {
             alert_kind_to_proto(alerts::AlertKind::LowRf),
             proto::AlertKind::LowRf
         );
+        assert_eq!(
+            alert_kind_to_proto(alerts::AlertKind::Interference),
+            proto::AlertKind::Interference
+        );
     }
 
     #[test]
@@ -857,6 +863,7 @@ mod tests {
             alerts::AlertKind::Silence,
             alerts::AlertKind::Battery,
             alerts::AlertKind::LowRf,
+            alerts::AlertKind::Interference,
         ] {
             assert_eq!(alert_kind_from_proto(alert_kind_to_proto(kind)), Some(kind));
         }

@@ -89,6 +89,28 @@ mod tests {
         assert_eq!(load_from(&path), Some(settings));
     }
 
+    /// Prefs saved before the Interference kind existed carry five
+    /// auto-clear slots and no `interference` level; they must still load
+    /// rather than resetting every setting to defaults.
+    #[test]
+    fn prefs_saved_before_interference_still_load() {
+        let path = scratch("client-alert-pre-interference");
+        fs::write(
+            &path,
+            r#"{"peak":"Off","fd":"Soft","silence":"Soft","battery":"Off","rf":"Loud",
+               "disabled_mask":4,"auto_clear_s":[7,0,0,0,30]}"#,
+        )
+        .unwrap();
+        let loaded = load_from(&path).expect("legacy prefs load");
+        assert_eq!(loaded.level_for(AlertKind::Peak), SoundLevel::Off);
+        assert_eq!(loaded.level_for(AlertKind::LowRf), SoundLevel::Loud);
+        assert!(!loaded.enabled_for(AlertKind::Silence));
+        assert_eq!(loaded.auto_clear_for(AlertKind::LowRf), 30);
+        assert_eq!(loaded.auto_clear_for(AlertKind::Interference), 0);
+        assert_eq!(loaded.level_for(AlertKind::Interference), SoundLevel::Off);
+        assert!(loaded.enabled_for(AlertKind::Interference));
+    }
+
     #[test]
     fn missing_or_corrupt_file_loads_as_none() {
         assert_eq!(load_from(&scratch("client-alert-missing")), None);

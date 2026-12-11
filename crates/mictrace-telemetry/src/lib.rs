@@ -131,6 +131,10 @@ pub struct TelemetrySample {
     pub antennas: Option<Antennas>,
     /// Whether the receiver currently has carrier lock on a transmitter.
     pub carrier: bool,
+    /// The receiver's own interference flag: Shure `RF_INT_DET`
+    /// (ULX-D/QLX-D) or `INTERFERENCE_STATUS` (Axient Digital). `None` means
+    /// "not reported" (Sennheiser SSC, or no report yet), not "clear".
+    pub interference: Option<bool>,
 }
 
 /// The wire protocol a [`ReceiverSource`] speaks. `ShureSlp` and

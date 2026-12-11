@@ -821,6 +821,9 @@ pub fn to_samples(
                 // "not reported" rather than `Antennas::NONE`.
                 antennas: None,
                 carrier,
+                // Neither family's SSC tree, as read here, carries an
+                // interference flag.
+                interference: None,
             }
         })
         .collect()

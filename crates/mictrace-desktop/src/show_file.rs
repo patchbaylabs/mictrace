@@ -27,7 +27,7 @@ use mictrace_core::project::{Project, ProjectError};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
-use crate::alerts_panel::{AlertSoundSettings, SoundLevel};
+use crate::alerts_panel::{AlertSoundSettings, SoundLevel, ALERT_KIND_COUNT};
 use crate::card_photo::{AppearanceSettings, CardLabel, PhotoStyle};
 use crate::channel_card::CardZoom;
 use crate::network_settings::{ListenSettings, OscBridgeSettings};
@@ -119,7 +119,8 @@ CREATE TABLE IF NOT EXISTS alert_sound_settings (
     battery TEXT NOT NULL DEFAULT 'Off',
     rf TEXT NOT NULL DEFAULT 'Off',
     disabled_mask INTEGER NOT NULL DEFAULT 0,
-    auto_clear_s TEXT NOT NULL DEFAULT '0,0,0,0,0'
+    auto_clear_s TEXT NOT NULL DEFAULT '0,0,0,0,0,0',
+    interference TEXT NOT NULL DEFAULT 'Off'
 );
 
 CREATE TABLE IF NOT EXISTS network_listen (
@@ -194,18 +195,31 @@ fn ensure_desktop_schema(conn: &Connection) -> rusqlite::Result<()> {
             [],
         )?;
     }
+    // Show files written before the Interference alert kind existed. Their
+    // five-entry `auto_clear_s` reads fine: `auto_clear_from_text` pads.
+    let has_column = conn
+        .prepare(
+            "SELECT 1 FROM pragma_table_info('alert_sound_settings') WHERE name = 'interference'",
+        )?
+        .exists([])?;
+    if !has_column {
+        conn.execute(
+            "ALTER TABLE alert_sound_settings ADD COLUMN interference TEXT NOT NULL DEFAULT 'Off'",
+            [],
+        )?;
+    }
     Ok(())
 }
 
-/// `auto_clear_s` as stored: five comma-separated seconds in `AlertKind`
-/// index order. Malformed entries read as 0 (never) rather than failing the
-/// whole show load.
-fn auto_clear_to_text(v: [u16; 5]) -> String {
+/// `auto_clear_s` as stored: comma-separated seconds in `AlertKind` index
+/// order. Malformed or missing entries (a show saved before a kind existed)
+/// read as 0 (never) rather than failing the whole show load.
+fn auto_clear_to_text(v: [u16; ALERT_KIND_COUNT]) -> String {
     v.map(|n| n.to_string()).join(",")
 }
 
-fn auto_clear_from_text(text: &str) -> [u16; 5] {
-    let mut out = [0u16; 5];
+fn auto_clear_from_text(text: &str) -> [u16; ALERT_KIND_COUNT] {
+    let mut out = [0u16; ALERT_KIND_COUNT];
     for (slot, part) in out.iter_mut().zip(text.split(',')) {
         *slot = part.trim().parse().unwrap_or(0);
     }
@@ -367,8 +381,8 @@ fn write_desktop_settings(show: &ShowFile, conn: &Connection) -> rusqlite::Resul
 
     conn.execute(
         "INSERT OR REPLACE INTO alert_sound_settings
-            (id, peak, fd, silence, battery, rf, disabled_mask, auto_clear_s)
-            VALUES (0, ?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            (id, peak, fd, silence, battery, rf, disabled_mask, auto_clear_s, interference)
+            VALUES (0, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             sound_level_text(show.alert_sound_settings.peak),
             sound_level_text(show.alert_sound_settings.fd),
@@ -377,6 +391,7 @@ fn write_desktop_settings(show: &ShowFile, conn: &Connection) -> rusqlite::Resul
             sound_level_text(show.alert_sound_settings.rf),
             show.alert_sound_settings.disabled_mask,
             auto_clear_to_text(show.alert_sound_settings.auto_clear_s),
+            sound_level_text(show.alert_sound_settings.interference),
         ],
     )?;
 
@@ -474,7 +489,7 @@ fn read_desktop_settings(conn: &Connection) -> rusqlite::Result<ShowFileSettings
 
     let alert_sound_settings = conn
         .query_row(
-            "SELECT peak, fd, silence, battery, rf, disabled_mask, auto_clear_s
+            "SELECT peak, fd, silence, battery, rf, disabled_mask, auto_clear_s, interference
              FROM alert_sound_settings WHERE id = 0",
             [],
             |row| {
@@ -486,20 +501,24 @@ fn read_desktop_settings(conn: &Connection) -> rusqlite::Result<ShowFileSettings
                     row.get::<_, String>(4)?,
                     row.get::<_, u8>(5)?,
                     row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
                 ))
             },
         )
         .optional()?;
     let alert_sound_settings = match alert_sound_settings {
-        Some((peak, fd, silence, battery, rf, disabled_mask, auto_clear)) => AlertSoundSettings {
-            peak: sound_level_from_text(&peak)?,
-            fd: sound_level_from_text(&fd)?,
-            silence: sound_level_from_text(&silence)?,
-            battery: sound_level_from_text(&battery)?,
-            rf: sound_level_from_text(&rf)?,
-            disabled_mask,
-            auto_clear_s: auto_clear_from_text(&auto_clear),
-        },
+        Some((peak, fd, silence, battery, rf, disabled_mask, auto_clear, interference)) => {
+            AlertSoundSettings {
+                peak: sound_level_from_text(&peak)?,
+                fd: sound_level_from_text(&fd)?,
+                silence: sound_level_from_text(&silence)?,
+                battery: sound_level_from_text(&battery)?,
+                rf: sound_level_from_text(&rf)?,
+                interference: sound_level_from_text(&interference)?,
+                disabled_mask,
+                auto_clear_s: auto_clear_from_text(&auto_clear),
+            }
+        }
         None => AlertSoundSettings::default(),
     };
 
@@ -958,6 +977,15 @@ mod tests {
     }
 
     #[test]
+    fn auto_clear_text_saved_before_interference_pads_with_never() {
+        assert_eq!(
+            auto_clear_from_text("15,0,90,0,300"),
+            [15, 0, 90, 0, 300, 0]
+        );
+        assert_eq!(auto_clear_from_text("1,2,3,4,5,6"), [1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
     fn a_path_with_no_file_name_has_no_bundle() {
         assert_eq!(bundle_show_path(Path::new("/")), None);
     }
@@ -1156,7 +1184,8 @@ mod tests {
             },
         );
         show.alert_sound_settings.peak = crate::alerts_panel::SoundLevel::Off;
-        show.alert_sound_settings.auto_clear_s = [15, 0, 90, 0, 300];
+        show.alert_sound_settings.auto_clear_s = [15, 0, 90, 0, 300, 45];
+        show.alert_sound_settings.interference = crate::alerts_panel::SoundLevel::Soft;
         show.network_listen.all_interfaces = false;
         show.network_listen.selected = vec!["192.168.1.5".parse().unwrap()];
         show.osc_bridge.enabled = true;
