@@ -5219,7 +5219,7 @@ AGENTS.md the spec is normative and this file is derived from it.
       instead of pinned to the left edge. Hover = kind/cleared/cause/age; click
       = solo + seek to the lead-in. Server and client mode share
       `paint_timeline_markers`; no protocol change.)_
-- [ ] **X.68** Per-location alert view settings (spec/04 §4.3, 05 §5.9)
+- [x] (2026-12-11) **X.68** Per-location alert view settings (spec/04 §4.3, 05 §5.9)
       _(A client's "Alerts enabled" switch only muted the chime, and its auto-clear
       age did nothing: the server applied its own values to the shared alert state.
       Now the server evaluates and broadcasts every kind; each location applies its
@@ -5228,7 +5228,7 @@ AGENTS.md the spec is normative and this file is derived from it.
       `~/.mictrace/client_alert_settings.json`. Also caps the alert-hysteresis step
       at 0.25 s so a stalled frame (covered/minimized window) can't fire and clear
       a Peak one frame apart. No protocol change.)_
-- [ ] **X.69** Alert evaluation off the UI thread (spec/01 §Process & thread model, T2)
+- [x] (2026-12-11) **X.69** Alert evaluation off the UI thread (spec/01 §Process & thread model, T2)
       _(Server-mode alerts were evaluated once per UI frame, so a minimized or
       covered window stopped firing, broadcasting and chiming. `alert_host` now
       runs it on its own ~20 ms thread over `AlertState` (engine, FD captures,
