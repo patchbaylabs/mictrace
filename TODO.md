@@ -5235,7 +5235,7 @@ AGENTS.md the spec is normative and this file is derived from it.
       fingerprints) behind one mutex; the UI locks it briefly to draw/ack/export.
       Inputs are gathered before locking and outputs sent after, so no lock
       inversion with the channels/groups guards. No protocol change.)_
-- [ ] **X.70** Receiver-reported RF interference as an alert (spec/04 §4.3/§4.5, 08 §8.3)
+- [X] **X.70** Receiver-reported RF interference as an alert (spec/04 §4.3/§4.5, 08 §8.3)
       _(Shure `RF_INT_DET`/`INTERFERENCE_STATUS` was parsed into `ChannelState` but
       dropped before `TelemetrySample`. Now carried as `interference: Option<bool>`
       through `TelemetrySample` → `TelemetryUpdate` → `TelemetryReading`, raising a new
