@@ -445,10 +445,12 @@ impl TimelineMarker {
                 if cleared {
                     text.push_str(" (cleared)");
                 }
-                if cause != LikelyCause::Unknown {
+                // An unclassified FD alert has nothing to add; every other
+                // kind names its own cause (`alerts_panel::cause_label`).
+                if !(kind == AlertKind::Fd && cause == LikelyCause::Unknown) {
                     text.push_str(&format!(
                         " — cause: {}",
-                        alerts_panel::likely_cause_label(cause)
+                        alerts_panel::cause_label(kind, cause)
                     ));
                 }
                 text
@@ -731,5 +733,14 @@ mod tests {
     fn unknown_cause_is_left_out_of_the_tooltip() {
         let m = TimelineMarker::alert(&alert_event(AlertStatus::Active, LikelyCause::Unknown));
         assert!(!m.tooltip(1_000, 48_000).contains("cause"));
+    }
+
+    #[test]
+    fn non_fd_alerts_name_their_own_cause_in_the_tooltip() {
+        let mut event = alert_event(AlertStatus::Active, LikelyCause::Unknown);
+        event.kind = AlertKind::Peak;
+        let t = TimelineMarker::alert(&event).tooltip(1_000, 48_000);
+        assert!(t.contains("cause: Input level"), "{t}");
+        assert!(!t.contains("Unknown"), "{t}");
     }
 }

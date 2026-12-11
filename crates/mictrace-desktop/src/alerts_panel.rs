@@ -549,6 +549,23 @@ pub fn likely_cause_label(cause: LikelyCause) -> &'static str {
     }
 }
 
+/// The cause badge text for an alert of `kind`. Only `AlertKind::Fd`
+/// fuses with telemetry (`mictrace_core::alerts`' `fusable`), so only an FD
+/// alert's `likely_cause` means anything — every other kind carries
+/// `Unknown` forever, and "cause: Unknown" on a Peak or Battery alert reads
+/// as "we couldn't tell" when the cause is in fact the kind itself. Those
+/// kinds name their own cause instead.
+pub fn cause_label(kind: AlertKind, cause: LikelyCause) -> &'static str {
+    match kind {
+        AlertKind::Fd => likely_cause_label(cause),
+        AlertKind::Peak => "Input level",
+        AlertKind::Silence => "No signal",
+        AlertKind::Battery => "Transmitter battery",
+        AlertKind::LowRf => "RF signal",
+        AlertKind::Interference => "RF interference",
+    }
+}
+
 /// spec/08 §8.3: color for the `likely_cause` badge/marker, shared between
 /// the alerts panel row (below) and the Timeline window's alert marker tick
 /// (`app.rs`'s `paint_timeline_markers`) so a tech sees one consistent color
@@ -697,7 +714,7 @@ pub fn build_alert_rows<'a>(
                 age,
                 value_label: value_label(event.kind, event.value),
                 likely_cause: event.likely_cause,
-                likely_cause_label: likely_cause_label(event.likely_cause),
+                likely_cause_label: cause_label(event.kind, event.likely_cause),
                 status_label: status_label(&event.status),
                 ackable: matches!(event.status, AlertStatus::Active),
                 replay_at: event.at,
@@ -1148,6 +1165,25 @@ mod tests {
             replay_range: at.saturating_sub(480_000)..at + 240_000,
             likely_cause: LikelyCause::Unknown,
             status: AlertStatus::Active,
+        }
+    }
+
+    #[test]
+    fn only_fd_alerts_show_the_fused_cause() {
+        assert_eq!(cause_label(AlertKind::Fd, LikelyCause::Unknown), "Unknown");
+        assert_eq!(cause_label(AlertKind::Fd, LikelyCause::RfLink), "RF link");
+        for kind in [
+            AlertKind::Peak,
+            AlertKind::Silence,
+            AlertKind::Battery,
+            AlertKind::LowRf,
+            AlertKind::Interference,
+        ] {
+            assert_ne!(
+                cause_label(kind, LikelyCause::Unknown),
+                "Unknown",
+                "{kind:?}"
+            );
         }
     }
 
