@@ -407,8 +407,8 @@ Wire details (v1, `mictrace-proto`):
 - **Commands with no audio session**: nothing is queued and there is no new failure
   reply. State-editing commands whose state lives outside the audio session apply and
   broadcast normally: `EditChannel`, `SetMicCheck`, `ResetMicCheck`, `AddNote`, the
-  group commands, `SetReceiverBinding`, `UpsertTelemetrySource`,
-  `RemoveTelemetrySource`, `RequestActorPhoto`. Session-bound commands are dropped
+  group commands, `RequestActorPhoto`, and the server's own `SetReceiverBinding`,
+  `UpsertTelemetrySource`, `RemoveTelemetrySource` (server-only, §3.6). Session-bound commands are dropped
   server-side with a debug log, and the client disables their controls while
   `audio_running` is false: `Listen` (re-sent by the client after every `Welcome`),
   `Transport`, `RequestReplay`, `MarkFault`, `AckAlert`. `SaveSnapshot`/
@@ -556,12 +556,23 @@ client ignores it for clock sync (§3.3).
 ## 3.6 Permissions
 
 Per paired client, set on the server: `listen` (always), `mark` (mic check, notes,
-ack alerts), `edit` (patch, groups, thresholds, snapshots). Defaults: desktop clients
+ack alerts), `edit` (patch, groups, snapshots). Defaults: desktop clients
 get `listen+mark+edit`, iOS remotes `listen+mark`.
+
+**Server-only** — never granted to any client, whatever its permissions: alert
+thresholds and group threshold overrides (no `Command` changes them at all; a
+snapshot recall restores the server's own saved overrides, it does not let a client
+choose values), and telemetry source/binding config (`SetReceiverBinding`,
+`UpsertTelemetrySource`, `RemoveTelemetrySource` — they exist only because the
+server's own UI applies them through the same command path, 04 §4.6). The server
+polls the receivers on its own show network, so their wiring is configured where
+they're polled, and alerts are evaluated on the server against its own thresholds.
 
 **Enforcement (TODO M4.9)**: `listen` is structurally unrevocable (never a stored
 bit, always `true`) so it can never be denied. `mark` gates `SetMicCheck`/`AddNote`/
-`AckAlert`/`MarkFault`; `edit` gates `EditChannel`/`RecallSnapshot`; everything else
+`AckAlert`/`MarkFault`; `edit` gates `EditChannel`/`RecallSnapshot`; the server-only
+telemetry commands are denied from every client, reported as `edit` (the closest
+existing `DeniedPermission` value — no wire change); everything else
 (`Listen`/`RequestReplay`/`Ping`/`Hello`/`Pair`, plus any future `Command` this build
 predates — fail-closed to `edit`) is listen-level and never denied. A denied command
 never applies and never mutates state; the offending client alone receives
