@@ -73,8 +73,10 @@ where practical — they are the crates other projects might reuse.
 │                                                           ▼   │  │
 │  [T1] engine tick (~5 ms):  drain rings → meters, FD,        │  │
 │        LTC, decimator, replay writer, local monitor mix ──────┘  │
+│  [T2] alert thread (~20 ms): alert engine, FD capture buffers,   │
+│        broadcasts alert transitions to clients / OSC             │
 │  [T3] tokio runtime: QUIC server, telemetry pollers,             │
-│        alert engine, mDNS announce                               │
+│        mDNS announce                                             │
 │  [T4] egui/eframe event loop (main thread)                       │
 │                                                                  │
 │  T1 → T4: EngineEvent channel (bounded, drop-oldest for frames)  │
@@ -89,6 +91,14 @@ Rules:
 - **T1 (engine tick)** is a plain OS thread with elevated priority, _not_ async. It
   wakes every ~5 ms, drains all input rings, and runs the full DSP chain. At 48 kHz /
   128 ch this is the hot loop; budget in § Latency & CPU.
+- **T2 (alert thread)** evaluates alerts on a fixed cadence from T1's latest-value
+  snapshots, never from UI frames: a minimized or covered window (which the OS stops
+  drawing) must not stop alerting, broadcasting to clients, or chiming. It never
+  holds two locks at once (inputs are read one lock at a time before the alert state
+  is locked; outputs are sent after it's released), so the UI may nest the alert,
+  channel and group locks in any order. Each
+  pass's hysteresis step is capped (0.25 s) so one late pass can't satisfy a clear
+  or trigger hold on its own.
 - All engine → UI traffic is snapshot-style (`WaveformFrame`, `MeterFrame`): if the UI
   falls behind, old frames are dropped, never queued unboundedly.
 - Client mode is the same picture minus capture: QUIC client feeds decoded Opus into

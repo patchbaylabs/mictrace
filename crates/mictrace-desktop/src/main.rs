@@ -7,6 +7,7 @@
 mod about_window;
 mod actor_library_view;
 mod actor_photo;
+mod alert_host;
 mod alerts_panel;
 mod app;
 mod app_menu;

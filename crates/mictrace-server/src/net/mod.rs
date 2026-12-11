@@ -694,7 +694,8 @@ impl NetworkServer {
 
     /// The running OSC bridge, if the bridge was configured and its bind
     /// succeeded — `mictrace-desktop`'s per-frame `drain_inbound_osc_events`
-    /// and the alert-emit hook in `evaluate_alerts` both read this.
+    /// and the desktop's alert thread (via `OscBridge::alert_sender`) both
+    /// read this.
     pub fn osc_bridge(&self) -> Option<&osc::OscBridge> {
         self.osc_bridge.as_ref()
     }

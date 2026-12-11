@@ -155,7 +155,7 @@ impl OscInbox {
 
 /// An outbound alert, ready to become `/mictrace/alert/<kind>` (spec/03
 /// §3.8) — built from an `AlertEvent` on its Active transition
-/// (`mictrace-desktop`'s `evaluate_alerts`, never the RT tick thread).
+/// (`mictrace-desktop`'s alert thread, never the RT tick thread).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OutboundAlert {
     pub kind: AlertKind,
@@ -249,6 +249,24 @@ impl OscBridge {
     /// `telemetry_poller::TelemetryPollerHandle::set_sources`.
     pub fn send_alert(&self, alert: OutboundAlert) {
         let _ = self.alert_tx.send(alert);
+    }
+
+    /// A cloneable handle onto [`send_alert`](Self::send_alert)'s queue, for
+    /// a caller that sends from another thread than the one owning the
+    /// bridge (the desktop's alert-evaluation thread). Sends after the
+    /// bridge stops are dropped silently, same as `send_alert`'s.
+    pub fn alert_sender(&self) -> OscAlertSender {
+        OscAlertSender(self.alert_tx.clone())
+    }
+}
+
+/// See [`OscBridge::alert_sender`].
+#[derive(Clone, Debug)]
+pub struct OscAlertSender(mpsc::UnboundedSender<OutboundAlert>);
+
+impl OscAlertSender {
+    pub fn send_alert(&self, alert: OutboundAlert) {
+        let _ = self.0.send(alert);
     }
 }
 

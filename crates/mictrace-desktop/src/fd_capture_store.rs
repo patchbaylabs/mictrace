@@ -5,7 +5,7 @@
 //! a new one gets created, when to stop polling it, when to throw it away,
 //! and the bound on how many exist at once. Lives here rather than
 //! `mictrace-core` because it is driven straight from `mictrace-desktop`'s
-//! own `evaluate_alerts` loop, which already has the replay reader for the
+//! alert-thread pass (`alert_host::evaluate_once`), which already has the replay reader for the
 //! firing channel at hand (`ReplayStore::open_reader`, `app.rs`) — the same
 //! seam `mictrace-core::alerts::AlertEngine` deliberately stays
 //! UI/replay-blind of (see that module's own doc comment).
@@ -13,8 +13,8 @@
 //! Lifecycle (spec/08): **fire** — a rising-edge `AlertKind::Fd` event calls
 //! [`FdCaptureStore::begin`] with that channel's replay reader (resolving
 //! the reader, and skipping gracefully when the channel has none, is the
-//! caller's job — see `App::evaluate_alerts`). **poll** — every
-//! `evaluate_alerts` call, [`FdCaptureStore::advance`] polls every capture
+//! caller's job — see `alert_host::evaluate_once`). **poll** — every
+//! alert-thread pass, [`FdCaptureStore::advance`] polls every capture
 //! still actively recording and freezes any whose alert has cleared.
 //! **freed** — explicitly via [`FdCaptureStore::remove`], wired to two panel
 //! actions: the per-row Dismiss action on an `Active` row (spec/08 §8.5
@@ -88,7 +88,7 @@ impl FdCaptureStore {
         self.entries.push((event_id, Some(reader.clone()), capture));
     }
 
-    /// Called once per `evaluate_alerts` cycle: polls every capture whose
+    /// Called once per alert-thread pass: polls every capture whose
     /// alert hasn't cleared yet, and freezes any that just did. Freezing
     /// here (rather than only reacting to a Cleared transition the instant
     /// it happens) is deliberately level-triggered, not edge-triggered — it
