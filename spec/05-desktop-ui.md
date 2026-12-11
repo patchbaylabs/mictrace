@@ -32,7 +32,11 @@ Contribute             (consent-gated *.mtfixture export — 08 §8.6; opened fr
 Reached from the menu bar's **Show** menu (Patch Editor, Actors, Groups, then Notebook
 below a separator — the show's own content; the first three are server-mode only,
 disabled rather than hidden in client mode) and **Window** menu (Connect, Diagnostics —
-session/system surfaces, never mode-gated): macOS gets a native (`muda`) menu bar,
+session/system surfaces, never mode-gated). The **File** menu (New, Open, Save, Save
+As) is likewise disabled in client mode: the show file belongs to the server, a
+client's state only mirrors it, and a client's per-location settings must never be
+written into one (04 §4.3). The app menu (About, Settings…, Quit) stays live in both
+modes — Settings hides its own server-only parts (§5.9): macOS gets a native (`muda`) menu bar,
 other platforms an in-window egui fallback carrying the same items. Groups and Notebook
 each open as their own OS window (a deferred viewport, same shape as Actor Library)
 rather than a docked sidebar tab — only Alerts stays docked in the sidebar. Settings is
@@ -194,9 +198,7 @@ tracing every flip.
     sum. A selection that is down to one channel at unity gain is a solo and
     must paint amber — whether the operator arrived there by a first armed
     click, by the keyboard, from an alert jump, or by whittling a multi-listen
-    mix back down one card at   a time. An **OSC bridge** sub-section (03 §3.8, server mode only — hidden in
-  client mode): enable toggle, port, optional source-IP allowlist, and the outbound
-  alert-target list; the bridge is off until explicitly enabled. Identical audio may not paint two
+    mix back down one card at a time. Identical audio may not paint two
     different rings; a lone member at a *non-unity* trim is not unity-gain
     listen and keeps the sum colour.
   - **Solo mode off**: a single click on a card opens that channel's **Timeline
@@ -424,6 +426,14 @@ record behind. Both are server-mode only (Stream A needs the local replay store)
 
 ## 5.9 Settings
 
+**Client mode** shows only what a client actually uses. Anything that configures this
+machine's own server or capture — neither runs in client mode — is hidden rather
+than shown as inert controls: the Network and Telemetry sections leave the rail
+entirely (a selection left on one falls back to the default section), and Audio and
+Alerts shrink to their per-location parts, as noted on each bullet below.
+Connecting and disconnecting live in the Connect window (§5.1, Window menu, never
+mode-gated), not here, so they're unaffected.
+
 - **Appearance**: card photo style (thumbnail / full-bleed) + global photo opacity,
   grid zoom default.
 - **Audio**: independent input and output device pickers (any pairing, e.g. Dante VSC
@@ -437,7 +447,11 @@ record behind. Both are server-mode only (Stream A needs the local replay store)
   or restarting audio: choosing the right count is trial-and-error against what the
   grid actually looks like, and a resize must preserve every channel's name, actor,
   mic link and mic-check state, since an operator will do it repeatedly while setting
-  up.
+  up. *Client mode*: the output device picker only — it's where the client plays the
+  listen mix it receives (no sample-rate constraint: the stream's rate is the
+  server's), and a change takes effect on the next connect. Input device, startup,
+  buffer size and card count configure local capture and are hidden; the grid mirrors
+  the server's card count.
 - **Patch editor**: two tabs, **Input patch** and **Output patch**. Both scroll
   independently of the window — at 128 channels, or on a 64-output Dante card, the
   grid must never require resizing the window to reach the bottom of it.
@@ -461,10 +475,13 @@ record behind. Both are server-mode only (Stream A needs the local replay store)
     to the transport strip's mini readout. Designating an input that's also
     patched to a channel shows a warning nudge, not an error. Edits apply live
     to a running session, like the patch itself.
-- **Network**: server name, port, a "Listen on" interface picker (03 §3.1: an "All
+- **Network** (server mode only — everything in it configures this machine's own
+  server, which client mode stops): server name, port, a "Listen on" interface picker (03 §3.1: an "All
   interfaces" toggle, on by default, that when unchecked reveals a checkbox per
   network interface — checking one or more restricts the QUIC server to binding just
-  those), the OSC settings, and an explicit **Apply** that restarts the server
+  those), an **OSC bridge** sub-section (03 §3.8: enable toggle, port, optional
+  source-IP allowlist, and the outbound alert-target list; the bridge is off until
+  explicitly enabled), and an explicit **Apply** that restarts the server
   (03 §3.1) when port, interfaces or OSC settings changed: connected clients drop
   and reconnect through the normal reconnect path, and a bind failure is shown next
   to the button and never touches audio. The server itself runs from app launch
@@ -494,9 +511,13 @@ record behind. Both are server-mode only (Stream A needs the local replay store)
   and auto-clear age — all per-location view settings (04 §4.3): a client sets its own,
   kept on that machine, independent of the server's; global thresholds with per-group
   override matrix. Interference has a section with the same per-location switches but
-  no threshold (04 §4.3).
-- **Telemetry**: add/edit receiver sources (type, IP), binding table, live probe, and a
-  **Scan** sub-panel (04 §4.5.1) — server mode only, hidden in client mode.
+  no threshold (04 §4.3). *Client mode*: the per-location switches, sounds and
+  auto-clear only. Thresholds and group overrides are hidden — alerts are evaluated on
+  the server against its thresholds, and there is no wire command to change them.
+- **Telemetry** (server mode only — sources and bindings are the server's project
+  config and receivers are polled from the server; a client still sees live telemetry
+  on its channel cards): add/edit receiver sources (type, IP), binding table, live
+  probe, and a **Scan** sub-panel (04 §4.5.1).
   - Interface picker (defaulting to the interface the server is bound to), a **Scan
     network** button, and an off-by-default "Also probe this subnet" checkbox carrying
     an explicit warning that it sends packets to every host on the show network.
