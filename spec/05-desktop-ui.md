@@ -399,7 +399,8 @@ Sidebar tab with badge count. Rows: kind icon, channel, age, peak value,
 `likely_cause` badge, [▶ replay] [ack] [dismiss]. Ack keeps the row listed (labeled
 Acked) until the condition clears; Dismiss acknowledges and removes the row from the
 pane immediately (rev. 2026-08-03, 04 §4.3's lifecycle note — the `Dismissed` event
-itself persists for the labeling loop). "Ack all" with confirm. Alert sound
+itself persists for the labeling loop). "Ack all" and "Dismiss all", each with
+confirm; "Dismiss all" counts every open alert as a false positive (08 §8.5). Alert sound
 configurable per kind (off / soft / loud) — sounds play locally on each location so
 the booth can be loud while the mix position stays silent — is set from
 Settings→Alerts (§5.9), not from this panel.

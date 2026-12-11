@@ -853,6 +853,12 @@ pub enum AlertAction {
     Ack(u64),
     Dismiss(u64),
     AckAll(Vec<u64>),
+    /// "Dismiss all" (after its inline confirm): the bulk form of
+    /// `Dismiss`, over the same row set "Ack all" targets
+    /// ([`bulk_target_ids`]). Each id counts as a false positive in the
+    /// threshold-suggestion tallies (spec/08 §8.5), same as a per-row
+    /// Dismiss click.
+    DismissAll(Vec<u64>),
     ReplayJump {
         channel: u32,
         at: SampleTime,
@@ -892,6 +898,25 @@ pub enum AlertAction {
     ContributeMark(MarkedEventId),
 }
 
+/// Which bulk action's inline confirm is showing. One slot for both, so
+/// "Ack all" and "Dismiss all" can never both be pending at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BulkVerdict {
+    Ack,
+    Dismiss,
+}
+
+/// The ids a bulk "Ack all"/"Dismiss all" applies to: rows where per-row
+/// ack/dismiss is both legal (`ackable`, so `Active`) and enabled
+/// (`actions_enabled`). That's the same set whose own buttons are live, so a
+/// bulk action never targets a row the technician couldn't click directly.
+pub fn bulk_target_ids(rows: &[AlertRowVm]) -> Vec<u64> {
+    rows.iter()
+        .filter(|r| r.ackable && r.actions_enabled)
+        .map(|r| r.id)
+        .collect()
+}
+
 /// The `Some` arm's raw RGB is `AlertTint::rgb`'s own tuple, deliberately
 /// unchanged by X.39: it's shared verbatim with `channel_card::
 /// paint_alert_tint`'s grid card tint (`app.rs`'s call site), so this
@@ -910,9 +935,9 @@ fn tint_color(tint: Option<AlertTint>) -> egui::Color32 {
 }
 
 /// Renders the alerts panel body (spec/05 §5.8) into `ui`: threshold
-/// suggestions (TODO M5.13, spec/08 §8.5), "Ack all" (with an inline
-/// confirm, `ack_all_confirm` tracks whether that confirm is currently
-/// showing), and one row per open alert. Per-kind sound is configured from
+/// suggestions (TODO M5.13, spec/08 §8.5), "Ack all"/"Dismiss all" (each
+/// with an inline confirm, `bulk_confirm` tracks which one, if any, is
+/// currently showing), and one row per open alert. Per-kind sound is configured from
 /// Settings→Alerts (`settings::show_alerts`) instead of here — see that
 /// function's doc comment for why it moved. Returns whatever actions were
 /// clicked this frame; never mutates `rows`/`suggestions` or the engine
@@ -922,7 +947,7 @@ pub fn show(
     rows: &[AlertRowVm],
     mark_rows: &[MarkRowVm],
     suggestions: &[ThresholdSuggestion],
-    ack_all_confirm: &mut bool,
+    bulk_confirm: &mut Option<BulkVerdict>,
 ) -> Vec<AlertAction> {
     let mut actions = Vec::new();
     ui.horizontal(|ui| {
@@ -966,7 +991,7 @@ pub fn show(
     if rows.is_empty() {
         ui.label("No alerts.");
     } else {
-        show_alert_rows(ui, rows, ack_all_confirm, &mut actions);
+        show_alert_rows(ui, rows, bulk_confirm, &mut actions);
     }
 
     // Always rendered, empty or not. Hiding the section until the first mark
@@ -978,43 +1003,54 @@ pub fn show(
     actions
 }
 
-/// The "Ack all" control plus the scrollable alert-row list — split out of
-/// [`show`] so the empty-alerts/marks-still-present case (handled by
-/// `show`'s own caller-facing early branch above) doesn't have to duplicate
-/// this block.
+/// The "Ack all"/"Dismiss all" controls plus the scrollable alert-row list
+/// — split out of [`show`] so the empty-alerts/marks-still-present case
+/// (handled by `show`'s own caller-facing early branch above) doesn't have
+/// to duplicate this block.
 fn show_alert_rows(
     ui: &mut egui::Ui,
     rows: &[AlertRowVm],
-    ack_all_confirm: &mut bool,
+    bulk_confirm: &mut Option<BulkVerdict>,
     actions: &mut Vec<AlertAction>,
 ) {
     ui.horizontal(|ui| {
-        if *ack_all_confirm {
-            ui.label("Ack all open alerts?");
+        if let Some(verdict) = *bulk_confirm {
+            ui.label(match verdict {
+                BulkVerdict::Ack => "Ack all open alerts?",
+                BulkVerdict::Dismiss => "Dismiss all open alerts as false positives?",
+            });
             // The confirm prompt's recommended path forward -- Filled;
             // Cancel is the lowest emphasis available (X.39). Never shown
             // at the same time as "Ack all" below (mutually exclusive on
-            // `ack_all_confirm`), so this panel never has two Filled
-            // buttons on screen at once.
+            // `bulk_confirm`), so this panel never has two Filled buttons
+            // on screen at once.
             if md3::filled_button(ui, "Yes").clicked() {
-                actions.push(AlertAction::AckAll(
-                    rows.iter()
-                        .filter(|r| r.ackable && r.actions_enabled)
-                        .map(|r| r.id)
-                        .collect(),
-                ));
-                *ack_all_confirm = false;
+                let ids = bulk_target_ids(rows);
+                actions.push(match verdict {
+                    BulkVerdict::Ack => AlertAction::AckAll(ids),
+                    BulkVerdict::Dismiss => AlertAction::DismissAll(ids),
+                });
+                *bulk_confirm = None;
             }
             if md3::text_button(ui, "Cancel").clicked() {
-                *ack_all_confirm = false;
+                *bulk_confirm = None;
             }
         } else {
-            let mut clicked = false;
+            let mut clicked = None;
             ui.add_enabled_ui(rows.iter().any(|r| r.ackable && r.actions_enabled), |ui| {
-                clicked = md3::filled_button(ui, "Ack all").clicked();
+                // "Ack all" stays the panel's one Filled action (X.39);
+                // "Dismiss all" is the lower-emphasis Outlined, since it
+                // also feeds the false-positive tallies (spec/08 §8.5) and
+                // shouldn't read as the default bulk action.
+                if md3::filled_button(ui, "Ack all").clicked() {
+                    clicked = Some(BulkVerdict::Ack);
+                }
+                if md3::outlined_button(ui, "Dismiss all").clicked() {
+                    clicked = Some(BulkVerdict::Dismiss);
+                }
             });
-            if clicked {
-                *ack_all_confirm = true;
+            if clicked.is_some() {
+                *bulk_confirm = clicked;
             }
         }
     });
@@ -1166,6 +1202,30 @@ mod tests {
             likely_cause: LikelyCause::Unknown,
             status: AlertStatus::Active,
         }
+    }
+
+    #[test]
+    fn bulk_target_ids_skips_unackable_and_disabled_rows() {
+        let mut acked = event(2, AlertKind::Peak, 1, 0, -0.2);
+        acked.status = AlertStatus::Acked {
+            by: "x".to_string(),
+        };
+        let events = [
+            event(1, AlertKind::Peak, 1, 0, -0.2),
+            acked,
+            event(3, AlertKind::Peak, 1, 0, -0.2),
+        ];
+        let mut rows = build_alert_rows(
+            events.iter(),
+            &channels(),
+            0,
+            48_000,
+            &HashMap::new(),
+            false,
+        );
+        assert_eq!(bulk_target_ids(&rows), vec![3, 1]);
+        rows.iter_mut().find(|r| r.id == 3).unwrap().actions_enabled = false;
+        assert_eq!(bulk_target_ids(&rows), vec![1]);
     }
 
     #[test]
