@@ -72,12 +72,11 @@ pub struct NetworkApplyView {
 }
 
 /// Settings→Network's "Listen on" interface picker (spec/05 §5.9): which
-/// address(es) the QUIC server binds. Persisted in the show file
-/// (`show_file::ShowFile::network_listen`) the same way `AudioSettings`
-/// is — machine-specific like a device name, re-validated against a live
-/// `enumerate_interfaces()` call every time Settings→Network renders rather
-/// than trusted blindly, so a `selected` address from a show file opened on
-/// a different machine just doesn't show as checked instead of erroring.
+/// address(es) the QUIC server binds. A machine setting (spec/01), kept in
+/// `settings.db` (`machine_tables`), since it names this machine's own
+/// interfaces. Still re-validated against a live `enumerate_interfaces()`
+/// call every time Settings→Network renders rather than trusted blindly: an
+/// interface that has since gone away just doesn't show as checked.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ListenSettings {
     /// `true` (the default) = ignore `selected` and bind every interface —
@@ -99,11 +98,10 @@ impl Default for ListenSettings {
 /// Settings→Network's OSC bridge sub-section (spec/03 §3.8, spec/05 §5.9
 /// line 183-185, TODO M5.15): "enable toggle, port, optional source-IP
 /// allowlist, and the outbound alert-target list; the bridge is off until
-/// explicitly enabled." Persisted in the show file
-/// (`show_file::ShowFile::osc_bridge`) alongside [`ListenSettings`] — per-show,
-/// same "machine-specific but still shown-file-scoped" reasoning spec/05
-/// §5.9 gives that setting, since the bridge binds "per the same 'Listen on'
-/// interface selection as the QUIC server" (spec/03 §3.8) at session start.
+/// explicitly enabled." A machine setting (spec/01) like [`ListenSettings`],
+/// kept in `settings.db` (`machine_tables`): its port, allowlist and alert
+/// targets name this machine's LAN peers, and the bridge binds "per the same
+/// 'Listen on' interface selection as the QUIC server" (spec/03 §3.8).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OscBridgeSettings {
     pub enabled: bool,

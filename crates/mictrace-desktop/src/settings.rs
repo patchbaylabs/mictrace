@@ -329,7 +329,7 @@ pub fn show(
         &mut settings.start_audio_on_launch,
         "Start audio on launch",
     ))
-    .on_hover_text("Start audio automatically when mictrace reopens this show file");
+    .on_hover_text("Start audio automatically whenever mictrace launches on this machine");
 
     ui.separator();
     md3::section_heading(ui, "I/O buffer size");

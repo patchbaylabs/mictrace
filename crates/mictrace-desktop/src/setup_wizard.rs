@@ -312,18 +312,21 @@ pub struct RecentShowRow {
 }
 
 /// Builds the Load screen's recents list: every path
-/// `show_file::recent_show_paths()` still points at a real, loadable file,
+/// `show_file::recent_show_paths(machine)` still points at a real, loadable file,
 /// each with its channel count and a relative "when" label — read **once**,
 /// when the operator navigates to the Load screen (`app.rs`'s `wizard_go`),
 /// never per frame (opening and JSON-parsing up to
-/// [`show_file::MAX_RECENT_SHOWS`]-worth of show files on every repaint
+/// `machine_settings::MAX_RECENT_SHOWS`-worth of show files on every repaint
 /// would be wasteful and, on a slow disk, visibly janky).
 ///
 /// A gone or unreadable file is silently skipped, not shown as an error row
 /// — a stale recents entry (the show got moved, renamed, or deleted) is
 /// expected wear on this list, not a fault to report.
-pub fn build_recent_show_rows(now_unix_s: u64) -> Vec<RecentShowRow> {
-    show_file::recent_show_paths()
+pub fn build_recent_show_rows(
+    machine: &mictrace_core::machine_settings::MachineSettings,
+    now_unix_s: u64,
+) -> Vec<RecentShowRow> {
+    show_file::recent_show_paths(machine)
         .into_iter()
         .filter(|path| path.is_file())
         .filter_map(|path| {
@@ -454,9 +457,9 @@ impl ClientSummary {
 
 /// The wizard's own state, owned by `MictraceApp` for exactly as long as
 /// it's active (`app.rs`'s `Option<SetupWizardState>` field — `None` means
-/// inactive). Everything the wizard *edits* that belongs to the show itself
-/// (channels, patch, telemetry sources/bindings, the actor library draft,
-/// network listen settings, audio settings) stays on `MictraceApp`'s own
+/// inactive). Everything the wizard *edits* (the show's channels, patch,
+/// telemetry sources/bindings and actor library draft; this machine's
+/// network listen and audio settings) stays on `MictraceApp`'s own
 /// fields — this struct is only the wizard's own transient UI state: which
 /// screen, which mode, and each step's scratch (recents cache, the mDNS
 /// browser, manual-entry text, the Save screen's file-name/folder fields).

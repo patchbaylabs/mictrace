@@ -5206,20 +5206,27 @@ running `make dev` against real hardware.
       `~/.mictrace/{last_show_path,recent_show_paths}` pointer pair, imported once
       (last show first) then deleted. Lives in core because `mictrace-ffi`/iOS
       needs the same store.)_
-- [ ] **X.72** Move the rest of desktop persistence onto X.71 (spec/01, 04 §4.3/§4.6,
+- [x] (2026-12-11) **X.72** Move the rest of desktop persistence onto X.71 (spec/01, 04 §4.3/§4.6,
       05 §5.9/§5.13): desktop-owned tables (`ensure_schema("desktop", …)`) for audio
       (device, buffer, start-on-launch), network listen, OSC bridge, appearance,
       alert view settings (enabled mask, sounds, auto-clear); `client_alert_prefs.rs`
-      moves there too. Settings writes machine sections through immediately and
-      they no longer mark the show dirty; the server's own alert view settings come
-      from `settings.db`, unified with the client's. Show file stops *writing*
-      `audio_settings` (except card count, which stays show data), `network_listen*`,
-      `osc_bridge*`, `appearance_settings`, `alert_sound_settings`. On loading an
-      older show, import each non-device section into `settings.db` only if absent
-      there; never import, apply or suggest its audio device. One-time import then
-      delete of `~/.mictrace/client_alert_settings.json` (removing the dir once
-      empty). Replay window length (today only `--replay-secs`) moves here if it
-      gains a UI.
+      folds in. Settings write through and never mark the show dirty; one alert
+      view set per machine, server and client alike. Show file stops writing those
+      sections; card count moves to its own show table. Older shows import each
+      non-device section only where absent; their audio device is never imported.
+      _(`machine_tables`: same table names/shapes as the old show-file tables, so
+      one reader serves `settings.db` and the legacy import. `MictraceApp` keeps a
+      `machine` handle (fresh in-memory per app under `cfg(test)`, so parallel tests
+      can't leak settings) and `persist_machine_prefs` writes only changed sections
+      each frame, which keeps untouched sections absent for a later import. New
+      show-file table `card_layout`; legacy `audio_settings.active_input_channels`
+      still read. File→New no longer resets machine settings. The client/server
+      alert-settings swap is gone. `~/.mictrace/client_alert_settings.json` imports
+      once; it's read when the store opens, before any show, so on a machine with
+      both it wins over the reopened show's alert settings. Verified end-to-end
+      with the release build against a scratch HOME holding a legacy-format show
+      and pointer files. Replay window length (today only `--replay-seconds`)
+      moves here if it gains a UI.)_
 - [ ] **X.73** Pairing/TOFU onto `settings.db` (spec/01, 03 §3.1/§3.6/§3.7):
       `mictrace-server::net::{pairing,tofu}` keep ownership of their tables and
       schema but store them in `settings.db` instead of `paired_clients.json` /

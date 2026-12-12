@@ -1291,9 +1291,10 @@ mod tests {
         assert!(!settings.enabled_for(AlertKind::Battery));
     }
 
-    /// Show files saved before the SCP -> FD rename persisted this struct
-    /// with the old `scp` field name (`ShowFile.alert_sound_settings`,
-    /// `show_file.rs`). `#[serde(alias = "scp")]` must keep that name
+    /// Files saved before the SCP -> FD rename persisted this struct with
+    /// the old `scp` field name (JSON show files back then; the
+    /// `~/.mictrace/client_alert_settings.json` import still reads this
+    /// struct as JSON). `#[serde(alias = "scp")]` must keep that name
     /// loadable indefinitely, mirroring `mictrace_core::alerts`'
     /// `deserializes_pre_rename_scp_field_and_variant_names`.
     #[test]
