@@ -15,13 +15,12 @@
 //! `rustls-platform-verifier`/HPKP convention of pinning the key rather
 //! than the whole cert.
 //!
-//! Persistence location follows spec/01-architecture.md §Configuration &
-//! persistence's existing convention for machine-local app settings: the
-//! platform config dir via the `directories` crate (e.g. `~/Library/
-//! Application Support/org.mictrace.mictrace` on macOS, `~/.config/
-//! mictrace` on Linux, `%APPDATA%\mictrace\mictrace\config` on Windows) —
-//! this network module is the first thing in the codebase to actually use
-//! that convention, since nothing else persists machine-local settings yet.
+//! The key file sits beside `settings.db` in the machine settings dir
+//! (spec/01 §Configuration & persistence; `net::persist::key_path`), e.g.
+//! `~/Library/Application Support/org.mictrace.mictrace` on macOS,
+//! `~/.local/share/mictrace` on Linux, `%LOCALAPPDATA%\mictrace\mictrace\data`
+//! on Windows. A key found at the old config-dir location is moved there,
+//! never regenerated.
 //!
 //! The load/generate/persist mechanism itself lives in
 //! [`crate::net::tls_identity`], shared with [`crate::net::client::ClientIdentity`]
@@ -34,7 +33,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use directories::ProjectDirs;
 use quinn::crypto::rustls::QuicServerConfig;
 use rustls::pki_types::{CertificateDer, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
@@ -43,9 +41,6 @@ use thiserror::Error;
 
 use crate::net::tls_identity::TlsIdentity;
 
-const QUALIFIER: &str = "org";
-const ORGANIZATION: &str = "mictrace";
-const APPLICATION: &str = "mictrace";
 const KEY_FILE_NAME: &str = "server_identity.pem";
 
 /// Anything that can go wrong establishing a TLS identity (server or
@@ -56,7 +51,7 @@ const KEY_FILE_NAME: &str = "server_identity.pem";
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum IdentityError {
-    #[error("could not resolve a platform config directory to persist the TLS identity in")]
+    #[error("could not resolve a machine settings directory to persist the TLS identity in")]
     NoConfigDir,
     #[error("failed to create config directory {path}: {source}")]
     CreateDir {
@@ -90,7 +85,7 @@ pub enum IdentityError {
 pub struct ServerIdentity(TlsIdentity);
 
 impl ServerIdentity {
-    /// Loads the persisted keypair from the platform config dir (this
+    /// Loads the persisted keypair from the machine settings dir (this
     /// module's doc comment), generating and persisting a new one on first
     /// run.
     pub fn load_or_generate() -> Result<Self, IdentityError> {
@@ -99,9 +94,9 @@ impl ServerIdentity {
 
     /// Same load-or-generate-and-persist behavior as
     /// [`load_or_generate`](Self::load_or_generate), but at a caller-chosen
-    /// path instead of the platform config dir — lets tests exercise the
+    /// path instead of the machine settings dir — lets tests exercise the
     /// real persistence-across-restarts behavior without touching the
-    /// developer machine's actual config directory.
+    /// developer machine's actual settings directory.
     ///
     /// A corrupt persisted file is a hard error, not silently overwritten
     /// with a freshly generated key: silently minting a new key would
@@ -235,9 +230,7 @@ impl ClientCertVerifier for AcceptAnyClientCert {
 }
 
 fn default_key_path() -> Result<PathBuf, IdentityError> {
-    let dirs = ProjectDirs::from(QUALIFIER, ORGANIZATION, APPLICATION)
-        .ok_or(IdentityError::NoConfigDir)?;
-    Ok(dirs.config_dir().join(KEY_FILE_NAME))
+    crate::net::persist::key_path(KEY_FILE_NAME).ok_or(IdentityError::NoConfigDir)
 }
 
 #[cfg(test)]

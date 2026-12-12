@@ -3,8 +3,8 @@
 //! they're two faces of the same lifecycle:
 //!
 //! - [`PairedClientsStore`]: the durable, revocable list of clients that
-//!   have completed pairing — JSON-persisted (`paired_clients.json`, same
-//!   platform-config-dir + atomic-write convention as
+//!   have completed pairing — persisted in `settings.db` (`net.pairing`
+//!   schema owner, formerly `paired_clients.json`; same arrangement as
 //!   [`crate::net::tofu::TofuStore`], see [`crate::net::persist`]'s doc
 //!   comment) so it survives a server restart. Keyed by the client's TLS
 //!   certificate SPKI fingerprint (`net::identity`'s doc comment covers why
@@ -32,7 +32,6 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -41,9 +40,32 @@ use mictrace_proto::ClientKind;
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
+use mictrace_core::machine_settings::MachineSettings;
+use rusqlite::params;
+
 use crate::net::persist;
 
-const FILE_NAME: &str = "paired_clients.json";
+/// The pre-`settings.db` JSON file, imported once by
+/// [`PairedClientsStore::open`].
+const LEGACY_FILE_NAME: &str = "paired_clients.json";
+
+/// Schema owner in `settings.db`.
+const OWNER: &str = "net.pairing";
+
+/// Append-only (`MachineSettings::ensure_schema`). `listen` has no column:
+/// it isn't a stored permission ([`Permissions::listen`]).
+const MIGRATIONS: &[&str] = &[
+    // v1
+    "CREATE TABLE paired_clients (
+         fingerprint_hex TEXT PRIMARY KEY,
+         name TEXT NOT NULL,
+         kind TEXT NOT NULL,
+         perm_mark INTEGER NOT NULL,
+         perm_edit INTEGER NOT NULL,
+         first_paired_unix_s INTEGER NOT NULL,
+         last_seen_unix_s INTEGER NOT NULL
+     );",
+];
 
 /// Per-paired-client permission bits (spec/03 §3.6). `mark` gates mic
 /// check/notes/ack-alert commands, `edit` gates patch/groups/thresholds/
@@ -112,10 +134,29 @@ fn default_permissions() -> Permissions {
     Permissions::default_for(ClientKind::Desktop)
 }
 
+/// The pre-`settings.db` JSON file's shape, only for the one-time import.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
-struct PersistedFile {
+struct LegacyFile {
     clients: Vec<PairedClient>,
+}
+
+fn kind_text(kind: ClientKind) -> &'static str {
+    match kind {
+        ClientKind::Ios => "ios",
+        // `Desktop`, and any kind a later `mictrace-proto` adds before
+        // this table learns it.
+        _ => "desktop",
+    }
+}
+
+/// An unknown kind reads as `Desktop`, the same fallback the old JSON's
+/// `#[serde(default)]` used.
+fn kind_from_text(text: &str) -> ClientKind {
+    match text {
+        "ios" => ClientKind::Ios,
+        _ => ClientKind::Desktop,
+    }
 }
 
 /// Shared handle (`Arc` inside, cheap `Clone`) — same convention as
@@ -128,40 +169,96 @@ struct PersistedFile {
 #[derive(Clone)]
 pub struct PairedClientsStore {
     inner: Arc<Mutex<HashMap<String, PairedClient>>>,
-    path: Option<PathBuf>,
+    /// `None` = in-memory only.
+    store: Option<MachineSettings>,
 }
 
 impl PairedClientsStore {
-    /// Loads from the platform config dir (`net::persist`'s doc comment),
-    /// starting empty if the file doesn't exist yet or can't be resolved.
-    pub fn load_or_default() -> Self {
-        Self::load_or_default_at(persist::config_dir_file(FILE_NAME))
+    /// Loads the table from `store` (registering its schema first). When
+    /// `store` is this machine's real `settings.db` and the table is still
+    /// empty, the pre-`settings.db` `paired_clients.json` is imported once and deleted
+    /// (`persist::legacy_json_for`); any other store, such as a test's
+    /// in-memory or scratch one, never looks for it.
+    /// A read failure is logged and the store starts empty: already-paired
+    /// clients just see the pairing prompt again, which is visible and
+    /// self-healing.
+    pub fn open(store: &MachineSettings) -> Self {
+        let legacy = persist::legacy_json_for(store, LEGACY_FILE_NAME);
+        Self::open_with_legacy(store, legacy.as_deref())
     }
 
-    /// `path: None` = in-memory only (tests, or no resolvable config dir):
-    /// every mutation still updates the in-memory table, it just never
-    /// hits disk.
-    pub fn load_or_default_at(path: Option<PathBuf>) -> Self {
-        let file: PersistedFile = match &path {
-            Some(p) => persist::read_json_or_default(p),
-            None => PersistedFile::default(),
+    /// [`open`](Self::open) with the legacy JSON location explicit (`None`
+    /// = don't look for one), so tests can import from a scratch file.
+    fn open_with_legacy(store: &MachineSettings, legacy_json: Option<&std::path::Path>) -> Self {
+        if let Err(err) = store.ensure_schema(OWNER, MIGRATIONS) {
+            tracing::warn!(error = %err, "paired-clients schema failed; starting empty");
+        }
+        let mut table = load(store).unwrap_or_else(|err| {
+            tracing::warn!(error = %err, "could not read paired clients; starting empty");
+            HashMap::new()
+        });
+        let this = Self {
+            inner: Arc::new(Mutex::new(HashMap::new())),
+            store: Some(store.clone()),
         };
-        let inner = file
-            .clients
-            .into_iter()
-            .map(|c| (c.fingerprint_hex.clone(), c))
-            .collect();
+        if let Some(legacy) = legacy_json
+            .filter(|_| table.is_empty())
+            .and_then(persist::take_legacy_json_at::<LegacyFile>)
+        {
+            table = legacy
+                .clients
+                .into_iter()
+                .map(|c| (c.fingerprint_hex.clone(), c))
+                .collect();
+            this.persist(&table);
+            tracing::info!(
+                count = table.len(),
+                "imported paired clients into machine settings"
+            );
+        }
+        *this.inner.lock().unwrap_or_else(|p| p.into_inner()) = table;
+        this
+    }
+
+    /// A store that persists nothing (tests): every mutation still updates
+    /// the in-memory table, it just never reaches disk.
+    pub fn in_memory() -> Self {
         Self {
-            inner: Arc::new(Mutex::new(inner)),
-            path,
+            inner: Arc::new(Mutex::new(HashMap::new())),
+            store: None,
         }
     }
 
+    /// Writes the whole table in one transaction (a handful of rows). A
+    /// failed write is logged, never surfaced: the in-memory table is
+    /// already updated and stays this process's source of truth.
     fn persist(&self, table: &HashMap<String, PairedClient>) {
-        let Some(path) = &self.path else { return };
-        let mut clients: Vec<PairedClient> = table.values().cloned().collect();
-        clients.sort_by(|a, b| a.fingerprint_hex.cmp(&b.fingerprint_hex));
-        persist::write_json_atomic(path, &PersistedFile { clients });
+        let Some(store) = &self.store else { return };
+        let result = store.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            tx.execute("DELETE FROM paired_clients", [])?;
+            for c in table.values() {
+                tx.execute(
+                    "INSERT INTO paired_clients
+                         (fingerprint_hex, name, kind, perm_mark, perm_edit,
+                          first_paired_unix_s, last_seen_unix_s)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        c.fingerprint_hex,
+                        c.name,
+                        kind_text(c.kind),
+                        c.permissions.mark,
+                        c.permissions.edit,
+                        c.first_paired_unix_s as i64,
+                        c.last_seen_unix_s as i64,
+                    ],
+                )?;
+            }
+            tx.commit()
+        });
+        if let Err(err) = result {
+            tracing::warn!(error = %err, "could not save paired clients");
+        }
     }
 
     pub fn is_paired(&self, fingerprint_hex: &str) -> bool {
@@ -263,6 +360,32 @@ impl PairedClientsStore {
         });
         clients
     }
+}
+
+fn load(
+    store: &MachineSettings,
+) -> mictrace_core::machine_settings::Result<HashMap<String, PairedClient>> {
+    store.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT fingerprint_hex, name, kind, perm_mark, perm_edit,
+                    first_paired_unix_s, last_seen_unix_s
+             FROM paired_clients",
+        )?;
+        let table = stmt
+            .query_map([], |row| {
+                Ok(PairedClient {
+                    fingerprint_hex: row.get(0)?,
+                    name: row.get(1)?,
+                    kind: kind_from_text(&row.get::<_, String>(2)?),
+                    permissions: Permissions::new(row.get(3)?, row.get(4)?),
+                    first_paired_unix_s: row.get::<_, i64>(5)? as u64,
+                    last_seen_unix_s: row.get::<_, i64>(6)? as u64,
+                })
+            })?
+            .map(|r| r.map(|c| (c.fingerprint_hex.clone(), c)))
+            .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+        Ok(table)
+    })
 }
 
 fn now_unix_s() -> u64 {
@@ -393,7 +516,11 @@ impl PendingPairings {
 mod tests {
     use super::*;
 
-    fn temp_path(tag: &str) -> PathBuf {
+    fn on_disk(dir: &std::path::Path) -> MachineSettings {
+        MachineSettings::open(&dir.join("settings.db")).unwrap()
+    }
+
+    fn temp_path(tag: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!(
             "mictrace-pairing-test-{tag}-{}",
             std::process::id()
@@ -419,40 +546,59 @@ mod tests {
     fn pairing_persists_and_reloads_with_default_permissions() {
         let dir = temp_path("persist-reload");
         let _ = std::fs::remove_dir_all(&dir);
-        let path = dir.join("paired_clients.json");
 
-        let store = PairedClientsStore::load_or_default_at(Some(path.clone()));
+        let store = PairedClientsStore::open(&on_disk(&dir));
         store.pair("abc123".into(), "FOH iPad".into(), ClientKind::Ios);
+        store.pair("def456".into(), "A2 Laptop".into(), ClientKind::Desktop);
+        store.set_permissions("def456", true, false);
 
-        let reloaded = PairedClientsStore::load_or_default_at(Some(path));
+        let reloaded = PairedClientsStore::open(&on_disk(&dir));
         let client = reloaded
             .get("abc123")
             .expect("must reload the paired client");
         assert_eq!(client.name, "FOH iPad");
         assert_eq!(client.kind, ClientKind::Ios);
         assert!(client.permissions.listen() && client.permissions.mark && !client.permissions.edit);
+        let laptop = reloaded.get("def456").unwrap();
+        assert_eq!(laptop.kind, ClientKind::Desktop);
+        assert_eq!(laptop.permissions, Permissions::new(true, false));
+
+        reloaded.revoke("abc123");
+        assert!(!PairedClientsStore::open(&on_disk(&dir)).is_paired("abc123"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn atomic_write_leaves_no_temp_file_behind() {
-        let dir = temp_path("atomic");
+    fn the_legacy_json_imports_once_then_is_deleted() {
+        let dir = temp_path("legacy-import");
         let _ = std::fs::remove_dir_all(&dir);
-        let path = dir.join("paired_clients.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        let json = dir.join("paired_clients.json");
+        std::fs::write(
+            &json,
+            r#"{"clients":[{"fingerprint_hex":"abc","name":"FOH iPad","kind":"Ios",
+                "permissions":{"mark":true,"edit":false},
+                "first_paired_unix_s":10,"last_seen_unix_s":20}]}"#,
+        )
+        .unwrap();
 
-        let store = PairedClientsStore::load_or_default_at(Some(path.clone()));
-        store.pair("f".into(), "n".into(), ClientKind::Desktop);
+        let store = PairedClientsStore::open_with_legacy(&on_disk(&dir), Some(&json));
+        assert_eq!(store.get("abc").expect("imported").kind, ClientKind::Ios);
+        assert!(!json.exists());
 
-        assert!(path.exists());
-        assert!(!path.with_extension("json.tmp").exists());
-
+        let reopened = PairedClientsStore::open(&on_disk(&dir));
+        let client = reopened.get("abc").expect("in settings.db now");
+        assert_eq!(
+            (client.first_paired_unix_s, client.last_seen_unix_s),
+            (10, 20)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn revoke_removes_and_persists() {
-        let store = PairedClientsStore::load_or_default_at(None);
+        let store = PairedClientsStore::in_memory();
         store.pair("fp".into(), "Desk".into(), ClientKind::Desktop);
         assert!(store.is_paired("fp"));
 
@@ -464,7 +610,7 @@ mod tests {
 
     #[test]
     fn touch_updates_name_and_last_seen_without_touching_permissions() {
-        let store = PairedClientsStore::load_or_default_at(None);
+        let store = PairedClientsStore::in_memory();
         store.pair("fp".into(), "Old Name".into(), ClientKind::Ios);
         store.set_permissions("fp", true, true);
 
@@ -478,7 +624,7 @@ mod tests {
 
     #[test]
     fn set_permissions_edits_in_place() {
-        let store = PairedClientsStore::load_or_default_at(None);
+        let store = PairedClientsStore::in_memory();
         store.pair("fp".into(), "Desk".into(), ClientKind::Desktop);
         store.set_permissions("fp", false, false);
         let client = store.get("fp").expect("paired");
@@ -489,7 +635,7 @@ mod tests {
 
     #[test]
     fn snapshot_is_sorted_and_reflects_the_current_table() {
-        let store = PairedClientsStore::load_or_default_at(None);
+        let store = PairedClientsStore::in_memory();
         store.pair("z".into(), "Zeta".into(), ClientKind::Desktop);
         store.pair("a".into(), "Alpha".into(), ClientKind::Desktop);
         let names: Vec<String> = store.snapshot().into_iter().map(|c| c.name).collect();

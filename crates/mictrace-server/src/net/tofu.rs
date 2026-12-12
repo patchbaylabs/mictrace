@@ -3,8 +3,8 @@
 //! connections are silent."). Two halves:
 //!
 //! - [`TofuStore`]: the persisted `{fingerprint, name, last_connected}`
-//!   table (`tofu_servers.json`, same platform-config-dir + atomic-write
-//!   convention as [`crate::net::pairing::PairedClientsStore`] — see
+//!   table (in `settings.db` under the `net.tofu` schema owner, like
+//!   [`crate::net::pairing::PairedClientsStore`] — see
 //!   [`crate::net::persist`]'s doc comment), plus the single
 //!   [`LastServer`] record launch reconnect reads (spec/03 §3.7, TODO
 //!   M4.22).
@@ -28,7 +28,6 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -37,10 +36,33 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use serde::{Deserialize, Serialize};
 
+use mictrace_core::machine_settings::MachineSettings;
+use rusqlite::{params, OptionalExtension};
+
 use crate::net::peer_cert::spki_fingerprint_hex;
 use crate::net::persist;
 
-const FILE_NAME: &str = "tofu_servers.json";
+/// The pre-`settings.db` JSON file, imported once by [`TofuStore::open`].
+const LEGACY_FILE_NAME: &str = "tofu_servers.json";
+
+/// Schema owner in `settings.db`.
+const OWNER: &str = "net.tofu";
+
+/// Append-only (`MachineSettings::ensure_schema`).
+const MIGRATIONS: &[&str] = &[
+    // v1
+    "CREATE TABLE tofu_servers (
+         fingerprint_hex TEXT PRIMARY KEY,
+         name TEXT NOT NULL,
+         last_connected_unix_s INTEGER NOT NULL
+     );
+     CREATE TABLE tofu_last_server (
+         id INTEGER PRIMARY KEY CHECK (id = 0),
+         fingerprint_hex TEXT NOT NULL,
+         address TEXT NOT NULL,
+         auto_connect INTEGER NOT NULL
+     );",
+];
 
 /// One remembered server (spec/03 §3.1's TOFU record).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,9 +91,10 @@ pub struct LastServer {
     pub auto_connect: bool,
 }
 
+/// The pre-`settings.db` JSON file's shape, only for the one-time import.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
-struct PersistedFile {
+struct LegacyFile {
     servers: Vec<KnownServer>,
     /// Absent in files written before M4.22.
     last_server: Option<LastServer>,
@@ -91,45 +114,101 @@ struct Inner {
 #[derive(Clone)]
 pub struct TofuStore {
     inner: Arc<Mutex<Inner>>,
-    path: Option<PathBuf>,
+    /// `None` = in-memory only.
+    store: Option<MachineSettings>,
 }
 
 impl TofuStore {
-    pub fn load_or_default() -> Self {
-        Self::load_or_default_at(persist::config_dir_file(FILE_NAME))
+    /// Loads the table from `store` (registering its schema first). When
+    /// `store` is this machine's real `settings.db` and the table is still
+    /// empty, the pre-`settings.db` `tofu_servers.json` is imported once and deleted
+    /// (`persist::legacy_json_for`); any other store, such as a test's
+    /// in-memory or scratch one, never looks for it.
+    /// A read failure is logged and the store starts empty, same as a
+    /// missing table: the cost is one TOFU prompt.
+    pub fn open(store: &MachineSettings) -> Self {
+        let legacy = persist::legacy_json_for(store, LEGACY_FILE_NAME);
+        Self::open_with_legacy(store, legacy.as_deref())
     }
 
-    /// `path: None` = in-memory only (tests, or no resolvable config dir).
-    pub fn load_or_default_at(path: Option<PathBuf>) -> Self {
-        let file: PersistedFile = match &path {
-            Some(p) => persist::read_json_or_default(p),
-            None => PersistedFile::default(),
+    /// [`open`](Self::open) with the legacy JSON location explicit (`None`
+    /// = don't look for one), so tests can import from a scratch file.
+    fn open_with_legacy(store: &MachineSettings, legacy_json: Option<&std::path::Path>) -> Self {
+        if let Err(err) = store.ensure_schema(OWNER, MIGRATIONS) {
+            tracing::warn!(error = %err, "known-servers schema failed; starting empty");
+        }
+        let mut inner = load(store).unwrap_or_else(|err| {
+            tracing::warn!(error = %err, "could not read known servers; starting empty");
+            Inner::default()
+        });
+        let this = Self {
+            inner: Arc::new(Mutex::new(Inner::default())),
+            store: Some(store.clone()),
         };
-        let inner = Inner {
-            servers: file
-                .servers
-                .into_iter()
-                .map(|s| (s.fingerprint_hex.clone(), s))
-                .collect(),
-            last_server: file.last_server,
-        };
+        let empty = inner.servers.is_empty() && inner.last_server.is_none();
+        if let Some(legacy) = legacy_json
+            .filter(|_| empty)
+            .and_then(persist::take_legacy_json_at::<LegacyFile>)
+        {
+            inner = Inner {
+                servers: legacy
+                    .servers
+                    .into_iter()
+                    .map(|s| (s.fingerprint_hex.clone(), s))
+                    .collect(),
+                last_server: legacy.last_server,
+            };
+            this.persist(&inner);
+            tracing::info!(
+                count = inner.servers.len(),
+                "imported known servers into machine settings"
+            );
+        }
+        *this.inner.lock().unwrap_or_else(|p| p.into_inner()) = inner;
+        this
+    }
+
+    /// A store that persists nothing (tests).
+    pub fn in_memory() -> Self {
         Self {
-            inner: Arc::new(Mutex::new(inner)),
-            path,
+            inner: Arc::new(Mutex::new(Inner::default())),
+            store: None,
         }
     }
 
+    /// Writes the whole table: it's a handful of rows, and rewriting it in
+    /// one transaction keeps the database matching memory exactly. A failed
+    /// write is logged, never surfaced: the in-memory table is already
+    /// updated and stays this process's source of truth.
     fn persist(&self, inner: &Inner) {
-        let Some(path) = &self.path else { return };
-        let mut servers: Vec<KnownServer> = inner.servers.values().cloned().collect();
-        servers.sort_by(|a, b| a.fingerprint_hex.cmp(&b.fingerprint_hex));
-        persist::write_json_atomic(
-            path,
-            &PersistedFile {
-                servers,
-                last_server: inner.last_server.clone(),
-            },
-        );
+        let Some(store) = &self.store else { return };
+        let result = store.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            tx.execute("DELETE FROM tofu_servers", [])?;
+            for server in inner.servers.values() {
+                tx.execute(
+                    "INSERT INTO tofu_servers (fingerprint_hex, name, last_connected_unix_s)
+                     VALUES (?1, ?2, ?3)",
+                    params![
+                        server.fingerprint_hex,
+                        server.name,
+                        server.last_connected_unix_s as i64
+                    ],
+                )?;
+            }
+            tx.execute("DELETE FROM tofu_last_server", [])?;
+            if let Some(last) = &inner.last_server {
+                tx.execute(
+                    "INSERT INTO tofu_last_server (id, fingerprint_hex, address, auto_connect)
+                     VALUES (0, ?1, ?2, ?3)",
+                    params![last.fingerprint_hex, last.address, last.auto_connect],
+                )?;
+            }
+            tx.commit()
+        });
+        if let Err(err) = result {
+            tracing::warn!(error = %err, "could not save known servers");
+        }
     }
 
     pub fn get(&self, fingerprint_hex: &str) -> Option<KnownServer> {
@@ -233,6 +312,40 @@ impl TofuStore {
         servers.sort_by(|a, b| a.name.cmp(&b.name));
         servers
     }
+}
+
+fn load(store: &MachineSettings) -> mictrace_core::machine_settings::Result<Inner> {
+    store.with_conn(|conn| {
+        let mut stmt =
+            conn.prepare("SELECT fingerprint_hex, name, last_connected_unix_s FROM tofu_servers")?;
+        let servers = stmt
+            .query_map([], |row| {
+                Ok(KnownServer {
+                    fingerprint_hex: row.get(0)?,
+                    name: row.get(1)?,
+                    last_connected_unix_s: row.get::<_, i64>(2)? as u64,
+                })
+            })?
+            .map(|r| r.map(|s| (s.fingerprint_hex.clone(), s)))
+            .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+        let last_server = conn
+            .query_row(
+                "SELECT fingerprint_hex, address, auto_connect FROM tofu_last_server WHERE id = 0",
+                [],
+                |row| {
+                    Ok(LastServer {
+                        fingerprint_hex: row.get(0)?,
+                        address: row.get(1)?,
+                        auto_connect: row.get(2)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(Inner {
+            servers,
+            last_server,
+        })
+    })
 }
 
 /// `rustls::client::danger::ServerCertVerifier` implementing this module's
@@ -375,20 +488,23 @@ impl ServerCertVerifier for TofuVerifier {
 mod tests {
     use super::*;
 
-    fn temp_path(tag: &str) -> PathBuf {
+    fn temp_path(tag: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("mictrace-tofu-test-{tag}-{}", std::process::id()))
+    }
+
+    fn on_disk(dir: &std::path::Path) -> MachineSettings {
+        MachineSettings::open(&dir.join("settings.db")).unwrap()
     }
 
     #[test]
     fn remember_persists_and_reloads() {
         let dir = temp_path("persist-reload");
         let _ = std::fs::remove_dir_all(&dir);
-        let path = dir.join("tofu_servers.json");
 
-        let store = TofuStore::load_or_default_at(Some(path.clone()));
+        let store = TofuStore::open(&on_disk(&dir));
         store.remember("abc123".into(), "FOH Server".into());
 
-        let reloaded = TofuStore::load_or_default_at(Some(path));
+        let reloaded = TofuStore::open(&on_disk(&dir));
         let server = reloaded.get("abc123").expect("must reload");
         assert_eq!(server.name, "FOH Server");
 
@@ -396,23 +512,8 @@ mod tests {
     }
 
     #[test]
-    fn atomic_write_leaves_no_temp_file_behind() {
-        let dir = temp_path("atomic");
-        let _ = std::fs::remove_dir_all(&dir);
-        let path = dir.join("tofu_servers.json");
-
-        let store = TofuStore::load_or_default_at(Some(path.clone()));
-        store.remember("f".into(), "n".into());
-
-        assert!(path.exists());
-        assert!(!path.with_extension("json.tmp").exists());
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn snapshot_reflects_multiple_remembered_servers() {
-        let store = TofuStore::load_or_default_at(None);
+        let store = TofuStore::in_memory();
         store.remember("z".into(), "Zeta Server".into());
         store.remember("a".into(), "Alpha Server".into());
         let names: Vec<String> = store.snapshot().into_iter().map(|s| s.name).collect();
@@ -480,28 +581,73 @@ mod tests {
     }
 
     #[test]
-    fn an_old_format_file_without_address_or_flag_still_loads() {
-        let dir = temp_path("old-format");
+    fn the_legacy_json_imports_once_then_is_deleted() {
+        let dir = temp_path("legacy-import");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("tofu_servers.json");
+        let json = dir.join("tofu_servers.json");
         std::fs::write(
-            &path,
-            r#"{"servers":[{"fingerprint_hex":"abc","name":"FOH","last_connected_unix_s":5}]}"#,
+            &json,
+            r#"{"servers":[{"fingerprint_hex":"abc","name":"FOH","last_connected_unix_s":5}],
+                "last_server":{"fingerprint_hex":"abc","address":"10.0.0.2:4433","auto_connect":true}}"#,
         )
         .unwrap();
 
-        let store = TofuStore::load_or_default_at(Some(path));
-        assert_eq!(store.get("abc").expect("loads").name, "FOH");
-        assert!(store.last_server().is_none());
-        assert!(store.auto_connect_target().is_none());
+        let store = TofuStore::open_with_legacy(&on_disk(&dir), Some(&json));
+        assert_eq!(store.get("abc").expect("imported").name, "FOH");
+        assert_eq!(
+            store.auto_connect_target().unwrap().address,
+            "10.0.0.2:4433"
+        );
+        assert!(!json.exists(), "the JSON is deleted once imported");
 
+        // It's in settings.db now, not just memory.
+        let reopened = TofuStore::open(&on_disk(&dir));
+        assert_eq!(reopened.get("abc").unwrap().last_connected_unix_s, 5);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Files written before M4.22 have no `last_server`.
+    #[test]
+    fn a_legacy_json_without_a_last_server_still_imports() {
+        let dir = temp_path("legacy-old-format");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let json = dir.join("tofu_servers.json");
+        std::fs::write(
+            &json,
+            r#"{"servers":[{"fingerprint_hex":"abc","name":"FOH"}]}"#,
+        )
+        .unwrap();
+
+        let store = TofuStore::open_with_legacy(&on_disk(&dir), Some(&json));
+        assert_eq!(store.get("abc").expect("imports").name, "FOH");
+        assert!(store.last_server().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_store_with_rows_ignores_a_reappeared_legacy_json() {
+        let dir = temp_path("legacy-ignored");
+        let _ = std::fs::remove_dir_all(&dir);
+        let settings = on_disk(&dir);
+        TofuStore::open(&settings).remember("mine".into(), "Mine".into());
+        let json = dir.join("tofu_servers.json");
+        std::fs::write(
+            &json,
+            r#"{"servers":[{"fingerprint_hex":"old","name":"Old"}]}"#,
+        )
+        .unwrap();
+
+        let store = TofuStore::open_with_legacy(&settings, Some(&json));
+        assert!(store.get("old").is_none());
+        assert!(store.get("mine").is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn last_server_lifecycle_set_clear_and_keep() {
-        let store = TofuStore::load_or_default_at(None);
+        let store = TofuStore::in_memory();
         assert!(store.auto_connect_target().is_none());
 
         store.set_last_server("aaa", addr(1000), Some("FOH"));
@@ -533,7 +679,7 @@ mod tests {
 
     #[test]
     fn only_one_server_is_ever_flagged() {
-        let store = TofuStore::load_or_default_at(None);
+        let store = TofuStore::in_memory();
         store.set_last_server("aaa", addr(1000), Some("A"));
         store.set_last_server("bbb", addr(2000), Some("B"));
         let target = store.auto_connect_target().expect("armed");
@@ -547,17 +693,16 @@ mod tests {
     fn last_server_round_trips_through_disk_and_survives_remember() {
         let dir = temp_path("last-server-roundtrip");
         let _ = std::fs::remove_dir_all(&dir);
-        let path = dir.join("tofu_servers.json");
 
-        let store = TofuStore::load_or_default_at(Some(path.clone()));
+        let store = TofuStore::open(&on_disk(&dir));
         store.set_last_server("aaa", addr(1000), Some("FOH"));
         store.remember("bbb".into(), "Other".into());
 
-        let reloaded = TofuStore::load_or_default_at(Some(path.clone()));
+        let reloaded = TofuStore::open(&on_disk(&dir));
         assert_eq!(reloaded.auto_connect_target(), store.auto_connect_target());
         reloaded.clear_auto_connect();
 
-        let again = TofuStore::load_or_default_at(Some(path));
+        let again = TofuStore::open(&on_disk(&dir));
         assert!(again.auto_connect_target().is_none());
         assert_eq!(again.last_server().unwrap().fingerprint_hex, "aaa");
 

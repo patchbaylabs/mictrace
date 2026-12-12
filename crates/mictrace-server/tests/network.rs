@@ -60,7 +60,7 @@ fn fresh_client_identity() -> ClientIdentity {
 /// tests here don't care about real clock values — see
 /// `start_test_server_with_audio_taps_and_clock` for the ones that do), and
 /// `paired` as its paired-clients store (in-memory only — tests pass
-/// `PairedClientsStore::load_or_default_at(None)` unless they need to
+/// `PairedClientsStore::in_memory()` unless they need to
 /// pre-seed or later inspect entries).
 fn start_test_server(paired: PairedClientsStore) -> NetworkServer {
     start_test_server_with_audio_taps(paired, ClientAudioTaps::new(240))
@@ -248,7 +248,7 @@ async fn recv_event(recv: &mut quinn::RecvStream, decoder: &mut FrameDecoder) ->
 
 #[tokio::test]
 async fn hello_handshake_receives_welcome() {
-    let store = PairedClientsStore::load_or_default_at(None);
+    let store = PairedClientsStore::in_memory();
     let server = start_test_server(store.clone());
     let identity = paired_client_identity(&store, "Test Desktop", ClientKind::Desktop);
     let (endpoint, connection) = connect(loopback_addr(&server), &identity).await;
@@ -295,7 +295,7 @@ async fn hello_handshake_receives_welcome() {
 /// OS in this workspace's CI matrix (Linux/macOS/Windows) binds by default.
 #[tokio::test]
 async fn listen_addrs_binds_one_endpoint_per_address_and_both_accept_clients() {
-    let store = PairedClientsStore::load_or_default_at(None);
+    let store = PairedClientsStore::in_memory();
     let identity = fresh_identity().expect("build test identity");
     let server = NetworkServer::spawn(
         NetworkConfig {
@@ -356,7 +356,7 @@ async fn listen_addrs_binds_one_endpoint_per_address_and_both_accept_clients() {
 
 #[tokio::test]
 async fn hello_with_too_old_proto_ver_is_refused() {
-    let store = PairedClientsStore::load_or_default_at(None);
+    let store = PairedClientsStore::in_memory();
     let server = start_test_server(store.clone());
     let identity = paired_client_identity(&store, "Ancient Client", ClientKind::Desktop);
     let (endpoint, connection) = connect(loopback_addr(&server), &identity).await;
@@ -390,7 +390,7 @@ async fn hello_with_too_old_proto_ver_is_refused() {
 
 #[tokio::test]
 async fn non_hello_first_message_is_refused() {
-    let store = PairedClientsStore::load_or_default_at(None);
+    let store = PairedClientsStore::in_memory();
     let server = start_test_server(store.clone());
     let identity = fresh_client_identity();
     let (endpoint, connection) = connect(loopback_addr(&server), &identity).await;
@@ -418,7 +418,7 @@ async fn non_hello_first_message_is_refused() {
 
 #[tokio::test]
 async fn ping_receives_pong_with_the_same_t() {
-    let store = PairedClientsStore::load_or_default_at(None);
+    let store = PairedClientsStore::in_memory();
     let server = start_test_server(store.clone());
     let identity = paired_client_identity(&store, "Ping Tester", ClientKind::Ios);
     let (endpoint, connection) = connect(loopback_addr(&server), &identity).await;
@@ -470,7 +470,7 @@ async fn ping_receives_pong_with_the_same_t() {
 /// `ClientAudioTaps::insert` itself.
 #[tokio::test]
 async fn a_clients_listen_selection_can_be_stored_and_read_back_from_its_audio_tap() {
-    let store = PairedClientsStore::load_or_default_at(None);
+    let store = PairedClientsStore::in_memory();
     let server = start_test_server(store.clone());
     let identity = paired_client_identity(&store, "Listen Tester", ClientKind::Desktop);
     let (endpoint, connection) = connect(loopback_addr(&server), &identity).await;
@@ -523,7 +523,7 @@ async fn a_clients_listen_selection_can_be_stored_and_read_back_from_its_audio_t
 
 #[tokio::test]
 async fn server_can_send_a_datagram_the_client_decodes() {
-    let store = PairedClientsStore::load_or_default_at(None);
+    let store = PairedClientsStore::in_memory();
     let server = start_test_server(store.clone());
     let identity = paired_client_identity(&store, "Datagram Tester", ClientKind::Desktop);
     let (endpoint, connection) = connect(loopback_addr(&server), &identity).await;
@@ -582,7 +582,7 @@ async fn server_can_send_a_datagram_the_client_decodes() {
 
 #[tokio::test]
 async fn disconnecting_client_is_removed_from_the_registry() {
-    let store = PairedClientsStore::load_or_default_at(None);
+    let store = PairedClientsStore::in_memory();
     let server = start_test_server(store.clone());
     let identity = paired_client_identity(&store, "Disconnecting Client", ClientKind::Desktop);
     let (endpoint, connection) = connect(loopback_addr(&server), &identity).await;
@@ -622,7 +622,7 @@ async fn disconnecting_client_is_removed_from_the_registry() {
 /// `Welcome` follows, and the store now contains the client's fingerprint.
 #[tokio::test]
 async fn unpaired_client_pairs_with_the_correct_code_and_reaches_welcome() {
-    let store = PairedClientsStore::load_or_default_at(None);
+    let store = PairedClientsStore::in_memory();
     let server = start_test_server(store.clone());
     let identity = fresh_client_identity();
     let (endpoint, connection) = connect(loopback_addr(&server), &identity).await;
@@ -677,7 +677,7 @@ async fn unpaired_client_pairs_with_the_correct_code_and_reaches_welcome() {
 /// `non_hello_first_message_is_refused` already hardcode `1`/`2`).
 #[tokio::test]
 async fn three_wrong_pairing_codes_closes_with_pairing_failed() {
-    let store = PairedClientsStore::load_or_default_at(None);
+    let store = PairedClientsStore::in_memory();
     let server = start_test_server(store.clone());
     let identity = fresh_client_identity();
     let (endpoint, connection) = connect(loopback_addr(&server), &identity).await;
@@ -734,7 +734,7 @@ async fn three_wrong_pairing_codes_closes_with_pairing_failed() {
 /// silent").
 #[tokio::test]
 async fn preseeded_paired_fingerprint_reconnects_silently() {
-    let store = PairedClientsStore::load_or_default_at(None);
+    let store = PairedClientsStore::in_memory();
     let server = start_test_server(store.clone());
     let identity = paired_client_identity(&store, "Known iPad", ClientKind::Ios);
     let (endpoint, connection) = connect(loopback_addr(&server), &identity).await;
@@ -769,7 +769,7 @@ async fn preseeded_paired_fingerprint_reconnects_silently() {
 /// `PairRequired` again — revocation isn't just cosmetic in the UI list.
 #[tokio::test]
 async fn revoked_fingerprint_is_prompted_to_pair_again() {
-    let store = PairedClientsStore::load_or_default_at(None);
+    let store = PairedClientsStore::in_memory();
     let server = start_test_server(store.clone());
     let identity = paired_client_identity(&store, "Revoked Client", ClientKind::Desktop);
     assert!(store.is_paired(&identity.fingerprint_hex()));
@@ -810,7 +810,7 @@ async fn revoked_fingerprint_is_prompted_to_pair_again() {
 /// application data (let alone a pairing prompt) is exchanged.
 #[tokio::test]
 async fn tofu_pin_mismatch_fails_the_client_side_handshake() {
-    let store = PairedClientsStore::load_or_default_at(None);
+    let store = PairedClientsStore::in_memory();
     let server = start_test_server(store);
     let identity = fresh_client_identity();
 
@@ -952,10 +952,10 @@ async fn wait_for_state<F: Fn(&ClientSessionState) -> bool>(
 /// (`ClientSession`'s doc comment: "persist-only-after-pairing").
 #[tokio::test]
 async fn client_session_pairs_with_the_correct_code_and_reaches_connected() {
-    let store = PairedClientsStore::load_or_default_at(None);
+    let store = PairedClientsStore::in_memory();
     let (server, server_fingerprint) = start_test_server_with_fingerprint(store);
     let identity = fresh_client_identity();
-    let tofu_store = TofuStore::load_or_default_at(None);
+    let tofu_store = TofuStore::in_memory();
     let verifier = Arc::new(resolve_verifier(None, &tofu_store));
 
     let session = ClientSession::connect(
@@ -1012,10 +1012,10 @@ async fn client_session_pairs_with_the_correct_code_and_reaches_connected() {
 /// the fingerprint is never persisted.
 #[tokio::test]
 async fn client_session_wrong_code_then_exhausted_reaches_failed() {
-    let store = PairedClientsStore::load_or_default_at(None);
+    let store = PairedClientsStore::in_memory();
     let server = start_test_server(store);
     let identity = fresh_client_identity();
-    let tofu_store = TofuStore::load_or_default_at(None);
+    let tofu_store = TofuStore::in_memory();
     let verifier = Arc::new(resolve_verifier(None, &tofu_store));
 
     let session = ClientSession::connect(
@@ -1078,11 +1078,11 @@ async fn client_session_wrong_code_then_exhausted_reaches_failed() {
 /// to `Connected`, with no `PairingRequired` in between.
 #[tokio::test]
 async fn client_session_pre_paired_and_pinned_reaches_connected_directly() {
-    let store = PairedClientsStore::load_or_default_at(None);
+    let store = PairedClientsStore::in_memory();
     let (server, server_fingerprint) = start_test_server_with_fingerprint(store.clone());
     let identity = paired_client_identity(&store, "Known Desktop", ClientKind::Desktop);
 
-    let tofu_store = TofuStore::load_or_default_at(None);
+    let tofu_store = TofuStore::in_memory();
     tofu_store.remember(server_fingerprint.clone(), "Test Server".into());
     let verifier = Arc::new(resolve_verifier(Some(&server_fingerprint), &tofu_store));
     assert!(
@@ -1130,10 +1130,10 @@ async fn client_session_pre_paired_and_pinned_reaches_connected_directly() {
 /// human-readable mapping `describe_close_code` provides, not a raw code.
 #[tokio::test]
 async fn client_session_version_refusal_reaches_failed_with_reason() {
-    let store = PairedClientsStore::load_or_default_at(None);
+    let store = PairedClientsStore::in_memory();
     let server = start_test_server(store);
     let identity = fresh_client_identity();
-    let tofu_store = TofuStore::load_or_default_at(None);
+    let tofu_store = TofuStore::in_memory();
     let verifier = Arc::new(resolve_verifier(None, &tofu_store));
 
     let session = ClientSession::connect(
@@ -1186,7 +1186,7 @@ async fn client_session_version_refusal_reaches_failed_with_reason() {
 /// Opus encode → datagram → jitter buffer → Opus decode → `AudioOut`.
 #[tokio::test]
 async fn audio_streams_end_to_end_from_a_synthetic_engine_feed_to_a_real_client_session() {
-    let store = PairedClientsStore::load_or_default_at(None);
+    let store = PairedClientsStore::in_memory();
     let identity = paired_client_identity(&store, "Audio Tester", ClientKind::Desktop);
 
     // Synthetic engine tick thread (same conventions as `engine_thread`'s
@@ -1238,7 +1238,7 @@ async fn audio_streams_end_to_end_from_a_synthetic_engine_feed_to_a_real_client_
     let session = ClientSession::connect(
         loopback_addr(&server),
         identity,
-        Arc::new(resolve_verifier(None, &TofuStore::load_or_default_at(None))),
+        Arc::new(resolve_verifier(None, &TofuStore::in_memory())),
         None,
         "Audio Tester".into(),
         None,
@@ -1340,7 +1340,7 @@ async fn audio_streams_end_to_end_from_a_synthetic_engine_feed_to_a_real_client_
 /// silence and live silence are indistinguishable).
 #[tokio::test]
 async fn client_transport_seek_replays_a_known_pattern_then_live_returns_to_the_tap() {
-    let store = PairedClientsStore::load_or_default_at(None);
+    let store = PairedClientsStore::in_memory();
     let identity = paired_client_identity(&store, "Replay Tester", ClientKind::Desktop);
 
     // A loud 220 Hz tone for the first 2 s (96_000 samples @ 48 kHz), then a
@@ -1406,7 +1406,7 @@ async fn client_transport_seek_replays_a_known_pattern_then_live_returns_to_the_
     let session = ClientSession::connect(
         loopback_addr(&server),
         identity,
-        Arc::new(resolve_verifier(None, &TofuStore::load_or_default_at(None))),
+        Arc::new(resolve_verifier(None, &TofuStore::in_memory())),
         None,
         "Replay Tester".into(),
         None,
@@ -1589,7 +1589,7 @@ fn sample_snapshot(channel_name: &str) -> StateSnapshot {
 
 #[tokio::test]
 async fn welcome_carries_the_servers_published_snapshot() {
-    let store = PairedClientsStore::load_or_default_at(None);
+    let store = PairedClientsStore::in_memory();
     let server = start_test_server(store.clone());
     let snapshot = sample_snapshot("Host");
     server.latest_snapshot().publish(snapshot.clone());
@@ -1631,7 +1631,7 @@ async fn welcome_carries_the_servers_published_snapshot() {
 
 #[tokio::test]
 async fn broadcast_alert_updated_delta_reaches_every_connected_client() {
-    let store = PairedClientsStore::load_or_default_at(None);
+    let store = PairedClientsStore::in_memory();
     let server = start_test_server(store.clone());
 
     let identity_a = paired_client_identity(&store, "Client A", ClientKind::Desktop);
@@ -1719,13 +1719,13 @@ async fn broadcast_alert_updated_delta_reaches_every_connected_client() {
 
 #[tokio::test]
 async fn client_session_mirror_reflects_welcome_then_a_subsequent_delta() {
-    let store = PairedClientsStore::load_or_default_at(None);
+    let store = PairedClientsStore::in_memory();
     let server = start_test_server(store.clone());
     let initial = sample_snapshot("Host");
     server.latest_snapshot().publish(initial.clone());
 
     let identity = paired_client_identity(&store, "Mirror Tester", ClientKind::Desktop);
-    let tofu_store = TofuStore::load_or_default_at(None);
+    let tofu_store = TofuStore::in_memory();
     let verifier = Arc::new(resolve_verifier(None, &tofu_store));
     let session = ClientSession::connect(
         loopback_addr(&server),
@@ -1777,13 +1777,13 @@ async fn client_session_mirror_reflects_welcome_then_a_subsequent_delta() {
 
 #[tokio::test]
 async fn client_mirror_hash_matches_server_hash_for_the_same_state() {
-    let store = PairedClientsStore::load_or_default_at(None);
+    let store = PairedClientsStore::in_memory();
     let server = start_test_server(store.clone());
     let snapshot = sample_snapshot("Host");
     server.latest_snapshot().publish(snapshot.clone());
 
     let identity = paired_client_identity(&store, "Hash Tester", ClientKind::Desktop);
-    let tofu_store = TofuStore::load_or_default_at(None);
+    let tofu_store = TofuStore::in_memory();
     let verifier = Arc::new(resolve_verifier(None, &tofu_store));
     let session = ClientSession::connect(
         loopback_addr(&server),
@@ -1833,13 +1833,13 @@ async fn client_mirror_hash_matches_server_hash_for_the_same_state() {
 
 #[tokio::test]
 async fn a_state_hash_mismatch_sets_the_mirrors_desynced_flag() {
-    let store = PairedClientsStore::load_or_default_at(None);
+    let store = PairedClientsStore::in_memory();
     let server = start_test_server(store.clone());
     let snapshot = sample_snapshot("Host");
     server.latest_snapshot().publish(snapshot.clone());
 
     let identity = paired_client_identity(&store, "Desync Tester", ClientKind::Desktop);
-    let tofu_store = TofuStore::load_or_default_at(None);
+    let tofu_store = TofuStore::in_memory();
     let verifier = Arc::new(resolve_verifier(None, &tofu_store));
     let session = ClientSession::connect(
         loopback_addr(&server),
@@ -1895,7 +1895,7 @@ async fn a_state_hash_mismatch_sets_the_mirrors_desynced_flag() {
 
 #[tokio::test]
 async fn meters_and_timeline_broadcast_reach_a_connected_client_session() {
-    let store = PairedClientsStore::load_or_default_at(None);
+    let store = PairedClientsStore::in_memory();
     let identity = paired_client_identity(&store, "Meters Tester", ClientKind::Desktop);
 
     // A loud, sustained tone so the meter/timeline rows this test waits for
@@ -1958,7 +1958,7 @@ async fn meters_and_timeline_broadcast_reach_a_connected_client_session() {
     let session = ClientSession::connect(
         loopback_addr(&server),
         identity,
-        Arc::new(resolve_verifier(None, &TofuStore::load_or_default_at(None))),
+        Arc::new(resolve_verifier(None, &TofuStore::in_memory())),
         None,
         "Meters Tester".into(),
         None,
@@ -2059,7 +2059,7 @@ async fn meters_and_timeline_broadcast_reach_a_connected_client_session() {
 /// carry real, non-silent audio.
 #[tokio::test]
 async fn waveform_broadcast_reaches_a_connected_client_session_index_aligned() {
-    let store = PairedClientsStore::load_or_default_at(None);
+    let store = PairedClientsStore::in_memory();
     let identity = paired_client_identity(&store, "Waveform Tester", ClientKind::Desktop);
 
     // A loud, sustained tone -- same signal shape as the meters/timeline
@@ -2121,7 +2121,7 @@ async fn waveform_broadcast_reaches_a_connected_client_session_index_aligned() {
     let session = ClientSession::connect(
         loopback_addr(&server),
         identity,
-        Arc::new(resolve_verifier(None, &TofuStore::load_or_default_at(None))),
+        Arc::new(resolve_verifier(None, &TofuStore::in_memory())),
         None,
         "Waveform Tester".into(),
         None,
@@ -2201,7 +2201,7 @@ fn no_clients_connected_broadcast_skip_check_is_covered_by_registry_unit_tests()
 
 #[tokio::test]
 async fn audio_datagram_clock_is_monotonic_and_advances_about_one_frame_per_send() {
-    let store = PairedClientsStore::load_or_default_at(None);
+    let store = PairedClientsStore::in_memory();
     let identity = paired_client_identity(&store, "Clock Tester", ClientKind::Desktop);
 
     let device_rings: Vec<Arc<mictrace_engine::ring::SampleRing>> =
@@ -2353,7 +2353,7 @@ fn apply_inbound_listen_commands(server: &NetworkServer) {
 #[tokio::test]
 async fn reconnect_after_server_restart_reaches_connected_and_restores_selection() {
     let identity = fresh_identity().expect("build test identity");
-    let store = PairedClientsStore::load_or_default_at(None);
+    let store = PairedClientsStore::in_memory();
     let client_identity = fresh_client_identity();
     store.pair(
         client_identity.fingerprint_hex(),
@@ -2379,7 +2379,7 @@ async fn reconnect_after_server_restart_reaches_connected_and_restores_selection
     );
     let port = server1.local_addr().port();
 
-    let tofu_store = TofuStore::load_or_default_at(None);
+    let tofu_store = TofuStore::in_memory();
     let verifier = Arc::new(resolve_verifier(None, &tofu_store));
     let session = ClientSession::connect(
         loopback_addr(&server1),
@@ -2509,7 +2509,7 @@ async fn reconnect_after_server_restart_reaches_connected_and_restores_selection
 #[tokio::test]
 async fn reconnect_resets_meters_timeline_and_clock_estimator_to_a_fresh_epoch() {
     let identity = fresh_identity().expect("build test identity");
-    let store = PairedClientsStore::load_or_default_at(None);
+    let store = PairedClientsStore::in_memory();
     let client_identity = fresh_client_identity();
     store.pair(
         client_identity.fingerprint_hex(),
@@ -2582,7 +2582,7 @@ async fn reconnect_resets_meters_timeline_and_clock_estimator_to_a_fresh_epoch()
         StateSnapshot::default(),
     );
 
-    let tofu_store = TofuStore::load_or_default_at(None);
+    let tofu_store = TofuStore::in_memory();
     let verifier = Arc::new(resolve_verifier(None, &tofu_store));
     let session = ClientSession::connect(
         loopback_addr(&server1),
@@ -2707,10 +2707,10 @@ async fn reconnect_resets_meters_timeline_and_clock_estimator_to_a_fresh_epoch()
 /// is gone): the client never reappears in the registry after the drop.
 #[tokio::test]
 async fn operator_disconnect_does_not_reconnect() {
-    let store = PairedClientsStore::load_or_default_at(None);
+    let store = PairedClientsStore::in_memory();
     let server = start_test_server(store.clone());
     let identity = paired_client_identity(&store, "Disconnect Tester", ClientKind::Desktop);
-    let tofu_store = TofuStore::load_or_default_at(None);
+    let tofu_store = TofuStore::in_memory();
     let verifier = Arc::new(resolve_verifier(None, &tofu_store));
 
     let session = ClientSession::connect(
@@ -2759,7 +2759,7 @@ async fn operator_disconnect_does_not_reconnect() {
 /// loop forever retrying against a server that will only ever refuse it.
 #[tokio::test]
 async fn revoked_while_connected_reconnect_lands_failed_not_reconnecting() {
-    let store = PairedClientsStore::load_or_default_at(None);
+    let store = PairedClientsStore::in_memory();
     let server = start_test_server(store.clone());
     let identity = fresh_client_identity();
     let fingerprint = identity.fingerprint_hex();
@@ -2768,7 +2768,7 @@ async fn revoked_while_connected_reconnect_lands_failed_not_reconnecting() {
         "Revoked Tester".to_string(),
         ClientKind::Desktop,
     );
-    let tofu_store = TofuStore::load_or_default_at(None);
+    let tofu_store = TofuStore::in_memory();
     let verifier = Arc::new(resolve_verifier(None, &tofu_store));
 
     let session = ClientSession::connect(
@@ -2844,7 +2844,7 @@ async fn revoked_while_connected_reconnect_lands_failed_not_reconnecting() {
 /// Client(id)` before consulting the paired store.
 #[tokio::test]
 async fn registry_fingerprint_of_resolves_a_connected_clients_paired_fingerprint() {
-    let store = PairedClientsStore::load_or_default_at(None);
+    let store = PairedClientsStore::in_memory();
     let server = start_test_server(store.clone());
     let identity = paired_client_identity(&store, "Test Desktop", ClientKind::Desktop);
     let (endpoint, connection) = connect(loopback_addr(&server), &identity).await;
@@ -2884,7 +2884,7 @@ async fn registry_fingerprint_of_resolves_a_connected_clients_paired_fingerprint
 /// and allow `AckAlert`.
 #[tokio::test]
 async fn permission_check_resolves_live_from_the_paired_store_for_a_connected_client() {
-    let store = PairedClientsStore::load_or_default_at(None);
+    let store = PairedClientsStore::in_memory();
     let server = start_test_server(store.clone());
     let identity = paired_client_identity(&store, "iOS Remote", ClientKind::Ios);
     let (endpoint, connection) = connect(loopback_addr(&server), &identity).await;
@@ -2945,7 +2945,7 @@ async fn permission_check_resolves_live_from_the_paired_store_for_a_connected_cl
 /// `PairedClientsStore::get` call, not a value captured at connect time).
 #[test]
 fn operator_permission_edit_takes_effect_on_the_very_next_check() {
-    let store = PairedClientsStore::load_or_default_at(None);
+    let store = PairedClientsStore::in_memory();
     let identity = fresh_client_identity();
     let fingerprint = identity.fingerprint_hex();
     // Desktop default: listen+mark+edit.
@@ -2978,7 +2978,7 @@ fn operator_permission_edit_takes_effect_on_the_very_next_check() {
 /// decision.
 #[tokio::test]
 async fn revoked_mid_session_fingerprint_denies_every_command_above_listen_level() {
-    let store = PairedClientsStore::load_or_default_at(None);
+    let store = PairedClientsStore::in_memory();
     let server = start_test_server(store.clone());
     let identity = paired_client_identity(&store, "Soon Revoked", ClientKind::Desktop);
     let fingerprint = identity.fingerprint_hex();
@@ -3053,10 +3053,10 @@ async fn revoked_mid_session_fingerprint_denies_every_command_above_listen_level
 /// other one stays untouched.
 #[tokio::test]
 async fn a_real_client_session_surfaces_a_server_sent_denied_event_in_its_denial_state() {
-    let store = PairedClientsStore::load_or_default_at(None);
+    let store = PairedClientsStore::in_memory();
     let server = start_test_server(store.clone());
     let identity = paired_client_identity(&store, "Denied Tester", ClientKind::Desktop);
-    let tofu_store = TofuStore::load_or_default_at(None);
+    let tofu_store = TofuStore::in_memory();
     let verifier = Arc::new(resolve_verifier(None, &tofu_store));
 
     let session = ClientSession::connect(
@@ -3144,7 +3144,7 @@ async fn wait_for_replay_export(
 /// echo of what was asked for (spec/03 §3.2).
 #[tokio::test]
 async fn request_replay_round_trip_delivers_clamped_samples_from_the_ring() {
-    let store = PairedClientsStore::load_or_default_at(None);
+    let store = PairedClientsStore::in_memory();
     let identity = paired_client_identity(&store, "Replay Export Tester", ClientKind::Desktop);
 
     const SAMPLE_RATE: u32 = 48_000;
@@ -3176,7 +3176,7 @@ async fn request_replay_round_trip_delivers_clamped_samples_from_the_ring() {
     let session = ClientSession::connect(
         loopback_addr(&server),
         identity,
-        Arc::new(resolve_verifier(None, &TofuStore::load_or_default_at(None))),
+        Arc::new(resolve_verifier(None, &TofuStore::in_memory())),
         None,
         "Replay Export Tester".into(),
         None,
@@ -3230,14 +3230,14 @@ async fn request_replay_round_trip_delivers_clamped_samples_from_the_ring() {
 /// asking once they have (spec/03 §3.2 "Actor photo transfer").
 #[tokio::test]
 async fn send_actor_photo_round_trip_delivers_bytes_under_the_requested_id() {
-    let store = PairedClientsStore::load_or_default_at(None);
+    let store = PairedClientsStore::in_memory();
     let identity = paired_client_identity(&store, "Photo Tester", ClientKind::Desktop);
     let server = start_test_server(store.clone());
 
     let session = ClientSession::connect(
         loopback_addr(&server),
         identity,
-        Arc::new(resolve_verifier(None, &TofuStore::load_or_default_at(None))),
+        Arc::new(resolve_verifier(None, &TofuStore::in_memory())),
         None,
         "Photo Tester".into(),
         None,
@@ -3294,7 +3294,7 @@ async fn send_actor_photo_round_trip_delivers_bytes_under_the_requested_id() {
 /// further ever arrives to overwrite it.
 #[tokio::test]
 async fn request_replay_for_the_same_channel_is_superseded_by_a_newer_request() {
-    let store = PairedClientsStore::load_or_default_at(None);
+    let store = PairedClientsStore::in_memory();
     let identity = paired_client_identity(&store, "Supersede Tester", ClientKind::Desktop);
 
     const SAMPLE_RATE: u32 = 48_000;
@@ -3320,7 +3320,7 @@ async fn request_replay_for_the_same_channel_is_superseded_by_a_newer_request() 
     let session = ClientSession::connect(
         loopback_addr(&server),
         identity,
-        Arc::new(resolve_verifier(None, &TofuStore::load_or_default_at(None))),
+        Arc::new(resolve_verifier(None, &TofuStore::in_memory())),
         None,
         "Supersede Tester".into(),
         None,
@@ -3390,7 +3390,7 @@ async fn request_replay_for_the_same_channel_is_superseded_by_a_newer_request() 
 /// test waits.
 #[tokio::test]
 async fn history_backfill_populates_a_late_joining_clients_rings_with_pre_connect_history() {
-    let store = PairedClientsStore::load_or_default_at(None);
+    let store = PairedClientsStore::in_memory();
     let identity = paired_client_identity(&store, "Late Joiner", ClientKind::Desktop);
 
     let device_rings: Vec<Arc<mictrace_engine::ring::SampleRing>> =
@@ -3458,7 +3458,7 @@ async fn history_backfill_populates_a_late_joining_clients_rings_with_pre_connec
     let session = ClientSession::connect(
         loopback_addr(&server),
         identity,
-        Arc::new(resolve_verifier(None, &TofuStore::load_or_default_at(None))),
+        Arc::new(resolve_verifier(None, &TofuStore::in_memory())),
         None,
         "Late Joiner".into(),
         None,
@@ -3552,7 +3552,7 @@ async fn mic_check_by_two_clients_simultaneously_stays_consistent() {
     use mictrace_core::project::ChannelEntry;
     use mictrace_server::net::mic_check_commands;
 
-    let store = PairedClientsStore::load_or_default_at(None);
+    let store = PairedClientsStore::in_memory();
     let server = start_test_server(store.clone());
 
     // The server-side authoritative model: 3 channels, group 0 = {1, 2}
@@ -3596,7 +3596,7 @@ async fn mic_check_by_two_clients_simultaneously_stays_consistent() {
     let mut sessions = Vec::new();
     for name in ["Client A", "Client B"] {
         let identity = paired_client_identity(&store, name, ClientKind::Desktop);
-        let tofu_store = TofuStore::load_or_default_at(None);
+        let tofu_store = TofuStore::in_memory();
         let verifier = Arc::new(resolve_verifier(None, &tofu_store));
         let session = ClientSession::connect(
             loopback_addr(&server),
@@ -3797,7 +3797,7 @@ async fn connect_session(
     store: &PairedClientsStore,
 ) -> (ClientSession, mictrace_server::net::ClientId) {
     let identity = paired_client_identity(store, "Epoch Tester", ClientKind::Desktop);
-    let tofu_store = TofuStore::load_or_default_at(None);
+    let tofu_store = TofuStore::in_memory();
     let verifier = Arc::new(resolve_verifier(None, &tofu_store));
     let session = ClientSession::connect(
         loopback_addr(server),
@@ -3871,7 +3871,7 @@ fn welcome_event(
 /// accepted again).
 #[tokio::test]
 async fn resent_welcome_resets_the_epoch_in_both_directions() {
-    let store = PairedClientsStore::load_or_default_at(None);
+    let store = PairedClientsStore::in_memory();
     let server = start_test_server(store.clone());
     let (session, id) = connect_session(&server, &store).await;
     match wait_for_state(&session, |s| {
@@ -3999,7 +3999,7 @@ async fn resent_welcome_resets_the_epoch_in_both_directions() {
 /// inbox.
 #[tokio::test]
 async fn listen_selection_is_resent_after_a_resent_welcome() {
-    let store = PairedClientsStore::load_or_default_at(None);
+    let store = PairedClientsStore::in_memory();
     let server = start_test_server(store.clone());
     let (session, id) = connect_session(&server, &store).await;
 
@@ -4196,7 +4196,7 @@ async fn shutdown(server: NetworkServer) {
 /// audio is stopped, and nothing session-bound is ever sent to it.
 #[tokio::test]
 async fn connect_before_audio_gets_a_stopped_welcome_and_no_datagrams() {
-    let store = PairedClientsStore::load_or_default_at(None);
+    let store = PairedClientsStore::in_memory();
     let server = start_test_server_without_session(store.clone());
     assert!(!server.is_audio_attached());
     assert!(server.audio_taps().is_none());
@@ -4232,7 +4232,7 @@ async fn connect_before_audio_gets_a_stopped_welcome_and_no_datagrams() {
 /// it, and the `Listen` it re-sends takes effect.
 #[tokio::test]
 async fn attach_updates_a_connected_client_in_place() {
-    let store = PairedClientsStore::load_or_default_at(None);
+    let store = PairedClientsStore::in_memory();
     let server = start_test_server_without_session(store.clone());
     let (session, id) = connect_session(&server, &store).await;
     match session.state() {
@@ -4299,7 +4299,7 @@ async fn attach_updates_a_connected_client_in_place() {
 /// stop, the tap is gone, pings are still answered (with clock 0).
 #[tokio::test]
 async fn detach_stops_datagrams_but_keeps_the_client_connected() {
-    let store = PairedClientsStore::load_or_default_at(None);
+    let store = PairedClientsStore::in_memory();
     let server = start_test_server_without_session(store.clone());
     let mut client = RawClient::connect(&server, &store).await;
     assert_eq!(client.next_epoch().await.0, STOPPED);
@@ -4349,7 +4349,7 @@ async fn detach_stops_datagrams_but_keeps_the_client_connected() {
 /// increasing across the cycle instead of restarting at 0.
 #[tokio::test]
 async fn stop_start_stop_cycle_keeps_seq_monotonic_with_one_encoder() {
-    let store = PairedClientsStore::load_or_default_at(None);
+    let store = PairedClientsStore::in_memory();
     let server = start_test_server_without_session(store.clone());
     let mut client = RawClient::connect(&server, &store).await;
     assert_eq!(client.next_epoch().await.0, STOPPED);
@@ -4401,7 +4401,7 @@ async fn stop_start_stop_cycle_keeps_seq_monotonic_with_one_encoder() {
 /// session is attached, and never two encoders.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn connect_racing_attach_and_detach_ends_consistent() {
-    let store = PairedClientsStore::load_or_default_at(None);
+    let store = PairedClientsStore::in_memory();
     let server = Arc::new(start_test_server_without_session(store.clone()));
     // A big history makes a connect that saw "running" spend longer between
     // reading the session state and registering, widening the detach race.
@@ -4537,7 +4537,7 @@ async fn closed_with_code(connection: &quinn::Connection) -> u64 {
 /// a reconnect lands in the correct (running) state.
 #[tokio::test]
 async fn full_outbound_queue_at_attach_closes_the_client_with_resync() {
-    let store = PairedClientsStore::load_or_default_at(None);
+    let store = PairedClientsStore::in_memory();
     let server = start_test_server_without_session(store.clone());
     let mut healthy = RawClient::connect(&server, &store).await;
     assert_eq!(healthy.next_epoch().await.0, STOPPED);
@@ -4573,7 +4573,7 @@ async fn full_outbound_queue_at_attach_closes_the_client_with_resync() {
 /// encoder/tap bookkeeping for it is cleaned up.
 #[tokio::test]
 async fn full_outbound_queue_at_detach_closes_the_client_with_resync() {
-    let store = PairedClientsStore::load_or_default_at(None);
+    let store = PairedClientsStore::in_memory();
     let server = start_test_server_without_session(store.clone());
     server.attach_session(running_inputs(77), StateSnapshot::default());
     let stalled = RawClient::connect(&server, &store).await; // never reads
@@ -4653,7 +4653,7 @@ async fn fake_send_event(send: &mut quinn::SendStream, event: &Event) {
 }
 
 fn start_client_to(addr: SocketAddr) -> ClientSession {
-    let tofu_store = TofuStore::load_or_default_at(None);
+    let tofu_store = TofuStore::in_memory();
     let verifier = Arc::new(resolve_verifier(None, &tofu_store));
     ClientSession::connect(
         addr,
@@ -4833,7 +4833,7 @@ async fn waker_fires_on_pairing_registration_inbox_push_and_disconnect() {
             wakes.fetch_add(1, Ordering::SeqCst);
         }))
     };
-    let store = PairedClientsStore::load_or_default_at(None);
+    let store = PairedClientsStore::in_memory();
     let identity = fresh_identity().expect("build test identity");
     let server = NetworkServer::spawn(
         NetworkConfig {
@@ -4930,7 +4930,7 @@ async fn waker_fires_when_the_operator_cancels_a_pending_pairing() {
         &identity,
         "Test Server",
         16,
-        PairedClientsStore::load_or_default_at(None),
+        PairedClientsStore::in_memory(),
     )
     .expect("server must bind");
 
@@ -4972,7 +4972,7 @@ async fn waker_fires_when_the_operator_cancels_a_pending_pairing() {
 /// count, spec/03 §3.1) to the session's channel count.
 #[test]
 fn attach_session_does_not_override_the_announced_card_count() {
-    let server = start_test_server_without_session(PairedClientsStore::load_or_default_at(None));
+    let server = start_test_server_without_session(PairedClientsStore::in_memory());
     let mut inputs = stub_session_inputs(
         ClientAudioTaps::new(240),
         Arc::new(PlaceholderClock::default()),
@@ -5051,12 +5051,12 @@ async fn drop_session(session: ClientSession) {
 /// connect arms the last-server flag.
 #[tokio::test]
 async fn launch_reconnect_retries_a_dead_port_until_the_server_appears() {
-    let paired = PairedClientsStore::load_or_default_at(None);
+    let paired = PairedClientsStore::in_memory();
     let client = paired_client_identity(&paired, "Test Client", ClientKind::Desktop);
     let identity = fresh_identity().expect("identity");
     let fingerprint = identity.fingerprint_hex();
     let port = free_udp_port();
-    let tofu = TofuStore::load_or_default_at(None);
+    let tofu = TofuStore::in_memory();
 
     let session = launch_session(loopback(port), client, &fingerprint, &tofu);
     let state = wait_for_state(&session, |s| {
@@ -5097,7 +5097,7 @@ async fn launch_reconnect_retries_a_dead_port_until_the_server_appears() {
 #[ignore = "waits out QUIC's 30 s idle timeout"]
 async fn manual_connect_to_a_dead_port_still_fails_once_without_retrying() {
     let client = fresh_client_identity();
-    let tofu = TofuStore::load_or_default_at(None);
+    let tofu = TofuStore::in_memory();
     let session = ClientSession::connect(
         loopback(free_udp_port()),
         client,
@@ -5126,11 +5126,11 @@ async fn manual_connect_to_a_dead_port_still_fails_once_without_retrying() {
 /// mismatch, no pairing prompt, retrying stops.
 #[tokio::test]
 async fn launch_reconnect_identity_mismatch_is_terminal_and_never_prompts_pairing() {
-    let paired = PairedClientsStore::load_or_default_at(None);
+    let paired = PairedClientsStore::in_memory();
     let impostor = fresh_identity().expect("identity");
     let server = start_server_with_identity(&impostor, 0, paired);
     let saved_fingerprint = fresh_identity().expect("identity").fingerprint_hex();
-    let tofu = TofuStore::load_or_default_at(None);
+    let tofu = TofuStore::in_memory();
 
     let session = launch_session(
         loopback_addr(&server),
@@ -5174,9 +5174,8 @@ async fn launch_reconnect_identity_mismatch_is_terminal_and_never_prompts_pairin
 async fn launch_reconnect_pair_required_is_terminal_with_a_connect_manually_message() {
     let identity = fresh_identity().expect("identity");
     let fingerprint = identity.fingerprint_hex();
-    let server =
-        start_server_with_identity(&identity, 0, PairedClientsStore::load_or_default_at(None));
-    let tofu = TofuStore::load_or_default_at(None);
+    let server = start_server_with_identity(&identity, 0, PairedClientsStore::in_memory());
+    let tofu = TofuStore::in_memory();
 
     let session = launch_session(
         loopback_addr(&server),
@@ -5210,12 +5209,12 @@ async fn launch_reconnect_pair_required_is_terminal_with_a_connect_manually_mess
 /// The record then holds the address that worked.
 #[tokio::test]
 async fn launch_reconnect_connects_via_an_offered_address_when_the_saved_one_is_dead() {
-    let paired = PairedClientsStore::load_or_default_at(None);
+    let paired = PairedClientsStore::in_memory();
     let client = paired_client_identity(&paired, "Test Client", ClientKind::Desktop);
     let identity = fresh_identity().expect("identity");
     let fingerprint = identity.fingerprint_hex();
     let server = start_server_with_identity(&identity, 0, paired);
-    let tofu = TofuStore::load_or_default_at(None);
+    let tofu = TofuStore::in_memory();
 
     let session = launch_session(loopback(free_udp_port()), client, &fingerprint, &tofu);
     session.offer_address(loopback_addr(&server));
@@ -5241,9 +5240,8 @@ async fn launch_reconnect_connects_via_an_offered_address_when_the_saved_one_is_
 #[tokio::test]
 async fn manual_connect_that_fails_its_first_attempt_does_not_retry() {
     let identity = fresh_identity().expect("identity");
-    let server =
-        start_server_with_identity(&identity, 0, PairedClientsStore::load_or_default_at(None));
-    let tofu = TofuStore::load_or_default_at(None);
+    let server = start_server_with_identity(&identity, 0, PairedClientsStore::in_memory());
+    let tofu = TofuStore::in_memory();
     let session = ClientSession::connect(
         loopback_addr(&server),
         fresh_client_identity(),

@@ -978,6 +978,31 @@ enum WizardExit {
     Restart,
 }
 
+/// The server's TLS identity. Tests use a per-process key in the temp dir
+/// instead of the machine settings dir, the same as
+/// `MictraceApp::load_client_identity`: a test must never read the real key,
+/// nor trigger its one-time move out of the old config dir.
+fn load_server_identity(
+) -> Result<mictrace_server::net::ServerIdentity, mictrace_server::net::IdentityError> {
+    #[cfg(not(test))]
+    {
+        mictrace_server::net::ServerIdentity::load_or_generate()
+    }
+    #[cfg(test)]
+    {
+        // Parallel tests must all see one key: generate it exactly once.
+        static GENERATE: std::sync::Once = std::sync::Once::new();
+        let path = std::env::temp_dir().join(format!(
+            "mictrace-test-{}-server-identity.pem",
+            std::process::id()
+        ));
+        GENERATE.call_once(|| {
+            let _ = mictrace_server::net::ServerIdentity::load_or_generate_at(&path);
+        });
+        mictrace_server::net::ServerIdentity::load_or_generate_at(&path)
+    }
+}
+
 /// Overwrites each live machine-level setting with `prefs`'s section where
 /// it has one; `None` sections leave live state as it is. Card count
 /// (`active_input_channels`) is show data and is never touched.
@@ -2885,7 +2910,7 @@ pub struct MictraceApp {
     /// every session Start/Stop in this process run, not just across app
     /// restarts (`ServerIdentity::load_or_generate`'s own doc comment
     /// covers restart-stability; this is the "don't reload it every
-    /// session either" half). `None` if the platform config dir couldn't
+    /// session either" half). `None` if the machine settings dir couldn't
     /// be resolved or the persisted key was corrupt — see
     /// `network_identity_error`; a session still starts, just without
     /// networking.
@@ -3940,35 +3965,26 @@ impl MictraceApp {
         // doesn't depend on whether this run intends to use it — surfacing
         // the error in Diagnostics either way is more honest than pretending
         // it succeeded just because networking is off this run.
-        let (network_identity, network_identity_error) =
-            match mictrace_server::net::ServerIdentity::load_or_generate() {
-                Ok(identity) => (Some(Arc::new(identity)), None),
-                Err(err) => {
-                    tracing::warn!(error = %err, "failed to load/generate server TLS identity; networking disabled");
-                    (None, Some(err.to_string()))
-                }
-            };
+        let (network_identity, network_identity_error) = match load_server_identity() {
+            Ok(identity) => (Some(Arc::new(identity)), None),
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to load/generate server TLS identity; networking disabled");
+                (None, Some(err.to_string()))
+            }
+        };
         // Loaded once, independent of `network_enabled`/session state —
         // same rationale as `network_identity` just above (Settings→Network
         // must be able to show/edit this list even with no session
-        // running). A missing/corrupt persisted file just starts empty
-        // (`PairedClientsStore::load_or_default`'s own doc comment covers
-        // why that's an acceptable, self-healing failure mode here, unlike
-        // the TLS identity's hard error).
-        let paired_clients = mictrace_server::net::pairing::PairedClientsStore::load_or_default();
-        // Loaded once, independent of session state — the Connect window
-        // (TODO M4.4) must work whether or not a *local* audio session
-        // (and therefore a `NetworkServer`) is running, since it's about
-        // this instance connecting *out* to some other server, an
-        // orthogonal concern. A missing/corrupt persisted file just starts
-        // empty (`TofuStore::load_or_default`'s doc comment covers the same
-        // self-healing rationale `PairedClientsStore`'s does).
-        // Tests never read or write the real platform config dir: they get an
-        // in-memory store (and replace it when they need a file).
-        #[cfg(not(test))]
-        let client_tofu_store = mictrace_server::net::tofu::TofuStore::load_or_default();
-        #[cfg(test)]
-        let client_tofu_store = mictrace_server::net::tofu::TofuStore::load_or_default_at(None);
+        // running). Both live in this machine's `settings.db` (spec/01); an
+        // unreadable table just starts empty (`PairedClientsStore::open`'s
+        // doc comment covers why that's acceptable and self-healing, unlike
+        // the TLS identity's hard error). Under `cfg(test)` `machine` is a
+        // fresh in-memory store, so tests never touch the real tables.
+        let paired_clients = mictrace_server::net::pairing::PairedClientsStore::open(&machine);
+        // The Connect window (TODO M4.4) must work whether or not a *local*
+        // audio session is running: it's about this instance connecting
+        // *out* to some other server, an orthogonal concern.
+        let client_tofu_store = mictrace_server::net::tofu::TofuStore::open(&machine);
         // Probed once here purely to have something to show in the Connect
         // window before the operator's first connect attempt; the actual
         // identity used for each connection is freshly loaded again at
@@ -6786,7 +6802,7 @@ impl MictraceApp {
     }
 
     /// This client's mutual-TLS identity. Tests use a per-process file in the
-    /// temp dir instead of the platform config dir.
+    /// temp dir instead of the machine settings dir.
     fn load_client_identity(
     ) -> Result<mictrace_server::net::client::ClientIdentity, mictrace_server::net::IdentityError>
     {
@@ -20633,7 +20649,7 @@ mod tests {
             &unique_test_identity_path("server-identity"),
         )
         .expect("build test server identity");
-        let paired = mictrace_server::net::pairing::PairedClientsStore::load_or_default_at(None);
+        let paired = mictrace_server::net::pairing::PairedClientsStore::in_memory();
         let audio_taps = mictrace_server::audio_stream::ClientAudioTaps::new(240);
         let clock: Arc<dyn mictrace_server::net::ClockSource> =
             Arc::new(mictrace_server::net::PlaceholderClock::default());
@@ -20690,7 +20706,7 @@ mod tests {
         );
         let verifier = Arc::new(mictrace_server::net::client_session::resolve_verifier(
             None,
-            &mictrace_server::net::tofu::TofuStore::load_or_default_at(None),
+            &mictrace_server::net::tofu::TofuStore::in_memory(),
         ));
         mictrace_server::net::client_session::ClientSession::connect(
             addr,
@@ -21169,8 +21185,7 @@ mod tests {
             ))
             .expect("build test server identity"),
         ));
-        app.paired_clients =
-            mictrace_server::net::pairing::PairedClientsStore::load_or_default_at(None);
+        app.paired_clients = mictrace_server::net::pairing::PairedClientsStore::in_memory();
         app.start_at_launch();
         app
     }
@@ -21310,8 +21325,7 @@ mod tests {
             ))
             .expect("build test server identity"),
         ));
-        app.paired_clients =
-            mictrace_server::net::pairing::PairedClientsStore::load_or_default_at(None);
+        app.paired_clients = mictrace_server::net::pairing::PairedClientsStore::in_memory();
         app
     }
 
@@ -21324,7 +21338,7 @@ mod tests {
         )
         .expect("identity");
         let fingerprint = identity.fingerprint_hex();
-        let paired = mictrace_server::net::pairing::PairedClientsStore::load_or_default_at(None);
+        let paired = mictrace_server::net::pairing::PairedClientsStore::in_memory();
         let client = MictraceApp::load_client_identity().expect("client identity");
         paired.pair(
             client.fingerprint_hex(),
