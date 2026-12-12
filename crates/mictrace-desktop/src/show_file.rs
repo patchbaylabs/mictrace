@@ -4,10 +4,12 @@
 //!
 //! Wraps `mictrace_core::project::Project` (channel names, patch, marked
 //! events — already spec'd and persisted per spec/04 §4.6) together with the
-//! desktop-only settings an operator would otherwise have to re-enter every
-//! session: audio device/buffer picks and alert thresholds/sound levels.
-//! `AudioSettings`/`AlertSoundSettings` are desktop UI state, not core
-//! domain state, so they can't live on `Project` itself without violating
+//! the desktop-only show settings: card count and alert thresholds/group
+//! overrides. Machine-level settings (audio device, network, appearance,
+//! alert sounds) are not show data and live in `settings.db` instead
+//! (spec/01 §Configuration & persistence; `machine_tables`). These are
+//! desktop UI state, not core domain state, so they can't live on
+//! `Project` itself without violating
 //! this codebase's `engine ← core ← desktop` dependency direction
 //! (AGENTS.md) — this wrapper is what keeps them in one file without that.
 //!
@@ -27,18 +29,18 @@ use mictrace_core::project::{Project, ProjectError};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
-use crate::alerts_panel::{AlertSoundSettings, SoundLevel, ALERT_KIND_COUNT};
-use crate::card_photo::{AppearanceSettings, CardLabel, PhotoStyle};
-use crate::channel_card::CardZoom;
-use crate::network_settings::{ListenSettings, OscBridgeSettings};
-use crate::settings::AudioSettings;
+use crate::machine_tables::MachinePrefs;
+use mictrace_core::machine_settings::MachineSettings;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ShowFile {
     #[serde(flatten)]
     pub project: Project,
+    /// Settings→Audio's card count (spec/05 §5.9): how many channel cards
+    /// the grid shows. Show data, unlike the rest of the Audio section,
+    /// which is machine settings (spec/01). `None` = one per input.
     #[serde(default)]
-    pub audio_settings: AudioSettings,
+    pub card_count: Option<u16>,
     #[serde(default)]
     pub alert_thresholds: AlertThresholds,
     /// Settings→Alerts' per-group override matrix (spec/05 §5.9, spec/04
@@ -48,25 +50,14 @@ pub struct ShowFile {
     /// group removal anyway.
     #[serde(default)]
     pub alert_group_overrides: HashMap<GroupId, AlertThresholds>,
-    #[serde(default)]
-    pub alert_sound_settings: AlertSoundSettings,
-    /// Settings→Network's "Listen on" interface picker
-    /// (`network_settings::ListenSettings`'s doc comment covers why this
-    /// machine-specific setting is still persisted here, matching
-    /// `audio_settings`).
-    #[serde(default)]
-    pub network_listen: ListenSettings,
-    /// Settings→Network's OSC bridge sub-section (spec/03 §3.8, TODO
-    /// M5.15) — `OscBridgeSettings`'s own doc comment covers why this is
-    /// persisted here alongside `network_listen`.
-    #[serde(default)]
-    pub osc_bridge: OscBridgeSettings,
-    /// Settings→Appearance's card photo style + global opacity (spec/05
-    /// §5.2/§5.9, TODO M5.12) -- `AppearanceSettings`'s own doc comment
-    /// covers why a "global" setting still persists per-show rather than
-    /// in a separate per-machine config this codebase doesn't have.
-    #[serde(default)]
-    pub appearance_settings: AppearanceSettings,
+    /// The machine-level sections a show file written before rev.
+    /// 2026-12-11 carried (audio device/buffer, listen interfaces, OSC
+    /// bridge, appearance, alert view settings), read on load for the
+    /// one-time import into machine settings (`machine_tables::
+    /// import_absent`). Never written: a show saved now has none, so this
+    /// is empty for it.
+    #[serde(skip)]
+    pub legacy_machine: MachinePrefs,
 }
 
 fn backup_path(path: &Path) -> PathBuf {
@@ -81,7 +72,17 @@ fn backup_path(path: &Path) -> PathBuf {
 
 // --- Desktop-owned schema ----------------------------------------------------
 
+/// The desktop's own show-file tables. Only `card_layout`,
+/// `alert_thresholds` and `alert_group_overrides` are still written; the
+/// rest are the machine-level sections show files carried before rev.
+/// 2026-12-11, kept here (and migrated below) so an old file still reads for
+/// the one-time import. A show saved now leaves them empty.
 const DESKTOP_SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS card_layout (
+    id INTEGER PRIMARY KEY CHECK (id = 0),
+    active_input_channels INTEGER
+);
+
 CREATE TABLE IF NOT EXISTS audio_settings (
     id INTEGER PRIMARY KEY CHECK (id = 0),
     input_device TEXT,
@@ -211,95 +212,6 @@ fn ensure_desktop_schema(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// `auto_clear_s` as stored: comma-separated seconds in `AlertKind` index
-/// order. Malformed or missing entries (a show saved before a kind existed)
-/// read as 0 (never) rather than failing the whole show load.
-fn auto_clear_to_text(v: [u16; ALERT_KIND_COUNT]) -> String {
-    v.map(|n| n.to_string()).join(",")
-}
-
-fn auto_clear_from_text(text: &str) -> [u16; ALERT_KIND_COUNT] {
-    let mut out = [0u16; ALERT_KIND_COUNT];
-    for (slot, part) in out.iter_mut().zip(text.split(',')) {
-        *slot = part.trim().parse().unwrap_or(0);
-    }
-    out
-}
-
-fn unknown_variant(context: &str, value: &str) -> rusqlite::Error {
-    rusqlite::Error::FromSqlConversionFailure(
-        0,
-        rusqlite::types::Type::Text,
-        format!("unrecognized {context}: {value:?}").into(),
-    )
-}
-
-fn sound_level_text(level: SoundLevel) -> &'static str {
-    match level {
-        SoundLevel::Off => "Off",
-        SoundLevel::Soft => "Soft",
-        SoundLevel::Loud => "Loud",
-    }
-}
-
-fn sound_level_from_text(s: &str) -> rusqlite::Result<SoundLevel> {
-    Ok(match s {
-        "Off" => SoundLevel::Off,
-        "Soft" => SoundLevel::Soft,
-        "Loud" => SoundLevel::Loud,
-        other => return Err(unknown_variant("sound level", other)),
-    })
-}
-
-fn photo_style_text(style: PhotoStyle) -> &'static str {
-    match style {
-        PhotoStyle::Thumbnail => "Thumbnail",
-        PhotoStyle::FullBleed => "FullBleed",
-    }
-}
-
-fn photo_style_from_text(s: &str) -> rusqlite::Result<PhotoStyle> {
-    Ok(match s {
-        "Thumbnail" => PhotoStyle::Thumbnail,
-        "FullBleed" => PhotoStyle::FullBleed,
-        other => return Err(unknown_variant("photo_style", other)),
-    })
-}
-
-fn card_label_text(label: CardLabel) -> &'static str {
-    match label {
-        CardLabel::ActorName => "ActorName",
-        CardLabel::ActorRole => "ActorRole",
-    }
-}
-
-fn card_label_from_text(s: &str) -> rusqlite::Result<CardLabel> {
-    Ok(match s {
-        "ActorName" => CardLabel::ActorName,
-        "ActorRole" => CardLabel::ActorRole,
-        other => return Err(unknown_variant("card_label", other)),
-    })
-}
-
-fn card_zoom_text(zoom: CardZoom) -> &'static str {
-    match zoom {
-        CardZoom::Micro => "Micro",
-        CardZoom::Small => "Small",
-        CardZoom::Normal => "Normal",
-        CardZoom::Large => "Large",
-    }
-}
-
-fn card_zoom_from_text(s: &str) -> rusqlite::Result<CardZoom> {
-    Ok(match s {
-        "Micro" => CardZoom::Micro,
-        "Small" => CardZoom::Small,
-        "Normal" => CardZoom::Normal,
-        "Large" => CardZoom::Large,
-        other => return Err(unknown_variant("card_zoom", other)),
-    })
-}
-
 fn write_alert_thresholds_singleton(
     conn: &Connection,
     thresholds: &AlertThresholds,
@@ -359,17 +271,8 @@ fn read_alert_thresholds_row(row: &rusqlite::Row) -> rusqlite::Result<AlertThres
 
 fn write_desktop_settings(show: &ShowFile, conn: &Connection) -> rusqlite::Result<()> {
     conn.execute(
-        "INSERT OR REPLACE INTO audio_settings
-            (id, input_device, output_device, buffer_frames, active_input_channels,
-             start_audio_on_launch)
-         VALUES (0, ?1, ?2, ?3, ?4, ?5)",
-        params![
-            show.audio_settings.input_device,
-            show.audio_settings.output_device,
-            show.audio_settings.buffer_frames.map(|v| v as i64),
-            show.audio_settings.active_input_channels.map(|v| v as i64),
-            show.audio_settings.start_audio_on_launch,
-        ],
+        "INSERT OR REPLACE INTO card_layout (id, active_input_channels) VALUES (0, ?1)",
+        params![show.card_count.map(i64::from)],
     )?;
 
     write_alert_thresholds_singleton(conn, &show.alert_thresholds)?;
@@ -378,88 +281,31 @@ fn write_desktop_settings(show: &ShowFile, conn: &Connection) -> rusqlite::Resul
     for (group_id, thresholds) in &show.alert_group_overrides {
         write_alert_group_override(conn, *group_id, thresholds)?;
     }
-
-    conn.execute(
-        "INSERT OR REPLACE INTO alert_sound_settings
-            (id, peak, fd, silence, battery, rf, disabled_mask, auto_clear_s, interference)
-            VALUES (0, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        params![
-            sound_level_text(show.alert_sound_settings.peak),
-            sound_level_text(show.alert_sound_settings.fd),
-            sound_level_text(show.alert_sound_settings.silence),
-            sound_level_text(show.alert_sound_settings.battery),
-            sound_level_text(show.alert_sound_settings.rf),
-            show.alert_sound_settings.disabled_mask,
-            auto_clear_to_text(show.alert_sound_settings.auto_clear_s),
-            sound_level_text(show.alert_sound_settings.interference),
-        ],
-    )?;
-
-    conn.execute(
-        "INSERT OR REPLACE INTO network_listen (id, all_interfaces) VALUES (0, ?1)",
-        params![show.network_listen.all_interfaces],
-    )?;
-    conn.execute("DELETE FROM network_listen_addrs", [])?;
-    for (position, addr) in show.network_listen.selected.iter().enumerate() {
-        conn.execute(
-            "INSERT INTO network_listen_addrs (position, addr) VALUES (?1, ?2)",
-            params![position as i64, addr.to_string()],
-        )?;
-    }
-
-    conn.execute(
-        "INSERT OR REPLACE INTO osc_bridge (id, enabled, port) VALUES (0, ?1, ?2)",
-        params![show.osc_bridge.enabled, show.osc_bridge.port as i64],
-    )?;
-    conn.execute("DELETE FROM osc_bridge_allowlist", [])?;
-    for (position, addr) in show.osc_bridge.allowlist.iter().enumerate() {
-        conn.execute(
-            "INSERT INTO osc_bridge_allowlist (position, addr) VALUES (?1, ?2)",
-            params![position as i64, addr.to_string()],
-        )?;
-    }
-    conn.execute("DELETE FROM osc_bridge_alert_targets", [])?;
-    for (position, target) in show.osc_bridge.alert_targets.iter().enumerate() {
-        conn.execute(
-            "INSERT INTO osc_bridge_alert_targets (position, target) VALUES (?1, ?2)",
-            params![position as i64, target.to_string()],
-        )?;
-    }
-
-    conn.execute(
-        "INSERT OR REPLACE INTO appearance_settings
-            (id, photo_style, photo_opacity, card_label, card_zoom)
-         VALUES (0, ?1, ?2, ?3, ?4)",
-        params![
-            photo_style_text(show.appearance_settings.photo_style),
-            show.appearance_settings.photo_opacity as f64,
-            card_label_text(show.appearance_settings.card_label),
-            card_zoom_text(show.appearance_settings.card_zoom),
-        ],
-    )?;
-
     Ok(())
 }
 
 fn read_desktop_settings(conn: &Connection) -> rusqlite::Result<ShowFileSettings> {
-    let audio_settings = conn
+    // Card count: its own table now; a show saved before rev. 2026-12-11
+    // kept it in the (otherwise machine-level) `audio_settings` row.
+    let card_count = match conn
         .query_row(
-            "SELECT input_device, output_device, buffer_frames, active_input_channels,
-                    start_audio_on_launch
-             FROM audio_settings WHERE id = 0",
+            "SELECT active_input_channels FROM card_layout WHERE id = 0",
             [],
-            |row| {
-                Ok(AudioSettings {
-                    input_device: row.get(0)?,
-                    output_device: row.get(1)?,
-                    buffer_frames: row.get::<_, Option<i64>>(2)?.map(|v| v as u32),
-                    active_input_channels: row.get::<_, Option<i64>>(3)?.map(|v| v as u16),
-                    start_audio_on_launch: row.get(4)?,
-                })
-            },
+            |row| row.get::<_, Option<i64>>(0),
         )
         .optional()?
-        .unwrap_or_default();
+    {
+        Some(count) => count,
+        None => conn
+            .query_row(
+                "SELECT active_input_channels FROM audio_settings WHERE id = 0",
+                [],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .optional()?
+            .flatten(),
+    }
+    .map(|v| v as u16);
 
     let alert_thresholds = conn
         .query_row(
@@ -487,160 +333,19 @@ fn read_desktop_settings(conn: &Connection) -> rusqlite::Result<ShowFileSettings
         alert_group_overrides.insert(group_id, thresholds);
     }
 
-    let alert_sound_settings = conn
-        .query_row(
-            "SELECT peak, fd, silence, battery, rf, disabled_mask, auto_clear_s, interference
-             FROM alert_sound_settings WHERE id = 0",
-            [],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, u8>(5)?,
-                    row.get::<_, String>(6)?,
-                    row.get::<_, String>(7)?,
-                ))
-            },
-        )
-        .optional()?;
-    let alert_sound_settings = match alert_sound_settings {
-        Some((peak, fd, silence, battery, rf, disabled_mask, auto_clear, interference)) => {
-            AlertSoundSettings {
-                peak: sound_level_from_text(&peak)?,
-                fd: sound_level_from_text(&fd)?,
-                silence: sound_level_from_text(&silence)?,
-                battery: sound_level_from_text(&battery)?,
-                rf: sound_level_from_text(&rf)?,
-                interference: sound_level_from_text(&interference)?,
-                disabled_mask,
-                auto_clear_s: auto_clear_from_text(&auto_clear),
-            }
-        }
-        None => AlertSoundSettings::default(),
-    };
-
-    let all_interfaces = conn
-        .query_row(
-            "SELECT all_interfaces FROM network_listen WHERE id = 0",
-            [],
-            |row| row.get::<_, bool>(0),
-        )
-        .optional()?
-        .unwrap_or(true);
-    let mut stmt = conn.prepare("SELECT addr FROM network_listen_addrs ORDER BY position")?;
-    let selected = stmt
-        .query_map([], |row| row.get::<_, String>(0))?
-        .map(|s| {
-            s.and_then(|s| {
-                s.parse().map_err(|_| {
-                    rusqlite::Error::InvalidColumnType(
-                        0,
-                        "addr".into(),
-                        rusqlite::types::Type::Text,
-                    )
-                })
-            })
-        })
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let network_listen = ListenSettings {
-        all_interfaces,
-        selected,
-    };
-
-    let osc_bridge_row = conn
-        .query_row(
-            "SELECT enabled, port FROM osc_bridge WHERE id = 0",
-            [],
-            |row| Ok((row.get::<_, bool>(0)?, row.get::<_, i64>(1)?)),
-        )
-        .optional()?;
-    let mut stmt = conn.prepare("SELECT addr FROM osc_bridge_allowlist ORDER BY position")?;
-    let osc_allowlist = stmt
-        .query_map([], |row| row.get::<_, String>(0))?
-        .map(|s| {
-            s.and_then(|s| {
-                s.parse().map_err(|_| {
-                    rusqlite::Error::InvalidColumnType(
-                        0,
-                        "addr".into(),
-                        rusqlite::types::Type::Text,
-                    )
-                })
-            })
-        })
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut stmt = conn.prepare("SELECT target FROM osc_bridge_alert_targets ORDER BY position")?;
-    let osc_alert_targets = stmt
-        .query_map([], |row| row.get::<_, String>(0))?
-        .map(|s| {
-            s.and_then(|s| {
-                s.parse().map_err(|_| {
-                    rusqlite::Error::InvalidColumnType(
-                        0,
-                        "target".into(),
-                        rusqlite::types::Type::Text,
-                    )
-                })
-            })
-        })
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let osc_bridge = match osc_bridge_row {
-        Some((enabled, port)) => OscBridgeSettings {
-            enabled,
-            port: port as u16,
-            allowlist: osc_allowlist,
-            alert_targets: osc_alert_targets,
-        },
-        None => OscBridgeSettings::default(),
-    };
-
-    let appearance_settings = conn
-        .query_row(
-            "SELECT photo_style, photo_opacity, card_label, card_zoom
-             FROM appearance_settings WHERE id = 0",
-            [],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, f64>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                ))
-            },
-        )
-        .optional()?;
-    let appearance_settings = match appearance_settings {
-        Some((photo_style, photo_opacity, card_label, card_zoom)) => AppearanceSettings {
-            photo_style: photo_style_from_text(&photo_style)?,
-            photo_opacity: photo_opacity as f32,
-            card_label: card_label_from_text(&card_label)?,
-            card_zoom: card_zoom_from_text(&card_zoom)?,
-        },
-        None => AppearanceSettings::default(),
-    };
-
     Ok(ShowFileSettings {
-        audio_settings,
+        card_count,
         alert_thresholds,
         alert_group_overrides,
-        alert_sound_settings,
-        network_listen,
-        osc_bridge,
-        appearance_settings,
+        legacy_machine: MachinePrefs::read(conn)?,
     })
 }
 
 struct ShowFileSettings {
-    audio_settings: AudioSettings,
+    card_count: Option<u16>,
     alert_thresholds: AlertThresholds,
     alert_group_overrides: HashMap<GroupId, AlertThresholds>,
-    alert_sound_settings: AlertSoundSettings,
-    network_listen: ListenSettings,
-    osc_bridge: OscBridgeSettings,
-    appearance_settings: AppearanceSettings,
+    legacy_machine: MachinePrefs,
 }
 
 /// Records `path` as this machine's most recently saved or opened show:
@@ -649,8 +354,8 @@ struct ShowFileSettings {
 /// As/Open. Lives in machine settings (spec/01), not the show file.
 /// Best-effort: a failed write means the next launch won't auto-reopen, not
 /// a user-facing error.
-pub fn remember_show(path: &Path) {
-    if let Err(err) = crate::machine_store::get().remember_show(path) {
+pub fn remember_show(store: &MachineSettings, path: &Path) {
+    if let Err(err) = store.remember_show(path) {
         tracing::warn!(error = %err, path = %path.display(), "could not record recent show");
     }
 }
@@ -658,25 +363,21 @@ pub fn remember_show(path: &Path) {
 /// The show to silently reopen at launch, if any. A pointer to a
 /// since-deleted show isn't filtered here; the caller's load just fails and
 /// it starts fresh, which is never an error.
-pub fn last_show_path() -> Option<PathBuf> {
-    crate::machine_store::get()
-        .last_show()
-        .unwrap_or_else(|err| {
-            tracing::warn!(error = %err, "could not read the last show");
-            None
-        })
+pub fn last_show_path(store: &MachineSettings) -> Option<PathBuf> {
+    store.last_show().unwrap_or_else(|err| {
+        tracing::warn!(error = %err, "could not read the last show");
+        None
+    })
 }
 
 /// Recent shows, most recently used first, for the setup wizard's Load
 /// screen (spec/05 §5.13, TODO X.48). Doesn't filter out missing files: the
 /// Load screen tries each one and skips the ones that are gone or corrupt.
-pub fn recent_show_paths() -> Vec<PathBuf> {
-    crate::machine_store::get()
-        .recent_shows()
-        .unwrap_or_else(|err| {
-            tracing::warn!(error = %err, "could not read recent shows");
-            Vec::new()
-        })
+pub fn recent_show_paths(store: &MachineSettings) -> Vec<PathBuf> {
+    store.recent_shows().unwrap_or_else(|err| {
+        tracing::warn!(error = %err, "could not read recent shows");
+        Vec::new()
+    })
 }
 
 // --- Show bundles ----------------------------------------------------------
@@ -755,13 +456,10 @@ impl ShowFile {
         let settings = read_desktop_settings(&conn)?;
         Ok(ShowFile {
             project,
-            audio_settings: settings.audio_settings,
+            card_count: settings.card_count,
             alert_thresholds: settings.alert_thresholds,
             alert_group_overrides: settings.alert_group_overrides,
-            alert_sound_settings: settings.alert_sound_settings,
-            network_listen: settings.network_listen,
-            osc_bridge: settings.osc_bridge,
-            appearance_settings: settings.appearance_settings,
+            legacy_machine: settings.legacy_machine,
         })
     }
 
@@ -862,15 +560,6 @@ mod tests {
     }
 
     #[test]
-    fn auto_clear_text_saved_before_interference_pads_with_never() {
-        assert_eq!(
-            auto_clear_from_text("15,0,90,0,300"),
-            [15, 0, 90, 0, 300, 0]
-        );
-        assert_eq!(auto_clear_from_text("1,2,3,4,5,6"), [1, 2, 3, 4, 5, 6]);
-    }
-
-    #[test]
     fn a_path_with_no_file_name_has_no_bundle() {
         assert_eq!(bundle_show_path(Path::new("/")), None);
     }
@@ -943,7 +632,7 @@ mod tests {
             actor_link: None,
             spare: false,
         });
-        show.audio_settings.input_device = Some("Scarlett 18i20".into());
+        show.card_count = Some(24);
         show.alert_thresholds.fd_score = 42;
         show.alert_group_overrides.insert(
             0,
@@ -952,21 +641,73 @@ mod tests {
                 ..AlertThresholds::default()
             },
         );
-        show.alert_sound_settings.peak = crate::alerts_panel::SoundLevel::Off;
-        show.alert_sound_settings.auto_clear_s = [15, 0, 90, 0, 300, 45];
-        show.alert_sound_settings.interference = crate::alerts_panel::SoundLevel::Soft;
-        show.network_listen.all_interfaces = false;
-        show.network_listen.selected = vec!["192.168.1.5".parse().unwrap()];
-        show.osc_bridge.enabled = true;
-        show.osc_bridge.port = 48622;
-        show.osc_bridge.allowlist = vec!["10.0.0.5".parse().unwrap()];
-        show.osc_bridge.alert_targets = vec!["10.0.0.9:9000".parse().unwrap()];
-        show.appearance_settings.photo_style = crate::card_photo::PhotoStyle::FullBleed;
-        show.appearance_settings.photo_opacity = 0.75;
 
         show.save(&path).expect("save");
         let loaded = ShowFile::load(&path).expect("load");
         assert_eq!(show, loaded);
+        assert!(
+            loaded.legacy_machine.is_empty(),
+            "a show saved now carries no machine settings"
+        );
         let _ = fs::remove_file(&path);
+    }
+
+    /// A show saved before rev. 2026-12-11: machine-level rows beside the
+    /// show data, and the card count inside `audio_settings`. Loading
+    /// surfaces them for the import; saving it again drops them.
+    #[test]
+    fn an_old_shows_machine_sections_are_read_for_import_then_dropped_on_save() {
+        let path = temp_path("legacy.mictrace");
+        ShowFile::default().save(&path).expect("seed");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "DELETE FROM card_layout;
+                 INSERT INTO audio_settings
+                     (id, input_device, output_device, buffer_frames, active_input_channels,
+                      start_audio_on_launch)
+                     VALUES (0, 'Scarlett 18i20', NULL, 256, 16, 1);
+                 INSERT INTO appearance_settings
+                     (id, photo_style, photo_opacity, card_label, card_zoom)
+                     VALUES (0, 'FullBleed', 0.5, 'ActorRole', 'Small');
+                 INSERT INTO alert_sound_settings
+                     (id, peak, fd, silence, battery, rf, disabled_mask, auto_clear_s)
+                     VALUES (0, 'Off', 'Loud', 'Soft', 'Off', 'Off', 0, '15,0,90,0,300');",
+            )
+            .unwrap();
+        }
+
+        let loaded = ShowFile::load(&path).expect("load");
+        assert_eq!(
+            loaded.card_count,
+            Some(16),
+            "card count is show data, read from the old row"
+        );
+        let audio = loaded
+            .legacy_machine
+            .audio
+            .clone()
+            .expect("legacy audio row");
+        assert_eq!(audio.input_device.as_deref(), Some("Scarlett 18i20"));
+        assert_eq!(audio.buffer_frames, Some(256));
+        assert_eq!(
+            loaded.legacy_machine.appearance.map(|a| a.card_zoom),
+            Some(crate::channel_card::CardZoom::Small)
+        );
+        assert_eq!(
+            loaded.legacy_machine.alerts.map(|a| a.auto_clear_s),
+            Some([15, 0, 90, 0, 300, 0])
+        );
+        assert!(
+            loaded.legacy_machine.listen.is_none(),
+            "absent rows stay absent"
+        );
+
+        loaded.save(&path).expect("resave");
+        let resaved = ShowFile::load(&path).expect("reload");
+        assert_eq!(resaved.card_count, Some(16));
+        assert!(resaved.legacy_machine.is_empty());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(backup_path(&path));
     }
 }

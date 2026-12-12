@@ -51,6 +51,8 @@ use crate::deny_toast::DenyToast;
 use crate::groups_panel::{self, GroupAction, GroupsPanelState};
 use crate::keymap::{command_for_key, UiCommand};
 use crate::ltc_window::{build_ltc_readout, digit_segments, LtcReadoutState, SEGMENT_ENDPOINTS};
+use crate::machine_store;
+use crate::machine_tables::{self, MachinePrefs};
 use crate::mic_asset_view::{self, MicLinkAction};
 use crate::mic_check_view::{self, MicCheckAction};
 use crate::network_settings::{self, ListenSettings};
@@ -75,6 +77,7 @@ use crate::viewmodel::{
     timeline_points_from_network_windowed, ChannelCardVm, FocusPinState,
 };
 use crate::wire_photos::WirePhotos;
+use mictrace_core::machine_settings::MachineSettings;
 use patchbay_ui::md3;
 
 /// A Timeline window's drag-select "Export selection" Save-As dialog result
@@ -975,6 +978,58 @@ enum WizardExit {
     Restart,
 }
 
+/// Overwrites each live machine-level setting with `prefs`'s section where
+/// it has one; `None` sections leave live state as it is. Card count
+/// (`active_input_channels`) is show data and is never touched.
+fn apply_machine_prefs(
+    prefs: &MachinePrefs,
+    audio: &mut AudioSettings,
+    alerts: &mut AlertSoundSettings,
+    listen: &mut ListenSettings,
+    osc: &mut network_settings::OscBridgeSettings,
+    appearance: &mut AppearanceSettings,
+) {
+    if let Some(machine) = &prefs.audio {
+        *audio = AudioSettings {
+            active_input_channels: audio.active_input_channels,
+            ..machine.clone()
+        };
+    }
+    if let Some(v) = prefs.alerts {
+        *alerts = v;
+    }
+    if let Some(v) = &prefs.listen {
+        *listen = v.clone();
+    }
+    if let Some(v) = &prefs.osc {
+        *osc = v.clone();
+    }
+    if let Some(v) = prefs.appearance {
+        *appearance = v;
+    }
+}
+
+/// Live machine-level settings as a `MachinePrefs` with every section
+/// `Some` (card count stripped: it's show data).
+fn machine_prefs_of(
+    audio: &AudioSettings,
+    alerts: &AlertSoundSettings,
+    listen: &ListenSettings,
+    osc: &network_settings::OscBridgeSettings,
+    appearance: &AppearanceSettings,
+) -> MachinePrefs {
+    MachinePrefs {
+        audio: Some(AudioSettings {
+            active_input_channels: None,
+            ..audio.clone()
+        }),
+        alerts: Some(*alerts),
+        listen: Some(listen.clone()),
+        osc: Some(osc.clone()),
+        appearance: Some(*appearance),
+    }
+}
+
 /// Every screen transition in the wizard goes through this — even the ones
 /// that don't need it (most just do `wiz.screen = target`) — because
 /// navigating *to* the Load screen has a side effect (building the recents
@@ -985,9 +1040,13 @@ enum WizardExit {
 /// handler already holds a `&mut SetupWizardState` (taken out of `self.
 /// setup_wizard` — see `render_setup_wizard`'s doc comment on why) that
 /// this can just take directly instead of routing through `&mut self`.
-fn wizard_go(wiz: &mut setup_wizard::SetupWizardState, target: WizardScreen) {
+fn wizard_go(
+    machine: &MachineSettings,
+    wiz: &mut setup_wizard::SetupWizardState,
+    target: WizardScreen,
+) {
     if target == WizardScreen::Load {
-        wiz.recents = setup_wizard::build_recent_show_rows(unix_now_s());
+        wiz.recents = setup_wizard::build_recent_show_rows(machine, unix_now_s());
         wiz.load_pick = 0;
     }
     wiz.screen = target;
@@ -2763,14 +2822,17 @@ pub struct MictraceApp {
     /// chime once); `None` until the first mirror snapshot of a connection,
     /// which seeds it silently so pre-existing alerts don't chime on join.
     client_seen_alerts: Option<HashSet<u64>>,
-    /// The server-mode (show file) Settings→Alerts values, set aside while
-    /// a client session swaps in this machine's own client settings
-    /// (`client_alert_prefs`) and put back when it ends. `None` outside
-    /// client mode.
-    server_alert_settings_stash: Option<AlertSoundSettings>,
-    /// Client mode: the client alert settings last written to
-    /// `client_alert_prefs`, so an edit is saved once, not every frame.
-    client_alert_settings_saved: Option<AlertSoundSettings>,
+    /// This machine's settings store (`settings.db`, spec/01
+    /// §Configuration & persistence): recent shows, plus the machine-level
+    /// Settings sections (`machine_tables`). In tests, a fresh in-memory
+    /// store per app (`machine_store::for_app`).
+    machine: MachineSettings,
+    /// The machine-level sections as last saved (or loaded), every section
+    /// `Some`. `persist_machine_prefs` compares live state against this each
+    /// frame and writes only sections that changed: a section the operator
+    /// never touched stays absent from `settings.db`, so it can still take
+    /// a one-time import from an older show file opened later.
+    machine_prefs_saved: MachinePrefs,
     /// Global alert thresholds (spec/04 §4.3's `AlertThresholds`), all six
     /// fields edited from Settings→Alerts (`settings::show_alerts`).
     /// `fd_score`'s default (60) is a placeholder pending real calibration
@@ -3816,7 +3878,9 @@ impl MictraceApp {
         // so a missing file here just means "nothing to reopen," not an error.
         let mut current_show_path = None;
         let mut show_file_error = None;
-        if let Some(last_path) = show_file::last_show_path() {
+        let machine = machine_store::for_app();
+        let mut legacy_machine = MachinePrefs::default();
+        if let Some(last_path) = show_file::last_show_path(&machine) {
             if last_path.is_file() {
                 match ShowFile::load(&last_path) {
                     Ok(show) => {
@@ -3829,13 +3893,10 @@ impl MictraceApp {
                         output_patch = show.project.output_patch;
                         ltc_config = show.project.ltc;
                         channels = show.project.channels;
-                        audio_settings = show.audio_settings;
+                        audio_settings.active_input_channels = show.card_count;
                         alert_thresholds = show.alert_thresholds;
                         alert_group_overrides = show.alert_group_overrides;
-                        alert_sound_settings = show.alert_sound_settings;
-                        network_listen = show.network_listen;
-                        network_osc = show.osc_bridge;
-                        appearance_settings = show.appearance_settings;
+                        legacy_machine = show.legacy_machine;
                         telemetry_sources = show.project.telemetry_sources;
                         bindings = show.project.bindings;
                         mic_inventory = show.project.mic_inventory;
@@ -3854,6 +3915,25 @@ impl MictraceApp {
                 }
             }
         }
+
+        // Machine-level settings (spec/01): this machine's own, after a
+        // one-time import of anything an older reopened show still carried.
+        machine_tables::import_absent(&machine, &legacy_machine, "reopened older show file");
+        apply_machine_prefs(
+            &machine_tables::load(&machine),
+            &mut audio_settings,
+            &mut alert_sound_settings,
+            &mut network_listen,
+            &mut network_osc,
+            &mut appearance_settings,
+        );
+        let machine_prefs_saved = machine_prefs_of(
+            &audio_settings,
+            &alert_sound_settings,
+            &network_listen,
+            &network_osc,
+            &appearance_settings,
+        );
 
         // Loaded once, independent of whether `--no-network` was passed:
         // the identity's persistence (and any error resolving/reading it)
@@ -4043,8 +4123,8 @@ impl MictraceApp {
             alert_sound_settings: Arc::new(Mutex::new(alert_sound_settings)),
             pending_sound_preview: Arc::new(Mutex::new(None)),
             client_seen_alerts: None,
-            server_alert_settings_stash: None,
-            client_alert_settings_saved: None,
+            machine,
+            machine_prefs_saved,
             alert_thresholds: Arc::new(Mutex::new(alert_thresholds)),
             alert_group_overrides: Arc::new(Mutex::new(alert_group_overrides)),
             alert_bulk_confirm: None,
@@ -4100,14 +4180,14 @@ impl MictraceApp {
         if self.pending_cli_connect.is_some() {
             return;
         }
-        if show_file::last_show_path().is_some() {
+        if show_file::last_show_path(&self.machine).is_some() {
             return;
         }
         self.setup_wizard = Some(setup_wizard::SetupWizardState::new());
     }
 
-    /// Starts audio if the reopened show file has "Start audio on launch"
-    /// enabled. Called once from `main.rs`, not `new()`, for the same
+    /// Starts audio if this machine has "Start audio on launch" enabled (a
+    /// machine setting, spec/01). Called once from `main.rs`, not `new()`, for the same
     /// test-isolation reason as `activate_first_run_wizard_if_needed`.
     pub fn start_audio_if_configured_on_launch(&mut self) {
         let enabled = self
@@ -4343,7 +4423,7 @@ impl MictraceApp {
             }
         }
         if let Some(target) = clicked_target {
-            wizard_go(wiz, target);
+            wizard_go(&self.machine, wiz, target);
         }
 
         ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
@@ -4406,7 +4486,7 @@ impl MictraceApp {
     fn wizard_handle_back(&mut self, wiz: &mut setup_wizard::SetupWizardState) {
         let loaded = wiz.loaded_show_name.is_some();
         let target = setup_wizard::back_screen(wiz.screen, wiz.mode, loaded);
-        wizard_go(wiz, target);
+        wizard_go(&self.machine, wiz, target);
     }
 
     /// The one Next/Skip/Continue/"Open show"/"Finish" handler — most
@@ -4420,12 +4500,20 @@ impl MictraceApp {
                 if let Some(row) = wiz.recents.get(wiz.load_pick).cloned() {
                     if self.load_show_from_path(row.path) {
                         wiz.loaded_show_name = Some(row.name);
-                        wizard_go(wiz, setup_wizard::next_screen(WizardScreen::Load, wiz.mode));
+                        wizard_go(
+                            &self.machine,
+                            wiz,
+                            setup_wizard::next_screen(WizardScreen::Load, wiz.mode),
+                        );
                     }
                 }
             }
             WizardScreen::Save => self.wizard_commit_save(wiz),
-            screen => wizard_go(wiz, setup_wizard::next_screen(screen, wiz.mode)),
+            screen => wizard_go(
+                &self.machine,
+                wiz,
+                setup_wizard::next_screen(screen, wiz.mode),
+            ),
         }
     }
 
@@ -4494,7 +4582,7 @@ impl MictraceApp {
         }
         wiz.save_error = None;
         let target = setup_wizard::next_screen(WizardScreen::Save, wiz.mode);
-        wizard_go(wiz, target);
+        wizard_go(&self.machine, wiz, target);
     }
 
     // --- Welcome / Load / Mode -----------------------------------------
@@ -4536,10 +4624,10 @@ impl MictraceApp {
                 if md3::filled_button(ui, "New show").clicked() {
                     wiz.mode = None;
                     wiz.loaded_show_name = None;
-                    wizard_go(wiz, WizardScreen::Mode);
+                    wizard_go(&self.machine, wiz, WizardScreen::Mode);
                 }
                 if md3::outlined_button(ui, "Load show…").clicked() {
-                    wizard_go(wiz, WizardScreen::Load);
+                    wizard_go(&self.machine, wiz, WizardScreen::Load);
                 }
             });
             ui.add_space(44.0);
@@ -4639,7 +4727,7 @@ impl MictraceApp {
                         .to_string();
                     if self.load_show_from_path(path) {
                         wiz.loaded_show_name = Some(name);
-                        wizard_go(wiz, WizardScreen::Mode);
+                        wizard_go(&self.machine, wiz, WizardScreen::Mode);
                     }
                 }
             }
@@ -5389,7 +5477,7 @@ impl MictraceApp {
             }
         });
         if let Some(target) = edit_target {
-            wizard_go(wiz, target);
+            wizard_go(&self.machine, wiz, target);
         }
 
         ui.add_space(16.0);
@@ -5619,11 +5707,12 @@ impl MictraceApp {
                     .unwrap_or_else(|p| p.into_inner())
                     .clone(),
             },
-            audio_settings: self
+            card_count: self
                 .audio_settings
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .clone(),
+                .active_input_channels,
+            legacy_machine: MachinePrefs::default(),
             alert_thresholds: *self
                 .alert_thresholds
                 .lock()
@@ -5633,24 +5722,6 @@ impl MictraceApp {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .clone(),
-            alert_sound_settings: *self
-                .alert_sound_settings
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()),
-            network_listen: self
-                .network_listen
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .clone(),
-            osc_bridge: self
-                .network_osc
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .clone(),
-            appearance_settings: *self
-                .appearance_settings
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()),
         }
     }
 
@@ -5688,10 +5759,10 @@ impl MictraceApp {
             channels_guard.len()
         };
         self.focused_index = self.focused_index.min(channel_count.saturating_sub(1));
-        *self
-            .audio_settings
+        self.audio_settings
             .lock()
-            .unwrap_or_else(|p| p.into_inner()) = show.audio_settings;
+            .unwrap_or_else(|p| p.into_inner())
+            .active_input_channels = show.card_count;
         *self
             .alert_thresholds
             .lock()
@@ -5700,19 +5771,14 @@ impl MictraceApp {
             .alert_group_overrides
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = show.alert_group_overrides;
-        *self
-            .alert_sound_settings
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = show.alert_sound_settings;
-        *self
-            .network_listen
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = show.network_listen;
-        *self.network_osc.lock().unwrap_or_else(|p| p.into_inner()) = show.osc_bridge;
-        *self
-            .appearance_settings
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = show.appearance_settings;
+        // Machine-level settings stay this machine's own (spec/01); an
+        // older show only fills in sections this machine has never saved.
+        let imported = machine_tables::import_absent(
+            &self.machine,
+            &show.legacy_machine,
+            "opened older show file",
+        );
+        self.apply_imported_machine_prefs(&imported);
         // A freshly loaded show's actor headshots live at different
         // absolute paths than whatever the previous show had cached here
         // (even a same-named `actors/anna.jpg` is a different file), so
@@ -5789,10 +5855,13 @@ impl MictraceApp {
             session.ltc_control.set(None, None);
         }
         self.focused_index = 0;
-        *self
-            .audio_settings
+        // Only the show's own part of Settings resets: card count and
+        // thresholds. Devices, network, appearance and alert view settings
+        // are this machine's (spec/01) and survive File→New.
+        self.audio_settings
             .lock()
-            .unwrap_or_else(|p| p.into_inner()) = AudioSettings::default();
+            .unwrap_or_else(|p| p.into_inner())
+            .active_input_channels = None;
         *self
             .alert_thresholds
             .lock()
@@ -5801,18 +5870,6 @@ impl MictraceApp {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clear();
-        *self
-            .alert_sound_settings
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = AlertSoundSettings::default();
-        *self
-            .network_listen
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = ListenSettings::default();
-        *self
-            .appearance_settings
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = AppearanceSettings::default();
         self.photo_textures = PhotoTextureCache::default();
         self.wire_photos.clear();
         *self
@@ -5922,7 +5979,7 @@ impl MictraceApp {
         let show = self.build_show_file();
         match show.save(path) {
             Ok(()) => {
-                show_file::remember_show(path);
+                show_file::remember_show(&self.machine, path);
                 self.current_show_path = Some(path.to_path_buf());
                 self.show_file_error = None;
                 // A manual save just persisted everything: the autosave
@@ -6118,7 +6175,7 @@ impl MictraceApp {
         match ShowFile::load(&path) {
             Ok(show) => {
                 self.apply_show_file(show);
-                show_file::remember_show(&path);
+                show_file::remember_show(&self.machine, &path);
                 self.current_show_path = Some(path);
                 self.show_file_error = None;
                 true
@@ -6846,7 +6903,6 @@ impl MictraceApp {
     fn end_client_session(&mut self, forget: bool) {
         self.client_session = None;
         self.launch_reconnect = None;
-        self.leave_client_alert_settings();
         if forget {
             self.client_tofu_store.clear_auto_connect();
         }
@@ -6938,50 +6994,80 @@ impl MictraceApp {
         self.stop_network_server();
         self.network_error = None;
         self.network_applied = None;
-        self.enter_client_alert_settings();
     }
 
-    /// Swaps in this machine's own client Settings→Alerts (spec/04 §4.3:
-    /// per-location view settings) for the length of a client session,
-    /// setting the show file's values aside. A machine with no saved client
-    /// settings keeps what it had. A reconnect while already in client mode
-    /// keeps the original stash.
-    fn enter_client_alert_settings(&mut self) {
-        if self.server_alert_settings_stash.is_some() {
+    /// The machine-level Settings sections as they are right now, every
+    /// section `Some` (see `machine_prefs_saved`).
+    fn machine_prefs_now(&self) -> MachinePrefs {
+        machine_prefs_of(
+            &self
+                .audio_settings
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()),
+            &self.alert_sound_settings_now(),
+            &self
+                .network_listen
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()),
+            &self.network_osc.lock().unwrap_or_else(|p| p.into_inner()),
+            &self
+                .appearance_settings
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()),
+        )
+    }
+
+    /// Per frame, both modes: writes through any machine-level Settings
+    /// section that changed since the last write (spec/01: machine settings
+    /// have no Save and never dirty the show). Only changed sections are
+    /// written — see `machine_prefs_saved` for why that matters.
+    fn persist_machine_prefs(&mut self) {
+        let now = self.machine_prefs_now();
+        if now == self.machine_prefs_saved {
             return;
         }
-        let current = self.alert_sound_settings_now();
-        let client = crate::client_alert_prefs::load().unwrap_or(current);
-        self.server_alert_settings_stash = Some(current);
-        self.client_alert_settings_saved = Some(client);
-        *self
-            .alert_sound_settings
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = client;
-    }
-
-    /// Client mode, per frame: saves this client's Settings→Alerts once
-    /// they've changed since the last save.
-    fn persist_client_alert_settings(&mut self) {
-        let current = self.alert_sound_settings_now();
-        if self.client_alert_settings_saved != Some(current) {
-            crate::client_alert_prefs::save(current);
-            self.client_alert_settings_saved = Some(current);
-        }
-    }
-
-    /// Ends [`enter_client_alert_settings`](Self::enter_client_alert_settings):
-    /// saves the client's values and puts the show file's back.
-    fn leave_client_alert_settings(&mut self) {
-        let Some(stash) = self.server_alert_settings_stash.take() else {
-            return;
+        let saved = &self.machine_prefs_saved;
+        let changed = MachinePrefs {
+            audio: now.audio.clone().filter(|_| now.audio != saved.audio),
+            alerts: now.alerts.filter(|_| now.alerts != saved.alerts),
+            listen: now.listen.clone().filter(|_| now.listen != saved.listen),
+            osc: now.osc.clone().filter(|_| now.osc != saved.osc),
+            appearance: now
+                .appearance
+                .filter(|_| now.appearance != saved.appearance),
         };
-        self.persist_client_alert_settings();
-        self.client_alert_settings_saved = None;
-        *self
-            .alert_sound_settings
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = stash;
+        machine_tables::save(&self.machine, &changed);
+        self.machine_prefs_saved = now;
+    }
+
+    /// Applies sections `machine_tables::import_absent` just imported from
+    /// an older show to live state (the rest of live state is already this
+    /// machine's own), and records them as saved.
+    fn apply_imported_machine_prefs(&mut self, imported: &MachinePrefs) {
+        if imported.is_empty() {
+            return;
+        }
+        apply_machine_prefs(
+            imported,
+            &mut self
+                .audio_settings
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()),
+            &mut self
+                .alert_sound_settings
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()),
+            &mut self
+                .network_listen
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()),
+            &mut self.network_osc.lock().unwrap_or_else(|p| p.into_inner()),
+            &mut self
+                .appearance_settings
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()),
+        );
+        self.machine_prefs_saved = self.machine_prefs_now();
     }
 
     /// What Settings→Network renders next to its Apply button this frame.
@@ -9313,7 +9399,6 @@ impl MictraceApp {
     /// since they don't originate here.
     fn evaluate_alerts(&mut self) {
         if self.client_session.is_some() {
-            self.persist_client_alert_settings();
             self.evaluate_client_alert_sounds();
             return;
         }
@@ -14977,6 +15062,8 @@ impl MictraceApp {
         // on its own cadence, the state-hash desync check (spec/03, TODO
         // M4.5).
         self.publish_network_state();
+        // Machine-level Settings write through as they change (spec/01).
+        self.persist_machine_prefs();
         // Autosave (spec/01 §Persistence): internally throttled like
         // `refresh_occupancy_stats` above. While a change is waiting out
         // the 2 s debounce, keep frames coming — with no session running
@@ -21481,30 +21568,118 @@ mod tests {
         other_server.shutdown();
     }
 
+    /// Settings edits write through to `settings.db` on the next frame,
+    /// one section at a time: untouched sections stay absent so an older
+    /// show opened later can still fill them in.
     #[test]
-    fn client_mode_swaps_alert_settings_and_restores_the_show_files_on_leave() {
+    fn machine_settings_write_through_only_the_sections_that_changed() {
         let mut app = app_with_options(CliOptions::default());
-        let mut show = AlertSoundSettings::default();
-        show.set_auto_clear_for(AlertKind::Peak, 1);
-        *app.alert_sound_settings.lock().unwrap() = show;
+        app.persist_machine_prefs();
+        assert!(
+            machine_tables::load(&app.machine).is_empty(),
+            "nothing written until something changes"
+        );
 
-        app.enter_client_alert_settings();
-        assert_eq!(app.server_alert_settings_stash, Some(show));
-        // An edit made while connected is this client's alone...
-        let mut client = app.alert_sound_settings_now();
-        client.set_auto_clear_for(AlertKind::Peak, 0);
-        client.set_enabled_for(AlertKind::Silence, false);
-        *app.alert_sound_settings.lock().unwrap() = client;
-        app.persist_client_alert_settings();
-        assert_eq!(app.client_alert_settings_saved, Some(client));
-        // ...and a reconnect mid-session keeps the original stash.
-        app.enter_client_alert_settings();
-        assert_eq!(app.server_alert_settings_stash, Some(show));
+        app.appearance_settings.lock().unwrap().card_zoom = CardZoom::Large;
+        app.alert_sound_settings
+            .lock()
+            .unwrap()
+            .set_auto_clear_for(AlertKind::Peak, 30);
+        app.persist_machine_prefs();
 
-        app.leave_client_alert_settings();
-        assert_eq!(app.alert_sound_settings_now(), show);
-        assert_eq!(app.server_alert_settings_stash, None);
-        assert_eq!(app.client_alert_settings_saved, None);
+        let saved = machine_tables::load(&app.machine);
+        assert_eq!(saved.appearance.map(|a| a.card_zoom), Some(CardZoom::Large));
+        assert_eq!(saved.alerts.map(|a| a.auto_clear_s[0]), Some(30));
+        assert!(saved.audio.is_none() && saved.listen.is_none() && saved.osc.is_none());
+    }
+
+    /// Machine settings aren't show data: changing one leaves the show
+    /// file the app would save (and so its dirty state) unchanged, and the
+    /// alert view settings are the same set in client mode as in server
+    /// mode — no client-only copy to swap in.
+    #[test]
+    fn machine_settings_never_reach_the_show_file() {
+        let app = app_with_options(CliOptions::default());
+        let before = app.build_show_file();
+        app.appearance_settings.lock().unwrap().photo_opacity = 0.2;
+        app.audio_settings.lock().unwrap().input_device = Some("Dante".into());
+        app.alert_sound_settings
+            .lock()
+            .unwrap()
+            .set_enabled_for(AlertKind::Silence, false);
+        assert_eq!(app.build_show_file(), before);
+    }
+
+    #[test]
+    fn file_new_resets_show_settings_but_keeps_this_machines() {
+        let mut app = app_with_options(CliOptions::default());
+        {
+            let mut audio = app.audio_settings.lock().unwrap();
+            audio.output_device = Some("Headphones".into());
+            audio.active_input_channels = Some(12);
+        }
+        app.appearance_settings.lock().unwrap().card_zoom = CardZoom::Small;
+        app.alert_thresholds.lock().unwrap().fd_score = 99;
+
+        app.new_show();
+
+        let audio = app.audio_settings.lock().unwrap().clone();
+        assert_eq!(audio.output_device.as_deref(), Some("Headphones"));
+        assert_eq!(audio.active_input_channels, None, "card count is show data");
+        assert_eq!(
+            app.appearance_settings.lock().unwrap().card_zoom,
+            CardZoom::Small
+        );
+        assert_eq!(
+            *app.alert_thresholds.lock().unwrap(),
+            AlertThresholds::default()
+        );
+    }
+
+    /// Opening a show saved before machine settings existed (spec/05
+    /// §5.13): its sections fill in only what this machine has never saved,
+    /// and its audio device is never applied.
+    #[test]
+    fn opening_an_old_show_imports_only_absent_sections_and_never_its_device() {
+        let mut app = app_with_options(CliOptions::default());
+        app.appearance_settings.lock().unwrap().card_zoom = CardZoom::Micro;
+        app.persist_machine_prefs();
+
+        let mut old_alerts = AlertSoundSettings::default();
+        old_alerts.set_auto_clear_for(AlertKind::Fd, 45);
+        let old = ShowFile {
+            card_count: Some(8),
+            legacy_machine: MachinePrefs {
+                audio: Some(AudioSettings {
+                    input_device: Some("Some other machine's interface".into()),
+                    buffer_frames: Some(512),
+                    ..AudioSettings::default()
+                }),
+                alerts: Some(old_alerts),
+                appearance: Some(AppearanceSettings {
+                    card_zoom: CardZoom::Large,
+                    ..AppearanceSettings::default()
+                }),
+                ..MachinePrefs::default()
+            },
+            ..ShowFile::default()
+        };
+
+        app.apply_show_file(old);
+
+        let audio = app.audio_settings.lock().unwrap().clone();
+        assert_eq!(audio.input_device, None, "a show's device never applies");
+        assert_eq!(audio.buffer_frames, Some(512));
+        assert_eq!(audio.active_input_channels, Some(8));
+        assert_eq!(app.alert_sound_settings_now(), old_alerts);
+        assert_eq!(
+            app.appearance_settings.lock().unwrap().card_zoom,
+            CardZoom::Micro,
+            "this machine's own appearance wins"
+        );
+        let saved = machine_tables::load(&app.machine);
+        assert_eq!(saved.alerts, Some(old_alerts));
+        assert_eq!(saved.audio.and_then(|a| a.buffer_frames), Some(512));
     }
 
     #[test]

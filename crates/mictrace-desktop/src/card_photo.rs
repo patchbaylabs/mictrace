@@ -62,14 +62,9 @@ use crate::theme;
 /// Settings→Appearance (spec/05 §5.9): "card photo style (thumbnail /
 /// full-bleed) + global photo opacity, grid zoom default" — everything but
 /// the zoom-default knob (see this module's doc comment for why that's
-/// deferred). Persisted in the show file
-/// (`show_file::ShowFile::appearance_settings`) the same way
-/// `settings::AudioSettings`/`network_settings::ListenSettings` are: those
-/// structs' own doc comments cover why even machine-flavored desktop
-/// settings live there rather than a separate per-machine config file this
-/// codebase doesn't have yet — a "global appearance setting" (§5.2's own
-/// words) fits the same shape, so it follows the same convention rather
-/// than inventing a third persistence story.
+/// deferred). A per-location view setting, so a machine setting (spec/01),
+/// kept in `settings.db` (`machine_tables`) rather than the show: the
+/// person at this screen picks how cards look, whatever show is open.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct AppearanceSettings {
     pub photo_style: PhotoStyle,
@@ -87,9 +82,9 @@ pub struct AppearanceSettings {
     #[serde(default)]
     pub card_label: CardLabel,
     /// spec/05 §5.9's "grid zoom default" — the card size the grid opens at
-    /// and the toolbar's zoom control writes back to. Persisted per-show
-    /// like the rest of this struct, so a 128-channel show reopens at the
-    /// density its operator actually works it at rather than resetting to
+    /// and the toolbar's zoom control writes back to. Saved with the rest
+    /// of this struct in machine settings, so the grid reopens at the
+    /// density this machine's operator works at rather than resetting to
     /// the default every launch.
     #[serde(default)]
     pub card_zoom: crate::channel_card::CardZoom,
