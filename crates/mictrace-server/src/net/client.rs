@@ -24,7 +24,6 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use directories::ProjectDirs;
 use quinn::crypto::rustls::QuicClientConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use thiserror::Error;
@@ -33,9 +32,6 @@ use crate::net::identity::IdentityError;
 use crate::net::tls_identity::TlsIdentity;
 use crate::net::tofu::TofuVerifier;
 
-const QUALIFIER: &str = "org";
-const ORGANIZATION: &str = "mictrace";
-const APPLICATION: &str = "mictrace";
 const KEY_FILE_NAME: &str = "client_identity.pem";
 
 /// This client's stable TLS identity — the mutual-TLS certificate a server
@@ -46,7 +42,7 @@ const KEY_FILE_NAME: &str = "client_identity.pem";
 pub struct ClientIdentity(TlsIdentity);
 
 impl ClientIdentity {
-    /// Loads the persisted keypair from the platform config dir, generating
+    /// Loads the persisted keypair from the machine settings dir, generating
     /// and persisting a new one on first run.
     pub fn load_or_generate() -> Result<Self, IdentityError> {
         Self::load_or_generate_at(&default_key_path()?)
@@ -54,7 +50,7 @@ impl ClientIdentity {
 
     /// Same behavior as [`load_or_generate`](Self::load_or_generate) at a
     /// caller-chosen path — lets tests exercise real persistence without
-    /// touching the developer machine's actual config directory.
+    /// touching the developer machine's actual settings directory.
     pub fn load_or_generate_at(path: &Path) -> Result<Self, IdentityError> {
         Ok(Self(TlsIdentity::load_or_generate_at(path)?))
     }
@@ -85,9 +81,7 @@ impl ClientIdentity {
 }
 
 fn default_key_path() -> Result<PathBuf, IdentityError> {
-    let dirs = ProjectDirs::from(QUALIFIER, ORGANIZATION, APPLICATION)
-        .ok_or(IdentityError::NoConfigDir)?;
-    Ok(dirs.config_dir().join(KEY_FILE_NAME))
+    crate::net::persist::key_path(KEY_FILE_NAME).ok_or(IdentityError::NoConfigDir)
 }
 
 /// Anything that can go wrong dialing a server. Separate from

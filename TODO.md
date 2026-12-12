@@ -5227,13 +5227,23 @@ running `make dev` against real hardware.
       with the release build against a scratch HOME holding a legacy-format show
       and pointer files. Replay window length (today only `--replay-seconds`)
       moves here if it gains a UI.)_
-- [ ] **X.73** Pairing/TOFU onto `settings.db` (spec/01, 03 §3.1/§3.6/§3.7):
+- [x] (2026-12-11) **X.73** Pairing/TOFU onto `settings.db` (spec/01, 03 §3.1/§3.6/§3.7):
       `mictrace-server::net::{pairing,tofu}` keep ownership of their tables and
       schema but store them in `settings.db` instead of `paired_clients.json` /
       `tofu_servers.json` (one-time import + delete; `persist.rs`'s JSON helpers go
       away). Move `*_identity.pem` from `config_dir` to `data_local_dir` where they
       differ (Windows, Linux) — a *move*, never a regenerate: a new server key
       silently breaks every client's TOFU pin (03 §3.1).
+      _(Schema owners `net.tofu` and `net.pairing`; the in-memory tables stay the
+      working copy and each mutation rewrites its table in one transaction.
+      `open(&MachineSettings)` / `in_memory()` replace `load_or_default[_at]`. The
+      legacy import runs only when the store **is** the real default
+      `settings.db` (`persist::legacy_json_for`): an earlier "is it on disk?"
+      check let a test's scratch store consume a developer's real JSON files.
+      Key move: rename, else copy + remove (mode kept); on failure the old path
+      keeps being used. Desktop tests now load the server identity from a
+      per-process temp key, like the client identity already did. Verified with a
+      canary `HOME` (suites leave legacy files alone) and a release-build import.)_
 
 ### Embedded chat: sidestage (no spec section yet — X.39)
 

@@ -2929,7 +2929,7 @@ mod tests {
 
     #[test]
     fn resolve_verifier_pins_when_the_advertised_fingerprint_is_already_known() {
-        let store = TofuStore::load_or_default_at(None);
+        let store = TofuStore::in_memory();
         store.remember("abc123".into(), "FOH Server".into());
         let verifier = resolve_verifier(Some("abc123"), &store);
         assert!(verifier.is_pinned());
@@ -2937,7 +2937,7 @@ mod tests {
 
     #[test]
     fn resolve_verifier_falls_back_to_first_use_for_an_unknown_advertised_fingerprint() {
-        let store = TofuStore::load_or_default_at(None);
+        let store = TofuStore::in_memory();
         let verifier = resolve_verifier(Some("never-seen"), &store);
         assert!(!verifier.is_pinned());
     }
@@ -3090,7 +3090,7 @@ mod tests {
 
     #[test]
     fn resolve_verifier_is_always_first_use_for_manual_entry() {
-        let store = TofuStore::load_or_default_at(None);
+        let store = TofuStore::in_memory();
         store.remember("abc123".into(), "FOH Server".into());
         // No advertised fingerprint (manual `host:port` entry, spec/03
         // §3.1) — must never consult the store, even though it happens to

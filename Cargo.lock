@@ -2854,6 +2854,7 @@ dependencies = [
  "rand",
  "rcgen",
  "rosc",
+ "rusqlite",
  "rustls",
  "serde",
  "serde_json",

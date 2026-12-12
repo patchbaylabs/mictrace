@@ -1,193 +1,216 @@
-//! Shared atomic-JSON-file persistence for `net`'s two small on-disk
-//! stores — [`crate::net::pairing::PairedClientsStore`] and
-//! [`crate::net::tofu::TofuStore`]. Same platform config dir convention as
-//! `identity.rs`'s key file (spec/01 §Configuration & persistence: the
-//! `directories` crate, e.g. `~/Library/Application Support/
-//! org.mictrace.mictrace` on macOS, `~/.config/mictrace` on Linux,
-//! `%APPDATA%\mictrace\mictrace\config` on Windows).
+//! Where `net`'s on-disk state lives (spec/01 §Configuration & persistence,
+//! rev. 2026-12-11), and the one-time moves out of where it used to live.
 //!
-//! Unlike `identity.rs`'s key file (written once at first run, read many
-//! times), these two stores write on every mutation — a revoke, a
-//! permission edit, a fresh TOFU record — so a naive in-place `fs::write`
-//! risks a reader (or a crash mid-write) observing a half-written file.
-//! Write-to-temp-then-`rename` is atomic on every platform this project
-//! targets (POSIX `rename(2)`, Windows `MoveFileEx` via `std::fs::rename`),
-//! so a concurrent read only ever sees the old complete file or the new
-//! complete file, never a partial one.
+//! - **Tables** ([`crate::net::pairing::PairedClientsStore`],
+//!   [`crate::net::tofu::TofuStore`]) are in `settings.db`
+//!   (`mictrace_core::machine_settings`), each under its own schema owner.
+//!   Before that they were JSON files in the platform *config* dir;
+//!   [`take_legacy_json_at`] reads one of those once for import and deletes it.
+//! - **TLS identity keys** stay separate `0600` PEM files, beside
+//!   `settings.db` in the machine settings dir ([`key_path`]). Secrets don't
+//!   go in a general settings database, and losing one is a different kind
+//!   of failure: a lost server key silently breaks every client's TOFU pin
+//!   (03 §3.1), where a lost settings row just costs a re-pair.
 //!
-//! Both stores treat a missing *or corrupt* file the same way: log a
-//! warning and start from an empty table rather than hard-erroring like
-//! `identity.rs`'s TLS key does. That's a deliberate, narrower failure mode
-//! than the key's: losing a persisted server key would *silently*
-//! invalidate every paired client's TOFU pin (nothing on screen explains
-//! why); losing this data just means already-paired clients see the
-//! six-digit pairing prompt again next connect — visible, self-explanatory,
-//! and self-healing (the store re-persists correctly the moment anything
-//! pairs/reconnects again).
+//! The machine settings dir is the platform's `data_local_dir`; the old
+//! location was `config_dir`. They're the same directory on macOS, so
+//! nothing moves there. On Windows (Roaming → Local) and Linux
+//! (`~/.config` → `~/.local/share`) they differ.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use directories::ProjectDirs;
 use serde::de::DeserializeOwned;
-use serde::Serialize;
 
-const QUALIFIER: &str = "org";
-const ORGANIZATION: &str = "mictrace";
-const APPLICATION: &str = "mictrace";
-
-/// The platform config dir joined with `file_name` — the same directory
-/// `identity.rs`'s `default_key_path` resolves against. `None` if the
-/// platform config dir itself can't be resolved (no `$HOME`, sandboxed
-/// environment, ...).
-pub(crate) fn config_dir_file(file_name: &str) -> Option<PathBuf> {
-    ProjectDirs::from(QUALIFIER, ORGANIZATION, APPLICATION)
-        .map(|dirs| dirs.config_dir().join(file_name))
+/// The pre-2026-12-11 platform config dir, where the JSON stores and keys
+/// used to live. `None` with no resolvable home directory.
+fn legacy_dir() -> Option<PathBuf> {
+    ProjectDirs::from("org", "mictrace", "mictrace").map(|dirs| dirs.config_dir().to_path_buf())
 }
 
-/// Loads and JSON-decodes `path`, returning `T::default()` if the file
-/// doesn't exist yet (first run) or fails to parse (this module's doc
-/// comment covers why a corrupt file here is log-and-recover, not a hard
-/// error).
-pub(crate) fn read_json_or_default<T: Default + DeserializeOwned>(path: &Path) -> T {
-    match fs::read_to_string(path) {
-        Ok(contents) => match serde_json::from_str(&contents) {
-            Ok(value) => value,
-            Err(err) => {
-                tracing::warn!(path = %path.display(), error = %err, "persisted store is corrupt; starting empty");
-                T::default()
+/// Where the identity key `file_name` lives: the machine settings dir.
+///
+/// If it isn't there yet but a key exists at the old location, the key is
+/// **moved** first, never regenerated: a fresh server key would make every
+/// paired client refuse this server (03 §3.1), with nothing on screen
+/// explaining why. A rename keeps the file's `0600` mode; across
+/// filesystems, a copy (which keeps the mode on Unix) then a remove. If the
+/// move fails, the old path is returned so the existing key keeps being
+/// used rather than a new one minted beside it.
+pub(crate) fn key_path(file_name: &str) -> Option<PathBuf> {
+    let new = mictrace_core::machine_settings::default_dir()?.join(file_name);
+    let old = legacy_dir().map(|dir| dir.join(file_name));
+    match old {
+        Some(old) => Some(move_key_if_needed(&old, &new)),
+        None => Some(new),
+    }
+}
+
+/// [`key_path`]'s move, with both locations explicit for testing. Returns
+/// the path the key should be read from.
+fn move_key_if_needed(old: &Path, new: &Path) -> PathBuf {
+    if old == new || new.exists() || !old.exists() {
+        return new.to_path_buf();
+    }
+    let result = new
+        .parent()
+        .map_or(Ok(()), fs::create_dir_all)
+        .and_then(|()| match fs::rename(old, new) {
+            Ok(()) => Ok(()),
+            Err(_) => fs::copy(old, new).and_then(|_| fs::remove_file(old)),
+        });
+    match result {
+        Ok(()) => {
+            tracing::info!(from = %old.display(), to = %new.display(), "moved TLS identity key");
+            new.to_path_buf()
+        }
+        Err(err) => {
+            // Don't leave a half-copied key for the next launch to trust.
+            if new.exists() && old.exists() {
+                let _ = fs::remove_file(new);
             }
-        },
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => T::default(),
-        Err(err) => {
-            tracing::warn!(path = %path.display(), error = %err, "failed to read persisted store; starting empty");
-            T::default()
+            tracing::warn!(from = %old.display(), to = %new.display(), error = %err, "could not move TLS identity key; using it where it is");
+            old.to_path_buf()
         }
     }
 }
 
-/// Serializes `value` to `path` via write-to-temp-then-rename (this
-/// module's doc comment). Logs and returns on failure rather than
-/// propagating an error: a store that fails to persist one mutation must
-/// never crash the app or tear down an otherwise-healthy connection — the
-/// in-memory table (the caller's source of truth for the rest of this
-/// process's life) is already updated either way.
-pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) {
-    let Some(parent) = path.parent() else {
-        tracing::warn!(path = %path.display(), "persisted store path has no parent directory");
-        return;
-    };
-    if let Err(err) = fs::create_dir_all(parent) {
-        tracing::warn!(path = %parent.display(), error = %err, "failed to create config directory");
-        return;
+/// Where `store` should import the pre-2026-12-11 JSON store `file_name`
+/// from: the old config dir, but **only when `store` is this machine's real
+/// `settings.db`** (`machine_settings::default_path`). Any other store, on
+/// disk or in memory, gets `None`. The legacy import deletes the JSON it
+/// reads, so a store opened anywhere else (a test's scratch database) must
+/// never reach for the real files: an earlier version of this check only
+/// asked "is it on disk?", and a test run consumed a developer's real
+/// pairing and known-server files that way.
+pub(crate) fn legacy_json_for(
+    store: &mictrace_core::machine_settings::MachineSettings,
+    file_name: &str,
+) -> Option<PathBuf> {
+    let real = mictrace_core::machine_settings::default_path()?;
+    if store.path()? != real.as_path() {
+        return None;
     }
-    let json = match serde_json::to_vec_pretty(value) {
-        Ok(json) => json,
-        Err(err) => {
-            tracing::warn!(error = %err, "failed to serialize store for persistence");
-            return;
-        }
-    };
-    let tmp_path = path.with_extension("json.tmp");
-    if let Err(err) = fs::write(&tmp_path, &json) {
-        tracing::warn!(path = %tmp_path.display(), error = %err, "failed to write temp file");
-        return;
-    }
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        tracing::warn!(path = %path.display(), error = %err, "failed to atomically rename temp file into place");
-    }
+    legacy_dir().map(|dir| dir.join(file_name))
+}
+
+/// The pre-2026-12-11 JSON store at `path`, if one exists: parsed, then
+/// deleted. Called only when the store's table is empty, so it runs once.
+/// An unreadable file is logged and deleted too: it's not worth failing a
+/// launch over, and losing it costs a re-pair or one TOFU prompt.
+pub(crate) fn take_legacy_json_at<T: DeserializeOwned>(path: &Path) -> Option<T> {
+    let text = fs::read_to_string(path).ok()?;
+    let parsed = serde_json::from_str(&text)
+        .map_err(|err| {
+            tracing::warn!(path = %path.display(), error = %err, "ignoring unreadable legacy store");
+        })
+        .ok();
+    let _ = fs::remove_file(path);
+    parsed
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde::Deserialize;
 
-    #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
-    struct Sample {
-        n: u32,
-        label: String,
-    }
-
-    fn temp_path(tag: &str) -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "mictrace-persist-test-{tag}-{}",
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "mictrace-persist-test-{}-{tag}",
             std::process::id()
-        ))
-    }
-
-    #[test]
-    fn missing_file_reads_as_default() {
-        let path = temp_path("missing").join("nope.json");
-        let value: Sample = read_json_or_default(&path);
-        assert_eq!(value, Sample::default());
-    }
-
-    #[test]
-    fn corrupt_file_reads_as_default_not_an_error() {
-        let dir = temp_path("corrupt");
+        ));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create dir");
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_key_at_the_old_location_is_moved_not_regenerated() {
+        let dir = scratch("move");
+        let old = dir.join("config/server_identity.pem");
+        let new = dir.join("data/server_identity.pem");
+        fs::create_dir_all(old.parent().unwrap()).unwrap();
+        fs::write(&old, "KEY").unwrap();
+
+        assert_eq!(move_key_if_needed(&old, &new), new);
+        assert_eq!(fs::read_to_string(&new).unwrap(), "KEY");
+        assert!(!old.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_moved_key_keeps_owner_only_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("mode");
+        let old = dir.join("config/k.pem");
+        let new = dir.join("data/k.pem");
+        fs::create_dir_all(old.parent().unwrap()).unwrap();
+        fs::write(&old, "KEY").unwrap();
+        fs::set_permissions(&old, fs::Permissions::from_mode(0o600)).unwrap();
+
+        move_key_if_needed(&old, &new);
+        let mode = fs::metadata(&new).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_key_already_at_the_new_location_wins_and_the_old_is_left_alone() {
+        let dir = scratch("both");
+        let old = dir.join("old.pem");
+        let new = dir.join("new.pem");
+        fs::write(&old, "OLD").unwrap();
+        fs::write(&new, "NEW").unwrap();
+
+        assert_eq!(move_key_if_needed(&old, &new), new);
+        assert_eq!(fs::read_to_string(&new).unwrap(), "NEW");
+        assert!(old.exists(), "never delete a key we didn't move");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_directory_or_no_old_key_is_a_no_op() {
+        let dir = scratch("noop");
+        let path = dir.join("k.pem");
+        assert_eq!(move_key_if_needed(&path, &path), path);
+        assert_eq!(move_key_if_needed(&dir.join("missing.pem"), &path), path);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Regression: only the real `settings.db` imports (and so deletes)
+    /// the real legacy JSON.
+    #[test]
+    fn a_store_other_than_the_real_one_never_points_at_the_real_legacy_files() {
+        let dir = scratch("not-the-real-store");
+        let on_disk =
+            mictrace_core::machine_settings::MachineSettings::open(&dir.join("settings.db"))
+                .unwrap();
+        assert_eq!(legacy_json_for(&on_disk, "paired_clients.json"), None);
+        let in_memory = mictrace_core::machine_settings::MachineSettings::in_memory();
+        assert_eq!(legacy_json_for(&in_memory, "paired_clients.json"), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_json_is_parsed_once_then_deleted() {
+        let dir = scratch("json");
         let path = dir.join("store.json");
-        fs::write(&path, "not json at all").expect("write garbage");
-
-        let value: Sample = read_json_or_default(&path);
-        assert_eq!(value, Sample::default());
-
+        fs::write(&path, r#"{"a": 1}"#).unwrap();
+        let value: Option<serde_json::Value> = take_legacy_json_at(&path);
+        assert_eq!(value.unwrap()["a"], 1);
+        assert!(!path.exists());
+        assert!(take_legacy_json_at::<serde_json::Value>(&path).is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn write_then_read_round_trips_via_temp_and_rename() {
-        let dir = temp_path("roundtrip");
-        let _ = fs::remove_dir_all(&dir);
+    fn unreadable_legacy_json_is_dropped() {
+        let dir = scratch("bad-json");
         let path = dir.join("store.json");
-
-        let value = Sample {
-            n: 7,
-            label: "hello".into(),
-        };
-        write_json_atomic(&path, &value);
-        // The temp file must not linger after a successful rename.
-        assert!(!path.with_extension("json.tmp").exists());
-        assert!(path.exists());
-
-        let loaded: Sample = read_json_or_default(&path);
-        assert_eq!(loaded, value);
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_second_write_atomically_replaces_the_first() {
-        let dir = temp_path("overwrite");
-        let _ = fs::remove_dir_all(&dir);
-        let path = dir.join("store.json");
-
-        write_json_atomic(
-            &path,
-            &Sample {
-                n: 1,
-                label: "first".into(),
-            },
-        );
-        write_json_atomic(
-            &path,
-            &Sample {
-                n: 2,
-                label: "second".into(),
-            },
-        );
-
-        let loaded: Sample = read_json_or_default(&path);
-        assert_eq!(
-            loaded,
-            Sample {
-                n: 2,
-                label: "second".into()
-            }
-        );
-
+        fs::write(&path, "{ not json").unwrap();
+        assert!(take_legacy_json_at::<serde_json::Value>(&path).is_none());
+        assert!(!path.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }
