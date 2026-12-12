@@ -18,5 +18,6 @@ thiserror.workspace = true
 postcard.workspace = true
 sha2.workspace = true
 rusqlite.workspace = true
+directories.workspace = true
 
 [dev-dependencies]

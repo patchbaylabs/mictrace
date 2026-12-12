@@ -6,6 +6,7 @@ pub mod alerts;
 pub mod diagnosis;
 pub mod diagnostics;
 pub mod groups;
+pub mod machine_settings;
 pub mod marked_events;
 pub mod mic_check;
 pub mod mic_inventory;

@@ -174,7 +174,10 @@ machine settings.
   Support/org.mictrace.mictrace/` on macOS, `%LOCALAPPDATA%\mictrace\mictrace\data\`
   on Windows (Local, not Roaming — device names must not follow a roaming profile to
   another PC), `$XDG_DATA_HOME/mictrace/` on Linux, the app container's Application
-  Support on iOS. Schema version in `PRAGMA user_version`; WAL with a busy timeout so
+  Support on iOS. Each crate that keeps tables here (core's recent shows, the desktop's settings,
+  `mictrace-server::net`'s pairing/TOFU) owns and migrates its own, versioned per owner
+  in a `schema_versions` table, since one `PRAGMA user_version` can't version several
+  independently-evolving owners. WAL with a busy timeout so
   a server and a client on one machine (common in testing) can share it. Unreadable
   or corrupt → log, rename aside, start from defaults; never a hard error.
 - **TLS identity keys** (server and client `*.pem`) stay separate `0600` files in the
