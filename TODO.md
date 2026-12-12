@@ -5193,25 +5193,33 @@ running `make dev` against real hardware.
       mic check, snapshot recall, actor library). **`PROTO_VER` 2 → 3**, which
       also covers X.64's `ChannelSnapshot::spare`. Not done: client-side
       headshot upload, an on-disk client cache.)_
-- [ ] **X.71** Machine settings store (spec/01 §Configuration & persistence, rev.
+- [x] (2026-12-11) **X.71** Machine settings store (spec/01 §Configuration & persistence, rev.
       2026-12-11): `mictrace-core::machine_settings` — `settings.db` (SQLite, WAL,
-      busy timeout, `PRAGMA user_version` migrations) at `ProjectDirs("org",
-      "mictrace", "mictrace").data_local_dir()`; corrupt → rename aside + defaults.
-      Same `cfg(test)` temp-path isolation the current `~/.mictrace` pointers use.
-      Tables: audio (device, buffer, start-on-launch), network listen, OSC bridge,
-      appearance, alert view settings (enabled mask, sounds, auto-clear), last show +
-      recent shows, replay window length. Typed get/set API, write-through.
-      Lives in core because `mictrace-ffi`/iOS needs the same store.
-- [ ] **X.72** Move desktop persistence onto X.71 (spec/01, 04 §4.3/§4.6, 05 §5.9/§5.13):
-      `show_file.rs`'s last/recent-show pointers and `client_alert_prefs.rs` move
-      to `settings.db`; Settings writes machine sections through immediately and
+      busy timeout) at `ProjectDirs("org", "mictrace", "mictrace").data_local_dir()`;
+      corrupt → rename aside + defaults; unopenable → in-memory with a warning.
+      _(Core owns the database, not most of its tables: each owner registers an
+      append-only migration list via `ensure_schema(owner, …)`, versioned per owner
+      in `schema_versions` (spec/01 corrected from `PRAGMA user_version`, which
+      can't version several owners). Core's own section is recent shows, whose head
+      is the launch-reopen show. Desktop: `machine_store::get()` is the process
+      handle, in-memory under `cfg(test)`; `show_file::remember_show` replaces the
+      `~/.mictrace/{last_show_path,recent_show_paths}` pointer pair, imported once
+      (last show first) then deleted. Lives in core because `mictrace-ffi`/iOS
+      needs the same store.)_
+- [ ] **X.72** Move the rest of desktop persistence onto X.71 (spec/01, 04 §4.3/§4.6,
+      05 §5.9/§5.13): desktop-owned tables (`ensure_schema("desktop", …)`) for audio
+      (device, buffer, start-on-launch), network listen, OSC bridge, appearance,
+      alert view settings (enabled mask, sounds, auto-clear); `client_alert_prefs.rs`
+      moves there too. Settings writes machine sections through immediately and
       they no longer mark the show dirty; the server's own alert view settings come
       from `settings.db`, unified with the client's. Show file stops *writing*
       `audio_settings` (except card count, which stays show data), `network_listen*`,
       `osc_bridge*`, `appearance_settings`, `alert_sound_settings`. On loading an
       older show, import each non-device section into `settings.db` only if absent
       there; never import, apply or suggest its audio device. One-time import then
-      delete of `~/.mictrace/{last_show_path,recent_show_paths,client_alert_settings.json}`.
+      delete of `~/.mictrace/client_alert_settings.json` (removing the dir once
+      empty). Replay window length (today only `--replay-secs`) moves here if it
+      gains a UI.
 - [ ] **X.73** Pairing/TOFU onto `settings.db` (spec/01, 03 §3.1/§3.6/§3.7):
       `mictrace-server::net::{pairing,tofu}` keep ownership of their tables and
       schema but store them in `settings.db` instead of `paired_clients.json` /

@@ -5,7 +5,7 @@
 //! that), and the values it was using on the last connection should come
 //! back on the next one, whatever the server has chosen for itself.
 //!
-//! Best-effort like the last-show pointer (`show_file::remember_last_show_path`):
+//! Best-effort like the last-show pointer (`show_file::remember_show`):
 //! a missing or unreadable file just means "use what this machine had", and a
 //! failed write is logged, never surfaced as an error.
 

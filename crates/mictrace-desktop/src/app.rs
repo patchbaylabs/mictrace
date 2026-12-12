@@ -3812,7 +3812,7 @@ impl MictraceApp {
         let mut snapshots: Vec<Snapshot> = Vec::new();
         // "open the previously opened show file when opening, if it doesn't
         // exist then start new" — the remembered path is only ever written
-        // by a successful Save/Save As/Open (see `show_file::remember_last_show_path`),
+        // by a successful Save/Save As/Open (see `show_file::remember_show`),
         // so a missing file here just means "nothing to reopen," not an error.
         let mut current_show_path = None;
         let mut show_file_error = None;
@@ -4087,9 +4087,9 @@ impl MictraceApp {
     /// **Deliberately not called from `MictraceApp::new` itself.** Every
     /// existing unit test constructs an app via `MictraceApp::new(&test_creation_context(), vec![],
     /// LogRing::default(), CliOptions::default())` directly, and
-    /// `show_file::last_show_path()`'s `cfg(test)` redirection to a
-    /// per-process temp file (that method's own doc comment) means it
-    /// returns `None` in literally every test process — so a naive
+    /// `show_file::last_show_path()` reads `machine_store`'s in-memory
+    /// `cfg(test)` store (that module's doc comment), which means it
+    /// returns `None` in every test process that hasn't saved a show — so a naive
     /// activation check inside `new()` would have put every existing
     /// `render_root` test into the wizard and broken the suite. Splitting
     /// activation into its own method, called exactly once from `main.rs`
@@ -5922,8 +5922,7 @@ impl MictraceApp {
         let show = self.build_show_file();
         match show.save(path) {
             Ok(()) => {
-                show_file::remember_last_show_path(path);
-                show_file::remember_recent_show_path(path);
+                show_file::remember_show(path);
                 self.current_show_path = Some(path.to_path_buf());
                 self.show_file_error = None;
                 // A manual save just persisted everything: the autosave
@@ -6119,8 +6118,7 @@ impl MictraceApp {
         match ShowFile::load(&path) {
             Ok(show) => {
                 self.apply_show_file(show);
-                show_file::remember_last_show_path(&path);
-                show_file::remember_recent_show_path(&path);
+                show_file::remember_show(&path);
                 self.current_show_path = Some(path);
                 self.show_file_error = None;
                 true

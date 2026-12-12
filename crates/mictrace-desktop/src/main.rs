@@ -23,6 +23,7 @@ mod fd_capture_store;
 mod groups_panel;
 mod keymap;
 mod ltc_window;
+mod machine_store;
 mod mic_asset_view;
 mod mic_check_view;
 mod network_settings;
