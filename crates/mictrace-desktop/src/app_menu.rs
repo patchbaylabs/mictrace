@@ -1,7 +1,7 @@
 //! mictrace's menu bar, described once as data for `egui_appmenu`: the
 //! standard app menu (About/Settings…/Quit — macOS renders it with the
 //! running app's own name automatically, being the first submenu), plus
-//! File (New/Open/Save/Save As), Show (Patch Editor/Actors/Groups/Notebook
+//! File (New/Open/Save/Save As/starting point), Show (Patch Editor/Actors/Groups/Notebook
 //! — the show's own content) and Window (Connect/Diagnostics/Setup wizard…
 //! — session/system surfaces) — the same split every native Mac app uses,
 //! rather than stuffing Quit into File or everything-that-opens-a-window
@@ -30,6 +30,12 @@ pub enum MenuAction {
     Open,
     Save,
     SaveAs,
+    /// File → Save as starting point (spec/05 §5.1, TODO X.76). Server-mode
+    /// only: it captures the live show's rig.
+    SaveStartingPoint,
+    /// File → Clear starting point. Server-mode only, and enabled only
+    /// while this machine has one (`MictraceApp::sync_menu_state`).
+    ClearStartingPoint,
     About,
     /// mictrace → Settings… (⌘,) — the macOS-conventional second entry
     /// point to the window the toolbar's ⚙ cog opens. *Opens*, never
@@ -83,6 +89,8 @@ pub const CLIENT_DISABLED_MENU_ACTIONS: &[MenuAction] = &[
     MenuAction::Open,
     MenuAction::Save,
     MenuAction::SaveAs,
+    MenuAction::SaveStartingPoint,
+    MenuAction::ClearStartingPoint,
     MenuAction::PatchEditor,
     MenuAction::ActorLibrary,
     MenuAction::Groups,
@@ -143,6 +151,9 @@ pub fn definition() -> MenuBarDef<MenuAction> {
                 ItemDef::new("Save As…", SaveAs)
                     .accelerator(Accelerator::primary_shift(Key::S))
                     .into(),
+                EntryDef::Separator,
+                ItemDef::new("Save as starting point", SaveStartingPoint).into(),
+                ItemDef::new("Clear starting point", ClearStartingPoint).into(),
             ],
         ),
         // Show = the show's own content (spec/05 §5.1) — Patch Editor,
@@ -234,6 +245,8 @@ mod tests {
             MenuAction::Open,
             MenuAction::Save,
             MenuAction::SaveAs,
+            MenuAction::SaveStartingPoint,
+            MenuAction::ClearStartingPoint,
         ] {
             assert!(CLIENT_DISABLED_MENU_ACTIONS.contains(&action), "{action:?}");
         }

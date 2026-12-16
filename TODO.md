@@ -5284,12 +5284,30 @@ running `make dev` against real hardware.
       which `start_audio` hands to `capture::start` to build the stream's routing; the
       live `OutputRouting::apply` push is skipped when there's no session, so nothing
       is lost.)_
-- [ ] **X.76** New-show starting point (01, 05 §5.9): File → "Save as starting point"
+- [x] (2026-12-15) **X.76** New-show starting point (01, 05 §5.9): File → "Save as starting point"
       stores the current show's card count, input/output patch, LTC input, telemetry
       sources and bindings in `settings.db` as this machine's new-show template;
       File→New and the setup wizard copy it. Copy, never link: editing one show must
       never change another. spec/01's two-store split is unchanged, since the template
       is machine data and each show keeps its own copy.
+      _(`starting_point.rs`: one `new_show_template` row (desktop schema v2) holding a
+      versioned JSON blob, since the template is read/written whole and its nested
+      types already derive serde; corrupt or newer-version blobs log and read as
+      none. `MictraceApp` caches it (`new_show_template`) and `new_show_start` builds
+      the starting state for `new()` (no show to reopen), File→New and, through
+      `new()`, the wizard's server flow; a reopened or opened show never consults
+      it. New show applies telemetry through the same fields and
+      `poller.set_sources` as `apply_show_file`. Card count pins
+      `active_input_channels`, so a 20-card rig on a 128-input device stays 20
+      cards. Patch entries past the device's inputs are kept (the engine reads
+      silence for a missing ring).)_
+- [ ] **X.79** "Input not on this device" card marker (04 §Patch, 05 §5.2/§5.9): a card
+      patched to a device input the current interface doesn't have (a starting point or
+      show from a 128-input rig opened on a 64-input one) reads silence but isn't marked,
+      because it does have a patch entry, so X.77's UNPATCHED marker never shows. Mark it
+      distinctly (e.g. "NO INPUT 95"), on the same not-an-alert terms as UNPATCHED, on
+      server and client, and have the Patch Editor flag such rows. spec/05 §5.9 currently
+      says these cards "read silence until the device has the input"; update it here.
 
 ### Embedded chat: sidestage (no spec section yet — X.39)
 

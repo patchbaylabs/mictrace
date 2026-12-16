@@ -165,7 +165,15 @@ machine settings.
     launch auto-connect flag (03 §3.1/§3.7); server side: the paired-clients table
     and its permissions (03 §3.6). Both tables are owned and schema-managed by
     `mictrace-server::net` — the same database, not a separate file;
-  - replay window length.
+  - replay window length;
+  - the **new-show starting point** (rev. 2026-12-15): an optional template of this
+    rig's card count, input and output patch, LTC designation, telemetry sources and
+    bindings, saved from a live show (File → Save as starting point) and cleared
+    separately. A new show is built from a **copy** of it — never linked — so editing
+    a show never changes the template or any other show, and opening an existing show
+    file never applies it. The show keeps its own copy, so the two-store test above
+    still holds. One versioned row in the desktop's tables; unreadable → ignored, the
+    stock default applies.
 
   Changes write through immediately — there is no Save for machine settings, and
   changing one never marks the show dirty. Location is the platform's per-user,

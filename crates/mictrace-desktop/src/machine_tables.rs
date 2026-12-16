@@ -79,6 +79,8 @@ pub const MIGRATIONS: &[&str] = &[
          card_label TEXT NOT NULL,
          card_zoom TEXT NOT NULL
      );",
+    // v2: the new-show starting point (`starting_point.rs`).
+    crate::starting_point::MIGRATION,
 ];
 
 /// Every machine-level section, each `None` when it has no row. Loading
