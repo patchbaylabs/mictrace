@@ -82,6 +82,13 @@ Full card contents:
 └────────────────────────────┘
 ```
 
+**Unpatched marker** (rev. 2026-12-15): a card with no patch entry (04 §Patch) shows
+"UNPATCHED" in faint text on its meter track instead of an empty meter, in server and
+client mode alike (clients get the patch in the state snapshot). It is a display
+state, not an alert: no alert tint, no sound, nothing in the alert list. A card the
+operator leaves unpatched on purpose is never silently re-patched later; the marker is
+how it stays visible.
+
 **Card telemetry strip: one layout per receiver family.** The strip is one row and
 ~100 px wide at Normal zoom, so it can't carry every field every family might report —
 and it must not draw a field a family doesn't really have. Contents are therefore
@@ -466,8 +473,16 @@ being disabled there (§5.1).
 - **Patch editor**: two tabs, **Input patch** and **Output patch**. Both scroll
   independently of the window — at 128 channels, or on a 64-output Dante card, the
   grid must never require resizing the window to reach the bottom of it.
-  - *Input patch*: two-column drag mapping (device inputs ↔ channels), bulk tools
-    ("map 1:1", "shift by N").
+  - *Input patch*: device inputs ↔ channels, with sequential bulk tools (rev.
+    2026-12-15). A **Start at input N** field (1-indexed, clamped to the device's
+    inputs) plus **Fill from card 1** patches every card in order from input N, so
+    wireless mics on inputs 81-100 are card 1 ← 81, card 2 ← 82, and so on; starting at
+    1 is the plain 1:1 patch. Each patched row has a **Fill down** button that patches
+    the cards below it to the inputs after its own. Fills stop at the device's last
+    input and leave remaining cards as they were. Cards added later (a larger card
+    count, a bigger device) continue the sequence from the last patched card rather
+    than restarting at input 1; only the newly added cards are patched, never a card
+    that already existed (rev. 2026-12-15).
   - *Output patch*: where the stereo monitor mix lands on the output device (04
     §4.1). One row per physical output, each carrying monitor L, monitor R, or
     silence, plus an "outputs 1-2" shortcut for the conventional pair. Enumerating
@@ -477,6 +492,9 @@ being disabled there (§5.1).
     audio stream: on the interfaces this tool is used with (Dante cards, DVS)
     outputs 1-2 are usually already spoken for, so finding the right pair is
     trial-and-error an operator should be able to do while listening.
+    Like the Input tab, it offers every output of the selected output device while
+    audio is stopped, and what is set then is what the stream opens with (rev.
+    2026-12-15).
   - *LTC section* (rev. 2026-07-30, below both tabs — designating timecode is
     something an operator does while patching, same rationale as channel naming
     living here): a source picker over the capture device's raw inputs ("None"
@@ -529,6 +547,11 @@ being disabled there (§5.1).
   config and receivers are polled from the server; a client still sees live telemetry
   on its channel cards): add/edit receiver sources (type, IP), binding table, live
   probe, and a **Scan** sub-panel (04 §4.5.1).
+  - The binding table has a per-row **Fill down** (rev. 2026-12-15): it binds the cards
+    below to the receiver channels that follow that row's, in order (the rest of its
+    source, then the next sources as listed). It follows the same displacement rule as
+    Scan's bulk add: if it would re-bind any already-bound card, a summary ("re-binds 3
+    channels") and Confirm/Cancel come first.
   - Interface picker (defaulting to the interface the server is bound to), a **Scan
     network** button, and an off-by-default "Also probe this subnet" checkbox carrying
     an explicit warning that it sends packets to every host on the show network.

@@ -5244,6 +5244,52 @@ running `make dev` against real hardware.
       keeps being used. Desktop tests now load the server identity from a
       per-process temp key, like the client identity already did. Verified with a
       canary `HOME` (suites leave legacy files alone) and a release-build import.)_
+- [x] (2026-12-15) **X.74** Sequential input patch tools (05 §5.9, 04 §Patch): the
+      Patch editor's "Map 1:1" becomes "Start at input N" + "Fill from card 1", plus a
+      per-row "Fill down"; growing the card count continues the sequence instead of
+      restarting at input 1.
+      _(`Patch::fill_sequential(channels, first_input, device_input_count)` uses
+      `set`'s exclusive semantics and stops at the device's last input, leaving the
+      remaining cards as they were. `patch_new_channels(old_count, new_count,
+      device_input_count)` (X.77) gives each newly added card the next free input after
+      the previous card's, falling back to input == card index only when the previous
+      card is unpatched; it never touches existing cards and never assigns past `device_input_count`. The
+      start field is UI state only (egui temp data); `map_one_to_one` stays for tests
+      and the startup default. Fill down uses `add_enabled_ui` so its Id is stable.)_
+- [x] (2026-12-15) **X.75** Sequential telemetry binding fill (05 §5.9): a per-row
+      "Fill down" in the Settings→Telemetry binding table binds the cards below to the
+      receiver channels that follow the row's, across sources in listed order.
+      _(`plan_fill_down` is pure and tested; the displacement rule is
+      `telemetry_scan::displaced_channels`, now shared with `plan_additions`, which also
+      counts a card that loses a receiver channel to the plan. A fill that would
+      re-bind anything shows an inline Confirm/Cancel summary, like Scan's bulk add.)_
+- [x] (2026-12-15) **X.77** Auto-patch only new cards; mark unpatched cards (04 §Patch,
+      05 §5.2): audio start and the channel-count resize patch only the cards they just
+      added, so a card left unpatched on purpose is no longer re-patched at the next
+      stream start; the channel grid marks unpatched cards instead.
+      _(`Patch::patch_new_channels(old_count, new_count, device_input_count)` replaces
+      `ensure_default_mapping`; both call sites capture the count before
+      `resize_channels_for_device`. `ChannelCardVm::unpatched` is set by
+      `mark_unpatched` (live patch) / `mark_unpatched_network` (the snapshot's
+      `patch`, kept current by `PatchChanged`), so no wire change. The card paints
+      "UNPATCHED" in `TEXT_FAINT` over the meter track: no new layout rects, no
+      widgets, no alert plumbing.)_
+- [x] (2026-12-15) **X.78** Output patch editable while audio is stopped (05 §5.9): the
+      Patch Editor's Output tab sized itself from the running stream's routing table, so
+      with audio stopped it offered no outputs ("No output device selected").
+      _(`settings::selected_output_channels` mirrors `selected_input_channels`;
+      `MictraceApp::patch_device_output_count` is the running stream's routing length,
+      else the selected output device's channels, else 0 — no card-count fallback, since
+      outputs aren't cards. Edits made while stopped land in the shared `output_patch`,
+      which `start_audio` hands to `capture::start` to build the stream's routing; the
+      live `OutputRouting::apply` push is skipped when there's no session, so nothing
+      is lost.)_
+- [ ] **X.76** New-show starting point (01, 05 §5.9): File → "Save as starting point"
+      stores the current show's card count, input/output patch, LTC input, telemetry
+      sources and bindings in `settings.db` as this machine's new-show template;
+      File→New and the setup wizard copy it. Copy, never link: editing one show must
+      never change another. spec/01's two-store split is unchanged, since the template
+      is machine data and each show keeps its own copy.
 
 ### Embedded chat: sidestage (no spec section yet — X.39)
 

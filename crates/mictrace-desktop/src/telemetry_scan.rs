@@ -223,20 +223,51 @@ pub fn plan_additions(
                 ));
                 continue;
             }
-            if let Some(existing) = bindings.binding_for_channel(channel) {
-                if existing.source_id != source_id || existing.rx_channel != rx_channel {
-                    plan.displaced_channels.push(channel);
-                }
-            }
             claimed.push(channel);
             plan.bindings.push((channel, source_id.clone(), rx_channel));
         }
     }
 
+    plan.displaced_channels = displaced_channels(&plan.bindings, bindings);
+
     // Removing a source we're also adding would be self-defeating.
     let added: Vec<String> = plan.sources.iter().map(|s| s.source_id.clone()).collect();
     plan.replaced_source_ids.retain(|id| !added.contains(id));
     plan
+}
+
+/// Channels whose existing binding `planned` would change or drop, in order
+/// of first appearance (so the confirmation can say "re-binds N").
+///
+/// `BindingTable::set` is exclusive on both sides, so a planned
+/// `(channel, source, rx)` disturbs two things: whatever `channel` was bound
+/// to before, and whichever *other* channel currently holds that receiver
+/// channel. Re-asserting a binding that is already in place is no change.
+/// Shared by the scan's bulk add and the binding table's "Fill down" so both
+/// apply spec/05 §5.9's confirm-before-displacing rule identically.
+pub fn displaced_channels(
+    planned: &[(ChannelId, String, u16)],
+    table: &BindingTable,
+) -> Vec<ChannelId> {
+    let mut out: Vec<ChannelId> = Vec::new();
+    let mut note = |channel: ChannelId| {
+        if !out.contains(&channel) {
+            out.push(channel);
+        }
+    };
+    for (channel, source_id, rx) in planned {
+        if let Some(existing) = table.binding_for_channel(*channel) {
+            if existing.source_id != *source_id || existing.rx_channel != *rx {
+                note(*channel);
+            }
+        }
+        if let Some(holder) = table.channel_for(source_id, *rx) {
+            if holder != *channel && !planned.iter().any(|(c, ..)| *c == holder) {
+                note(holder);
+            }
+        }
+    }
+    out
 }
 
 /// Resolves a receiver channel's own name to a logical channel.

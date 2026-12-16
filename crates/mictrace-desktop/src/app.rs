@@ -1705,7 +1705,8 @@ fn draw_occupancy_sparkline(ui: &mut egui::Ui, history: &[f32], sample_rate: u32
 /// `Patch`'s `device_input` field directly — no channel-id translation
 /// needed here).
 ///
-/// `channel_count` bound: `Patch::ensure_default_mapping` is grow-only and
+/// `channel_count` bound: `Patch::patch_new_channels` only ever patches the
+/// newly added cards (it never touches existing entries) and
 /// `resize_channels_for_device` resizes the channel grid without touching the
 /// patch, so whenever the active channel count *shrinks* (Settings→Audio's
 /// "Active input channels" cap lowered, a device swap to fewer inputs, or a
@@ -5040,11 +5041,7 @@ impl MictraceApp {
         md3::card(ui).show(ui, |ui| {
             ui.set_width(ui.available_width());
             let device_input_count = self.patch_device_input_count();
-            let device_output_count = self
-                .audio
-                .as_ref()
-                .map(|a| a.capture.routing().len() as u16)
-                .unwrap_or(0);
+            let device_output_count = self.patch_device_output_count();
             let mut patch = self.patch.lock().unwrap_or_else(|p| p.into_inner());
             let mut output_patch = self.output_patch.lock().unwrap_or_else(|p| p.into_inner());
             let mut channels = self.channels.lock().unwrap_or_else(|p| p.into_inner());
@@ -6282,28 +6279,39 @@ impl MictraceApp {
                 // "Unpatched" one by one in the Patch Editor.
                 let capped_channel_count =
                     active_channel_count(device_channel_count, settings.active_input_channels);
-                let channel_count = {
+                let (old_channel_count, channel_count) = {
                     let mut channels_guard =
                         self.channels.lock().unwrap_or_else(|p| p.into_inner());
+                    let old_channel_count = channels_guard.len() as u16;
                     resize_channels_for_device(
                         &mut channels_guard,
                         &mut self.focused_index,
                         capped_channel_count,
                     );
-                    channels_guard.len()
+                    (old_channel_count, channels_guard.len())
                 };
                 // `map_one_to_one` only ever runs once, at `new()`, sized to
                 // whatever device was the OS default at app launch —
                 // switching to a bigger device (or raising the Active Input
                 // Channels cap) afterward left every newly-exposed channel
                 // with no patch entry at all, so it read silence forever no
-                // matter what got selected. Backfilling here, rather than a
-                // full `map_one_to_one` reset, leaves any patch the operator
-                // already hand-edited alone.
+                // matter what got selected. Patching only the cards this
+                // resize *added* (`old_channel_count..`), rather than a full
+                // `map_one_to_one` reset or a sweep of every unpatched card,
+                // leaves any patch the operator hand-edited alone —
+                // including a card they left unpatched on purpose, which the
+                // grid marks instead. New channels continue the
+                // sequence from the previous channel's input (bounded by the
+                // device's real input count), so a rig patched on 81-100
+                // grows to 101, 102, ... rather than snapping back to 1.
                 self.patch
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
-                    .ensure_default_mapping(capped_channel_count);
+                    .patch_new_channels(
+                        old_channel_count,
+                        capped_channel_count,
+                        host.input_rings().len() as u16,
+                    );
 
                 // Low-memory guard (spec/01 §memory budget, M2.8): warn —
                 // advisory only, the session still starts — when the
@@ -11828,14 +11836,17 @@ impl MictraceApp {
     /// deferred viewport's closure must).
     fn apply_channel_resize(&mut self, count: u16) {
         let count = count.clamp(1, MAX_CHANNEL_COUNT);
-        {
+        let old_count = {
             let mut channels = self.channels.lock().unwrap_or_else(|p| p.into_inner());
+            let old_count = channels.len() as u16;
             resize_channels_for_device(&mut channels, &mut self.focused_index, count);
-        }
+            old_count
+        };
+        let device_input_count = self.patch_device_input_count();
         self.patch
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .ensure_default_mapping(count);
+            .patch_new_channels(old_count, count, device_input_count);
         tracing::info!(channels = count, "resized channel grid from Settings→Audio");
     }
 
@@ -11859,6 +11870,22 @@ impl MictraceApp {
                     .unwrap_or_else(|p| p.into_inner())
                     .len() as u16
             })
+    }
+
+    /// How many physical outputs the Patch Editor's Output tab offers: the
+    /// open stream's routing table while audio runs, otherwise the selected
+    /// output device's channel count, so routing can be set up before audio
+    /// starts (`start_audio` builds the stream's routing from the shared
+    /// `output_patch`). `0` only when no output device is enumerable.
+    fn patch_device_output_count(&self) -> u16 {
+        if let Some(a) = self.audio.as_ref() {
+            return a.capture.routing().len() as u16;
+        }
+        let settings = self
+            .audio_settings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        settings::selected_output_channels(&self.devices, &settings).unwrap_or(0)
     }
 
     fn apply_pending_telemetry_actions(&mut self) {
@@ -12487,6 +12514,9 @@ impl MictraceApp {
             }
         });
         channel_card::paint_meter(&painter, layout.meter, card.rms_db, card.peak_db, card.clip);
+        if card.unpatched {
+            channel_card::paint_unpatched(ui, layout.meter, zoom, dimmed);
+        }
         if let Some(rect) = layout.readout {
             channel_card::paint_readout(ui, rect, zoom, card.rms_db, dimmed);
         }
@@ -15178,7 +15208,11 @@ impl MictraceApp {
                 .as_ref()
                 .map(|m| crate::viewmodel::profiles_from_entries(&m.snapshot.telemetry_sources))
                 .unwrap_or_default();
-            let cards = build_network_channel_cards(
+            let network_patch = mirror
+                .as_ref()
+                .map(|m| m.snapshot.patch.clone())
+                .unwrap_or_default();
+            let mut cards = build_network_channel_cards(
                 &channels,
                 meters.as_ref(),
                 estimated_now,
@@ -15189,6 +15223,7 @@ impl MictraceApp {
                 &telemetry_profiles,
                 &network_groups,
             );
+            crate::viewmodel::mark_unpatched_network(&mut cards, &network_patch);
             (alert_badge, cards)
         } else {
             let meters = self
@@ -15204,7 +15239,7 @@ impl MictraceApp {
             let open_alerts = self.render_alerts_panel(ui);
             let alert_badge = alerts_panel::badge_count(open_alerts.iter());
             let alert_tints = alerts_panel::card_tints(open_alerts.iter());
-            let cards = {
+            let mut cards = {
                 let channels_guard = self.channels.lock().unwrap_or_else(|p| p.into_inner());
                 let groups_guard = self.groups.lock().unwrap_or_else(|p| p.into_inner());
                 let library_guard = self.actor_library.lock().unwrap_or_else(|p| p.into_inner());
@@ -15225,6 +15260,10 @@ impl MictraceApp {
                     &library_guard,
                 )
             };
+            crate::viewmodel::mark_unpatched(
+                &mut cards,
+                &self.patch.lock().unwrap_or_else(|p| p.into_inner()),
+            );
             (alert_badge, cards)
         };
 
@@ -15739,11 +15778,7 @@ impl MictraceApp {
             let output_routing = self.audio.as_ref().map(|a| Arc::clone(a.capture.routing()));
             // The output device's real channel count — a 64-channel Dante
             // card must offer 64 rows, not the 2 the callback used to assume.
-            let device_output_count = self
-                .audio
-                .as_ref()
-                .map(|a| a.capture.routing().len() as u16)
-                .unwrap_or(0);
+            let device_output_count = self.patch_device_output_count();
             let channels = self.channels.clone();
             let device_input_count = self.patch_device_input_count();
             // LTC designation (spec/02 §2.6): edits apply straight to the
@@ -18713,8 +18748,8 @@ mod tests {
     }
 
     /// Regression coverage for the field bug this bound fixes: a patch entry
-    /// surviving a channel-count shrink (`Patch::ensure_default_mapping` is
-    /// grow-only; `resize_channels_for_device` doesn't touch the patch) maps
+    /// surviving a channel-count shrink (`Patch::patch_new_channels` only
+    /// patches newly added cards; `resize_channels_for_device` doesn't touch the patch) maps
     /// to a device ring the engine's `0..channel_count` fan-out never asks
     /// for — same "no consumer" situation as an outright unpatched input,
     /// and must be excluded the same way.

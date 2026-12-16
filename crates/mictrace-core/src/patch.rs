@@ -72,20 +72,58 @@ impl Patch {
         }));
     }
 
-    /// Fills in a straight-through `device_input i -> channel i` mapping for
-    /// any `i` in `0..count` where *both* sides are still free, leaving
-    /// every existing entry (including any deliberate non-1:1 remapping)
-    /// untouched. Meant to be called whenever the exposed channel count
-    /// grows — a bigger input device selected, or Settings→Audio's Active
-    /// Input Channels cap raised — so newly-exposed channels get a sane
-    /// default instead of sitting unpatched (and reading silence) forever;
-    /// unlike `map_one_to_one` this never resets a patch the operator has
-    /// already hand-edited.
-    pub fn ensure_default_mapping(&mut self, count: u16) {
-        for i in 0..count {
-            if self.channel_for_input(i).is_none() && self.input_for_channel(i).is_none() {
+    /// Assigns `channels[0] <- first_input`, `channels[1] <- first_input + 1`,
+    /// and so on through `set`'s exclusive-on-both-sides semantics (so any
+    /// entry displaced from a claimed input or channel is dropped).
+    ///
+    /// Stops at the first input `>= device_input_count`. Channels past that
+    /// point are left exactly as they were (not unpatched): the operator
+    /// asked to fill from here, and silently dropping working routes for
+    /// cards that merely ran out of inputs would be the more surprising
+    /// outcome.
+    pub fn fill_sequential(
+        &mut self,
+        channels: &[ChannelId],
+        first_input: u16,
+        device_input_count: u16,
+    ) {
+        for (offset, &channel) in channels.iter().enumerate() {
+            let input = u32::from(first_input) + offset as u32;
+            if input >= u32::from(device_input_count) {
+                break;
+            }
+            self.set(input as u16, channel);
+        }
+    }
+
+    /// Patches only the channels added by a grow from `old_count` to
+    /// `new_count` (`old_count..new_count`); every other channel, patched or
+    /// deliberately left unpatched, is untouched, and no growth means no
+    /// change. Meant for when the exposed channel count grows (a bigger device
+    /// selected, the Active Input Channels cap raised) so the new cards don't
+    /// sit silent. It must not run for cards that already existed: a card the
+    /// operator left unpatched on purpose stays that way (the card grid marks
+    /// it instead).
+    ///
+    /// A new channel continues the sequence: it takes the next free input
+    /// after the previous channel's input (a patch on inputs 80..100 grows to
+    /// 100, 101, ...). Only when the previous channel is unpatched does it
+    /// fall back to input `i` (when that input is free). Inputs at or past
+    /// `device_input_count` are never assigned; such channels stay unpatched.
+    pub fn patch_new_channels(&mut self, old_count: u16, new_count: u16, device_input_count: u16) {
+        for i in old_count..new_count {
+            if self.input_for_channel(i).is_some() {
+                continue;
+            }
+            let input = match i.checked_sub(1).and_then(|p| self.input_for_channel(p)) {
+                Some(prev) => (u32::from(prev) + 1..u32::from(device_input_count))
+                    .find(|&n| self.channel_for_input(n as u16).is_none()),
+                None => (i < device_input_count && self.channel_for_input(i).is_none())
+                    .then_some(u32::from(i)),
+            };
+            if let Some(input) = input {
                 self.entries.push(PatchEntry {
-                    device_input: i,
+                    device_input: input as u16,
                     channel: i,
                 });
             }
@@ -324,13 +362,10 @@ mod tests {
     }
 
     #[test]
-    fn ensure_default_mapping_fills_gaps_without_touching_existing_entries() {
-        // Started life as a 2-channel device (channels 0-1 mapped 1:1), then
-        // the operator switched to a bigger interface — channels 2..5 must
-        // pick up a straight-through default rather than staying silent.
+    fn patch_new_channels_grows_a_one_to_one_patch_one_to_one() {
         let mut patch = Patch::new();
         patch.map_one_to_one(2);
-        patch.ensure_default_mapping(6);
+        patch.patch_new_channels(2, 6, 6);
         assert_eq!(patch.entries().len(), 6);
         for i in 0..6 {
             assert_eq!(patch.channel_for_input(i), Some(i));
@@ -338,30 +373,74 @@ mod tests {
     }
 
     #[test]
-    fn ensure_default_mapping_preserves_a_deliberate_non_1to1_remap() {
+    fn patch_new_channels_continues_from_a_non_1to1_patch() {
         let mut patch = Patch::new();
-        patch.set(37, 0); // channel 0 deliberately fed by input 37, not 0
-        patch.ensure_default_mapping(4);
-        assert_eq!(
-            patch.input_for_channel(0),
-            Some(37),
-            "must not clobber an existing custom mapping"
-        );
-        // input 0 is free and channel 0 is already spoken for, so it stays
-        // unpatched rather than being force-assigned to channel 0.
-        assert_eq!(patch.channel_for_input(0), None);
-        for i in 1..4 {
-            assert_eq!(patch.channel_for_input(i), Some(i));
+        patch.set(37, 0);
+        patch.patch_new_channels(1, 4, 128);
+        assert_eq!(patch.input_for_channel(0), Some(37));
+        for i in 1..4u16 {
+            assert_eq!(patch.input_for_channel(i), Some(37 + i));
         }
     }
 
     #[test]
-    fn ensure_default_mapping_is_idempotent() {
+    fn patch_new_channels_continues_the_sequence() {
         let mut patch = Patch::new();
-        patch.ensure_default_mapping(4);
+        patch.fill_sequential(&(0..20).collect::<Vec<_>>(), 80, 128);
+        patch.patch_new_channels(20, 24, 128);
+        for c in 0..24u16 {
+            assert_eq!(patch.input_for_channel(c), Some(80 + c));
+        }
+    }
+
+    #[test]
+    fn patch_new_channels_leaves_a_deliberately_unpatched_card_unpatched() {
+        let mut patch = Patch::new();
+        patch.map_one_to_one(4);
+        patch.unpatch_channel(1);
+        let before = patch.clone();
+        patch.patch_new_channels(4, 4, 8);
+        assert_eq!(patch, before, "no growth must change nothing");
+        patch.patch_new_channels(4, 6, 8);
+        assert_eq!(patch.input_for_channel(1), None);
+        assert_eq!(patch.input_for_channel(4), Some(4));
+        assert_eq!(patch.input_for_channel(5), Some(5));
+    }
+
+    #[test]
+    fn patch_new_channels_never_patches_past_the_device() {
+        let mut patch = Patch::new();
+        patch.fill_sequential(&[0, 1], 2, 4);
+        patch.patch_new_channels(2, 6, 4);
+        assert_eq!(patch.input_for_channel(2), None);
+        assert_eq!(patch.input_for_channel(3), None);
+        assert_eq!(patch.entries().len(), 2);
+    }
+
+    #[test]
+    fn patch_new_channels_skips_claimed_inputs_and_is_idempotent() {
+        let mut patch = Patch::new();
+        patch.set(5, 0);
+        patch.set(6, 9);
+        patch.patch_new_channels(1, 2, 16);
+        assert_eq!(patch.input_for_channel(1), Some(7));
         let first = patch.clone();
-        patch.ensure_default_mapping(4);
+        patch.patch_new_channels(1, 2, 16);
         assert_eq!(patch, first);
+    }
+
+    #[test]
+    fn fill_sequential_displaces_and_stops_at_the_last_input() {
+        let mut patch = Patch::new();
+        patch.map_one_to_one(6);
+        patch.fill_sequential(&[0, 1, 2], 4, 6);
+        assert_eq!(patch.input_for_channel(0), Some(4));
+        assert_eq!(patch.input_for_channel(1), Some(5));
+        // out of inputs: channel 2 keeps its old entry
+        assert_eq!(patch.input_for_channel(2), Some(2));
+        // channels 4 and 5 lost their inputs to the fill
+        assert_eq!(patch.input_for_channel(4), None);
+        assert_eq!(patch.input_for_channel(5), None);
     }
 
     #[test]
