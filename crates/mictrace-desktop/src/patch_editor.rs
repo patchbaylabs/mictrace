@@ -371,6 +371,18 @@ fn show_output(ui: &mut egui::Ui, patch: &mut OutputPatch, device_output_count: 
         });
 }
 
+/// A patched input the device doesn't have: the engine reads silence for it.
+fn input_missing(current: Option<u16>, device_input_count: u16) -> bool {
+    current.is_some_and(|input| input >= device_input_count)
+}
+
+/// "Fill down" starts from the row's own input, and `fill_sequential` stops
+/// at the first input past the device, so it only does anything from a
+/// patched row whose input is on the device.
+fn can_fill_down(current: Option<u16>, device_input_count: u16) -> bool {
+    current.is_some_and(|input| input < device_input_count)
+}
+
 fn show_input(
     ui: &mut egui::Ui,
     patch: &mut Patch,
@@ -433,40 +445,54 @@ fn show_input(
                         // (matching the engine's device-ring indexing) — only the
                         // label shown here is 1-indexed, to read consistently with
                         // `channel.name`'s "Ch N" convention.
-                        md3::select(
-                            ui,
-                            ("patch-input", channel.id),
-                            match current {
-                                Some(input) => format!("Input {}", input + 1),
-                                None => "Unpatched".to_string(),
-                            },
-                        )
-                        .show_ui(ui, |ui| {
-                            if ui
-                                .selectable_label(current.is_none(), "Unpatched")
-                                .clicked()
-                            {
-                                patch.unpatch_channel(channel.id);
-                            }
-                            for input in 0..device_input_count {
-                                let selected = current == Some(input);
+                        let missing = input_missing(current, device_input_count);
+                        let selected_text = match current {
+                            Some(input) if missing => egui::RichText::new(format!(
+                                "Input {} (not on this device)",
+                                input + 1
+                            ))
+                            .color(theme::AMBER_ADVISORY),
+                            Some(input) => egui::RichText::new(format!("Input {}", input + 1)),
+                            None => egui::RichText::new("Unpatched"),
+                        };
+                        let combo = md3::select(ui, ("patch-input", channel.id), selected_text)
+                            .show_ui(ui, |ui| {
                                 if ui
-                                    .selectable_label(selected, format!("Input {}", input + 1))
+                                    .selectable_label(current.is_none(), "Unpatched")
                                     .clicked()
                                 {
-                                    patch.set(input, channel.id);
+                                    patch.unpatch_channel(channel.id);
                                 }
-                            }
-                        });
+                                for input in 0..device_input_count {
+                                    let selected = current == Some(input);
+                                    if ui
+                                        .selectable_label(selected, format!("Input {}", input + 1))
+                                        .clicked()
+                                    {
+                                        patch.set(input, channel.id);
+                                    }
+                                }
+                            });
+                        if missing {
+                            combo.response.on_hover_text(
+                                "This device has no such input, so the card reads silence. \
+                                 Pick an input from the list, or open a bigger interface.",
+                            );
+                        }
                         // Same widget whether or not the row is patched
                         // (`add_enabled_ui`), so its Id never changes.
                         ui.push_id(("patch-fill-down", channel.id), |ui| {
-                            ui.add_enabled_ui(current.is_some(), |ui| {
+                            ui.add_enabled_ui(can_fill_down(current, device_input_count), |ui| {
                                 if md3::outlined_button(ui, "Fill down")
                                     .on_hover_text(
                                         "Patch the cards below to the inputs after this one",
                                     )
-                                    .on_disabled_hover_text("Patch this card first")
+                                    .on_disabled_hover_text(if missing {
+                                        "This card's input isn't on this device; \
+                                         pick one from the list first"
+                                    } else {
+                                        "Patch this card first"
+                                    })
                                     .clicked()
                                 {
                                     if let Some(input) = current {
@@ -489,6 +515,20 @@ fn show_input(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rows_patched_past_the_device_are_flagged_and_cannot_fill_down() {
+        assert!(input_missing(Some(94), 64));
+        assert!(input_missing(Some(64), 64));
+        assert!(!input_missing(Some(63), 64));
+        assert!(!input_missing(None, 64));
+        assert!(!can_fill_down(Some(94), 64));
+        assert!(can_fill_down(Some(63), 64));
+        assert!(!can_fill_down(None, 64));
+        // A bigger device brings the row back.
+        assert!(!input_missing(Some(94), 128));
+        assert!(can_fill_down(Some(94), 128));
+    }
 
     /// Lays the whole editor out in a `window`-sized viewport and returns
     /// the bottom edge of everything it painted.

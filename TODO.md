@@ -5301,13 +5301,23 @@ running `make dev` against real hardware.
       `active_input_channels`, so a 20-card rig on a 128-input device stays 20
       cards. Patch entries past the device's inputs are kept (the engine reads
       silence for a missing ring).)_
-- [ ] **X.79** "Input not on this device" card marker (04 §Patch, 05 §5.2/§5.9): a card
+- [x] (2026-12-16) **X.79** "Input not on this device" card marker (04 §Patch, 05 §5.2/§5.9): a card
       patched to a device input the current interface doesn't have (a starting point or
       show from a 128-input rig opened on a 64-input one) reads silence but isn't marked,
       because it does have a patch entry, so X.77's UNPATCHED marker never shows. Mark it
       distinctly (e.g. "NO INPUT 95"), on the same not-an-alert terms as UNPATCHED, on
       server and client, and have the Patch Editor flag such rows. spec/05 §5.9 currently
       says these cards "read silence until the device has the input"; update it here.
+      _(`ChannelCardVm::unpatched` became `patch_state: PatchState { Patched, Unpatched,
+      MissingInput(u16) }`. `mark_unpatched` takes the device input count from
+      `MictraceApp::patch_device_input_count` (running stream, else selected device),
+      recomputed every frame. The card paints "NO INPUT n" in `AMBER_ADVISORY` (the
+      advisory colour, distinct from the alert tints and from faint UNPATCHED) through
+      the same `paint_patch_state` rect. Client: the protocol carries no server input
+      count, so `mark_unpatched_network` only detects Unpatched (no wire change; a
+      `proto_ver` bump per X.5 is the user's call). Patch Editor rows past the device
+      read "Input n (not on this device)" in amber with a hover; "Fill down" is
+      disabled there, since `fill_sequential` would do nothing.)_
 
 ### Embedded chat: sidestage (no spec section yet — X.39)
 

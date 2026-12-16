@@ -12639,9 +12639,7 @@ impl MictraceApp {
             }
         });
         channel_card::paint_meter(&painter, layout.meter, card.rms_db, card.peak_db, card.clip);
-        if card.unpatched {
-            channel_card::paint_unpatched(ui, layout.meter, zoom, dimmed);
-        }
+        channel_card::paint_patch_state(ui, layout.meter, zoom, dimmed, card.patch_state);
         if let Some(rect) = layout.readout {
             channel_card::paint_readout(ui, rect, zoom, card.rms_db, dimmed);
         }
@@ -15406,9 +15404,11 @@ impl MictraceApp {
                     &library_guard,
                 )
             };
+            let device_input_count = self.patch_device_input_count();
             crate::viewmodel::mark_unpatched(
                 &mut cards,
                 &self.patch.lock().unwrap_or_else(|p| p.into_inner()),
+                device_input_count,
             );
             (alert_badge, cards)
         };
