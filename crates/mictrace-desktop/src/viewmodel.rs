@@ -58,6 +58,12 @@ pub struct ChannelCardVm {
     /// (`build_channel_cards`), where meters come straight off the live
     /// engine tick with nothing in between to go stale.
     pub stale: bool,
+    /// No patch entry feeds this card: it reads silence by construction, not
+    /// because the mic is quiet (spec/04 §Patch, spec/05 §5.2). A display
+    /// marker only — never an alert (no tint, sound or alert-list entry).
+    /// Set by [`mark_unpatched`] (server) / [`mark_unpatched_network`]
+    /// (client); the builders themselves leave it `false`.
+    pub unpatched: bool,
     /// RF antenna A signal strength, dBm (spec/05 §5.2's card mock "RF A
     /// ▂▄▆", TODO M5.4) — `None` when this channel is unbound or no
     /// telemetry has ever arrived for it. Joined from the latest
@@ -467,6 +473,7 @@ pub fn build_channel_cards(
                 listen,
                 alert_tint: alert_tints.get(&u32::from(ch.id)).copied(),
                 stale: false,
+                unpatched: false,
                 rf_a_dbm: tele.rf_a_dbm,
                 rf_b_dbm: tele.rf_b_dbm,
                 quality: tele.quality,
@@ -495,6 +502,23 @@ pub fn build_channel_cards(
 /// more than a couple of frames behind — while still being fast enough
 /// that an operator sees the dim within about a second of a real stall.
 pub const NETWORK_METERS_STALE_SECS: f64 = 1.0;
+
+/// Server mode: flags every card whose channel has no entry in the live
+/// patch (see [`ChannelCardVm::unpatched`]).
+pub fn mark_unpatched(cards: &mut [ChannelCardVm], patch: &mictrace_core::patch::Patch) {
+    for card in cards {
+        card.unpatched = u16::try_from(card.channel)
+            .map_or(true, |channel| patch.input_for_channel(channel).is_none());
+    }
+}
+
+/// Client mode: the same flag from the replicated patch table
+/// (`StateSnapshot::patch`, kept current by `DeltaPayload::PatchChanged`).
+pub fn mark_unpatched_network(cards: &mut [ChannelCardVm], patch: &[mictrace_proto::PatchEntry]) {
+    for card in cards {
+        card.unpatched = !patch.iter().any(|e| u32::from(e.channel) == card.channel);
+    }
+}
 
 /// Client-mode card meter staleness predicate (spec/05 §5.2's design
 /// decision, see [`NETWORK_METERS_STALE_SECS`]): `true` when `meters_clock`
@@ -682,6 +706,7 @@ pub fn build_network_channel_cards(
                 listen,
                 alert_tint: alert_tints.get(&channel).copied(),
                 stale,
+                unpatched: false,
                 rf_a_dbm: tele.rf_a_dbm,
                 rf_b_dbm: tele.rf_b_dbm,
                 quality: tele.quality,
@@ -1385,6 +1410,7 @@ mod tests {
             listen: ListenState::None,
             alert_tint: None,
             stale: false,
+            unpatched: false,
             rf_a_dbm: None,
             rf_b_dbm: None,
             quality: None,
@@ -3361,5 +3387,63 @@ mod tests {
             export_range(snap(TransportState::Live, 2 * WINDOW), RATE, WINDOW_SECS),
             WINDOW..2 * WINDOW
         );
+    }
+
+    #[test]
+    fn unpatched_flag_follows_the_live_patch_in_server_mode() {
+        let mut cards = build_channel_cards(
+            &channels(),
+            &[],
+            &ListenSelection::None,
+            &HashMap::new(),
+            &[],
+            &HashMap::new(),
+            &[],
+            &mictrace_core::actor::ActorLibrary::default(),
+        );
+        let mut patch = mictrace_core::patch::Patch::new();
+        patch.set(80, cards[0].channel as u16);
+        mark_unpatched(&mut cards, &patch);
+        assert!(!cards[0].unpatched);
+        assert!(cards[1..].iter().all(|c| c.unpatched));
+        patch.unpatch_channel(cards[0].channel as u16);
+        mark_unpatched(&mut cards, &patch);
+        assert!(cards.iter().all(|c| c.unpatched));
+    }
+
+    #[test]
+    fn unpatched_flag_follows_the_replicated_patch_in_client_mode() {
+        let snapshots = [
+            mictrace_proto::ChannelSnapshot::new(
+                0,
+                "A".into(),
+                mictrace_proto::CheckState::Unchecked,
+            ),
+            mictrace_proto::ChannelSnapshot::new(
+                1,
+                "B".into(),
+                mictrace_proto::CheckState::Unchecked,
+            ),
+        ];
+        let mut cards = build_network_channel_cards(
+            &snapshots,
+            None,
+            None,
+            Some(48_000),
+            &ListenSelection::None,
+            &no_tints(),
+            &[],
+            &HashMap::new(),
+            &[],
+        );
+        mark_unpatched_network(
+            &mut cards,
+            &[mictrace_proto::PatchEntry {
+                device_input: 80,
+                channel: 1,
+            }],
+        );
+        assert!(cards[0].unpatched);
+        assert!(!cards[1].unpatched);
     }
 }

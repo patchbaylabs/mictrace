@@ -82,6 +82,13 @@ Full card contents:
 └────────────────────────────┘
 ```
 
+**Unpatched marker** (rev. 2026-12-15): a card with no patch entry (04 §Patch) shows
+"UNPATCHED" in faint text on its meter track instead of an empty meter, in server and
+client mode alike (clients get the patch in the state snapshot). It is a display
+state, not an alert: no alert tint, no sound, nothing in the alert list. A card the
+operator leaves unpatched on purpose is never silently re-patched later; the marker is
+how it stays visible.
+
 **Card telemetry strip: one layout per receiver family.** The strip is one row and
 ~100 px wide at Normal zoom, so it can't carry every field every family might report —
 and it must not draw a field a family doesn't really have. Contents are therefore
@@ -474,7 +481,8 @@ being disabled there (§5.1).
     the cards below it to the inputs after its own. Fills stop at the device's last
     input and leave remaining cards as they were. Cards added later (a larger card
     count, a bigger device) continue the sequence from the last patched card rather
-    than restarting at input 1.
+    than restarting at input 1; only the newly added cards are patched, never a card
+    that already existed (rev. 2026-12-15).
   - *Output patch*: where the stereo monitor mix lands on the output device (04
     §4.1). One row per physical output, each carrying monitor L, monitor R, or
     silence, plus an "outputs 1-2" shortcut for the conventional pair. Enumerating

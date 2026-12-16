@@ -38,10 +38,10 @@ Project
 logical channel 1 can be physical input 37. Unpatched device inputs are ignored;
 channels without a patch entry show "unpatched" and produce silence + no alerts.
 Editing the patch is safe live: rings are indexed by device input, the patch is applied
-at the engine-tick fan-out. Growing the card count patches each new card to the next
-free input after the previous card's (so a patch on inputs 81-100 grows to 101, 102, …,
-bounded by the device's input count), never re-patching an existing entry (rev.
-2026-12-15).
+at the engine-tick fan-out. Growing the card count patches only the newly added cards, each to the next free
+input after the previous card's (so a patch on inputs 81-100 grows to 101, 102, …,
+bounded by the device's input count); existing cards, including ones left unpatched on
+purpose, are never re-patched (rev. 2026-12-15).
 
 ### OutputPatch
 
