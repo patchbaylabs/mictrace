@@ -44,7 +44,7 @@
 use egui::{pos2, vec2, Color32, FontId, Painter, Rect, Stroke, StrokeKind, Ui, Vec2};
 
 use crate::theme;
-use crate::viewmodel::{CardMicCheck, ChannelCardVm, ListenState};
+use crate::viewmodel::{CardMicCheck, ChannelCardVm, ListenState, PatchState};
 use mictrace_core::groups::GroupColor;
 
 /// spec/05 §5.2's "Sized to fit (4 zoom levels: micro = meter + name only …
@@ -704,26 +704,32 @@ pub fn paint_meter(painter: &Painter, rect: Rect, rms_db: f32, peak_db: f32, cli
     }
 }
 
-/// "UNPATCHED" centred on the meter's track when no patch entry feeds the
-/// card (spec/05 §5.2). Plain faint text on the sunken track — the same
-/// quiet register as the "--" readout — so it reads as a state, not an alert:
-/// no alert-palette colour, and it is painted into rects the layout already
-/// reserves, so nothing moves between patched and unpatched.
-pub fn paint_unpatched(ui: &Ui, rect: Rect, zoom: CardZoom, dimmed: bool) {
+/// The card's patch-state marker centred on the meter's track (spec/05
+/// §5.2): "UNPATCHED" when no patch entry feeds the card, "NO INPUT n" when
+/// it's patched to an input the interface doesn't have. Plain text on the
+/// sunken track, no alert tint, painted into rects the layout already
+/// reserves, so nothing moves between states. Unpatched is the quiet register
+/// of the "--" readout; a missing input is the advisory amber (the card was
+/// patched on purpose and is silent for a fixable reason).
+pub fn paint_patch_state(ui: &Ui, rect: Rect, zoom: CardZoom, dimmed: bool, state: PatchState) {
+    let Some(label) = state.label() else {
+        return;
+    };
+    let color = match state {
+        PatchState::MissingInput(_) => theme::AMBER_ADVISORY,
+        _ => theme::TEXT_FAINT,
+    };
     let alpha = if dimmed { 0.45 } else { 1.0 };
     let size = (zoom.readout_size() * 0.85).min(rect.height());
     let galley = single_line(
         ui,
-        "UNPATCHED",
+        &label,
         theme::mono(size),
-        theme::TEXT_FAINT.gamma_multiply(alpha),
+        color.gamma_multiply(alpha),
         (rect.width() - 4.0).max(1.0),
     );
-    ui.painter().galley(
-        rect.center() - galley.size() / 2.0,
-        galley,
-        theme::TEXT_FAINT,
-    );
+    ui.painter()
+        .galley(rect.center() - galley.size() / 2.0, galley, color);
 }
 
 /// The dB readout beside the meter, in tabular monospace so it holds still

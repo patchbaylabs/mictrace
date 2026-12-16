@@ -58,12 +58,14 @@ pub struct ChannelCardVm {
     /// (`build_channel_cards`), where meters come straight off the live
     /// engine tick with nothing in between to go stale.
     pub stale: bool,
-    /// No patch entry feeds this card: it reads silence by construction, not
-    /// because the mic is quiet (spec/04 §Patch, spec/05 §5.2). A display
-    /// marker only — never an alert (no tint, sound or alert-list entry).
-    /// Set by [`mark_unpatched`] (server) / [`mark_unpatched_network`]
-    /// (client); the builders themselves leave it `false`.
-    pub unpatched: bool,
+    /// Whether anything real feeds this card (spec/04 §Patch, spec/05 §5.2):
+    /// a card with no patch entry, or one patched to an input the interface
+    /// doesn't have, reads silence by construction, not because the mic is
+    /// quiet. A display marker only — never an alert (no tint, sound or
+    /// alert-list entry). Set by [`mark_unpatched`] (server) /
+    /// [`mark_unpatched_network`] (client); the builders themselves leave it
+    /// [`PatchState::Patched`].
+    pub patch_state: PatchState,
     /// RF antenna A signal strength, dBm (spec/05 §5.2's card mock "RF A
     /// ▂▄▆", TODO M5.4) — `None` when this channel is unbound or no
     /// telemetry has ever arrived for it. Joined from the latest
@@ -473,7 +475,7 @@ pub fn build_channel_cards(
                 listen,
                 alert_tint: alert_tints.get(&u32::from(ch.id)).copied(),
                 stale: false,
-                unpatched: false,
+                patch_state: PatchState::Patched,
                 rf_a_dbm: tele.rf_a_dbm,
                 rf_b_dbm: tele.rf_b_dbm,
                 quality: tele.quality,
@@ -503,20 +505,64 @@ pub fn build_channel_cards(
 /// that an operator sees the dim within about a second of a real stall.
 pub const NETWORK_METERS_STALE_SECS: f64 = 1.0;
 
-/// Server mode: flags every card whose channel has no entry in the live
-/// patch (see [`ChannelCardVm::unpatched`]).
-pub fn mark_unpatched(cards: &mut [ChannelCardVm], patch: &mictrace_core::patch::Patch) {
-    for card in cards {
-        card.unpatched = u16::try_from(card.channel)
-            .map_or(true, |channel| patch.input_for_channel(channel).is_none());
+/// How a card's patch entry relates to the device (see
+/// [`ChannelCardVm::patch_state`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PatchState {
+    /// Patched (as far as this side can tell).
+    Patched,
+    /// No patch entry feeds the card.
+    Unpatched,
+    /// Patched to this 0-indexed device input, which the current interface
+    /// doesn't have; the engine reads silence for it.
+    MissingInput(u16),
+}
+
+impl PatchState {
+    /// The text painted on the meter track, if any. 1-indexed, to match the
+    /// Patch Editor's "Input N".
+    pub fn label(self) -> Option<String> {
+        match self {
+            Self::Patched => None,
+            Self::Unpatched => Some("UNPATCHED".to_string()),
+            Self::MissingInput(input) => Some(format!("NO INPUT {}", u32::from(input) + 1)),
+        }
     }
 }
 
-/// Client mode: the same flag from the replicated patch table
+/// Server mode: sets every card's [`PatchState`] from the live patch.
+/// `device_input_count` is the interface's input count
+/// (`MictraceApp::patch_device_input_count`): an entry at or past it is
+/// [`PatchState::MissingInput`].
+pub fn mark_unpatched(
+    cards: &mut [ChannelCardVm],
+    patch: &mictrace_core::patch::Patch,
+    device_input_count: u16,
+) {
+    for card in cards {
+        card.patch_state = match u16::try_from(card.channel)
+            .ok()
+            .and_then(|channel| patch.input_for_channel(channel))
+        {
+            None => PatchState::Unpatched,
+            Some(input) if input >= device_input_count => PatchState::MissingInput(input),
+            Some(_) => PatchState::Patched,
+        };
+    }
+}
+
+/// Client mode: the same marker from the replicated patch table
 /// (`StateSnapshot::patch`, kept current by `DeltaPayload::PatchChanged`).
+/// Only [`PatchState::Unpatched`] is detectable here: the protocol doesn't
+/// carry the server's device input count, and this machine's own audio device
+/// is irrelevant to which inputs the server has.
 pub fn mark_unpatched_network(cards: &mut [ChannelCardVm], patch: &[mictrace_proto::PatchEntry]) {
     for card in cards {
-        card.unpatched = !patch.iter().any(|e| u32::from(e.channel) == card.channel);
+        card.patch_state = if patch.iter().any(|e| u32::from(e.channel) == card.channel) {
+            PatchState::Patched
+        } else {
+            PatchState::Unpatched
+        };
     }
 }
 
@@ -706,7 +752,7 @@ pub fn build_network_channel_cards(
                 listen,
                 alert_tint: alert_tints.get(&channel).copied(),
                 stale,
-                unpatched: false,
+                patch_state: PatchState::Patched,
                 rf_a_dbm: tele.rf_a_dbm,
                 rf_b_dbm: tele.rf_b_dbm,
                 quality: tele.quality,
@@ -1410,7 +1456,7 @@ mod tests {
             listen: ListenState::None,
             alert_tint: None,
             stale: false,
-            unpatched: false,
+            patch_state: PatchState::Patched,
             rf_a_dbm: None,
             rf_b_dbm: None,
             quality: None,
@@ -3403,12 +3449,50 @@ mod tests {
         );
         let mut patch = mictrace_core::patch::Patch::new();
         patch.set(80, cards[0].channel as u16);
-        mark_unpatched(&mut cards, &patch);
-        assert!(!cards[0].unpatched);
-        assert!(cards[1..].iter().all(|c| c.unpatched));
+        mark_unpatched(&mut cards, &patch, 128);
+        assert_eq!(cards[0].patch_state, PatchState::Patched);
+        assert!(cards[1..]
+            .iter()
+            .all(|c| c.patch_state == PatchState::Unpatched));
         patch.unpatch_channel(cards[0].channel as u16);
-        mark_unpatched(&mut cards, &patch);
-        assert!(cards.iter().all(|c| c.unpatched));
+        mark_unpatched(&mut cards, &patch, 128);
+        assert!(cards.iter().all(|c| c.patch_state == PatchState::Unpatched));
+    }
+
+    #[test]
+    fn card_patched_past_the_device_is_marked_missing_input_and_recomputed() {
+        let mut cards = build_channel_cards(
+            &channels(),
+            &[],
+            &ListenSelection::None,
+            &HashMap::new(),
+            &[],
+            &HashMap::new(),
+            &[],
+            &mictrace_core::actor::ActorLibrary::default(),
+        );
+        let mut patch = mictrace_core::patch::Patch::new();
+        patch.set(94, cards[0].channel as u16);
+        patch.set(3, cards[1].channel as u16);
+        // 64-input interface: input 95 (0-indexed 94) isn't there.
+        mark_unpatched(&mut cards, &patch, 64);
+        assert_eq!(cards[0].patch_state, PatchState::MissingInput(94));
+        assert_eq!(cards[0].patch_state.label().as_deref(), Some("NO INPUT 95"));
+        assert_eq!(cards[1].patch_state, PatchState::Patched);
+        // The boundary: input 64 (0-indexed 63) exists on a 64-input device,
+        // 0-indexed 64 doesn't.
+        patch.set(63, cards[1].channel as u16);
+        mark_unpatched(&mut cards, &patch, 64);
+        assert_eq!(cards[1].patch_state, PatchState::Patched);
+        patch.set(64, cards[1].channel as u16);
+        mark_unpatched(&mut cards, &patch, 64);
+        assert_eq!(cards[1].patch_state, PatchState::MissingInput(64));
+        // Selecting a 128-input device recomputes to Patched.
+        mark_unpatched(&mut cards, &patch, 128);
+        assert_eq!(cards[0].patch_state, PatchState::Patched);
+        assert_eq!(cards[1].patch_state, PatchState::Patched);
+        assert_eq!(PatchState::Patched.label(), None);
+        assert_eq!(PatchState::Unpatched.label().as_deref(), Some("UNPATCHED"));
     }
 
     #[test]
@@ -3443,7 +3527,9 @@ mod tests {
                 channel: 1,
             }],
         );
-        assert!(cards[0].unpatched);
-        assert!(!cards[1].unpatched);
+        assert_eq!(cards[0].patch_state, PatchState::Unpatched);
+        // Patched to input 81 of an unknown-size server interface: the client
+        // can't tell, so it reads as Patched.
+        assert_eq!(cards[1].patch_state, PatchState::Patched);
     }
 }

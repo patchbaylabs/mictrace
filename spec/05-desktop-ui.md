@@ -73,7 +73,9 @@ File → New, a launch with no show to reopen, and therefore the setup wizard's 
 flow (§5.13) — and from the stock default (OS-default-device 1:1 patch, no telemetry)
 otherwise. Patch entries pointing past the current device's inputs are kept, as when a
 show opens on a smaller interface: those cards read silence until the device has the
-input. Opening an existing show never applies it.
+input, and are marked meanwhile: the grid card shows "NO INPUT n" (§5.2) and the Patch
+Editor flags the row "Input n (not on this device)" in the advisory amber, with its
+"Fill down" disabled. Opening an existing show never applies it.
 
 ## 5.2 Channel Grid
 
@@ -101,6 +103,17 @@ client mode alike (clients get the patch in the state snapshot). It is a display
 state, not an alert: no alert tint, no sound, nothing in the alert list. A card the
 operator leaves unpatched on purpose is never silently re-patched later; the marker is
 how it stays visible.
+
+**No-input marker** (rev. 2026-12-16): a card patched to a device input the interface
+doesn't have (a show or starting point from a 128-input rig opened on a 64-input one)
+reads silence like an unpatched card, so it shows "NO INPUT n" (n is the 1-indexed
+input) on the same meter track, in the advisory amber instead of faint text, on the
+same terms: a display state, not an alert, with no tint, sound or alert-list entry and
+no layout change. "Has the input" means the open stream's input count while audio runs,
+else the selected input device's channel count. In client mode only the unpatched state
+is detectable: the protocol doesn't carry the server's input count and the client's own
+audio device says nothing about the server's interface, so a client shows such a card
+as patched.
 
 **Card telemetry strip: one layout per receiver family.** The strip is one row and
 ~100 px wide at Normal zoom, so it can't carry every field every family might report —
