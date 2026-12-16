@@ -5274,6 +5274,16 @@ running `make dev` against real hardware.
       `patch`, kept current by `PatchChanged`), so no wire change. The card paints
       "UNPATCHED" in `TEXT_FAINT` over the meter track: no new layout rects, no
       widgets, no alert plumbing.)_
+- [x] (2026-12-15) **X.78** Output patch editable while audio is stopped (05 §5.9): the
+      Patch Editor's Output tab sized itself from the running stream's routing table, so
+      with audio stopped it offered no outputs ("No output device selected").
+      _(`settings::selected_output_channels` mirrors `selected_input_channels`;
+      `MictraceApp::patch_device_output_count` is the running stream's routing length,
+      else the selected output device's channels, else 0 — no card-count fallback, since
+      outputs aren't cards. Edits made while stopped land in the shared `output_patch`,
+      which `start_audio` hands to `capture::start` to build the stream's routing; the
+      live `OutputRouting::apply` push is skipped when there's no session, so nothing
+      is lost.)_
 - [ ] **X.76** New-show starting point (01, 05 §5.9): File → "Save as starting point"
       stores the current show's card count, input/output patch, LTC input, telemetry
       sources and bindings in `settings.db` as this machine's new-show template;

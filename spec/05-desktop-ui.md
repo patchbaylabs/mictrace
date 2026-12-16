@@ -492,6 +492,9 @@ being disabled there (§5.1).
     audio stream: on the interfaces this tool is used with (Dante cards, DVS)
     outputs 1-2 are usually already spoken for, so finding the right pair is
     trial-and-error an operator should be able to do while listening.
+    Like the Input tab, it offers every output of the selected output device while
+    audio is stopped, and what is set then is what the stream opens with (rev.
+    2026-12-15).
   - *LTC section* (rev. 2026-07-30, below both tabs — designating timecode is
     something an operator does while patching, same rationale as channel naming
     living here): a source picker over the capture device's raw inputs ("None"

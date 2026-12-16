@@ -212,6 +212,25 @@ pub fn selected_input_channels(devices: &[DeviceInfo], settings: &AudioSettings)
         .map(|d| d.channels)
 }
 
+/// Channel count of the output device Settings→Audio has selected (or the
+/// system default when none is), from the enumerated device list. The
+/// Patch Editor's Output tab needs this while audio is *stopped*, so routing
+/// can be set up before the stream opens. `None` when no output is
+/// enumerable.
+pub fn selected_output_channels(devices: &[DeviceInfo], settings: &AudioSettings) -> Option<u16> {
+    let mut outputs = devices.iter().filter(|d| d.kind == DeviceKind::Output);
+    settings
+        .output_device
+        .as_deref()
+        .and_then(|name| {
+            devices
+                .iter()
+                .find(|d| d.kind == DeviceKind::Output && d.name == name)
+        })
+        .or_else(|| outputs.find(|d| d.is_default))
+        .map(|d| d.channels)
+}
+
 /// Renders the Audio settings body into `ui`, mutating `settings` directly
 /// (same `&mut`-param pattern as `patch_editor::show`) — the caller owns
 /// getting that mutation back out to wherever `start_audio()` reads it from.
@@ -919,6 +938,27 @@ mod tests {
             sample_rate,
             is_default,
         }
+    }
+
+    #[test]
+    fn selected_output_channels_prefers_the_named_device_then_the_default() {
+        let mut named = output("Dante", 48_000, false);
+        named.channels = 64;
+        let devices = vec![
+            input("Mic in", 48_000, true),
+            output("Built-in", 48_000, true),
+            named,
+        ];
+        let mut settings = AudioSettings::default();
+        assert_eq!(selected_output_channels(&devices, &settings), Some(2));
+        settings.output_device = Some("Dante".into());
+        assert_eq!(selected_output_channels(&devices, &settings), Some(64));
+        settings.output_device = Some("Unplugged".into());
+        assert_eq!(selected_output_channels(&devices, &settings), Some(2));
+        assert_eq!(
+            selected_output_channels(&[input("Mic in", 48_000, true)], &settings),
+            None
+        );
     }
 
     #[test]

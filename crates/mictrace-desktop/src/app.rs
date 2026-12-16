@@ -5041,11 +5041,7 @@ impl MictraceApp {
         md3::card(ui).show(ui, |ui| {
             ui.set_width(ui.available_width());
             let device_input_count = self.patch_device_input_count();
-            let device_output_count = self
-                .audio
-                .as_ref()
-                .map(|a| a.capture.routing().len() as u16)
-                .unwrap_or(0);
+            let device_output_count = self.patch_device_output_count();
             let mut patch = self.patch.lock().unwrap_or_else(|p| p.into_inner());
             let mut output_patch = self.output_patch.lock().unwrap_or_else(|p| p.into_inner());
             let mut channels = self.channels.lock().unwrap_or_else(|p| p.into_inner());
@@ -11876,6 +11872,22 @@ impl MictraceApp {
             })
     }
 
+    /// How many physical outputs the Patch Editor's Output tab offers: the
+    /// open stream's routing table while audio runs, otherwise the selected
+    /// output device's channel count, so routing can be set up before audio
+    /// starts (`start_audio` builds the stream's routing from the shared
+    /// `output_patch`). `0` only when no output device is enumerable.
+    fn patch_device_output_count(&self) -> u16 {
+        if let Some(a) = self.audio.as_ref() {
+            return a.capture.routing().len() as u16;
+        }
+        let settings = self
+            .audio_settings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        settings::selected_output_channels(&self.devices, &settings).unwrap_or(0)
+    }
+
     fn apply_pending_telemetry_actions(&mut self) {
         let actions: Vec<TelemetryAction> = std::mem::take(
             &mut *self
@@ -15766,11 +15778,7 @@ impl MictraceApp {
             let output_routing = self.audio.as_ref().map(|a| Arc::clone(a.capture.routing()));
             // The output device's real channel count — a 64-channel Dante
             // card must offer 64 rows, not the 2 the callback used to assume.
-            let device_output_count = self
-                .audio
-                .as_ref()
-                .map(|a| a.capture.routing().len() as u16)
-                .unwrap_or(0);
+            let device_output_count = self.patch_device_output_count();
             let channels = self.channels.clone();
             let device_input_count = self.patch_device_input_count();
             // LTC designation (spec/02 §2.6): edits apply straight to the
