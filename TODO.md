@@ -5244,6 +5244,31 @@ running `make dev` against real hardware.
       keeps being used. Desktop tests now load the server identity from a
       per-process temp key, like the client identity already did. Verified with a
       canary `HOME` (suites leave legacy files alone) and a release-build import.)_
+- [x] (2026-12-15) **X.74** Sequential input patch tools (05 §5.9, 04 §Patch): the
+      Patch editor's "Map 1:1" becomes "Start at input N" + "Fill from card 1", plus a
+      per-row "Fill down"; growing the card count continues the sequence instead of
+      restarting at input 1.
+      _(`Patch::fill_sequential(channels, first_input, device_input_count)` uses
+      `set`'s exclusive semantics and stops at the device's last input, leaving the
+      remaining cards as they were. `ensure_default_mapping(count, device_input_count)`
+      gives each unpatched card the next free input after the previous card's, falling
+      back to input == card index only when the previous card is unpatched; it never
+      touches existing entries and never assigns past `device_input_count`. The
+      start field is UI state only (egui temp data); `map_one_to_one` stays for tests
+      and the startup default. Fill down uses `add_enabled_ui` so its Id is stable.)_
+- [x] (2026-12-15) **X.75** Sequential telemetry binding fill (05 §5.9): a per-row
+      "Fill down" in the Settings→Telemetry binding table binds the cards below to the
+      receiver channels that follow the row's, across sources in listed order.
+      _(`plan_fill_down` is pure and tested; the displacement rule is
+      `telemetry_scan::displaced_channels`, now shared with `plan_additions`, which also
+      counts a card that loses a receiver channel to the plan. A fill that would
+      re-bind anything shows an inline Confirm/Cancel summary, like Scan's bulk add.)_
+- [ ] **X.76** New-show starting point (01, 05 §5.9): File → "Save as starting point"
+      stores the current show's card count, input/output patch, LTC input, telemetry
+      sources and bindings in `settings.db` as this machine's new-show template;
+      File→New and the setup wizard copy it. Copy, never link: editing one show must
+      never change another. spec/01's two-store split is unchanged, since the template
+      is machine data and each show keeps its own copy.
 
 ### Embedded chat: sidestage (no spec section yet — X.39)
 

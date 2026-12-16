@@ -1,6 +1,6 @@
-//! Minimal patch editor (spec/05-desktop-ui.md §5.9, TODO M1.9): two-column
-//! device-input ↔ channel mapping with a "map 1:1" bulk tool. Drag reordering
-//! and "shift by N" are v2/later-M1 niceties; this is the functional subset.
+//! Minimal patch editor (spec/05-desktop-ui.md §5.9, TODO M1.9): device-input
+//! ↔ channel mapping with "Start at input N" and per-row "Fill down" bulk tools
+//! (X.74). Drag reordering is a v2/later-M1 nicety; this is the functional subset.
 //!
 //! Channel naming (pulled forward from its later-milestone home, see
 //! `TODO.md`'s cross-cutting entry) lives here too rather than as a separate
@@ -8,7 +8,7 @@
 //! standalone task, and the two-column grid already has a natural spot for
 //! it in the "Channel" column.
 
-use mictrace_core::patch::{MonitorBus, OutputPatch, Patch};
+use mictrace_core::patch::{ChannelId, MonitorBus, OutputPatch, Patch};
 use mictrace_core::project::{ChannelEntry, LtcConfig};
 use mictrace_engine::ltc::{Fps, LtcFrame};
 
@@ -378,16 +378,30 @@ fn show_input(
     device_input_count: u16,
 ) -> Vec<(u16, String)> {
     let mut renames = Vec::new();
+    let channel_ids: Vec<ChannelId> = channels.iter().map(|c| c.id).collect();
+    // The 1-indexed value the operator typed, kept across frames. Starting
+    // at input 1 is the plain 1:1 patch, so no separate "Map 1:1" tool.
+    let start_id = ui.scope_id().with("patch-editor-start-input");
+    let mut start: u16 = ui.data(|d| d.get_temp(start_id)).unwrap_or(1);
+    start = start.clamp(1, device_input_count.max(1));
     ui.horizontal(|ui| {
+        ui.label("Start at input");
+        ui.add(
+            egui::DragValue::new(&mut start)
+                .range(1..=device_input_count.max(1))
+                .speed(0.2),
+        )
+        .on_hover_text("The device input the first card should read from (1-indexed)");
         // Bulk tool, not the screen's one recommended action -- outlined
         // (X.39).
-        if md3::outlined_button(ui, "Map 1:1")
-            .on_hover_text("Device input N -> channel N, for every channel")
+        if md3::outlined_button(ui, "Fill from card 1")
+            .on_hover_text("Patch every card in order, starting at this input")
             .clicked()
         {
-            patch.map_one_to_one(channels.len() as u16);
+            patch.fill_sequential(&channel_ids, start - 1, device_input_count);
         }
     });
+    ui.data_mut(|d| d.insert_temp(start_id, start));
     ui.add_space(4.0);
 
     // Without this the grid just overflows the viewport and the only way to
@@ -397,14 +411,15 @@ fn show_input(
         .auto_shrink([false, false])
         .show(ui, |ui| {
             egui::Grid::new("patch-editor-grid")
-                .num_columns(2)
+                .num_columns(3)
                 .striped(true)
                 .show(ui, |ui| {
                     ui.strong("Channel");
                     ui.strong("Device input");
+                    ui.label("");
                     ui.end_row();
 
-                    for channel in channels.iter_mut() {
+                    for (row, channel) in channels.iter_mut().enumerate() {
                         let response = ui.add(
                             md3::text_field(&mut channel.name)
                                 .desired_width(140.0)
@@ -442,6 +457,27 @@ fn show_input(
                                     patch.set(input, channel.id);
                                 }
                             }
+                        });
+                        // Same widget whether or not the row is patched
+                        // (`add_enabled_ui`), so its Id never changes.
+                        ui.push_id(("patch-fill-down", channel.id), |ui| {
+                            ui.add_enabled_ui(current.is_some(), |ui| {
+                                if md3::outlined_button(ui, "Fill down")
+                                    .on_hover_text(
+                                        "Patch the cards below to the inputs after this one",
+                                    )
+                                    .on_disabled_hover_text("Patch this card first")
+                                    .clicked()
+                                {
+                                    if let Some(input) = current {
+                                        patch.fill_sequential(
+                                            &channel_ids[row..],
+                                            input,
+                                            device_input_count,
+                                        );
+                                    }
+                                }
+                            });
                         });
                         ui.end_row();
                     }

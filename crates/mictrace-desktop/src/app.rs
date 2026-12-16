@@ -1705,7 +1705,8 @@ fn draw_occupancy_sparkline(ui: &mut egui::Ui, history: &[f32], sample_rate: u32
 /// `Patch`'s `device_input` field directly — no channel-id translation
 /// needed here).
 ///
-/// `channel_count` bound: `Patch::ensure_default_mapping` is grow-only and
+/// `channel_count` bound: `Patch::ensure_default_mapping` is grow-only (it never
+/// touches existing entries) and
 /// `resize_channels_for_device` resizes the channel grid without touching the
 /// patch, so whenever the active channel count *shrinks* (Settings→Audio's
 /// "Active input channels" cap lowered, a device swap to fewer inputs, or a
@@ -6299,11 +6300,14 @@ impl MictraceApp {
                 // with no patch entry at all, so it read silence forever no
                 // matter what got selected. Backfilling here, rather than a
                 // full `map_one_to_one` reset, leaves any patch the operator
-                // already hand-edited alone.
+                // already hand-edited alone. New channels continue the
+                // sequence from the previous channel's input (bounded by the
+                // device's real input count), so a rig patched on 81-100
+                // grows to 101, 102, ... rather than snapping back to 1.
                 self.patch
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
-                    .ensure_default_mapping(capped_channel_count);
+                    .ensure_default_mapping(capped_channel_count, host.input_rings().len() as u16);
 
                 // Low-memory guard (spec/01 §memory budget, M2.8): warn —
                 // advisory only, the session still starts — when the
@@ -11832,10 +11836,11 @@ impl MictraceApp {
             let mut channels = self.channels.lock().unwrap_or_else(|p| p.into_inner());
             resize_channels_for_device(&mut channels, &mut self.focused_index, count);
         }
+        let device_input_count = self.patch_device_input_count();
         self.patch
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .ensure_default_mapping(count);
+            .ensure_default_mapping(count, device_input_count);
         tracing::info!(channels = count, "resized channel grid from Settings→Audio");
     }
 

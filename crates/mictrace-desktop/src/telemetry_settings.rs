@@ -350,6 +350,73 @@ fn binding_candidates(kind: &CoreKind) -> Vec<(u16, u16)> {
         .collect()
 }
 
+/// A "Fill down" from one binding-table row: the cards below it bound to the
+/// receiver channels that follow the row's own, in order.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FillDownPlan {
+    /// `(channel, source_id, rx_channel)` to bind, in apply order.
+    pub bindings: Vec<(ChannelId, String, u16)>,
+    /// Channels whose existing binding this would change or drop.
+    pub displaced_channels: Vec<ChannelId>,
+}
+
+impl FillDownPlan {
+    pub fn needs_confirmation(&self) -> bool {
+        !self.displaced_channels.is_empty()
+    }
+
+    pub fn summary(&self) -> String {
+        let mut text = format!("bind {} channel(s)", self.bindings.len());
+        if !self.displaced_channels.is_empty() {
+            text.push_str(&format!(
+                ", re-binding {} already-bound channel(s)",
+                self.displaced_channels.len()
+            ));
+        }
+        text
+    }
+
+    pub fn to_actions(&self) -> Vec<TelemetryAction> {
+        self.bindings
+            .iter()
+            .map(|(channel, source_id, rx)| TelemetryAction::SetBinding {
+                channel: *channel,
+                binding: Some((source_id.clone(), *rx)),
+            })
+            .collect()
+    }
+}
+
+/// Plans "Fill down" from `channel_ids[row]`, which is bound to
+/// `(source_id, rx_channel)`: each following card gets the next receiver
+/// channel — the rest of that source, then the next sources in listed order
+/// (`binding_candidates`). Stops when either the cards or the receiver
+/// channels run out. Pure; the displacement rule is `telemetry_scan`'s.
+fn plan_fill_down(
+    channel_ids: &[ChannelId],
+    row: usize,
+    source_id: &str,
+    rx_channel: u16,
+    sources: &[TelemetrySourceConfig],
+    bindings: &BindingTable,
+) -> FillDownPlan {
+    let receivers = sources.iter().flat_map(|source| {
+        binding_candidates(&source.kind)
+            .into_iter()
+            .map(|(rx, _)| (source.source_id.as_str(), rx))
+    });
+    let planned: Vec<(ChannelId, String, u16)> = receivers
+        .skip_while(|&(id, rx)| !(id == source_id && rx == rx_channel))
+        .skip(1)
+        .zip(channel_ids.iter().skip(row + 1))
+        .map(|((id, rx), &channel)| (channel, id.to_string(), rx))
+        .collect();
+    FillDownPlan {
+        displaced_channels: crate::telemetry_scan::displaced_channels(&planned, bindings),
+        bindings: planned,
+    }
+}
+
 fn show_sources_section(
     ui: &mut egui::Ui,
     sources: &[TelemetrySourceConfig],
@@ -507,15 +574,18 @@ fn show_bindings_section(
         ui.small("No channels configured yet.");
         return;
     }
+    let channel_ids: Vec<ChannelId> = channels.iter().map(|c| c.id).collect();
+    let mut clicked_plan: Option<FillDownPlan> = None;
     egui::Grid::new("telemetry-bindings-grid")
-        .num_columns(2)
+        .num_columns(3)
         .striped(true)
         .show(ui, |ui| {
             ui.strong("Channel");
             ui.strong("Receiver channel");
+            ui.label("");
             ui.end_row();
 
-            for channel in channels {
+            for (row, channel) in channels.iter().enumerate() {
                 ui.label(&channel.name);
                 let current = bindings.binding_for_channel(channel.id);
                 let selected_text = match current {
@@ -557,9 +627,63 @@ fn show_bindings_section(
                         }
                     },
                 );
+                // Same widget bound or not (`add_enabled_ui`), so its Id is
+                // stable across the toggle.
+                ui.push_id(("telemetry-fill-down", channel.id), |ui| {
+                    ui.add_enabled_ui(current.is_some(), |ui| {
+                        if md3::outlined_button(ui, "Fill down")
+                            .on_hover_text(
+                                "Bind the cards below to the receiver channels after this one",
+                            )
+                            .on_disabled_hover_text("Bind this card first")
+                            .clicked()
+                        {
+                            if let Some(entry) = current {
+                                let plan = plan_fill_down(
+                                    &channel_ids,
+                                    row,
+                                    &entry.source_id,
+                                    entry.rx_channel,
+                                    sources,
+                                    bindings,
+                                );
+                                if plan.needs_confirmation() {
+                                    clicked_plan = Some(plan);
+                                } else {
+                                    actions.extend(plan.to_actions());
+                                }
+                            }
+                        }
+                    });
+                });
                 ui.end_row();
             }
         });
+
+    // spec/05 §5.9: a bulk bind that would displace existing bindings is
+    // summarized and confirmed first, same as the scan's bulk add.
+    let pending_id = ui.scope_id().with("telemetry-fill-down-pending");
+    if let Some(plan) = clicked_plan {
+        ui.data_mut(|d| d.insert_temp(pending_id, plan));
+    }
+    if let Some(plan) = ui.data(|d| d.get_temp::<FillDownPlan>(pending_id)) {
+        ui.separator();
+        ui.label(format!("This will {}.", plan.summary()));
+        ui.horizontal(|ui| {
+            let mut resolved = false;
+            // The confirmation's recommended path forward -- Filled (X.39).
+            if md3::filled_button(ui, "Confirm").clicked() {
+                actions.extend(plan.to_actions());
+                resolved = true;
+            }
+            if md3::text_button(ui, "Cancel").clicked() {
+                resolved = true;
+            }
+            if resolved {
+                ui.data_mut(|d| d.remove::<FillDownPlan>(pending_id));
+            }
+        });
+    }
 }
 
 fn show_live_probe_section(
@@ -656,6 +780,74 @@ pub fn show(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mock_source(id: &str, channels: u16) -> TelemetrySourceConfig {
+        TelemetrySourceConfig {
+            source_id: id.to_string(),
+            label: id.to_string(),
+            kind: CoreKind::ShureSlp {
+                host: "10.0.0.5".into(),
+                port: 2202,
+                family: ShureSlpFamily::UlxQlx,
+                channels,
+            },
+        }
+    }
+
+    #[test]
+    fn fill_down_continues_across_sources_in_listed_order() {
+        let sources = [mock_source("a", 2), mock_source("b", 2)];
+        let base = binding_candidates(&sources[0].kind)[0].0;
+        let mut table = BindingTable::new();
+        table.set(0, "a", base);
+        let plan = plan_fill_down(&[0, 1, 2, 3], 0, "a", base, &sources, &table);
+        let rx_b = binding_candidates(&sources[1].kind);
+        assert_eq!(
+            plan.bindings,
+            vec![
+                (1, "a".to_string(), base + 1),
+                (2, "b".to_string(), rx_b[0].0),
+                (3, "b".to_string(), rx_b[1].0),
+            ]
+        );
+        assert!(!plan.needs_confirmation());
+    }
+
+    #[test]
+    fn fill_down_stops_when_receiver_channels_run_out() {
+        let sources = [mock_source("a", 2)];
+        let base = binding_candidates(&sources[0].kind)[0].0;
+        let plan = plan_fill_down(
+            &[10, 11, 12, 13],
+            1,
+            "a",
+            base,
+            &sources,
+            &BindingTable::new(),
+        );
+        assert_eq!(plan.bindings, vec![(12, "a".to_string(), base + 1)]);
+    }
+
+    #[test]
+    fn fill_down_counts_displaced_bindings() {
+        let sources = [mock_source("a", 4)];
+        let base = binding_candidates(&sources[0].kind)[0].0;
+        let mut table = BindingTable::new();
+        table.set(0, "a", base);
+        table.set(1, "a", base + 3); // card 1 re-pointed
+        table.set(2, "a", base + 2); // already in place: no change
+        let plan = plan_fill_down(&[0, 1, 2, 3], 0, "a", base, &sources, &table);
+        assert_eq!(plan.bindings.len(), 3);
+        assert_eq!(plan.displaced_channels, vec![1]);
+        assert!(plan.summary().contains("re-binding 1"));
+
+        let mut table = BindingTable::new();
+        table.set(0, "a", base);
+        table.set(9, "a", base + 1); // outside the fill, holds rx 2
+        let plan = plan_fill_down(&[0, 1], 0, "a", base, &sources, &table);
+        assert_eq!(plan.displaced_channels, vec![9]);
+        assert!(plan.needs_confirmation());
+    }
 
     #[test]
     fn default_form_is_mock_demo_with_port_zero() {
