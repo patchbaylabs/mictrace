@@ -32,6 +32,7 @@ mod patch_editor;
 mod settings;
 mod setup_wizard;
 mod show_file;
+mod starting_point;
 mod telemetry_history;
 mod telemetry_scan;
 mod telemetry_settings;

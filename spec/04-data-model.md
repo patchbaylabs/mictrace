@@ -270,6 +270,9 @@ Scanning is server-mode only. It is not exposed over the client protocol in v1.
   directory was picked. `actors/` is created with the bundle, so the shape is the same
   before any headshot exists. Re-saving over an existing show writes into its folder
   rather than nesting a second one.
+- A brand-new show starts from a copy of this machine's new-show starting point when
+  one exists (01 §Configuration & persistence, 05 §5.1); opening a show file never
+  consults it.
 - **Clients**: no show file. Only machine settings persist (01 §Configuration &
   persistence: known servers/auto-connect, view settings, output device) plus window
   layout. On reconnect

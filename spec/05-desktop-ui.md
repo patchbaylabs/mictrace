@@ -33,7 +33,8 @@ Reached from the menu bar's **Show** menu (Patch Editor, Actors, Groups, then No
 below a separator — the show's own content; the first three are server-mode only,
 disabled rather than hidden in client mode) and **Window** menu (Connect, Diagnostics —
 session/system surfaces, never mode-gated). The **File** menu (New, Open, Save, Save
-As) is likewise disabled in client mode: the show file belongs to the server, a
+As, then **Save as starting point** and **Clear starting point**) is likewise disabled
+in client mode: the show file belongs to the server, a
 client's state only mirrors it, and a client's per-location settings must never be
 written into one (04 §4.3). The app menu (About, Settings…, Quit) stays live in both
 modes — Settings hides its own server-only parts (§5.9): macOS gets a native (`muda`) menu bar,
@@ -61,6 +62,18 @@ place of the Main Window, the moment there is no last-opened show to reopen (§5
 Afterward it is reachable like the app menu's Settings item: a plain, non-toggling
 **Setup wizard…** entry in the Window menu, which always (re)starts the flow at
 Welcome rather than reopening wherever an earlier run left off.
+
+**New-show starting point** (01 §Configuration & persistence, rev. 2026-12-15). File →
+**Save as starting point** stores the live show's card count, input and output patch,
+LTC designation, telemetry sources and bindings as this machine's template (nothing
+else: no names, actors, groups, thresholds or notebook), replacing any earlier one,
+with a brief snackbar and without marking the show dirty. **Clear starting point** is
+enabled only while one exists. A new show starts from a copy of it when it exists —
+File → New, a launch with no show to reopen, and therefore the setup wizard's Server
+flow (§5.13) — and from the stock default (OS-default-device 1:1 patch, no telemetry)
+otherwise. Patch entries pointing past the current device's inputs are kept, as when a
+show opens on a smaller interface: those cards read silence until the device has the
+input. Opening an existing show never applies it.
 
 ## 5.2 Channel Grid
 

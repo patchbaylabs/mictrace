@@ -61,6 +61,7 @@ use crate::patch_editor;
 use crate::settings::{self, AudioSettings};
 use crate::setup_wizard::{self, WizardMode, WizardScreen};
 use crate::show_file::{self, ShowFile};
+use crate::starting_point::{self, StartingPoint};
 use crate::telemetry_history::{self, TelemetryHistory, TelemetrySample};
 use crate::telemetry_scan;
 use crate::telemetry_settings::{self, TelemetryAction, TelemetrySourceForm};
@@ -92,7 +93,7 @@ type RangeExportRequest = (u32, Range<u64>, PathBuf);
 /// back to this when no default input is found) with a 1:1 patch.
 const FALLBACK_CHANNEL_COUNT: u16 = 16;
 /// Spec ceiling (00-overview.md: "up to 128 channels").
-const MAX_CHANNEL_COUNT: u16 = 128;
+pub(crate) const MAX_CHANNEL_COUNT: u16 = 128;
 const TICK_BLOCK_MS: usize = 5;
 
 /// Which rings a channel card's history lanes read from — the entire
@@ -2534,6 +2535,13 @@ pub struct MictraceApp {
     /// this path instead of prompting again.
     current_show_path: Option<PathBuf>,
     show_file_error: Option<String>,
+    /// This machine's new-show starting point (X.76), cached so File→New
+    /// and the menu's enabled state never hit `settings.db` per frame.
+    /// Kept in step by `save_starting_point`/`clear_starting_point`.
+    new_show_template: Option<StartingPoint>,
+    /// Brief non-modal feedback for the starting-point menu items, shown
+    /// as a snackbar until the instant passes.
+    starting_point_notice: Option<(String, Instant)>,
     /// In-flight Save As panel. The panel runs on a worker thread, never
     /// inside the egui frame: `NSSavePanel::runModal` spins a nested run
     /// loop, and resizing it re-enters winit's handler mid-frame, which
@@ -3195,8 +3203,8 @@ fn selection_route_is_wire(client_mode_active: bool) -> bool {
 
 /// A brand-new show's starting grid: sized to whichever input device is the
 /// OS default (falling back to `FALLBACK_CHANNEL_COUNT`), 1:1 patched.
-/// Shared by `new()` (no show file to load, or the remembered one is
-/// missing/corrupt) and the File menu's "New".
+/// The stock default behind [`new_show_start`] when this machine has no
+/// starting point.
 fn default_channels_and_patch(devices: &[DeviceInfo]) -> (Vec<ChannelEntry>, Patch) {
     let channel_count = devices
         .iter()
@@ -3207,6 +3215,54 @@ fn default_channels_and_patch(devices: &[DeviceInfo]) -> (Vec<ChannelEntry>, Pat
     let mut patch = Patch::new();
     patch.map_one_to_one(channel_count);
     (channels, patch)
+}
+
+/// The rig-level state of a brand-new show.
+struct NewShowStart {
+    channels: Vec<ChannelEntry>,
+    patch: Patch,
+    output_patch: OutputPatch,
+    ltc: LtcConfig,
+    telemetry_sources: Vec<TelemetrySourceConfig>,
+    bindings: BindingTable,
+    /// `Some` pins Settings→Audio's active-input-channels cap to the
+    /// starting point's card count; `None` leaves it uncapped (stock).
+    card_count: Option<u16>,
+}
+
+/// Builds a brand-new show's starting state (X.76): a **copy** of this
+/// machine's starting point when it has one, else today's OS-default-device
+/// 1:1 patch. Patch entries past the current device's inputs are kept: the
+/// engine reads silence for an input the device doesn't have, the same as
+/// opening a show on a smaller interface. Shared by `new()` (nothing to
+/// reopen), File→New, and so the setup wizard's new-show flow.
+fn new_show_start(devices: &[DeviceInfo], starting_point: Option<&StartingPoint>) -> NewShowStart {
+    match starting_point {
+        Some(sp) => {
+            let card_count = sp.card_count.clamp(1, MAX_CHANNEL_COUNT);
+            NewShowStart {
+                channels: build_channel_entries(card_count),
+                patch: sp.patch.clone(),
+                output_patch: sp.output_patch.clone(),
+                ltc: sp.ltc,
+                telemetry_sources: sp.telemetry_sources.clone(),
+                bindings: sp.bindings.clone(),
+                card_count: Some(card_count),
+            }
+        }
+        None => {
+            let (channels, patch) = default_channels_and_patch(devices);
+            NewShowStart {
+                channels,
+                patch,
+                output_patch: OutputPatch::stereo_front(),
+                ltc: LtcConfig::default(),
+                telemetry_sources: Vec::new(),
+                bindings: BindingTable::default(),
+                card_count: None,
+            }
+        }
+    }
 }
 
 /// spec/05 §5.2's card mock "RF A ▂▄▆  B ▂▃▁   Q ●●●●○" (TODO M5.4) — two
@@ -3881,18 +3937,30 @@ impl MictraceApp {
         log_ring: LogRing,
         options: CliOptions,
     ) -> Self {
-        let (mut channels, mut patch) = default_channels_and_patch(&devices);
-        let mut output_patch = OutputPatch::stereo_front();
-        let mut ltc_config = LtcConfig::default();
-        let mut audio_settings = AudioSettings::default();
+        let machine = machine_store::for_app();
+        // This machine's new-show starting point (X.76), consulted only for
+        // a show that isn't loaded from a file: a reopened show below
+        // replaces every field it covers.
+        let starting_point = starting_point::load(&machine);
+        let NewShowStart {
+            mut channels,
+            mut patch,
+            mut output_patch,
+            ltc: mut ltc_config,
+            mut telemetry_sources,
+            mut bindings,
+            card_count: start_card_count,
+        } = new_show_start(&devices, starting_point.as_ref());
+        let mut audio_settings = AudioSettings {
+            active_input_channels: start_card_count,
+            ..AudioSettings::default()
+        };
         let mut alert_thresholds = AlertThresholds::default();
         let mut alert_group_overrides: HashMap<GroupId, AlertThresholds> = HashMap::new();
         let mut alert_sound_settings = AlertSoundSettings::default();
         let mut network_listen = ListenSettings::default();
         let mut network_osc = network_settings::OscBridgeSettings::default();
         let mut appearance_settings = AppearanceSettings::default();
-        let mut telemetry_sources = Vec::new();
-        let mut bindings = BindingTable::default();
         let mut mic_inventory = MicInventory::default();
         let mut actor_library = mictrace_core::actor::ActorLibrary::default();
         let mut notebook = mictrace_core::notebook::Notebook::default();
@@ -3904,7 +3972,6 @@ impl MictraceApp {
         // so a missing file here just means "nothing to reopen," not an error.
         let mut current_show_path = None;
         let mut show_file_error = None;
-        let machine = machine_store::for_app();
         let mut legacy_machine = MachinePrefs::default();
         if let Some(last_path) = show_file::last_show_path(&machine) {
             if last_path.is_file() {
@@ -4085,6 +4152,8 @@ impl MictraceApp {
             telemetry_now: Vec::new(),
             current_show_path,
             show_file_error,
+            new_show_template: starting_point,
+            starting_point_notice: None,
             save_as_rx: None,
             autosave: mictrace_core::project::Autosave::new(),
             autosave_baseline: None,
@@ -5851,21 +5920,25 @@ impl MictraceApp {
     /// Save As/Open, so quitting right after New still reopens whatever was
     /// last actually saved next launch, not this discarded one.
     fn new_show(&mut self) {
-        let (channels, patch) = default_channels_and_patch(&self.devices);
-        *self.channels.lock().unwrap_or_else(|p| p.into_inner()) = channels;
-        *self.patch.lock().unwrap_or_else(|p| p.into_inner()) = patch;
+        // A copy of this machine's starting point when it has one (X.76),
+        // else the stock default grid.
+        let start = new_show_start(&self.devices, self.new_show_template.as_ref());
+        *self.channels.lock().unwrap_or_else(|p| p.into_inner()) = start.channels;
+        *self.patch.lock().unwrap_or_else(|p| p.into_inner()) = start.patch;
         {
             let mut output_patch = self.output_patch.lock().unwrap_or_else(|p| p.into_inner());
-            *output_patch = OutputPatch::stereo_front();
+            *output_patch = start.output_patch;
             // Same live-resync as `apply_show_file`'s: back to the default
             // monitor routing, reaching a running callback immediately.
             if let Some(audio) = self.audio.as_ref() {
                 audio.capture.routing().apply(&output_patch);
             }
         }
-        *self.ltc_config.lock().unwrap_or_else(|p| p.into_inner()) = LtcConfig::default();
+        *self.ltc_config.lock().unwrap_or_else(|p| p.into_inner()) = start.ltc;
         if let Some(session) = self.audio.as_ref() {
-            session.ltc_control.set(None, None);
+            session
+                .ltc_control
+                .set(start.ltc.source_input, start.ltc.fps_override);
         }
         self.focused_index = 0;
         // Only the show's own part of Settings resets: card count and
@@ -5874,7 +5947,7 @@ impl MictraceApp {
         self.audio_settings
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .active_input_channels = None;
+            .active_input_channels = start.card_count;
         *self
             .alert_thresholds
             .lock()
@@ -5888,8 +5961,8 @@ impl MictraceApp {
         *self
             .telemetry_sources
             .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Vec::new();
-        *self.bindings.lock().unwrap_or_else(|p| p.into_inner()) = BindingTable::default();
+            .unwrap_or_else(|p| p.into_inner()) = start.telemetry_sources;
+        *self.bindings.lock().unwrap_or_else(|p| p.into_inner()) = start.bindings;
         *self.mic_inventory.lock().unwrap_or_else(|p| p.into_inner()) = MicInventory::default();
         *self.actor_library.lock().unwrap_or_else(|p| p.into_inner()) =
             mictrace_core::actor::ActorLibrary::default();
@@ -5906,7 +5979,12 @@ impl MictraceApp {
             .as_ref()
             .and_then(|s| s.telemetry_poller.as_ref())
         {
-            poller.set_sources(Vec::new());
+            let sources = self
+                .telemetry_sources
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            poller.set_sources(sources);
         }
         // Same stale-RF-history guard as `apply_show_file`'s own doc comment.
         self.telemetry_history.clear();
@@ -5921,6 +5999,53 @@ impl MictraceApp {
         // next.
         self.autosave_baseline = None;
         self.autosave.clear();
+    }
+
+    /// File → "Save as starting point" (X.76): captures this show's rig
+    /// (card count, input/output patch, LTC, telemetry sources and
+    /// bindings) as this machine's new-show template, replacing any earlier
+    /// one. Writes through to `settings.db`; never marks the show dirty.
+    fn save_starting_point(&mut self) {
+        let sp = StartingPoint::capture(
+            self.channels
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .len(),
+            &self.patch.lock().unwrap_or_else(|p| p.into_inner()),
+            &self.output_patch.lock().unwrap_or_else(|p| p.into_inner()),
+            *self.ltc_config.lock().unwrap_or_else(|p| p.into_inner()),
+            &self
+                .telemetry_sources
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()),
+            &self.bindings.lock().unwrap_or_else(|p| p.into_inner()),
+        );
+        let message = if starting_point::save(&self.machine, &sp) {
+            self.new_show_template = Some(sp);
+            "Saved as this machine's starting point for new shows"
+        } else {
+            "Couldn't save the starting point (see Diagnostics)"
+        };
+        self.notify_starting_point(message);
+    }
+
+    /// File → "Clear starting point": new shows go back to the stock
+    /// default.
+    fn clear_starting_point(&mut self) {
+        let message = if starting_point::clear(&self.machine) {
+            self.new_show_template = None;
+            "Starting point cleared"
+        } else {
+            "Couldn't clear the starting point (see Diagnostics)"
+        };
+        self.notify_starting_point(message);
+    }
+
+    fn notify_starting_point(&mut self, message: &str) {
+        self.starting_point_notice = Some((
+            message.to_string(),
+            Instant::now() + std::time::Duration::from_secs(4),
+        ));
     }
 
     /// File menu "Save": reuses `current_show_path` once set, otherwise
@@ -14792,8 +14917,15 @@ impl MictraceApp {
             // per-location alert settings, which must never land in a show
             // file. `sync_menu_state` disables all four in client mode; this
             // guard is the same belt-and-braces check as `PatchEditor`'s.
-            MenuAction::New | MenuAction::Open | MenuAction::Save | MenuAction::SaveAs
+            MenuAction::New
+            | MenuAction::Open
+            | MenuAction::Save
+            | MenuAction::SaveAs
+            | MenuAction::SaveStartingPoint
+            | MenuAction::ClearStartingPoint
                 if self.client_mode_active() => {}
+            MenuAction::SaveStartingPoint => self.save_starting_point(),
+            MenuAction::ClearStartingPoint => self.clear_starting_point(),
             MenuAction::New => self.new_show(),
             MenuAction::Open => self.open_show(),
             MenuAction::Save => self.save_show(),
@@ -14878,6 +15010,12 @@ impl MictraceApp {
         for action in crate::app_menu::CLIENT_DISABLED_MENU_ACTIONS {
             self.menu.set_enabled(action, !client_mode);
         }
+        // Only meaningful while a starting point exists (applied after the
+        // loop above, which would otherwise re-enable it).
+        self.menu.set_enabled(
+            &MenuAction::ClearStartingPoint,
+            !client_mode && self.new_show_template.is_some(),
+        );
     }
 
     /// The whole per-frame UI, split off [`eframe::App::ui`] so tests can
@@ -14956,6 +15094,14 @@ impl MictraceApp {
         }
         self.poll_save_as(&ctx);
         self.sync_menu_state();
+        if let Some((message, until)) = &self.starting_point_notice {
+            if Instant::now() < *until {
+                md3::snackbar(&ctx, "starting-point-notice", message);
+                ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            } else {
+                self.starting_point_notice = None;
+            }
+        }
         // `mic_check_mode` remaps Space/`a`/Escape while the Mic Check
         // overlay is up (spec/05 §5.6's keyboard, TODO M5.10) — read before
         // the `ctx.input` closure since `self` can't be borrowed inside it.
@@ -18115,6 +18261,148 @@ mod tests {
             "File > Open must not let the previously-loaded show's RF history bleed into the \
              newly-opened one"
         );
+    }
+
+    // --- new-show starting point (X.76) ------------------------------------
+
+    fn test_app() -> MictraceApp {
+        MictraceApp::new(
+            &test_creation_context(),
+            vec![],
+            LogRing::default(),
+            CliOptions::default(),
+        )
+    }
+
+    /// A 20-card rig patched on inputs 81-100 with one source bound.
+    fn wireless_rig() -> StartingPoint {
+        use mictrace_core::telemetry_cfg::TelemetrySourceKind;
+        let mut patch = Patch::new();
+        for i in 0..20u16 {
+            patch.set(80 + i, i);
+        }
+        let mut bindings = BindingTable::default();
+        bindings.set(0, "shure:rack", 0);
+        StartingPoint::capture(
+            20,
+            &patch,
+            &custom_output_patch(),
+            LtcConfig {
+                source_input: Some(127),
+                fps_override: None,
+            },
+            &[TelemetrySourceConfig {
+                source_id: "shure:rack".into(),
+                label: "Rack".into(),
+                kind: TelemetrySourceKind::MockDemo { channels: 20 },
+            }],
+            &bindings,
+        )
+    }
+
+    #[test]
+    fn new_show_start_without_a_template_is_the_stock_default() {
+        let start = new_show_start(&[], None);
+        let (channels, patch) = default_channels_and_patch(&[]);
+        assert_eq!(start.channels.len(), channels.len());
+        assert_eq!(start.patch, patch);
+        assert_eq!(start.output_patch, OutputPatch::stereo_front());
+        assert_eq!(start.ltc, LtcConfig::default());
+        assert!(start.telemetry_sources.is_empty());
+        assert_eq!(start.bindings, BindingTable::default());
+        assert_eq!(start.card_count, None);
+    }
+
+    #[test]
+    fn new_show_start_copies_the_template() {
+        let sp = wireless_rig();
+        let start = new_show_start(&[], Some(&sp));
+        assert_eq!(start.channels.len(), 20);
+        assert_eq!(start.card_count, Some(20));
+        assert_eq!(start.patch, sp.patch);
+        assert_eq!(start.patch.input_for_channel(0), Some(80));
+        assert_eq!(start.output_patch, sp.output_patch);
+        assert_eq!(start.ltc, sp.ltc);
+        assert_eq!(start.telemetry_sources, sp.telemetry_sources);
+        assert_eq!(start.bindings, sp.bindings);
+    }
+
+    #[test]
+    fn new_show_start_clamps_the_card_count() {
+        let mut sp = wireless_rig();
+        sp.card_count = 0;
+        assert_eq!(new_show_start(&[], Some(&sp)).channels.len(), 1);
+        sp.card_count = 9000;
+        assert_eq!(
+            new_show_start(&[], Some(&sp)).channels.len(),
+            usize::from(MAX_CHANNEL_COUNT)
+        );
+    }
+
+    #[test]
+    fn save_starting_point_then_new_show_starts_from_a_copy() {
+        let mut app = test_app();
+        let sp = wireless_rig();
+        *app.channels.lock().unwrap() = build_channel_entries(sp.card_count);
+        *app.patch.lock().unwrap() = sp.patch.clone();
+        *app.output_patch.lock().unwrap() = sp.output_patch.clone();
+        *app.ltc_config.lock().unwrap() = sp.ltc;
+        *app.telemetry_sources.lock().unwrap() = sp.telemetry_sources.clone();
+        *app.bindings.lock().unwrap() = sp.bindings.clone();
+        // A name is not part of the rig.
+        app.channels.lock().unwrap()[0].name = "Anna".into();
+        app.save_starting_point();
+        assert_eq!(app.new_show_template, Some(sp.clone()));
+        assert_eq!(starting_point::load(&app.machine), Some(sp.clone()));
+        assert!(app.starting_point_notice.is_some());
+
+        app.new_show();
+        assert_eq!(app.channels.lock().unwrap().len(), 20);
+        assert_eq!(app.channels.lock().unwrap()[0].name, "Ch 1");
+        assert_eq!(*app.patch.lock().unwrap(), sp.patch);
+        assert_eq!(*app.output_patch.lock().unwrap(), sp.output_patch);
+        assert_eq!(*app.ltc_config.lock().unwrap(), sp.ltc);
+        assert_eq!(*app.telemetry_sources.lock().unwrap(), sp.telemetry_sources);
+        assert_eq!(*app.bindings.lock().unwrap(), sp.bindings);
+        assert_eq!(
+            app.audio_settings.lock().unwrap().active_input_channels,
+            Some(20)
+        );
+
+        // Editing the new show's patch never reaches the template.
+        app.patch.lock().unwrap().set(0, 0);
+        assert_eq!(starting_point::load(&app.machine), Some(sp.clone()));
+        assert_eq!(app.new_show_template, Some(sp));
+    }
+
+    #[test]
+    fn clear_starting_point_returns_new_shows_to_the_default() {
+        let mut app = test_app();
+        app.new_show_template = Some(wireless_rig());
+        app.save_starting_point();
+        app.clear_starting_point();
+        assert_eq!(app.new_show_template, None);
+        assert_eq!(starting_point::load(&app.machine), None);
+        app.new_show();
+        assert_eq!(
+            *app.patch.lock().unwrap(),
+            default_channels_and_patch(&[]).1
+        );
+        assert_eq!(
+            app.audio_settings.lock().unwrap().active_input_channels,
+            None
+        );
+    }
+
+    #[test]
+    fn opening_a_show_ignores_the_template() {
+        let mut app = test_app();
+        let shown = app.build_show_file();
+        let shown_patch = shown.project.patch.clone();
+        app.new_show_template = Some(wireless_rig());
+        app.apply_show_file(shown);
+        assert_eq!(*app.patch.lock().unwrap(), shown_patch);
+        assert_ne!(*app.patch.lock().unwrap(), wireless_rig().patch);
     }
 
     // --- show-file durability: output patch + autosave ---------------------
