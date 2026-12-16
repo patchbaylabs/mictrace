@@ -2252,6 +2252,19 @@ correction mechanism, and the tick loop's scheduling behaviour.
 
 - [ ] **X.23** Tick-loop scheduling deficit: catch up missed ticks instead of
       forgiving them
+      **Status (2026-12-16): low priority, deferred until field evidence.** Most of
+      what motivated this is now covered elsewhere. *Visibility:* X.37 counts every
+      forgiven tick ("Scheduling deficit (forgiven)" in Diagnostics and the
+      Copy-diagnostics dump), so the stall-induced latency below is no longer
+      invisible. *Latency:* X.30's PI controller holds input occupancy at its setpoint
+      and its recovery mode drains a backlog above it (`ring.rs`), so a stall's
+      backlog no longer persists as standing latency the way the 2026-07-25 0% → 29%
+      repro did. *Field data:* X.29's 4.5 h live-show run shows the deficit never
+      fired. What remains is only the lossless part: catching up instead of
+      time-compressing the backlog away via resampling. Pick this up only if a
+      real-hardware session shows a non-zero deficit count, and build the
+      stall-producing soak it needs first. The loop still forgives
+      (`engine_thread.rs`'s `next_tick = now` branch).
       \_(Split out of X.8, which fixed the *consequence* but not this. When a
       tick overruns its deadline `engine_thread.rs`'s loop does `next_tick =
       now`, discarding however much schedule it fell behind by, so ticks that
