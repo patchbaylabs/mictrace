@@ -61,6 +61,7 @@ use crate::patch_editor;
 use crate::settings::{self, AudioSettings};
 use crate::setup_wizard::{self, WizardMode, WizardScreen};
 use crate::show_file::{self, ShowFile};
+use crate::start_screen::{self, StartExit, StartScreenState};
 use crate::starting_point::{self, StartingPoint};
 use crate::telemetry_history::{self, TelemetryHistory, TelemetrySample};
 use crate::telemetry_scan;
@@ -972,11 +973,13 @@ fn unix_now_s() -> u64 {
 /// rendering finishes — `Continue` (put the possibly-edited state back),
 /// `Close` (leave it `None` — Launch, or "just close" when audio/a client
 /// session is already running), or `Restart` (replace it with a fresh
-/// `SetupWizardState` — "Run setup again").
+/// `SetupWizardState` — "Run setup again"), or `BackToStart` (Back from
+/// the first screen of a wizard the start screen opened, spec/05 §5.14).
 enum WizardExit {
     Continue,
     Close,
     Restart,
+    BackToStart,
 }
 
 /// The server's TLS identity. Tests use a per-process key in the temp dir
@@ -3105,13 +3108,17 @@ pub struct MictraceApp {
     /// connected session is silent, rather than a generic "no sound."
     /// Cleared on every successful open and whenever the session ends.
     client_output_error: Option<String>,
-    /// First-run setup wizard (spec/05 §5.13, TODO X.48): `Some` while
-    /// active, in which case `render_root` renders it and returns before
-    /// the menu bar/grid/deferred viewports. `None` on every existing test
-    /// path (`MictraceApp::new` never sets this — see
-    /// `activate_first_run_wizard_if_needed`'s doc comment) and whenever
-    /// the wizard's own Launch/"Run setup again" close it.
+    /// Setup wizard (spec/05 §5.13, TODO X.48): `Some` while active, in
+    /// which case `render_root` renders it and returns before the menu
+    /// bar/grid/deferred viewports. Opened from the start screen's New
+    /// show…/Connect to a server… and the Window menu; `None` on every
+    /// test path (`MictraceApp::new` never sets this) and whenever the
+    /// wizard's own Launch closes it.
     setup_wizard: Option<setup_wizard::SetupWizardState>,
+    /// Start screen (spec/05 §5.14): `Some` from launch until the operator
+    /// opens a show or heads into the setup wizard (`activate_launch_screen`).
+    /// Like the wizard, it takes over the whole window while up.
+    start_screen: Option<StartScreenState>,
 }
 
 /// Ids are 0-indexed to match `Patch`/`EngineTick`/`MeterFrame`, which all
@@ -3234,8 +3241,9 @@ struct NewShowStart {
 /// machine's starting point when it has one, else today's OS-default-device
 /// 1:1 patch. Patch entries past the current device's inputs are kept: the
 /// engine reads silence for an input the device doesn't have, the same as
-/// opening a show on a smaller interface. Shared by `new()` (nothing to
-/// reopen), File→New, and so the setup wizard's new-show flow.
+/// opening a show on a smaller interface. Shared by `new()` (the show the
+/// app launches on, behind the start screen), File→New, and so the setup
+/// wizard's new-show flow.
 fn new_show_start(devices: &[DeviceInfo], starting_point: Option<&StartingPoint>) -> NewShowStart {
     match starting_point {
         Some(sp) => {
@@ -3938,80 +3946,44 @@ impl MictraceApp {
         options: CliOptions,
     ) -> Self {
         let machine = machine_store::for_app();
-        // This machine's new-show starting point (X.76), consulted only for
-        // a show that isn't loaded from a file: a reopened show below
+        // This machine's new-show starting point (X.76): the app starts on a
+        // brand-new show built from it; a show the start screen opens
         // replaces every field it covers.
         let starting_point = starting_point::load(&machine);
         let NewShowStart {
-            mut channels,
-            mut patch,
-            mut output_patch,
-            ltc: mut ltc_config,
-            mut telemetry_sources,
-            mut bindings,
+            channels,
+            patch,
+            output_patch,
+            ltc: ltc_config,
+            telemetry_sources,
+            bindings,
             card_count: start_card_count,
         } = new_show_start(&devices, starting_point.as_ref());
         let mut audio_settings = AudioSettings {
             active_input_channels: start_card_count,
             ..AudioSettings::default()
         };
-        let mut alert_thresholds = AlertThresholds::default();
-        let mut alert_group_overrides: HashMap<GroupId, AlertThresholds> = HashMap::new();
+        let alert_thresholds = AlertThresholds::default();
+        let alert_group_overrides: HashMap<GroupId, AlertThresholds> = HashMap::new();
         let mut alert_sound_settings = AlertSoundSettings::default();
         let mut network_listen = ListenSettings::default();
         let mut network_osc = network_settings::OscBridgeSettings::default();
         let mut appearance_settings = AppearanceSettings::default();
-        let mut mic_inventory = MicInventory::default();
-        let mut actor_library = mictrace_core::actor::ActorLibrary::default();
-        let mut notebook = mictrace_core::notebook::Notebook::default();
-        let mut groups: Vec<Group> = Vec::new();
-        let mut snapshots: Vec<Snapshot> = Vec::new();
-        // "open the previously opened show file when opening, if it doesn't
-        // exist then start new" — the remembered path is only ever written
-        // by a successful Save/Save As/Open (see `show_file::remember_show`),
-        // so a missing file here just means "nothing to reopen," not an error.
-        let mut current_show_path = None;
-        let mut show_file_error = None;
-        let mut legacy_machine = MachinePrefs::default();
-        if let Some(last_path) = show_file::last_show_path(&machine) {
-            if last_path.is_file() {
-                match ShowFile::load(&last_path) {
-                    Ok(show) => {
-                        patch = show.project.patch;
-                        // The launch reopen restores field-for-field what
-                        // `apply_show_file` does — output_patch included
-                        // (missed when X.59 fixed the other three legs:
-                        // a saved monitor routing reverted to stereo-front
-                        // on every relaunch).
-                        output_patch = show.project.output_patch;
-                        ltc_config = show.project.ltc;
-                        channels = show.project.channels;
-                        audio_settings.active_input_channels = show.card_count;
-                        alert_thresholds = show.alert_thresholds;
-                        alert_group_overrides = show.alert_group_overrides;
-                        legacy_machine = show.legacy_machine;
-                        telemetry_sources = show.project.telemetry_sources;
-                        bindings = show.project.bindings;
-                        mic_inventory = show.project.mic_inventory;
-                        actor_library = show.project.actor_library;
-                        notebook = show.project.notebook;
-                        groups = show.project.groups;
-                        snapshots = show.project.snapshots;
-                        current_show_path = Some(last_path);
-                    }
-                    Err(e) => {
-                        show_file_error = Some(format!(
-                            "Failed to reopen last show ({}): {e}",
-                            last_path.display()
-                        ));
-                    }
-                }
-            }
-        }
+        let mic_inventory = MicInventory::default();
+        let actor_library = mictrace_core::actor::ActorLibrary::default();
+        let notebook = mictrace_core::notebook::Notebook::default();
+        let groups: Vec<Group> = Vec::new();
+        let snapshots: Vec<Snapshot> = Vec::new();
+        // No show is reopened here: launch opens on the start screen
+        // (spec/05 §5.14, `activate_launch_screen`), which loads whichever
+        // show the operator picks through `load_show_from_path`, the same
+        // path File→Open uses (and the one that imports an older show's
+        // machine sections, `apply_show_file`). Until then this is a
+        // brand-new show from the starting point above.
+        let current_show_path = None;
+        let show_file_error = None;
 
-        // Machine-level settings (spec/01): this machine's own, after a
-        // one-time import of anything an older reopened show still carried.
-        machine_tables::import_absent(&machine, &legacy_machine, "reopened older show file");
+        // Machine-level settings (spec/01): this machine's own.
         apply_machine_prefs(
             &machine_tables::load(&machine),
             &mut audio_settings,
@@ -4218,6 +4190,7 @@ impl MictraceApp {
             big_ltc_always_on_top: Arc::new(AtomicBool::new(false)),
             ltc_frame: None,
             setup_wizard: None,
+            start_screen: None,
         }
     }
 
@@ -4225,7 +4198,7 @@ impl MictraceApp {
     /// exactly where `eframe::run_native`'s builder closure (and so `new`)
     /// runs in production. A `cargo test` harness thread isn't that main
     /// thread — every existing unit test constructs a `MictraceApp` directly
-    /// (see `activate_first_run_wizard_if_needed`'s doc comment below) — so
+    /// (see `activate_launch_screen`'s doc comment below) — so
     /// this switches to `AppMenu::new_in_window` under `cfg(test)`, the same
     /// role `install_native_menu`'s own `cfg(test)` branch used to play. See
     /// `egui_appmenu`'s crate docs on why that switch has to be the caller's
@@ -4240,42 +4213,38 @@ impl MictraceApp {
         crate::app_menu::AppMenu::new(cc, crate::app_menu::definition())
     }
 
-    /// Activates the first-run setup wizard (spec/05 §5.13, TODO X.48) if
-    /// this looks like a genuinely fresh install: `show_file::
-    /// last_show_path()` returns `None` (no last-opened-show pointer at
-    /// all — a missing/unloadable *file* it points at still counts as "had
-    /// one", same as `new()`'s own reopen-attempt treats it), and the
-    /// operator hasn't already chosen client mode via `--connect` (`cli.rs`'s
-    /// `CliOptions::connect`, stashed in `pending_cli_connect` by `new()` —
-    /// checking that field here instead of re-parsing CLI options keeps this
-    /// method needing nothing `new()` didn't already compute).
+    /// Opens the start screen (spec/05 §5.14) unless this launch already
+    /// knows what it's for (`start_screen::activates_at_launch`): `--connect`
+    /// (stashed in `pending_cli_connect` by `new()`) or an armed launch
+    /// reconnect.
     ///
     /// **Deliberately not called from `MictraceApp::new` itself.** Every
-    /// existing unit test constructs an app via `MictraceApp::new(&test_creation_context(), vec![],
-    /// LogRing::default(), CliOptions::default())` directly, and
-    /// `show_file::last_show_path()` reads `machine_store`'s in-memory
-    /// `cfg(test)` store (that module's doc comment), which means it
-    /// returns `None` in every test process that hasn't saved a show — so a naive
-    /// activation check inside `new()` would have put every existing
-    /// `render_root` test into the wizard and broken the suite. Splitting
-    /// activation into its own method, called exactly once from `main.rs`
-    /// right after construction, keeps the wizard inert for every test
-    /// without either editing those tests or teaching `show_file` about a
-    /// wizard it has no other reason to know exists.
-    pub fn activate_first_run_wizard_if_needed(&mut self) {
-        if self.pending_cli_connect.is_some() {
-            return;
+    /// unit test constructs an app through `new()` and renders the grid;
+    /// activating here would put every `render_root` test behind the start
+    /// screen. `main.rs` calls this once, right after construction.
+    pub fn activate_launch_screen(&mut self) {
+        let reconnect_armed = self.client_tofu_store.auto_connect_target().is_some();
+        if start_screen::activates_at_launch(self.pending_cli_connect.is_some(), reconnect_armed) {
+            self.open_start_screen();
         }
-        if show_file::last_show_path(&self.machine).is_some() {
-            return;
-        }
-        self.setup_wizard = Some(setup_wizard::SetupWizardState::new());
+    }
+
+    fn open_start_screen(&mut self) {
+        self.start_screen = Some(StartScreenState::new(
+            setup_wizard::build_recent_show_rows(&self.machine, unix_now_s()),
+            self.new_show_template.is_some(),
+        ));
     }
 
     /// Starts audio if this machine has "Start audio on launch" enabled (a
     /// machine setting, spec/01). Called once from `main.rs`, not `new()`, for the same
-    /// test-isolation reason as `activate_first_run_wizard_if_needed`.
+    /// test-isolation reason as `activate_launch_screen`; deferred while the
+    /// start screen is up and run again when it opens a show, so audio
+    /// starts on the show the operator picked.
     pub fn start_audio_if_configured_on_launch(&mut self) {
+        if self.start_screen.is_some() {
+            return;
+        }
         let enabled = self
             .audio_settings
             .lock()
@@ -4292,6 +4261,298 @@ impl MictraceApp {
     /// or how far an earlier run got.
     fn open_setup_wizard(&mut self) {
         self.setup_wizard = Some(setup_wizard::SetupWizardState::new());
+    }
+
+    /// The start screen's whole frame (spec/05 §5.14): a left column with the
+    /// app's mark and the ways to start (New show, Open show…, Connect to
+    /// a server…), and this machine's recent shows on the right. Same
+    /// take-then-put-back pattern as `render_setup_wizard` (its doc comment
+    /// covers why): the screen's state leaves `self` for the frame so the
+    /// click handlers can call `&mut self` methods like
+    /// `load_show_from_path`.
+    fn render_start_screen(&mut self, ui: &mut egui::Ui) {
+        let Some(mut start) = self.start_screen.take() else {
+            return;
+        };
+        let mut exit = StartExit::Stay;
+
+        // Keyboard (spec/05: every action reachable by keyboard): ↑/↓ move
+        // the selection, Enter opens it, ⌘/Ctrl+N is New show, ⌘/Ctrl+O is
+        // Open show…. Read up front, acted on below with the clicks.
+        let (up, down, enter, new_key, open_key) = ui.ctx().input_mut(|i| {
+            (
+                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+                i.consume_key(egui::Modifiers::COMMAND, egui::Key::N),
+                i.consume_key(egui::Modifiers::COMMAND, egui::Key::O),
+            )
+        });
+        let len = start.recents.len();
+        if up {
+            start.pick = start_screen::step_pick(start.pick, -1, len);
+        }
+        if down {
+            start.pick = start_screen::step_pick(start.pick, 1, len);
+        }
+        let mut open_pick = enter && len > 0;
+        let mut browse = open_key;
+        let mut start_new = new_key;
+        let primary = start.primary_action();
+        let new_show_action = start.new_show;
+
+        egui::Panel::left("start-actions")
+            .exact_size(300.0)
+            .resizable(false)
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme::BG_CHROME)
+                    .inner_margin(egui::Margin::symmetric(28, 36)),
+            )
+            .show(ui, |ui| {
+                if start.logo.is_none() {
+                    start.logo = image::load_from_memory(start_screen::LOGO_PNG)
+                        .ok()
+                        .map(|img| img.into_rgba8())
+                        .map(|img| {
+                            let size = [img.width() as usize, img.height() as usize];
+                            let mask = start_screen::logo_mask(img.as_raw());
+                            ui.ctx().load_texture(
+                                "start-screen-logo",
+                                egui::ColorImage::from_rgba_unmultiplied(size, &mask),
+                                egui::TextureOptions::LINEAR,
+                            )
+                        });
+                }
+                if let Some(logo) = &start.logo {
+                    ui.add(
+                        egui::Image::new(logo)
+                            .fit_to_exact_size(egui::vec2(88.0, 88.0))
+                            .tint(theme::ACCENT),
+                    );
+                }
+                ui.add_space(18.0);
+                ui.label(
+                    egui::RichText::new("MICTRACE")
+                        .font(theme::mono(28.0))
+                        .color(theme::TEXT),
+                );
+                ui.label(
+                    egui::RichText::new(format!("v{}", crate::version::VERSION))
+                        .color(theme::TEXT_FAINT)
+                        .small(),
+                );
+                ui.add_space(36.0);
+
+                // One widget kind and label per button for the screen's
+                // whole life (`primary` and `new_show_action` are fixed when
+                // it opens), so no Id flips.
+                let label = start_screen::new_show_label(new_show_action);
+                let new_show = if primary == start_screen::PrimaryAction::NewShow {
+                    md3::filled_button(ui, label)
+                } else {
+                    md3::outlined_button(ui, label)
+                };
+                let hover = match new_show_action {
+                    start_screen::NewShowAction::FromStartingPoint => {
+                        "Start a new show from this machine's starting point"
+                    }
+                    start_screen::NewShowAction::Wizard => {
+                        "Set up a new show with the setup wizard"
+                    }
+                };
+                if new_show.on_hover_text(hover).clicked() {
+                    start_new = true;
+                }
+                // With a starting point New show skips the wizard, so the
+                // guided path gets its own button right under it.
+                if new_show_action == start_screen::NewShowAction::FromStartingPoint {
+                    ui.add_space(8.0);
+                    if md3::outlined_button(ui, "Setup wizard…")
+                        .on_hover_text("Set up a new show step by step")
+                        .clicked()
+                    {
+                        exit = StartExit::SetupWizard;
+                    }
+                }
+                ui.add_space(8.0);
+                if md3::outlined_button(ui, "Open show…").clicked() {
+                    browse = true;
+                }
+                ui.add_space(24.0);
+                if md3::outlined_button(ui, "Connect to a server…")
+                    .on_hover_text("Run this machine as a Client")
+                    .clicked()
+                {
+                    exit = StartExit::ConnectToServer;
+                }
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                    ui.label(
+                        egui::RichText::new(
+                            "Booth machine → run as Server. Wings / FOH / A2 tablet → \
+                             run as Client.",
+                        )
+                        .color(theme::TEXT_FAINT)
+                        .small(),
+                    );
+                });
+            });
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme::BG_APP)
+                    .inner_margin(egui::Margin::symmetric(32, 36)),
+            )
+            .show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new("Recent shows")
+                        .font(theme::title_large())
+                        .color(theme::TEXT),
+                );
+                ui.add_space(16.0);
+                if start.recents.is_empty() {
+                    ui.label(
+                        egui::RichText::new(
+                            "No recent shows on this machine yet. Start a new show, or open \
+                             a .mictrace file with Open show….",
+                        )
+                        .color(theme::TEXT_DIM),
+                    );
+                } else {
+                    // Room for the error line and the Open button below.
+                    let list_height = (ui.available_height() - 90.0).max(120.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(list_height)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            egui::Frame::new()
+                                .stroke(egui::Stroke::new(1.0, theme::STROKE_CARD))
+                                .corner_radius(theme::RADIUS_CARD)
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    for (i, row) in start.recents.iter().enumerate() {
+                                        let resp = md3::list_item(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.vertical(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new(&row.name)
+                                                        .color(theme::TEXT),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(
+                                                        row.path.display().to_string(),
+                                                    )
+                                                    .color(theme::TEXT_FAINT)
+                                                    .small(),
+                                                );
+                                            });
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    ui.label(
+                                                        egui::RichText::new(format!(
+                                                            "{} ch · {}",
+                                                            row.channel_count, row.when
+                                                        ))
+                                                        .color(theme::TEXT_DIM)
+                                                        .small(),
+                                                    );
+                                                },
+                                            );
+                                        });
+                                        let region = ui.interact(
+                                            resp.response.rect,
+                                            ui.scope_id().with(("start-recent-row", i)),
+                                            egui::Sense::click(),
+                                        );
+                                        if start.pick == i {
+                                            ui.painter().rect_stroke(
+                                                region.rect,
+                                                theme::RADIUS_CARD,
+                                                egui::Stroke::new(1.0, theme::ACCENT),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                        }
+                                        if region.clicked() {
+                                            start.pick = i;
+                                        }
+                                        if region.double_clicked() {
+                                            start.pick = i;
+                                            open_pick = true;
+                                        }
+                                    }
+                                });
+                        });
+                }
+                if let Some(err) = &self.show_file_error {
+                    ui.add_space(10.0);
+                    ui.colored_label(theme::DANGER, err);
+                }
+                if primary == start_screen::PrimaryAction::OpenRecent {
+                    ui.add_space(14.0);
+                    ui.horizontal(|ui| {
+                        if md3::filled_button(ui, "Open").clicked() {
+                            open_pick = true;
+                        }
+                        ui.label(
+                            egui::RichText::new("or double-click a show · Enter")
+                                .color(theme::TEXT_FAINT)
+                                .small(),
+                        );
+                    });
+                }
+            });
+
+        if start_new && exit == StartExit::Stay {
+            match new_show_action {
+                start_screen::NewShowAction::FromStartingPoint => {
+                    // Nothing to build: the app launched on exactly this, a
+                    // copy of the starting point (`new()`), and a failed
+                    // open leaves state untouched (`load_show_from_path`).
+                    self.show_file_error = None;
+                    exit = StartExit::Opened;
+                }
+                start_screen::NewShowAction::Wizard => exit = StartExit::SetupWizard,
+            }
+        }
+        if open_pick && exit == StartExit::Stay {
+            if let Some(row) = start.picked().cloned() {
+                if self.load_show_from_path(row.path) {
+                    exit = StartExit::Opened;
+                }
+            }
+        }
+        if browse && exit == StartExit::Stay {
+            if let Some(path) = rfd::FileDialog::new()
+                .set_title("Open Show")
+                .add_filter("mictrace show", &["mictrace"])
+                .pick_file()
+            {
+                if self.load_show_from_path(path) {
+                    exit = StartExit::Opened;
+                }
+            }
+        }
+
+        match exit {
+            StartExit::Stay => self.start_screen = Some(start),
+            StartExit::Opened => {
+                // Launch deferred these until a show was picked.
+                self.start_at_launch();
+                self.start_audio_if_configured_on_launch();
+            }
+            StartExit::SetupWizard => {
+                self.show_file_error = None;
+                self.setup_wizard = Some(setup_wizard::SetupWizardState::from_start_screen(None));
+            }
+            StartExit::ConnectToServer => {
+                self.show_file_error = None;
+                self.setup_wizard = Some(setup_wizard::SetupWizardState::from_start_screen(Some(
+                    WizardMode::Client,
+                )));
+            }
+        }
     }
 
     /// The wizard's whole per-frame UI (spec/05 §5.13, TODO X.48) — shell
@@ -4421,8 +4682,18 @@ impl MictraceApp {
                     });
             });
 
+        if wiz.back_to_start {
+            exit = WizardExit::BackToStart;
+        }
         match exit {
             WizardExit::Continue => self.setup_wizard = Some(wiz),
+            WizardExit::BackToStart => {
+                // Nothing started yet: launch is still deferred, exactly as
+                // when the start screen first opened.
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::Vec2::ZERO));
+                self.open_start_screen();
+            }
             WizardExit::Close => {
                 self.setup_wizard = None;
                 // The wizard deferred the launch decision (`start_at_launch`):
@@ -4571,6 +4842,10 @@ impl MictraceApp {
 
     fn wizard_handle_back(&mut self, wiz: &mut setup_wizard::SetupWizardState) {
         let loaded = wiz.loaded_show_name.is_some();
+        if setup_wizard::back_leaves_for_start_screen(wiz.screen, wiz.start_screen_entry) {
+            wiz.back_to_start = true;
+            return;
+        }
         let target = setup_wizard::back_screen(wiz.screen, wiz.mode, loaded);
         wizard_go(&self.machine, wiz, target);
     }
@@ -5914,11 +6189,10 @@ impl MictraceApp {
     }
 
     /// File menu "New": discards the current show in memory (back to a
-    /// fresh default grid, same as a first launch with nothing to reopen)
-    /// without touching whatever's on disk — the remembered show path
-    /// (`show_file::last_show_path`) is only updated by a successful Save/
-    /// Save As/Open, so quitting right after New still reopens whatever was
-    /// last actually saved next launch, not this discarded one.
+    /// fresh default grid, the same state the app launches in behind the
+    /// start screen) without touching whatever's on disk — the recent-shows
+    /// list (`show_file::remember_show`) is only updated by a successful
+    /// Save/Save As/Open, so this discarded show never appears there.
     fn new_show(&mut self) {
         // A copy of this machine's starting point when it has one (X.76),
         // else the stock default grid.
@@ -6914,18 +7188,22 @@ impl MictraceApp {
 
     /// Launch-time start (spec/03 §3.1): called once from `main.rs` right
     /// after construction, **not** from `new()` — same reason as
-    /// `activate_first_run_wizard_if_needed`: every unit test builds an app
-    /// through `new()` and must not bind a real port. Deferred while the
-    /// first-run setup wizard is up (`sync_network_after_wizard` starts it
-    /// when the wizard closes, with whatever port/interfaces it chose).
+    /// `activate_launch_screen`: every unit test builds an app through
+    /// `new()` and must not bind a real port. Deferred while the start
+    /// screen is up (called again once it opens a show) or the setup wizard
+    /// is (`sync_network_after_wizard` starts it when the wizard closes,
+    /// with whatever port/interfaces it chose).
     ///
     /// Decision order (spec/03 §3.7 "Launch reconnect (client)", TODO M4.22):
-    /// the wizard defers everything; then `--connect` (already pending, so
+    /// the start screen and the wizard defer everything; then `--connect` (already pending, so
     /// the local server stays off and `apply_cli_connect` runs on the first
     /// frame); then a flagged last-server record starts a launch reconnect
     /// and no local server; otherwise the local server starts per M4.20.
     pub fn start_at_launch(&mut self) {
-        if self.setup_wizard.is_some() || self.pending_cli_connect.is_some() {
+        if self.setup_wizard.is_some()
+            || self.start_screen.is_some()
+            || self.pending_cli_connect.is_some()
+        {
             return;
         }
         if self.start_launch_reconnect() {
@@ -15060,6 +15338,15 @@ impl MictraceApp {
         if self.setup_wizard.is_some() {
             while self.menu.poll().is_some() {}
             self.render_setup_wizard(ui);
+            return;
+        }
+        // The start screen (spec/05 §5.14) is the same kind of takeover, on
+        // the same terms: menu clicks drained and discarded, nothing below
+        // runs. Nothing is live behind it yet (launch deferred the server
+        // and audio until a show is picked).
+        if self.start_screen.is_some() {
+            while self.menu.poll().is_some() {}
+            self.render_start_screen(ui);
             return;
         }
 

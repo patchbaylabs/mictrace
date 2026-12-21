@@ -32,6 +32,7 @@ mod patch_editor;
 mod settings;
 mod setup_wizard;
 mod show_file;
+mod start_screen;
 mod starting_point;
 mod telemetry_history;
 mod telemetry_scan;
@@ -88,8 +89,8 @@ fn main() -> eframe::Result<()> {
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(window_title())
-            // Sized so both launch views open usable without a manual
-            // resize: the first-run setup wizard (spec/05 §5.13) needs
+            // Sized so every launch view opens usable without a manual
+            // resize: the setup wizard (spec/05 §5.13) needs
             // `setup_wizard::MIN_INNER_SIZE` to show its embedded Settings
             // panels un-clipped, and the channel grid fits a realistic
             // first row count at this size too. The wizard also *enforces*
@@ -111,22 +112,18 @@ fn main() -> eframe::Result<()> {
         Box::new(move |cc| {
             theme::apply(&cc.egui_ctx, theme::Options::default());
             let mut app = MictraceApp::new(cc, devices, log_ring, cli_options);
-            // First-run setup wizard (spec/05 §5.13, TODO X.48): deliberately
-            // NOT part of `MictraceApp::new` itself — every existing unit
-            // test constructs an app via `MictraceApp::new` directly and
-            // must keep rendering with the wizard inactive regardless of
-            // what `show_file::last_show_path()` returns on the machine
-            // running the test (see that method's own doc comment on why a
-            // naive check inside `new()` would have put every `render_root`
-            // test into the wizard). Calling this only from `main.rs` keeps
-            // that guarantee without the test suite having to know the
-            // wizard exists.
-            app.activate_first_run_wizard_if_needed();
+            // Start screen (spec/05 §5.14): recent shows, Open show…, and
+            // the ways into the setup wizard. Deliberately NOT part of
+            // `MictraceApp::new` itself: every unit test constructs an app
+            // via `new()` and must keep rendering the grid (see that
+            // method's own doc comment).
+            app.activate_launch_screen();
             // The QUIC server runs from launch, not from Start audio
             // (spec/03 §3.1 "Server lifetime"). Deliberately NOT part of
-            // `MictraceApp::new` for the same reason as the wizard above:
+            // `MictraceApp::new` for the same reason as the start screen above:
             // every unit test builds an app through `new()` and must not
-            // bind a real port. Deferred while the first-run wizard is up.
+            // bind a real port. Deferred while the start screen is up; it
+            // runs these two again once it opens a show.
             app.start_at_launch();
             app.start_audio_if_configured_on_launch();
             Ok(Box::new(app))

@@ -1,6 +1,6 @@
-//! First-run setup wizard (spec/05-desktop-ui.md §5.13, TODO X.48): a
-//! full-window takeover shown before the channel grid on a genuinely fresh
-//! install, walking an operator through Server/Client mode, connection,
+//! Setup wizard (spec/05-desktop-ui.md §5.13, TODO X.48): a full-window
+//! takeover, opened from the start screen's New show…/Connect to a
+//! server… (§5.14, `start_screen.rs`) or the Window menu, walking an operator through Server/Client mode, connection,
 //! I/O + telemetry (server) or output (client), actors, and saving the
 //! show, ending on a summary screen with a single launch action.
 //!
@@ -186,6 +186,14 @@ pub fn back_screen(screen: WizardScreen, mode: Option<WizardMode>, loaded: bool)
             None => screen,
         },
     }
+}
+
+/// Whether Back from `screen` leaves the wizard for the start screen
+/// instead of moving within it: on the screen the start screen opened it at
+/// (`entry`). Back never walks into screens that path skipped — Welcome, or
+/// Mode for Connect to a server…, whose mode was chosen by the button.
+pub fn back_leaves_for_start_screen(screen: WizardScreen, entry: Option<WizardScreen>) -> bool {
+    entry == Some(screen)
 }
 
 /// The left rail only shows during flow steps — not Welcome/Load/Mode,
@@ -503,6 +511,15 @@ pub struct SetupWizardState {
     /// frame: re-sending the grow every frame would fight the operator the
     /// moment they tried to make the window *larger* than the minimum.
     pub window_sized: bool,
+
+    /// The screen the start screen (spec/05 §5.14) opened this wizard at;
+    /// `None` when the Window menu opened it. Back from that screen returns
+    /// to the start screen ([`back_leaves_for_start_screen`]).
+    pub start_screen_entry: Option<WizardScreen>,
+    /// Set by a Back that should leave the wizard for the start screen
+    /// (see [`back_leaves_for_start_screen`]); `app.rs` acts on it once
+    /// the frame finishes.
+    pub back_to_start: bool,
 }
 
 impl SetupWizardState {
@@ -526,6 +543,24 @@ impl SetupWizardState {
             folder: String::new(),
             save_error: None,
             window_sized: false,
+            start_screen_entry: None,
+            back_to_start: false,
+        }
+    }
+
+    /// The wizard as the start screen opens it: already past Welcome, at
+    /// Mode for New show… (`None`), or at the Client connection step with
+    /// Client mode chosen for Connect to a server….
+    pub fn from_start_screen(mode: Option<WizardMode>) -> Self {
+        let screen = match mode {
+            Some(WizardMode::Client) => WizardScreen::ClientConnection,
+            _ => WizardScreen::Mode,
+        };
+        Self {
+            screen,
+            mode,
+            start_screen_entry: Some(screen),
+            ..Self::new()
         }
     }
 }
@@ -610,6 +645,39 @@ mod tests {
             back_screen(WizardScreen::Mode, None, false),
             WizardScreen::Welcome
         );
+    }
+
+    #[test]
+    fn back_from_the_entry_screen_leaves_for_the_start_screen() {
+        let new_show = SetupWizardState::from_start_screen(None);
+        assert!(back_leaves_for_start_screen(
+            WizardScreen::Mode,
+            new_show.start_screen_entry
+        ));
+        // Connect to a server… never showed Mode, so Back skips it too.
+        let connect = SetupWizardState::from_start_screen(Some(WizardMode::Client));
+        assert!(back_leaves_for_start_screen(
+            WizardScreen::ClientConnection,
+            connect.start_screen_entry
+        ));
+        assert!(!back_leaves_for_start_screen(
+            WizardScreen::ClientOutput,
+            connect.start_screen_entry
+        ));
+        // Opened from the Window menu: Back always stays in the wizard.
+        assert!(!back_leaves_for_start_screen(WizardScreen::Mode, None));
+    }
+
+    #[test]
+    fn the_start_screen_opens_the_wizard_past_welcome() {
+        let new_show = SetupWizardState::from_start_screen(None);
+        assert_eq!(new_show.screen, WizardScreen::Mode);
+        assert_eq!(new_show.mode, None);
+        assert_eq!(new_show.start_screen_entry, Some(WizardScreen::Mode));
+
+        let connect = SetupWizardState::from_start_screen(Some(WizardMode::Client));
+        assert_eq!(connect.screen, WizardScreen::ClientConnection);
+        assert_eq!(connect.mode, Some(WizardMode::Client));
     }
 
     #[test]

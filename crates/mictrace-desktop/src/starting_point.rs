@@ -3,7 +3,7 @@
 //! property of the *rig* rather than of one production -- card count, input
 //! and output patch, LTC designation, telemetry sources and receiver
 //! bindings. File→"Save as starting point" captures it from the live show;
-//! every brand-new show (File→New, a launch with nothing to reopen) then
+//! every brand-new show (File→New, the start screen's New show…) then
 //! starts from a **copy**. Copy, never link: the template is plain data,
 //! each show owns its own copy, so editing one never changes another or the
 //! template.

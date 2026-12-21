@@ -11,7 +11,8 @@ keyboard.
 ## 5.1 Window map
 
 ```
-Setup Wizard           (full-window takeover shown before Main Window on first run; §5.13)
+Start Screen           (full-window takeover every launch opens on: recent shows, new show; §5.14)
+Setup Wizard           (full-window takeover reached from the Start Screen or Window menu; §5.13)
 Main Window
  ├─ Channel Grid (primary view)
  ├─ Sidebar: Alerts (badge count)
@@ -57,11 +58,11 @@ window. Inline, the consent gate sat *behind* the window being watched, and on a
 display potentially on another screen entirely. A consent gate that can be missed is
 worse than one that is merely inconvenient, so this dialog goes where the work is.
 
-The Setup Wizard is not reached from a menu on first run — it activates itself, in
-place of the Main Window, the moment there is no last-opened show to reopen (§5.13).
-Afterward it is reachable like the app menu's Settings item: a plain, non-toggling
-**Setup wizard…** entry in the Window menu, which always (re)starts the flow at
-Welcome rather than reopening wherever an earlier run left off.
+Launch opens on the Start Screen (§5.14), in place of the Main Window, rather than
+silently reopening the last show. Its new-show and **Connect to a server…** buttons lead
+into the Setup Wizard; the wizard is also reachable like the app menu's Settings item:
+a plain, non-toggling **Setup wizard…** entry in the Window menu, which always
+(re)starts the flow at Welcome rather than reopening wherever an earlier run left off.
 
 **New-show starting point** (01 §Configuration & persistence, rev. 2026-12-15). File →
 **Save as starting point** stores the live show's card count, input and output patch,
@@ -69,7 +70,7 @@ LTC designation, telemetry sources and bindings as this machine's template (noth
 else: no names, actors, groups, thresholds or notebook), replacing any earlier one,
 with a brief snackbar and without marking the show dirty. **Clear starting point** is
 enabled only while one exists. A new show starts from a copy of it when it exists —
-File → New, a launch with no show to reopen, and therefore the setup wizard's Server
+File → New and the Start Screen's New show (§5.14), and therefore the setup wizard's Server
 flow (§5.13) — and from the stock default (OS-default-device 1:1 patch, no telemetry)
 otherwise. Patch entries pointing past the current device's inputs are kept, as when a
 show opens on a smaller interface: those cards read silence until the device has the
@@ -663,19 +664,20 @@ editor: the library is project state a client holds no copy of). Reachable from 
   settings it is per-machine, not wire-synced: a client can label its own grid either
   way, since roles ride the wire on the channel snapshot even though headshots don't.
 
-## 5.13 First-run setup
+## 5.13 Setup wizard
 
 §5.12 is reserved for the Sidestage crew-chat panel (TODO X.39-X.43, not yet built);
 this section takes the next number rather than contesting that reservation.
 
-**Activation.** The wizard replaces the Main Window (§5.1's window map) the moment
-there is no last-opened show to reopen — concretely, `show_file::last_show_path()`
-returns `None`, which on a fresh install is every launch until the first successful
-Save. It does **not** activate when `--connect=<host[:port]>` (04 §4.6, M4.8) was given
-at launch: the operator already chose client mode on the command line, and the wizard
-would only be in the way of the connection it's about to make on its own. Reopening
-later — the Window menu's **Setup wizard…** — always restarts the flow at Welcome,
-regardless of how far an earlier run got or whether a session is currently live. While
+**Activation.** The wizard never activates by itself (rev. 2026-12-15; it used to
+replace the Main Window on any launch with no last-opened show). It opens from the
+Start Screen (§5.14): **New show…** (no starting point) or **Setup wizard…** (with one)
+opens it at Mode, and **Connect to a server…** at the Client flow's Connection step with
+Client already chosen. Back from the screen the Start Screen opened it at returns to the
+Start Screen, never to a screen that path skipped (Welcome; Mode, after Connect to a
+server…). The Window
+menu's **Setup wizard…** always starts the flow at Welcome, regardless of how far an
+earlier run got or whether a session is currently live. While
 active, the wizard enforces a minimum window size sized to its widest step (growing the
 window once on open if it is currently smaller), so every step is fully visible without
 horizontal scrolling; the floor is released when the wizard closes, and the Main Window
@@ -773,3 +775,48 @@ only "Add actor"), and autosave controls (`mictrace_core::project::Autosave` is 
 wired into the desktop build). Each lands in this wizard, if ever, as part of the task
 that first builds the underlying feature — this wizard only ever surfaces what
 already exists elsewhere in the app.
+
+## 5.14 Start screen
+
+**Activation.** Every launch opens on the Start Screen, a full-window takeover in place
+of the Main Window, instead of silently reopening the last show. Behind it the app holds
+a brand-new show (from this machine's starting point, §5.1); nothing is loaded from disk
+until the operator picks. It does **not** activate when this launch already has a job:
+`--connect=<host[:port]>` (04 §4.6, M4.8), or an armed last-server record (03 §3.7
+"Launch reconnect (client)"), since the app quit while connected and reconnects on its
+own. While it is up, launch-time startup waits: the QUIC server (03 §3.1 "Server
+lifetime"), launch reconnect, and "Start audio on launch" (§5.9) run once a show is
+opened, so they run on the show the operator picked. Like the wizard, it pauses the
+Main Window's per-frame processing and discards menu-bar clicks while it covers the
+window.
+
+**Layout.** A left column carries the app mark and version and the ways to start. New
+show depends on whether this machine has a starting point (§5.1), checked when the
+screen opens:
+
+- **With a starting point**, most of what the wizard asks (patch, telemetry, LTC) is
+  already decided. **New show** opens a copy of it straight onto the Main Window, the
+  same new show File → New makes, and **Setup wizard…** directly under it opens the
+  wizard at Mode (§5.13) for the guided path.
+- **Without one**, **New show…** is the guided path: the wizard at Mode, on either a
+  Server or a Client. No separate Setup wizard… button.
+
+Then **Open show…** (the same file picker as File → Open, for a `.mictrace` file not in
+the list) and, set apart below, **Connect to a server…**, the wizard's Client flow at its
+Connection step.
+
+The rest of the window lists this machine's **recent shows** (the same most-recently-
+used, capped list as the wizard's Load screen; gone or unreadable files are skipped
+silently): name, path, card count, and when it was last saved. The most recent is
+preselected, so Enter right after launch reopens what was open last time. A click
+selects a row; double-click, Enter, or **Open** opens it through the identical path
+File → Open uses and closes the Start Screen onto the Main Window. A show that fails to
+load leaves the screen up with the error under the list. With no recent shows, the list
+area says so and points at New show and Open show….
+
+**Emphasis** (§5.10's "at most one filled button per view"): **Open** is the filled
+button when there are recent shows; with none, **New show** is, and Open is not shown.
+Every other button is outlined. Which one is filled is fixed when the screen opens.
+
+**Keyboard.** ↑/↓ move the selection, Enter opens it, ⌘/Ctrl+N is New show, ⌘/Ctrl+O
+is Open show….
