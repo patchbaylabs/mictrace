@@ -5331,6 +5331,23 @@ running `make dev` against real hardware.
       `proto_ver` bump per X.5 is the user's call). Patch Editor rows past the device
       read "Input n (not on this device)" in amber with a hover; "Fill down" is
       disabled there, since `fill_sequential` would do nothing.)_
+- [x] (2026-12-21) **X.80** Start screen (05 §5.14): every launch opens on a full-window
+      start screen (recent shows, Open show…, New show, Connect to a server…) instead
+      of silently reopening the last show. With a starting point (X.76) New show opens
+      a copy of it straight onto the grid and a Setup wizard… button offers the guided
+      path; without one New show… is the wizard. Connect leads into the wizard's Client
+      flow. The wizard (§5.13) no longer activates by itself. Skipped for `--connect` and an
+      armed launch reconnect.
+      _(`start_screen.rs` holds the pure state/decisions; `app.rs`'s
+      `render_start_screen` paints it. `MictraceApp::new` no longer reopens the last
+      show, so `show_file::last_show_path` is gone; `main.rs` calls
+      `activate_launch_screen` in place of `activate_first_run_wizard_if_needed`.
+      `start_at_launch` and `start_audio_if_configured_on_launch` return early while the
+      screen is up and run again when it opens a show. `SetupWizardState::
+      from_start_screen` opens the wizard past Welcome and records
+      `start_screen_entry`; Back from that screen raises `back_to_start` →
+      `WizardExit::BackToStart`. The logo is `app-icon.png` turned into a white mask
+      (`start_screen::logo_mask`) and tinted with the theme accent.)_
 
 ### Embedded chat: sidestage (no spec section yet — X.39)
 

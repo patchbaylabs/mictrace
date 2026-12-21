@@ -349,30 +349,21 @@ struct ShowFileSettings {
 }
 
 /// Records `path` as this machine's most recently saved or opened show:
-/// reopened silently at the next launch, and first in the setup wizard's
-/// Load list (spec/05 §5.13). Called after every successful Save/Save
-/// As/Open. Lives in machine settings (spec/01), not the show file.
-/// Best-effort: a failed write means the next launch won't auto-reopen, not
-/// a user-facing error.
+/// first (and preselected) in the start screen's recents list (spec/05
+/// §5.14) and the setup wizard's Load list (§5.13). Called after every
+/// successful Save/Save As/Open. Lives in machine settings (spec/01), not
+/// the show file. Best-effort: a failed write just leaves the list as it
+/// was, not a user-facing error.
 pub fn remember_show(store: &MachineSettings, path: &Path) {
     if let Err(err) = store.remember_show(path) {
         tracing::warn!(error = %err, path = %path.display(), "could not record recent show");
     }
 }
 
-/// The show to silently reopen at launch, if any. A pointer to a
-/// since-deleted show isn't filtered here; the caller's load just fails and
-/// it starts fresh, which is never an error.
-pub fn last_show_path(store: &MachineSettings) -> Option<PathBuf> {
-    store.last_show().unwrap_or_else(|err| {
-        tracing::warn!(error = %err, "could not read the last show");
-        None
-    })
-}
-
-/// Recent shows, most recently used first, for the setup wizard's Load
-/// screen (spec/05 §5.13, TODO X.48). Doesn't filter out missing files: the
-/// Load screen tries each one and skips the ones that are gone or corrupt.
+/// Recent shows, most recently used first, for the start screen (spec/05
+/// §5.14) and the setup wizard's Load screen (§5.13, TODO X.48). Doesn't
+/// filter out missing files: both try each one and skip the ones that are
+/// gone or corrupt.
 pub fn recent_show_paths(store: &MachineSettings) -> Vec<PathBuf> {
     store.recent_shows().unwrap_or_else(|err| {
         tracing::warn!(error = %err, "could not read recent shows");
